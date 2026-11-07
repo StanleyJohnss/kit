@@ -1,7 +1,7 @@
 # kit site check — site checks
 
 `kit site check [TARGET | --serve[=NAME]] [--live URL [--resolve HOST:IP] [--cacert FILE]
-[--header 'Name: value']...] [--page PATH]... [--max-pages N] [--width W,...] [--engine chromium,webkit] [--reduced-motion] [--clock ISO] [--timezone TZ] [--locale TAG] [--timeout 30]` opens every
+[--header 'Name: value']...] [--page PATH]... [--max-pages N] [--width W,...] [--engine chromium,webkit] [--reduced-motion] [--clock ISO] [--timezone TZ] [--locale TAG] [--auth FILE] [--timeout 30]` opens every
 page of a site at each width and checks it the way `~/dev/appdock/tests/smoke.spec.ts` and
 `tests/a11y.spec.ts` do. The widths are `--width`, else `widths` in `[site]` of `kit.toml`, else 1440, 390 and 360,
 each once in its first order; a width outside 1 to 10000 and an empty `widths` exit 2, and so
@@ -64,8 +64,10 @@ are, in order:
 - TARGET alone, with a note on stderr.
 
 Each page opens as in `kit probe` (a fresh browser context, the `[page]` setup with
-`--reduced-motion`, `--clock`, `--timezone` and `--locale`, network idle, fonts, a fresh start
-when the dev server reloads the page). The problems, one line each, after the page's path:
+`--reduced-motion`, `--clock`, `--timezone`, `--locale` and `--auth`, network idle, fonts, a
+fresh start when the dev server reloads the page). `--auth FILE`'s session, described in
+"Common flags and files" of docs/commands.md, also goes with the link and image requests and
+with `--live`'s requests to its host over https. The problems, one line each, after the page's path:
 
 ```
 / dash: span "…tickets during April–September 2025 than…"

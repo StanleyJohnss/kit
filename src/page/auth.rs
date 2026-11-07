@@ -1,0 +1,488 @@
+//! `--auth FILE`: a signed-in session for `kit shot`, `kit probe` and `kit site check`. Each
+//! tab gets the file's cookies before its first page, and its localStorage items before the
+//! scripts of each page on their origin. Session files hold secrets: no type here derives
+//! Debug, and every message names a file, line, key or cookie name, never a value.
+
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use anyhow::{Result, anyhow};
+use serde_json::{Map, Value};
+
+use super::{Cookie, Engine, SECURE_PREFIXES, cookie_problem, host_cookie, prefixed};
+use crate::output::usage;
+
+/// `--auth FILE`, also taken as `--cookies` and `--storage-state`.
+#[derive(clap::Args, Clone, Default)]
+pub struct Flag {
+    /// Open the pages signed in: a session file of cookies, a JSON object of names and values,
+    /// Playwright's storage state or a Netscape cookie file (curl -c), kept where git ignores it
+    #[arg(long, value_name = "FILE", alias = "cookies", alias = "storage-state")]
+    pub auth: Option<PathBuf>,
+}
+
+/// A cookie that names its own domain: Playwright's or Netscape's.
+struct Stored {
+    name: String,
+    value: String,
+    domain: String,
+    path: String,
+    expires: Option<f64>,
+    http_only: bool,
+    secure: bool,
+    same_site: Option<&'static str>,
+}
+
+impl Stored {
+    /// Whether the browser sends the cookie to `host`.
+    fn on(&self, host: &str) -> bool {
+        let domain = self.domain.trim_start_matches('.');
+        host.eq_ignore_ascii_case(domain)
+            || host.len() > domain.len()
+                && host[host.len() - domain.len()..].eq_ignore_ascii_case(domain)
+                && host.as_bytes()[host.len() - domain.len() - 1] == b'.'
+    }
+}
+
+/// localStorage items, name and value, by origin.
+type Storage = Vec<(String, Vec<(String, String)>)>;
+
+/// A session file's cookies and localStorage items, bound to the run's targets.
+pub struct Auth {
+    /// The file as given, for messages.
+    file: String,
+    /// Playwright's and Netscape's cookies.
+    stored: Vec<Stored>,
+    /// The cookies of a `{name: value}` file, set host-only on each target's origin.
+    plain: Vec<(String, String)>,
+    /// The origins of the run's targets, as URLs with the path `/`.
+    targets: Vec<url::Url>,
+    /// localStorage items, each origin's.
+    storage: Storage,
+}
+
+/// The session of `--auth`, or None without it; the formats are told apart by content. A file
+/// git does not ignore inside a repository, or a malformed one, exits 2; expired cookies are
+/// dropped with a warning that counts them.
+pub fn read(flag: &Flag) -> Result<Option<Auth>> {
+    let Some(path) = &flag.auth else { return Ok(None) };
+    let file = path.display().to_string();
+    let fail = |what: &str| usage(format!("--auth {file}: {what}"));
+    ignored(path).map_err(|what| fail(&what))?;
+    let text = std::fs::read_to_string(path).map_err(|error| fail(&error.to_string()))?;
+    let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
+    let mut auth = Auth {
+        file: file.clone(),
+        stored: Vec::new(),
+        plain: Vec::new(),
+        targets: Vec::new(),
+        storage: Vec::new(),
+    };
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs_f64();
+    let mut expired = 0;
+    let mut keep = |cookie: Stored, at: &str| -> Result<(), String> {
+        check(&cookie, at)?;
+        match cookie.expires {
+            Some(expires) if expires <= now => expired += 1,
+            _ => auth.stored.push(cookie),
+        }
+        Ok(())
+    };
+    let trimmed = text.trim_start();
+    if trimmed.starts_with('{') || trimmed.starts_with('[') {
+        // serde_json's syntax errors name a place, never the text there.
+        let value: Value = serde_json::from_str(text).map_err(|error| {
+            fail(&format!("line {} column {}: not valid JSON", error.line(), error.column()))
+        })?;
+        let Value::Object(object) = value else {
+            return Err(fail(
+                "expected a JSON object, of cookie names and values or Playwright's storage state",
+            ));
+        };
+        let playwright =
+            ["cookies", "origins"].iter().any(|key| object.get(*key).is_some_and(Value::is_array));
+        if playwright {
+            auth.storage = storage_state(&object, &mut keep).map_err(|what| fail(&what))?;
+        } else {
+            for (name, value) in object {
+                let Value::String(value) = value else {
+                    return Err(fail(&format!("{name}: the value must be a string")));
+                };
+                if let Some(problem) = cookie_problem(&name, &value) {
+                    return Err(fail(&format!("{name}: {problem}")));
+                }
+                auth.plain.push((name, value));
+            }
+        }
+    } else {
+        netscape(text, &mut keep).map_err(|what| fail(&what))?;
+    }
+    let items = auth.storage.iter().map(|(_, items)| items.len()).sum::<usize>();
+    if auth.stored.len() + auth.plain.len() + items + expired == 0 {
+        return Err(fail("holds no cookies or localStorage items"));
+    }
+    if expired > 0 {
+        let s = if expired == 1 { "" } else { "s" };
+        eprintln!("kit: warning: --auth {file}: dropped {expired} expired cookie{s}");
+    }
+    Ok(Some(auth))
+}
+
+/// Refuses a file in a git repository that git does not ignore, which a commit would publish.
+/// Outside a repository, or where git cannot run, the file is taken.
+fn ignored(path: &Path) -> Result<(), String> {
+    let path = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let (Some(dir), Some(name)) = (path.parent(), path.file_name().and_then(|name| name.to_str()))
+    else {
+        return Ok(());
+    };
+    let dir = if dir.as_os_str().is_empty() { Path::new(".") } else { dir };
+    if crate::gitea::git(dir, &["rev-parse", "--show-toplevel"]).is_err()
+        || crate::gitea::git(dir, &["check-ignore", "-q", "--", name]).is_ok()
+    {
+        return Ok(());
+    }
+    Err("inside a git repository that does not ignore it; keep session files where git \
+         ignores them, such as runtime/ or the job's tmp folder"
+        .into())
+}
+
+/// Refuses what the browser would refuse or never send: names and values as `cookie_problem`
+/// says, a Secure prefix or SameSite=None without Secure, a path that does not start with `/`.
+fn check(cookie: &Stored, at: &str) -> Result<(), String> {
+    let name = &cookie.name;
+    if let Some(problem) = cookie_problem(name, &cookie.value) {
+        return Err(format!("{at}: {problem}"));
+    }
+    if !cookie.secure && prefixed(name, &SECURE_PREFIXES) {
+        return Err(format!("{at}: {name} needs secure"));
+    }
+    if !cookie.secure && cookie.same_site == Some("None") {
+        return Err(format!("{at}: {name}: SameSite None needs secure"));
+    }
+    if !cookie.path.starts_with('/') {
+        return Err(format!("{at}: {name}: the path must start with /"));
+    }
+    if cookie.domain.trim_start_matches('.').is_empty() {
+        return Err(format!("{at}: {name}: no domain"));
+    }
+    Ok(())
+}
+
+/// Playwright's storage state: `cookies` with name, value, domain, path, expires (-1 for a
+/// session cookie), httpOnly, secure and sameSite, and `origins` with their `localStorage`.
+fn storage_state(
+    object: &Map<String, Value>,
+    keep: &mut impl FnMut(Stored, &str) -> Result<(), String>,
+) -> Result<Storage, String> {
+    for (index, cookie) in list(object, "cookies")?.iter().enumerate() {
+        let at = format!("cookies[{index}]");
+        let Value::Object(cookie) = cookie else { return Err(format!("{at}: expected an object")) };
+        let name = text(cookie, "name", &at)?.ok_or(format!("{at}.name: missing"))?;
+        let at = format!("{at} ({name})");
+        let value = text(cookie, "value", &at)?.ok_or(format!("{at}.value: missing"))?;
+        let flag = |key| match cookie.get(key) {
+            None | Some(Value::Null) => Ok(false),
+            Some(Value::Bool(flag)) => Ok(*flag),
+            Some(_) => Err(format!("{at}.{key}: expected true or false")),
+        };
+        let expires = match cookie.get("expires") {
+            None | Some(Value::Null) => None,
+            Some(Value::Number(number)) => number.as_f64().filter(|expires| *expires > 0.0),
+            Some(_) => return Err(format!("{at}.expires: expected a number")),
+        };
+        let same_site = match text(cookie, "sameSite", &at)?.as_deref() {
+            None => None,
+            Some("Strict") => Some("Strict"),
+            Some("Lax") => Some("Lax"),
+            Some("None") => Some("None"),
+            Some(_) => return Err(format!("{at}.sameSite: expected Strict, Lax or None")),
+        };
+        let stored = Stored {
+            domain: text(cookie, "domain", &at)?.ok_or(format!("{at}.domain: missing"))?,
+            path: text(cookie, "path", &at)?.unwrap_or_else(|| "/".into()),
+            http_only: flag("httpOnly")?,
+            secure: flag("secure")?,
+            name,
+            value,
+            expires,
+            same_site,
+        };
+        keep(stored, &at)?;
+    }
+    let mut storage = Vec::new();
+    for (index, origin) in list(object, "origins")?.iter().enumerate() {
+        let at = format!("origins[{index}]");
+        let Value::Object(origin) = origin else { return Err(format!("{at}: expected an object")) };
+        let url = text(origin, "origin", &at)?.ok_or(format!("{at}.origin: missing"))?;
+        let url = url::Url::parse(&url).ok().filter(|url| matches!(url.scheme(), "http" | "https"));
+        let url = url.ok_or(format!("{at}.origin: expected an http or https origin"))?;
+        let mut items = Vec::new();
+        for (index, item) in list(origin, "localStorage")?.iter().enumerate() {
+            let at = format!("{at}.localStorage[{index}]");
+            let Value::Object(item) = item else { return Err(format!("{at}: expected an object")) };
+            let name = text(item, "name", &at)?.ok_or(format!("{at}.name: missing"))?;
+            let value = text(item, "value", &at)?.ok_or(format!("{at}.value: missing"))?;
+            items.push((name, value));
+        }
+        storage.push((url.origin().ascii_serialization(), items));
+    }
+    Ok(storage)
+}
+
+/// The array at `key`, empty when it is missing.
+fn list<'a>(object: &'a Map<String, Value>, key: &str) -> Result<&'a [Value], String> {
+    match object.get(key) {
+        None | Some(Value::Null) => Ok(&[]),
+        Some(Value::Array(items)) => Ok(items),
+        Some(_) => Err(format!("{key}: expected an array")),
+    }
+}
+
+/// The string at `key`, None when it is missing.
+fn text(object: &Map<String, Value>, key: &str, at: &str) -> Result<Option<String>, String> {
+    match object.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(text)) => Ok(Some(text.clone())),
+        Some(_) => Err(format!("{at}.{key}: expected a string")),
+    }
+}
+
+/// A Netscape cookie file as `curl -c` writes it: domain, subdomains, path, secure, expiry (0
+/// for a session cookie), name and value, tab-separated, `#HttpOnly_` before an HttpOnly
+/// cookie's domain, `#` before a comment.
+fn netscape(
+    text: &str,
+    keep: &mut impl FnMut(Stored, &str) -> Result<(), String>,
+) -> Result<(), String> {
+    for (index, line) in text.lines().enumerate() {
+        let at = format!("line {}", index + 1);
+        let line = line.strip_suffix('\r').unwrap_or(line);
+        let (line, http_only) = match line.strip_prefix("#HttpOnly_") {
+            Some(line) => (line, true),
+            None => (line, false),
+        };
+        if line.trim().is_empty() || !http_only && line.starts_with('#') {
+            continue;
+        }
+        let fields: Vec<&str> = line.splitn(7, '\t').collect();
+        let [domain, subdomains, path, secure, expires, name, value] = fields[..] else {
+            return Err(format!(
+                "{at}: expected 7 tab-separated fields, as curl -c writes, or a JSON object"
+            ));
+        };
+        let flag = |field: &str, key: &str| match field {
+            "TRUE" => Ok(true),
+            "FALSE" => Ok(false),
+            _ => Err(format!("{at}: {key}: expected TRUE or FALSE")),
+        };
+        let expires: u64 =
+            expires.parse().map_err(|_| format!("{at}: expiry: expected seconds"))?;
+        let domain = match flag(subdomains, "subdomains")? && !domain.starts_with('.') {
+            true => format!(".{domain}"),
+            false => domain.to_owned(),
+        };
+        let stored = Stored {
+            name: name.to_owned(),
+            value: value.to_owned(),
+            domain,
+            path: path.to_owned(),
+            expires: (expires > 0).then_some(expires as f64),
+            http_only,
+            secure: flag(secure, "secure")?,
+            same_site: None,
+        };
+        keep(stored, &format!("{at} ({name})"))?;
+    }
+    Ok(())
+}
+
+impl Auth {
+    /// Binds the `{name: value}` cookies to the origins of `targets`, the run's pages or the
+    /// servers that serve them. A target that is not an http or https page exits 2, and so
+    /// does a Secure-prefixed name on an origin one of `engines` would refuse it on.
+    pub fn bind<'a>(
+        &mut self,
+        targets: impl IntoIterator<Item = &'a str>,
+        engines: &[Engine],
+    ) -> Result<()> {
+        self.targets.clear();
+        for target in targets {
+            let url = url::Url::parse(target).ok();
+            let url = url.filter(|url| matches!(url.scheme(), "http" | "https"));
+            let Some(mut url) = url else {
+                let file = &self.file;
+                return Err(usage(format!(
+                    "--auth {file}: {target}: a session needs an http or https page"
+                )));
+            };
+            url.set_path("/");
+            url.set_query(None);
+            url.set_fragment(None);
+            let _ = url.set_username("");
+            let _ = url.set_password(None);
+            if !self.targets.contains(&url) {
+                self.targets.push(url);
+            }
+        }
+        for &engine in engines {
+            self.cookies(engine)?;
+        }
+        Ok(())
+    }
+
+    /// The cookies a fresh tab of `engine` gets before its first page: the stored ones as
+    /// Playwright sets them, the plain ones HttpOnly and host-only on each target's origin.
+    pub fn cookies(&self, engine: Engine) -> Result<Vec<Cookie>> {
+        let from = format!("--auth {}", self.file);
+        let mut cookies = Vec::new();
+        for url in &self.targets {
+            for (name, value) in &self.plain {
+                cookies.push(host_cookie(&from, engine, url, (name, value), true)?);
+            }
+        }
+        cookies.extend(self.stored.iter().map(|stored| Cookie {
+            url: String::new(),
+            domain: Some(stored.domain.clone()),
+            path: stored.path.clone(),
+            name: stored.name.clone(),
+            value: stored.value.clone(),
+            secure: stored.secure,
+            http_only: stored.http_only,
+            expires: stored.expires,
+            same_site: stored.same_site,
+        }));
+        Ok(cookies)
+    }
+
+    /// The error of a browser that refused the cookies, without what it said, which may
+    /// quote them.
+    pub fn refused(&self, engine: Engine) -> anyhow::Error {
+        anyhow!("--auth {}: {} refused the session's cookies", self.file, engine.name())
+    }
+
+    /// Whether the session gives the page at `url` a cookie called `name`, which then wins over
+    /// `[page] cookies`.
+    pub fn covers(&self, name: &str, url: &url::Url) -> bool {
+        let host = url.host_str().unwrap_or_default();
+        let plain = self.plain.iter().any(|(plain, _)| plain == name)
+            && self.targets.iter().any(|target| target.host_str() == Some(host));
+        plain || self.stored.iter().any(|stored| stored.name == name && stored.on(host))
+    }
+
+    /// The `name=value` pairs the browser would send `url` from the session.
+    pub fn pairs(&self, url: &url::Url) -> Vec<String> {
+        let mut pairs = Vec::new();
+        if self.targets.iter().any(|target| target.origin() == url.origin()) {
+            pairs.extend(self.plain.iter().map(|(name, value)| format!("{name}={value}")));
+        }
+        let (host, path) = (url.host_str().unwrap_or_default(), url.path());
+        // RFC 6265's path match: the cookie's path, whole or up to a `/`.
+        let on_path = |cookie: &str| {
+            path.strip_prefix(cookie).is_some_and(|rest| {
+                rest.is_empty() || cookie.ends_with('/') || rest.starts_with('/')
+            })
+        };
+        let sent = |stored: &&Stored| {
+            stored.on(host)
+                && (!stored.secure || super::trusted_origin(url))
+                && on_path(&stored.path)
+        };
+        let stored = self.stored.iter().filter(sent);
+        pairs.extend(stored.map(|stored| format!("{}={}", stored.name, stored.value)));
+        pairs
+    }
+
+    /// The script that sets the localStorage items of the document's origin once per tab, so a
+    /// value the page changes stays; None without any.
+    pub fn script(&self) -> Option<String> {
+        if self.storage.iter().all(|(_, items)| items.is_empty()) {
+            return None;
+        }
+        let items: Map<String, Value> = (self.storage.iter())
+            .map(|(origin, items)| {
+                let items = items
+                    .iter()
+                    .map(|(name, value)| Value::from(vec![name.as_str(), value.as_str()]));
+                (origin.clone(), Value::Array(items.collect()))
+            })
+            .collect();
+        Some(format!(
+            "try {{ const items = {}[location.origin]; \
+             if (items && !sessionStorage.getItem('kit:auth')) {{ \
+             for (const [name, value] of items) localStorage.setItem(name, value); \
+             sessionStorage.setItem('kit:auth', '1'); }} }} catch {{}}",
+            Value::Object(items)
+        ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SECRET: &str = "s3cr3t-session-value";
+
+    /// An empty folder of the test's own in the system's temporary directory.
+    fn folder(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("kit-auth-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn read_text(dir: &Path, text: &str) -> Result<Option<Auth>> {
+        let path = dir.join("session");
+        std::fs::write(&path, text).unwrap();
+        read(&Flag { auth: Some(path) })
+    }
+
+    #[test]
+    fn a_failing_session_file_prints_no_value() {
+        let dir = folder("values");
+        let cookie = |fields: &str| {
+            format!(r#"{{"cookies": [{{"name": "sid", "value": "{SECRET}", {fields}}}]}}"#)
+        };
+        let files = [
+            format!(r#"{{"sid": "{SECRET}" "#),
+            format!(r#"{{"sid": "{SECRET}", "n": 1}}"#),
+            format!(r#"{{"sid": "{SECRET};"}}"#),
+            format!(r#"{{"sid": "{SECRET} "}}"#),
+            cookie(r#""domain": 1"#),
+            cookie(&format!(r#""domain": "a.test", "sameSite": "{SECRET}""#)),
+            cookie(r#""domain": "a.test", "path": "x""#),
+            cookie(r#""domain": "a.test", "sameSite": "None""#),
+            format!(r#"{{"origins": [{{"origin": "{SECRET}", "localStorage": []}}]}}"#),
+            format!(
+                r#"{{"origins": [{{"origin": "https://a.test", "localStorage": [{{"name": 2, "value": "{SECRET}"}}]}}]}}"#
+            ),
+            format!("a.test\tFALSE\t/\tFALSE\t0\tsid\n{SECRET}\n"),
+            format!("a.test\tMAYBE\t/\tFALSE\t0\tsid\t{SECRET}\n"),
+            format!("a.test\tFALSE\t/\tFALSE\t0\tsid\t{SECRET}\u{1}\n"),
+            format!("[\"{SECRET}\"]"),
+        ];
+        for text in files {
+            let error = read_text(&dir, &text).err().expect(&text);
+            let shown = format!("{error:#} {error:?}");
+            assert!(!shown.contains(SECRET), "{shown}");
+            assert!(error.downcast_ref::<crate::output::Fail>().is_some(), "{shown}");
+        }
+        let mut auth = read_text(&dir, &format!(r#"{{"sid": "{SECRET}"}}"#)).unwrap().unwrap();
+        let error = auth.bind(["file:///tmp/a.html"], &[Engine::Chromium]).err().unwrap();
+        assert!(!format!("{error:#}").contains(SECRET));
+        assert!(!format!("{:#}", auth.refused(Engine::Webkit)).contains(SECRET));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_session_file_git_does_not_ignore_exits_2() {
+        let dir = folder("git");
+        crate::gitea::git(&dir, &["init", "-q"]).unwrap();
+        let error = read_text(&dir, r#"{"sid": "v"}"#).err().unwrap();
+        assert!(error.downcast_ref::<crate::output::Fail>().is_some());
+        assert!(format!("{error:#}").contains("runtime/"), "{error:#}");
+        std::fs::write(dir.join(".gitignore"), "session\n").unwrap();
+        assert!(read_text(&dir, r#"{"sid": "v"}"#).unwrap().is_some());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}

@@ -119,13 +119,7 @@ impl Tab {
         if cookies.is_empty() {
             return Ok(());
         }
-        let mut set = Vec::new();
-        for Cookie { url, name, value, secure, http_only } in cookies {
-            let url = url::Url::parse(url)?;
-            let host = url.host_str().unwrap_or_default();
-            set.push(json!({ "name": name, "value": value, "domain": host, "path": "/", "secure": secure, "httpOnly": http_only, "session": true, "sameSite": "Lax" }));
-        }
-        let params = json!({ "browserContextId": self.state.context, "cookies": set });
+        let params = cookie_params(&self.state.context, cookies)?;
         let set =
             self.bounded(async |by| self.pipe.call("Playwright.setCookies", params, by).await);
         let set = set.await;
@@ -1016,4 +1010,26 @@ fn stop(error: anyhow::Error) -> Stop {
 fn thrown(result: &Value) -> Stop {
     let text = result["description"].as_str().and_then(|text| text.lines().next());
     Stop::Failed(anyhow!("script failed: {}", text.unwrap_or("an exception")))
+}
+
+/// `Playwright.setCookies`'s parameters for `cookies` in `context`, as Playwright sends them: a
+/// cookie without a domain gets its URL's host, expiry is in milliseconds, and SameSite is Lax
+/// unless the cookie says otherwise.
+pub(super) fn cookie_params(context: &str, cookies: &[Cookie]) -> Result<serde_json::Value> {
+    let mut set = Vec::new();
+    for cookie in cookies {
+        let domain = match &cookie.domain {
+            Some(domain) => domain.clone(),
+            None => url::Url::parse(&cookie.url)?.host_str().unwrap_or_default().to_owned(),
+        };
+        let (name, value, path) = (&cookie.name, &cookie.value, &cookie.path);
+        let (secure, http_only) = (cookie.secure, cookie.http_only);
+        let same_site = cookie.same_site.unwrap_or("Lax");
+        let mut entry = json!({ "name": name, "value": value, "domain": domain, "path": path, "secure": secure, "httpOnly": http_only, "session": cookie.expires.is_none(), "sameSite": same_site });
+        if let Some(expires) = cookie.expires {
+            entry["expires"] = json!(expires * 1000.0);
+        }
+        set.push(entry);
+    }
+    Ok(json!({ "browserContextId": context, "cookies": set }))
 }

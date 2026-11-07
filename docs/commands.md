@@ -192,6 +192,28 @@ transcript study AGENTS.md describes.
   - `[slots]`: `locks`, the lock files of the project's own scripts that `kit slots` lists,
     relative to the project root; a glob such as `runtime/locks/*.lock` matches files, and
     skips `.git`, `node_modules` and `target` directories its wildcards would enter.
+- `--auth FILE` (also `--cookies` and `--storage-state`) on `kit shot`, `kit probe` and
+  `kit site check` opens the pages signed in, in every mode (`--steps`, `--serve`, `--pages`,
+  both sides of `--compare`, `--live`), in both engines and in every tab of a call. kit tells
+  three formats apart by content:
+  - a JSON object of cookie names and values, as acme's `login_helper.py` writes it: the cookies
+    go to the target's origin only (the server's with `--serve`), host-only, path `/`,
+    HttpOnly, and Secure on https and loopback (https alone under WebKit); kit never sets
+    them on another origin, even when a scenario opens one;
+  - Playwright's storage state: `cookies` as given (domain, path, expires, httpOnly, secure,
+    sameSite), set as Playwright's `addCookies` sets them, and the `localStorage` of
+    `origins`, set on each origin before the page's scripts run, once per tab, so a value the
+    page renews stays;
+  - a Netscape cookie file as `curl -c` writes it, `#HttpOnly_` lines included.
+
+  Each tab gets the cookies once, before its first page, so a session the site renews stays
+  renewed. They win over `[page] cookies` of the same name on the same origin. `kit site
+  check` also sends them with its link and image requests, and `--live` with its requests to
+  the live host over https. Expired cookies are dropped with one warning that counts them.
+  A malformed file exits 2 naming its line or key, and so does a target that is a file: a
+  session needs an http or https page. Session files hold secrets: kit prints none of their
+  values, in text, `--json`, errors or warnings, and a FILE inside a git repository that git
+  does not ignore exits 2; keep it in `runtime/` or the job's tmp folder.
 - The browser commands share one Chromium per machine, one per executable, switches (the proxy
   among them) and rendering environment: `TZ`, `LANG`, `LANGUAGE`, `LC_*` and `FONTCONFIG_*`,
   which Chromium takes from the command that starts it, so a command with other values gets a

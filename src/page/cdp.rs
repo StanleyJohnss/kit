@@ -28,9 +28,9 @@ use chromiumoxide::cdp::browser_protocol::input::{
 };
 use chromiumoxide::cdp::browser_protocol::log::{EventEntryAdded, LogEntryLevel, LogEntrySource};
 use chromiumoxide::cdp::browser_protocol::network::{
-    CookieParam, ErrorReason, EventDataReceived, EventLoadingFailed, EventLoadingFinished,
-    EventRequestWillBeSent, EventResponseReceived, InitiatorType, ResourceType, Response,
-    SetCacheDisabledParams, SetCookiesParams,
+    CookieParam, CookieSameSite, ErrorReason, EventDataReceived, EventLoadingFailed,
+    EventLoadingFinished, EventRequestWillBeSent, EventResponseReceived, InitiatorType,
+    ResourceType, Response, SetCacheDisabledParams, SetCookiesParams, TimeSinceEpoch,
 };
 use chromiumoxide::cdp::browser_protocol::page::{
     AddScriptToEvaluateOnNewDocumentParams, CaptureScreenshotFormat, CaptureScreenshotParams,
@@ -383,6 +383,12 @@ impl Tab {
         for script in super::scripts(setup, Engine::Chromium, view) {
             self.execute(AddScriptToEvaluateOnNewDocumentParams::new(script)).await?;
         }
+        // The session's cookies once per tab, so one the site renews stays renewed.
+        if let Some(auth) = &setup.auth {
+            let cookies = auth.cookies(Engine::Chromium)?;
+            let set = self.set_cookies(&cookies).await;
+            set.map_err(|_| auth.refused(Engine::Chromium))?;
+        }
         Ok(())
     }
 
@@ -662,10 +668,24 @@ impl Tab {
         if cookies.is_empty() {
             return Ok(());
         }
-        let cookies = cookies.iter().map(|Cookie { url, name, value, secure, http_only }| {
-            let cookie = CookieParam::builder().name(name).value(value).url(url).path("/");
-            let cookie = cookie.secure(*secure).http_only(*http_only);
-            cookie.build().map_err(|error| anyhow!("[page] cookies: {name}: {error}"))
+        let cookies = cookies.iter().map(|cookie| {
+            let set = CookieParam::builder().name(&cookie.name).value(&cookie.value);
+            let set = match &cookie.domain {
+                Some(domain) => set.domain(domain),
+                None => set.url(&cookie.url),
+            };
+            let mut set = set.path(&cookie.path).secure(cookie.secure).http_only(cookie.http_only);
+            if let Some(expires) = cookie.expires {
+                set = set.expires(TimeSinceEpoch::new(expires));
+            }
+            if let Some(same_site) = cookie.same_site {
+                set = set.same_site(match same_site {
+                    "Strict" => CookieSameSite::Strict,
+                    "None" => CookieSameSite::None,
+                    _ => CookieSameSite::Lax,
+                });
+            }
+            set.build().map_err(|error| anyhow!("[page] cookies: {}: {error}", cookie.name))
         });
         let cookies = cookies.collect::<Result<Vec<_>>>()?;
         self.execute(SetCookiesParams::new(cookies))

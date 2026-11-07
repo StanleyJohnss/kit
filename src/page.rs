@@ -18,6 +18,7 @@ use crate::output::usage;
 use crate::project::{Project, absolute};
 use crate::{tools, webkit};
 
+pub mod auth;
 pub mod bound;
 pub mod cdp;
 pub mod clock;
@@ -209,13 +210,13 @@ fn strings<'de, D: serde::Deserializer<'de>>(
 }
 
 /// The name prefixes, in any case, of the cookies Chromium takes only as Secure.
-const SECURE_PREFIXES: [&str; 3] = ["__Secure-", "__Host-", "__Http-"];
+pub(crate) const SECURE_PREFIXES: [&str; 3] = ["__Secure-", "__Host-", "__Http-"];
 
 /// The name prefixes, in any case, of the cookies Chromium takes only as HttpOnly.
 const HTTP_ONLY_PREFIXES: [&str; 2] = ["__Http-", "__Host-Http-"];
 
 /// Whether `text` starts with one of `prefixes`, in any case, as Chromium compares them.
-fn prefixed(text: &str, prefixes: &[&str]) -> bool {
+pub(crate) fn prefixed(text: &str, prefixes: &[&str]) -> bool {
     let starts = |prefix: &&str| {
         text.get(..prefix.len()).is_some_and(|start| start.eq_ignore_ascii_case(prefix))
     };
@@ -231,30 +232,37 @@ fn cookies<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
 ) -> Result<Vec<(String, String)>, D::Error> {
     let cookies = strings(deserializer)?;
+    for (name, value) in &cookies {
+        if let Some(problem) = cookie_problem(name, value) {
+            let name = if name.is_empty() { "\"\"" } else { name };
+            return Err(serde::de::Error::custom(format!("{name}: {problem}")));
+        }
+    }
+    Ok(cookies)
+}
+
+/// What Chromium's `Network.setCookies` refuses in a cookie's name and value on any origin,
+/// as `cookies` describes; the message never quotes the value.
+pub(crate) fn cookie_problem(name: &str, value: &str) -> Option<&'static str> {
     let bad = |text: &str| {
         text.contains(';')
             || text.chars().any(|char| char.is_ascii_control())
             || text.starts_with(' ')
             || text.ends_with(' ')
     };
-    for (name, value) in &cookies {
-        let problem = if bad(name) || name.contains('=') {
-            "the name must have no `=`, `;`, ASCII control characters or spaces at its ends"
-        } else if bad(value) {
-            "the value must have no `;`, ASCII control characters or spaces at its ends"
-        } else if name.len() + value.len() > 4096 {
-            "the name and value must fit in 4096 bytes"
-        } else if name.is_empty() && value.is_empty() {
-            "a cookie without a name needs a value"
-        } else if name.is_empty() && (value.contains('=') || prefixed(value, &SECURE_PREFIXES)) {
-            "a cookie without a name needs a value without `=` that does not start with __Secure-, __Host- or __Http-"
-        } else {
-            continue;
-        };
-        let name = if name.is_empty() { "\"\"" } else { name };
-        return Err(serde::de::Error::custom(format!("{name}: {problem}")));
-    }
-    Ok(cookies)
+    Some(if bad(name) || name.contains('=') {
+        "the name must have no `=`, `;`, ASCII control characters or spaces at its ends"
+    } else if bad(value) {
+        "the value must have no `;`, ASCII control characters or spaces at its ends"
+    } else if name.len() + value.len() > 4096 {
+        "the name and value must fit in 4096 bytes"
+    } else if name.is_empty() && value.is_empty() {
+        "a cookie without a name needs a value"
+    } else if name.is_empty() && (value.contains('=') || prefixed(value, &SECURE_PREFIXES)) {
+        "a cookie without a name needs a value without `=` that does not start with __Secure-, __Host- or __Http-"
+    } else {
+        return None;
+    })
 }
 
 /// What the project's pages get before their own scripts run.
@@ -280,6 +288,8 @@ pub struct Setup {
     pub init: Option<String>,
     /// `[page] setup`: what kit opens and sends before an http or https target.
     pub before: Vec<Before>,
+    /// `--auth FILE`: the session each tab starts with, bound to the run's targets.
+    pub auth: Option<Arc<auth::Auth>>,
 }
 
 /// The page's locale, a BCP 47 tag, and where it was set, for messages.
@@ -371,6 +381,7 @@ pub fn setup(
         freeze_scripts: false,
         init,
         before,
+        auth: None,
     })
 }
 
@@ -410,13 +421,15 @@ fn check_before(before: &[Before]) -> Result<()> {
 }
 
 /// The scripts a page of `engine` in `view` runs before its own, in order: the clock first, so
-/// the others see it too, then the setup's, then `[page] init` with the view as `kit`.
+/// the others see it too, then the localStorage of `--auth`, the setup's, then `[page] init` with
+/// the view as `kit`.
 pub fn scripts(setup: &Setup, engine: Engine, view: View) -> Vec<String> {
     let installed = setup.clock.is_some() || setup.freeze_scripts;
     let clock = installed.then(|| clock::script(setup.clock.as_ref(), engine));
     let kit = view.kit();
     let init = (setup.init.as_ref()).map(|init| format!("((kit) => {{\n{init}\n}})({kit});"));
-    clock.into_iter().chain(setup.scripts.iter().cloned()).chain(init).collect()
+    let auth = setup.auth.as_ref().and_then(|auth| auth.script());
+    clock.into_iter().chain(auth).chain(setup.scripts.iter().cloned()).chain(init).collect()
 }
 
 /// The selectors of the elements `kit shot` hides on the project's pages.
@@ -1622,16 +1635,24 @@ impl Watch {
     }
 }
 
-/// A cookie of the setup as the page at one URL gets it.
+/// A cookie as a page gets it: one of the setup's, or of `--auth`'s session file. No type that
+/// holds a cookie's value derives Debug, so none can print one.
 pub struct Cookie {
-    /// The page's URL, whose site the cookie is set for.
+    /// The page's URL, whose host the cookie is set for when `domain` is None.
     pub url: String,
+    /// The domain a session file gives the cookie, set as Playwright sets it.
+    pub domain: Option<String>,
+    pub path: String,
     pub name: String,
     pub value: String,
     /// Set on the origins the engine sends Secure cookies to: https, and loopback in Chromium.
     pub secure: bool,
     /// Set for the names Chromium takes only as HttpOnly.
     pub http_only: bool,
+    /// Seconds since the epoch; None for a session cookie.
+    pub expires: Option<f64>,
+    /// Strict, Lax or None, as a session file gives it.
+    pub same_site: Option<&'static str>,
 }
 
 /// Whether the browser trusts `url`'s origin with Secure cookies: https, or a loopback host.
@@ -1645,33 +1666,70 @@ pub fn trusted_origin(url: &url::Url) -> bool {
         }
 }
 
-/// The setup's cookies for the page at `url` in `engine`, none unless it is http or https.
-/// Chromium sends Secure cookies to https and loopback origins, WebKit to https alone, as
+/// A cookie, path `/`, for the host of the page at `url` in `engine`, from `from`'s name and
+/// value. Chromium sends Secure cookies to https and loopback origins, WebKit to https alone, as
 /// Playwright sets them; a name with a Secure prefix on another origin exits 2, since the
 /// engine refuses or never sends it there.
+fn host_cookie(
+    from: &str,
+    engine: Engine,
+    url: &url::Url,
+    (name, value): (&str, &str),
+    http_only: bool,
+) -> Result<Cookie> {
+    let secure = match engine {
+        Engine::Chromium => trusted_origin(url),
+        Engine::Webkit => url.scheme() == "https",
+    };
+    if !secure && prefixed(name, &SECURE_PREFIXES) {
+        let origin = url.origin().ascii_serialization();
+        let needs = match engine {
+            Engine::Chromium => "https or a loopback host",
+            Engine::Webkit => "https under WebKit",
+        };
+        return Err(usage(format!("{from}: {name} needs {needs}, not {origin}")));
+    }
+    Ok(Cookie {
+        url: url.to_string(),
+        domain: None,
+        path: "/".into(),
+        name: name.to_owned(),
+        value: value.to_owned(),
+        secure,
+        http_only: http_only || prefixed(name, &HTTP_ONLY_PREFIXES),
+        expires: None,
+        same_site: None,
+    })
+}
+
+/// The setup's cookies for the page at `url` in `engine`, none unless it is http or https, as
+/// `host_cookie` makes them. A name `--auth`'s session gives this host already is left to it.
 pub fn cookies_for(setup: &Setup, engine: Engine, url: &str) -> Result<Vec<Cookie>> {
     let Ok(parsed) = url::Url::parse(url) else { return Ok(Vec::new()) };
     if !matches!(parsed.scheme(), "http" | "https") {
         return Ok(Vec::new());
     }
-    let secure = match engine {
-        Engine::Chromium => trusted_origin(&parsed),
-        Engine::Webkit => parsed.scheme() == "https",
+    let own = |(name, _): &&(String, String)| {
+        !setup.auth.as_ref().is_some_and(|auth| auth.covers(name, &parsed))
     };
     let cookie = |(name, value): &(String, String)| {
-        if !secure && prefixed(name, &SECURE_PREFIXES) {
-            let origin = parsed.origin().ascii_serialization();
-            let needs = match engine {
-                Engine::Chromium => "https or a loopback host",
-                Engine::Webkit => "https under WebKit",
-            };
-            return Err(usage(format!("[page] cookies: {name} needs {needs}, not {origin}")));
-        }
-        let http_only = prefixed(name, &HTTP_ONLY_PREFIXES);
-        let (url, name, value) = (url.to_owned(), name.clone(), value.clone());
-        Ok(Cookie { url, name, value, secure, http_only })
+        host_cookie("[page] cookies", engine, &parsed, (name, value), false)
     };
-    setup.cookies.iter().map(cookie).collect()
+    setup.cookies.iter().filter(own).map(cookie).collect()
+}
+
+/// The Cookie header an HTTP check sends `url`: `--auth`'s cookies the browser would send it,
+/// and with `page` the setup's `[page] cookies` it does not override. None without any.
+pub fn cookie_header(setup: &Setup, url: &url::Url, page: bool) -> Option<String> {
+    let mut pairs = setup.auth.as_ref().map(|auth| auth.pairs(url)).unwrap_or_default();
+    if page {
+        let own = setup
+            .cookies
+            .iter()
+            .filter(|(name, _)| !setup.auth.as_ref().is_some_and(|auth| auth.covers(name, url)));
+        pairs.extend(own.map(|(name, value)| format!("{name}={value}")));
+    }
+    (!pairs.is_empty()).then(|| pairs.join("; "))
 }
 
 /// Exits 2 when `engine` would refuse or never send a cookie of the setup on a page at one of

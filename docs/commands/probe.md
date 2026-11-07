@@ -11,7 +11,8 @@ Flags:
 - `--width`: 360, 390, 768, 1024 and 1440 by default (agents measured these five 8 times,
   and 1440 with 390 26 times); a width given twice is measured once. `--height` is 900,
   `--mobile` emulates a phone, and the device pixel ratio is 2 under 600 px, as in `kit shot`.
-  `--reduced-motion`, `--clock`, `--timezone` and `--locale` work as in `kit shot`.
+  `--reduced-motion`, `--clock`, `--timezone`, `--locale` and `--auth FILE` work as in
+  `kit shot`.
 - `--engine chromium,webkit`, comma-separated or repeated: the browser engines, as in `kit shot`.
   Chromium is the default; both run one after the other under one browser slot, Chromium
   first, each at every width. With both, each line names its engine after the width

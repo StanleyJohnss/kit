@@ -147,6 +147,8 @@ pub struct Args {
     reduced_motion: Option<bool>,
     #[command(flatten)]
     time: page::clock::Time,
+    #[command(flatten)]
+    auth: page::auth::Flag,
     /// Viewport widths, comma-separated, a phone under 600 [default: [site] widths, else
     /// 1440,390,360].
     #[arg(long, value_delimiter = ',')]
@@ -316,7 +318,7 @@ pub fn run(ctx: &Ctx, group: Group) -> Result<()> {
         url.ok_or_else(|| usage(format!("--live {live}: not an https:// URL")))
     });
     let live = live.transpose()?;
-    let origin = live.as_ref().map(|live| args.origin.origin(live)).transpose()?;
+    let mut origin = live.as_ref().map(|live| args.origin.origin(live)).transpose()?;
     let browsed = target.is_some() || args.serve.is_some();
     if !args.width.is_empty() && !browsed {
         return Err(usage("--width goes with TARGET or --serve"));
@@ -361,7 +363,7 @@ pub fn run(ctx: &Ctx, group: Group) -> Result<()> {
     }
     let timeout = Duration::from_secs(args.timeout);
     let most = |default| args.max_pages.map_or(default, |most| most as usize);
-    let browsing = browsed.then(|| Browsing::new(ctx, &args, timeout)).transpose()?;
+    let mut browsing = browsed.then(|| Browsing::new(ctx, &args, timeout)).transpose()?;
     // A visit's error becomes a page's problem, so a cookie an engine refuses on the browsed
     // pages exits 2 here, before a server starts or a sitemap is fetched. A sitemap's pages
     // are moved onto the base; a served site is on localhost, as the stand-in is.
@@ -377,6 +379,21 @@ pub fn run(ctx: &Ctx, group: Group) -> Result<()> {
         }
         browsing.check_settings()?;
     }
+    // A session goes to the browsed site's origin, the server's once it starts, and --live's.
+    let engines: Vec<Engine> = browsing
+        .iter()
+        .flat_map(|browsing| &browsing.browsers)
+        .map(|(engine, _)| *engine)
+        .collect();
+    let mut auth = page::auth::read(&args.auth)?;
+    let stand_in = args.serve.as_ref().map(|_| dev::stand_in("/")).transpose()?;
+    let first = stand_in.or_else(|| target.as_ref().map(Url::to_string));
+    if let Some(auth) = &mut auth {
+        auth.bind(
+            first.iter().map(String::as_str).chain(live.as_ref().map(Url::as_str)),
+            &engines,
+        )?;
+    }
     // Kept until the browser checks end, when a server kit started stops.
     let served = args.serve.as_deref().map(|name| dev::serve(ctx, name, "/")).transpose()?;
     let base = match &served {
@@ -387,6 +404,18 @@ pub fn run(ctx: &Ctx, group: Group) -> Result<()> {
         }
         None => target.zip(target_pages),
     };
+    if let Some(auth) = &mut auth {
+        let sites =
+            base.iter().map(|(base, _)| base.as_str()).chain(live.as_ref().map(Url::as_str));
+        auth.bind(sites, &engines)?;
+    }
+    let auth = auth.map(std::sync::Arc::new);
+    if let (Some(auth), Some(live), Some(origin)) = (&auth, &live, &mut origin) {
+        origin.add_cookies(&auth.pairs(live).join("; "))?;
+    }
+    if let Some(browsing) = &mut browsing {
+        browsing.setup.auth = auth;
+    }
     let (mut groups, mut failure) = (Vec::new(), None);
     if let Some(((base, listed), browsing)) = base.zip(browsing) {
         let reports;
@@ -929,13 +958,16 @@ fn fetched(
         let random = nanos.unwrap_or_default().subsec_nanos() ^ std::process::id();
         add(base.join(&format!("{NO_SUCH_PAGE}{random:08x}"))?, Fetch::Missing);
     }
-    let cookies = setup.cookies.iter().map(|(name, value)| format!("{name}={value}"));
-    let cookies = cookies.collect::<Vec<_>>().join("; ");
-    let cookies = (!cookies.is_empty()).then(|| HeaderValue::from_str(&cookies)).transpose()?;
-    let client = http(timeout, setup.locale.as_ref())?.build()?;
-    let answers = parallel(&jobs, |(url, fetch)| {
-        ask(&client, url, *fetch, cookies.as_ref().filter(|_| cookied(url)))
+    // The Cookie header of each request, refused here when a value cannot be sent.
+    let cookies = jobs.iter().map(|(url, _)| {
+        let header = page::cookie_header(setup, url, cookied(url));
+        header.map(|header| HeaderValue::from_str(&header)).transpose()
     });
+    let cookies = cookies.collect::<Result<Vec<_>, _>>()?;
+    let client = http(timeout, setup.locale.as_ref())?.build()?;
+    let asks: Vec<_> = jobs.iter().zip(&cookies).collect();
+    let answers =
+        parallel(&asks, |((url, fetch), cookies)| ask(&client, url, *fetch, cookies.as_ref()));
     if process::interrupted() != 0 {
         bail!("interrupted");
     }

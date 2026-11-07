@@ -71,6 +71,8 @@ pub struct Args {
     reduced_motion: Option<bool>,
     #[command(flatten)]
     time: page::clock::Time,
+    #[command(flatten)]
+    auth: page::auth::Flag,
     /// Measure the elements that match a CSS selector; repeat it for more selectors.
     #[arg(long, value_name = "CSS")]
     select: Vec<String>,
@@ -350,6 +352,11 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
     for &engine in &engines {
         page::check_cookies(&setup, engine, [target.as_str()])?;
     }
+    // A session goes to the target's origin, the server's once it starts.
+    let mut auth = page::auth::read(&args.auth)?;
+    if let Some(auth) = &mut auth {
+        auth.bind([target.as_str()], &engines)?;
+    }
     let views = widths.iter().map(|&width| View::new(width, args.height, None, args.mobile, false));
     let mut asks = page::Asks { views: views.collect(), ..Default::default() };
     let only = [(args.ax, "--ax"), (args.ax_root.is_some(), "--ax-root"), (args.cls, "--cls")];
@@ -372,8 +379,13 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
     let browsers = page::browsers(&engines)?;
     // Kept to the end of the run, when a server kit started stops.
     let server = args.serve.as_deref().map(|name| dev::serve(ctx, name, path)).transpose()?;
+    let url = server.as_ref().map_or(target, |server| server.url.clone());
+    if let Some(auth) = &mut auth {
+        auth.bind([url.as_str()], &engines)?;
+    }
+    setup.auth = auth.map(std::sync::Arc::new);
     let load = Load {
-        url: server.as_ref().map_or(target, |server| server.url.clone()),
+        url,
         wait_for: args.wait_for.clone(),
         wait_js: args.wait_js.clone(),
         settle: args.settle.map_or(page::SETTLE, Duration::from_millis),
