@@ -170,7 +170,7 @@ The next three commands take a finished MP4, the film's or any other, and need f
 ffprobe (exit 3 without them). A missing file and one ffprobe exits with an error on exit
 with 2; ffprobe failing to start or killed by a signal (SIGTERM, SIGINT, SIGHUP or another)
 exits with 1. `look` also takes a URL, `probe` and `web` read a local file and exit with 2 on
-a URL. Like `render` and `sound`, they pass every file to ffmpeg as `file:PATH`, so a name
+a URL (`web` also reads frames, below). Like `render` and `sound`, they pass every file to ffmpeg as `file:PATH`, so a name
 that starts with `-` or holds a colon stays a file name. The video's size is the picture's after the stream's rotation, as ffmpeg
 decodes it, so a phone's portrait video is 1080x1920. Its length is the video stream's, up to
 the end of its last frame, even when the sound runs longer. Interrupted by Ctrl-C, SIGTERM or
@@ -245,14 +245,17 @@ Black and frozen spans, the loudness and the range warning are facts for the age
 since a fade from black or a held title card is often intended, so they do not change the exit
 code.
 
-**`kit film web MP4 --profile 16x9|9x16|clip | --size WxH [--crf N] [--poster T
-[--poster-out F.jpg]] [--out F.mp4] [--timeout S]`** encodes the video for a site, the step
-`site-files.sh` repeats in Sundial and polyshop:
+**`kit film web MP4|FRAMES --profile 16x9|9x16|clip | --size WxH [--crf N] [--max-kb KB]
+[--fps N] [--bg COLOR] [--loop] [--poster T [--poster-out F.jpg]] [--out F.mp4] [--timeout S]`**
+encodes a video, or a sequence of PNG frames, for a site or a profile, the step
+`site-files.sh` repeats in Sundial and polyshop and loop.py in acme-mascot:
 
 ```
 $ kit film web /tmp/kit/film/mac-demo.mp4 --size 1280x720 --poster 1.5 --poster-out site/hero-poster.jpg
 /tmp/kit/film/mac-demo-1280x720.mp4 1280x720 313 KB
 site/hero-poster.jpg 1280x720 87 KB
+$ kit film web avatar/%04d.png --size 800x800 --fps 24 --max-kb 2048 --loop
+/tmp/kit/film/avatar-800x800.mp4 800x800 1.5 MB  crf 25, 1.5 MB of --max-kb 2048; loop seam 1.1x the median step
 ```
 
 - it takes exactly one of `--profile` and `--size`. The profiles are 16x9 at 1920×1080 and
@@ -264,9 +267,39 @@ site/hero-poster.jpg 1280x720 87 KB
   +faststart` and AAC 128k, so a full-range or BT.601 source comes out as limited-range
   BT.709. An untagged source is taken as BT.709 and only gets the tags. A BT.2020 or HDR (PQ,
   HLG) source is scaled with its own matrix and tags and a warning, as kit does not tone-map;
+- `--max-kb KB` keeps the best quality that fits in KB kilobytes (1024 bytes), for either
+  input: it encodes at the crf (the profile's or `--crf`), then halves the range of crf values
+  down to 16 when that fits, or up to 51 when it does not, as the size falls with the crf, so
+  at most about six encodes. The result line names the crf and the size. When nothing fits,
+  kit writes the smallest file it made and exits with 1, naming its size and crf. Telegram
+  takes a profile video up to 2 MB, `--max-kb 2048`;
+- FRAMES is a folder of PNG frames, played in name order with the numbers counted
+  (`frame2.png` before `frame10.png`; hidden files and other extensions are skipped), or a
+  printf pattern such as `frames/%04d.png` or `frames/f%d.png` with any start number, 0 or 1
+  among them. A number missing between the first and the last file in a pattern exits with 2
+  naming the missing file. The frames play at `--fps` (30 by default, 1 to 240), and the
+  default output is named after the folder, or the pattern's text before its number
+  (the folder when there is none). The encode is the one above with no audio track. Frames of
+  different sizes, and a file that is no PNG, exit with 2 naming the file; the aspect ratio of
+  the frames is checked against the profile or the size like a video's. `--fps`, `--bg` and
+  `--loop` with an MP4 exit with 2;
+- a frame with a pixel that is not opaque (an alpha under 255) needs `--bg
+  COLOR`, `#rrggbb`, `white` or `black` (an alpha in the colour is ignored): the frames
+  are flattened onto it in the encode, since an MP4 carries no alpha. Without it kit exits
+  with 2 naming the flag and the frame. kit reads the alpha from the PNG, palette
+  transparency included, and opens only the frames that have an alpha channel unless
+  `--loop` reads them all;
+- `--loop` says the frames are a loop. kit takes the mean absolute RGB difference of
+  consecutive frames (after flattening), the last to the first included, and exits with 1
+  after writing the video when the last frame repeats the first (a difference under 0.01 of
+  255), naming the frame to drop, or when the step from the last frame to the first is over
+  twice the median step between the others. A loop of frames that never change from one to
+  the next flags any seam. The result line gives the seam, `loop seam 1.1x the median step`.
+  `--loop` needs two frames at least;
 - `--poster T` also writes the frame at T seconds next to the MP4 with the extension `.jpg`,
   or to `--poster-out F`, through `-ss T -frames:v 1 -q:v 3` at the same size, like a frame of
-  `look`;
+  `look`; from frames, the source frame number `T × fps` (flattened onto `--bg`) is scaled,
+  not a frame of the lossy MP4;
 - a video whose aspect ratio is not the profile's or the size's, an odd or malformed size, a
   poster time at or past the end, `--poster-out` without `--poster` or without `.jpg` or
   `.jpeg`, and an `--out` without `.mp4` exit with 2. So do, before the encode, an MP4 or
@@ -277,7 +310,8 @@ site/hero-poster.jpg 1280x720 87 KB
   video is scaled up with a warning;
 - the encode and the poster run in a video slot, the decoder, the filters and libx264 at the
   slot's threads; kit waits for the slot up to `--timeout` seconds (600 by default) and exits
-  with 1 when it stays busy;
+  with 1 when it stays busy. Frames reach ffmpeg as a list on its standard input, so no
+  temporary frames are written;
 - the default output is `film/NAME-PROFILE.mp4` or `film/NAME-WxH.mp4` in kit's output
   directory. Each file is written to a new hidden file and renamed over it when ffmpeg
   succeeds and wrote something, as `kit img` writes: through the user's own symlink, keeping

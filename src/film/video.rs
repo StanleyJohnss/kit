@@ -15,7 +15,7 @@ use image::GenericImageView;
 use serde::Serialize;
 use serde_json::Value;
 
-use super::{BT709, TO_BT709, moments};
+use super::{BT709, TO_BT709, frames, moments};
 use crate::Ctx;
 use crate::img::{self, Format, SheetArgs};
 use crate::output::{FileResult, missing, print_files, print_json, size, usage};
@@ -72,7 +72,10 @@ pub struct ProbeArgs {
 #[derive(clap::Args)]
 #[command(group(clap::ArgGroup::new("shape").required(true).args(["profile", "size"])))]
 pub struct WebArgs {
-    video: PathBuf,
+    /// An MP4, or the PNG frames of one: a folder, played in name order with numbers counted,
+    /// or a printf pattern such as frames/%04d.png from any start number.
+    #[arg(value_name = "MP4|FRAMES")]
+    input: PathBuf,
     /// 16x9 (1920x1080, crf 26), 9x16 (1080x1920, crf 24) or clip (720x1280, crf 26).
     #[arg(long)]
     profile: Option<Profile>,
@@ -82,7 +85,22 @@ pub struct WebArgs {
     /// x264 quality from 0 to 51, lower is better [default: the profile's, 26 with --size].
     #[arg(long, value_parser = clap::value_parser!(u8).range(0..=51))]
     crf: Option<u8>,
-    /// Also save the frame at this many seconds as a JPEG poster next to the MP4.
+    /// Keep the best quality that fits in this many KB, from the crf up or down; exit 1 with
+    /// the smallest size reached when nothing fits (Telegram takes a profile video to 2048).
+    #[arg(long, value_name = "KB", value_parser = clap::value_parser!(u64).range(1..=4_194_304))]
+    max_kb: Option<u64>,
+    /// Frames per second of the frames [default: 30]. Frames only.
+    #[arg(long, value_parser = frame_rate)]
+    fps: Option<f64>,
+    /// Flatten transparent frames onto this colour, since an MP4 carries no alpha: #rrggbb,
+    /// white or black. Frames only.
+    #[arg(long, value_name = "COLOR", value_parser = img::color)]
+    bg: Option<image::Rgba<u8>>,
+    /// The frames are a loop: exit 1 when the last frame repeats the first or the step from it
+    /// to the first is over twice the median step. Frames only.
+    #[arg(long = "loop")]
+    looped: bool,
+    /// Also save a JPEG poster next to the MP4: the frame at this many seconds.
     #[arg(long, value_name = "SECONDS")]
     poster: Option<f64>,
     /// The poster's path, a .jpg or .jpeg [default: the MP4's with the extension .jpg].
@@ -95,6 +113,14 @@ pub struct WebArgs {
     #[arg(long, default_value_t = VIDEO_WAIT.as_secs())]
     #[arg(value_parser = clap::value_parser!(u64).range(1..))]
     timeout: u64,
+}
+
+fn frame_rate(value: &str) -> Result<f64, String> {
+    let fps: f64 = value.parse().map_err(|_| "expected a number, such as 30".to_string())?;
+    match fps.is_finite() && (1.0..=240.0).contains(&fps) {
+        true => Ok(fps),
+        false => Err("from 1 to 240".into()),
+    }
 }
 
 #[derive(Clone, Copy, clap::ValueEnum)]
@@ -343,9 +369,41 @@ fn print_report(report: &Report) {
     }
 }
 
+/// The lowest crf `--max-kb` tries: below it the file grows with no gain a viewer sees.
+const FLOOR_CRF: u8 = 16;
+
+/// Where `web`'s picture comes from.
+enum Source {
+    Video(Media),
+    Frames { paths: Vec<PathBuf>, scan: frames::Scan, fps: f64 },
+}
+
 pub fn web(ctx: &Ctx, args: WebArgs) -> Result<()> {
     let ffmpeg = program("ffmpeg")?;
-    let media = media(&args.video, None)?;
+    let is_frames = frames::is_frames(&args.input);
+    if !is_frames {
+        let given = [("--fps", args.fps.is_some()), ("--bg", args.bg.is_some())];
+        let given = given.into_iter().chain([("--loop", args.looped)]);
+        if let Some((flag, _)) = given.into_iter().find(|&(_, given)| given) {
+            return Err(usage(format!("{flag} is for a folder or pattern of frames, not an MP4")));
+        }
+    }
+    // An MP4 carries no alpha: the colour is opaque.
+    let bg = args.bg.map(|bg| image::Rgba([bg[0], bg[1], bg[2], 255]));
+    let (name_of, source) = if is_frames {
+        let (paths, label) = frames::resolve(&args.input)?;
+        let scan = frames::scan(&paths, bg, args.looped)?;
+        let fps = args.fps.unwrap_or(30.0);
+        (label, Source::Frames { paths, scan, fps })
+    } else {
+        (stem(&args.input, None), Source::Video(media(&args.input, None)?))
+    };
+    let (source_width, source_height, duration) = match &source {
+        Source::Video(media) => (media.width, media.height, media.duration),
+        Source::Frames { paths, scan, fps, .. } => {
+            (scan.width, scan.height, paths.len() as f64 / fps)
+        }
+    };
     let (name, width, height, crf) = match (args.size, args.profile) {
         (Some((width, height)), _) => (format!("{width}x{height}"), width, height, 26),
         (None, profile) => {
@@ -354,15 +412,16 @@ pub fn web(ctx: &Ctx, args: WebArgs) -> Result<()> {
             (name.to_string(), width, height, crf)
         }
     };
-    if u64::from(media.width) * u64::from(height) != u64::from(media.height) * u64::from(width) {
-        let (w, h) = (media.width, media.height);
+    if u64::from(source_width) * u64::from(height) != u64::from(source_height) * u64::from(width) {
+        let (w, h) = (source_width, source_height);
         let shape = if args.size.is_some() { "--size" } else { "--profile" };
-        return Err(usage(format!("a {w}x{h} video: {shape} {name} takes {width}:{height}")));
+        let what = if is_frames { "frames" } else { "video" };
+        return Err(usage(format!("{w}x{h} {what}: {shape} {name} takes {width}:{height}")));
     }
     if let Some(t) = args.poster
-        && !(t >= 0.0 && t < media.duration)
+        && !(t >= 0.0 && t < duration)
     {
-        return Err(usage(format!("--poster {t}: the video lasts {:.2}s", media.duration)));
+        return Err(usage(format!("--poster {t}: the video lasts {duration:.2}s")));
     }
     if let Some(poster) = &args.poster_out
         && !matches!(Format::of_path(poster).ok().flatten(), Some(Format::Jpeg(_)))
@@ -374,55 +433,126 @@ pub fn web(ctx: &Ctx, args: WebArgs) -> Result<()> {
         Some(out) => {
             return Err(usage(format!("--out {}: kit film web writes .mp4", out.display())));
         }
-        None => default_out(ctx.project.as_ref(), "film")?
-            .join(format!("{}-{name}.mp4", stem(&args.video, None))),
+        None => default_out(ctx.project.as_ref(), "film")?.join(format!("{name_of}-{name}.mp4")),
     };
     let poster = args.poster.map(|_| args.poster_out.unwrap_or_else(|| out.with_extension("jpg")));
-    check_outputs(&args.video, &out, poster.as_deref())?;
+    check_outputs(&args.input, &out, poster.as_deref())?;
     // The poster is a JPEG and stays full range; the video is converted to the limited range,
     // which ffmpeg 9 does not do by itself for a full-range source, and to the BT.709 matrix
     // players assume for HD. An untagged video is taken as BT.709 already, so it only gets the
     // tags. A BT.2020 or HDR video keeps its own matrix and tags: relabelling them BT.709
-    // without tone mapping would wash its colours out.
+    // without tone mapping would wash its colours out. Frames are RGB, which only needs the
+    // conversion.
     let scale = format!("scale={width}:{height}:flags=lanczos");
-    let [matrix, primaries, transfer] = media.color.each_ref().map(Option::as_deref);
+    let color = match &source {
+        Source::Video(media) => media.color.clone(),
+        Source::Frames { .. } => [None, None, None],
+    };
+    let [matrix, primaries, transfer] = color.each_ref().map(Option::as_deref);
     let wide =
         [matrix, primaries].iter().any(|tag| tag.is_some_and(|tag| tag.starts_with("bt2020")))
             || matches!(transfer, Some("smpte2084" | "arib-std-b67"));
     let video_scale = match matrix {
         _ if wide => scale.clone(),
+        None if is_frames => format!("{scale}:{TO_BT709}"),
         None => format!("{scale}:in_color_matrix=bt709:{TO_BT709}"),
         Some(_) => format!("{scale}:{TO_BT709}"),
     };
     let flags: &[&str] = if wide { &[] } else { &BT709 };
-    let crf = args.crf.unwrap_or(crf).to_string();
-    // Both files are staged before the encode, so a poster that cannot be written fails first,
-    // and committed after both are written, so the poster reads the input even when the MP4
-    // replaces it.
-    let staged_out = stage(&out)?;
+    let start = args.crf.unwrap_or(crf);
+    // The poster and the MP4 are staged before the encode, so a path that cannot be written
+    // fails first, and committed after both are written, so the poster reads the input even
+    // when the MP4 replaces it.
     let staged_poster = poster.as_deref().map(stage).transpose()?;
     // Held through the poster too, a frame next to the encode.
     let (threads, _video) = slot::video(Duration::from_secs(args.timeout))?;
-    write_staged(&ffmpeg, &staged_out, &out, None, |command| {
-        limit_threads(command, threads).arg("-i").arg(url(&args.video));
-        command.args(["-vf", &video_scale]).args(flags);
-        command.args(["-c:v", "libx264", "-preset", "slow", "-crf", &crf, "-pix_fmt", "yuv420p"]);
-        command.args(["-threads", &threads.to_string()]);
-        command.args(["-movflags", "+faststart", "-c:a", "aac", "-b:a", "128k", "-f", "mp4"]);
-    })?;
+    let list = match &source {
+        Source::Frames { paths, fps, .. } => Some(frames::list(paths, *fps)?),
+        Source::Video(_) => None,
+    };
+    let encode = |crf: u8| -> Result<(img::Staged, u64)> {
+        let staged = stage(&out)?;
+        write_staged(&ffmpeg, &staged, &out, list.clone(), |command| {
+            limit_threads(command, threads);
+            match &source {
+                Source::Video(_) => {
+                    command.arg("-i").arg(url(&args.input));
+                    command.args(["-vf", &video_scale]);
+                }
+                Source::Frames { scan, fps, .. } => {
+                    command.args(["-f", "concat", "-safe", "0", "-protocol_whitelist"]);
+                    command.args(["file,pipe,fd", "-i", "pipe:0"]);
+                    let flat = bg.filter(|_| scan.transparent);
+                    let (flag, graph) =
+                        frames::graph(flat, (scan.width, scan.height), *fps, &video_scale);
+                    command.args([flag, &graph]);
+                }
+            }
+            command.args(flags);
+            let crf = crf.to_string();
+            command.args(["-c:v", "libx264", "-preset", "slow", "-crf", &crf, "-pix_fmt"]);
+            command.args(["yuv420p", "-threads", &threads.to_string()]);
+            command.args(["-movflags", "+faststart"]);
+            match &source {
+                Source::Video(_) => command.args(["-c:a", "aac", "-b:a", "128k"]),
+                Source::Frames { paths, .. } => {
+                    command.arg("-an").args(["-frames:v", &paths.len().to_string()])
+                }
+            };
+            command.args(["-f", "mp4"]);
+        })?;
+        let bytes = fs::metadata(staged.temp())?.len();
+        Ok((staged, bytes))
+    };
     let mut warnings = Vec::new();
+    let mut problems = Vec::new();
+    let staged_out = match args.max_kb {
+        None => encode(start)?.0,
+        Some(kb) => {
+            let limit = kb * 1024;
+            let (staged, bytes, crf) = fit(limit, start, encode)?;
+            warnings.push(format!("crf {crf}, {} of --max-kb {kb}", size(bytes)));
+            if bytes > limit {
+                problems.push(format!(
+                    "nothing fits --max-kb {kb}: the smallest is {} at crf {crf}",
+                    size(bytes)
+                ));
+            }
+            staged
+        }
+    };
     if wide {
         warnings
             .push("a BT.2020 or HDR video keeps its colour tags: kit does not tone-map it".into());
     }
-    if media.width < width {
-        warnings.push(format!("upscaled from {}x{}", media.width, media.height));
+    if source_width < width {
+        warnings.push(format!("upscaled from {source_width}x{source_height}"));
+    }
+    if let Source::Frames { paths, scan, .. } = &source
+        && let Some(seam) = &scan.seam
+    {
+        match seam.verdict(paths.last().expect("a scan has frames")) {
+            Ok(text) => warnings.push(text),
+            Err(problem) => problems.push(problem),
+        }
     }
     if let (Some(t), Some(staged), Some(path)) = (args.poster, &staged_poster, &poster) {
         write_staged(&ffmpeg, staged, path, None, |command| {
-            limit_threads(command, threads).args(["-ss", &media.seek(t), "-i"]);
-            command.arg(url(&args.video));
-            command.args(["-frames:v", "1", "-vf", &scale, "-q:v", "3", "-f", "mjpeg"]);
+            limit_threads(command, threads);
+            match &source {
+                Source::Video(media) => {
+                    command.args(["-ss", &media.seek(t), "-i"]).arg(url(&args.input));
+                    command.args(["-vf", &scale]);
+                }
+                Source::Frames { paths, scan, fps, .. } => {
+                    let index = ((t * fps) as usize).min(paths.len() - 1);
+                    command.arg("-i").arg(url(&paths[index]));
+                    let flat = bg.filter(|_| scan.transparent);
+                    let (flag, graph) = frames::single(flat, (scan.width, scan.height), &scale);
+                    command.args([flag, &graph]);
+                }
+            }
+            command.args(["-frames:v", "1", "-q:v", "3", "-f", "mjpeg"]);
         })?;
     }
     let bytes = staged_out.commit()?;
@@ -431,7 +561,44 @@ pub fn web(ctx: &Ctx, args: WebArgs) -> Result<()> {
         let bytes = staged.commit()?;
         files.push(FileResult { path, width, height, bytes, warnings: Vec::new(), timings: None });
     }
-    print_files(ctx.json, &files)
+    print_files(ctx.json, &files)?;
+    if !problems.is_empty() {
+        bail!("{}", problems.join("; "));
+    }
+    Ok(())
+}
+
+/// The lowest crf whose file fits in `limit` bytes, found by halving the range from `start`,
+/// as the size falls with the crf: down from a start that fits, up from one that does not.
+/// Gives the file, its size and its crf; when nothing fits, the smallest file made.
+fn fit(
+    limit: u64,
+    start: u8,
+    mut encode: impl FnMut(u8) -> Result<(img::Staged, u64)>,
+) -> Result<(img::Staged, u64, u8)> {
+    let (staged, bytes) = encode(start)?;
+    let (mut best, mut smallest) = (None, None);
+    let (mut low, mut high) = if bytes <= limit {
+        best = Some((staged, bytes, start));
+        (i16::from(start.min(FLOOR_CRF)), i16::from(start) - 1)
+    } else {
+        smallest = Some((staged, bytes, start));
+        (i16::from(start) + 1, 51)
+    };
+    while low <= high {
+        let crf = ((low + high) / 2) as u8;
+        let (staged, bytes) = encode(crf)?;
+        if bytes <= limit {
+            best = Some((staged, bytes, crf));
+            high = i16::from(crf) - 1;
+        } else {
+            if smallest.as_ref().is_none_or(|(_, least, _)| bytes < *least) {
+                smallest = Some((staged, bytes, crf));
+            }
+            low = i16::from(crf) + 1;
+        }
+    }
+    Ok(best.or(smallest).expect("the first encode is kept"))
 }
 
 /// Refuses, before a slow encode, an output path that is a directory, which a rename cannot

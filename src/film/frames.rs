@@ -1,0 +1,385 @@
+//! `kit film web` from a sequence of PNG frames: the folder or printf pattern that names them,
+//! the check that they share a size and carry no transparency kit cannot flatten, and the
+//! loop seam. The agents' loop.py and seam.py did these by hand in acme-mascot.
+
+use std::cmp::Ordering;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::thread;
+
+use anyhow::Result;
+use image::{DynamicImage, ImageDecoder, ImageReader, Rgba};
+use regex::Regex;
+
+use crate::img;
+use crate::output::usage;
+
+/// A mean difference under this (of 255) between the last frame and the first is a repeat.
+const REPEAT: f64 = 0.01;
+
+/// The seam is a problem above this many times the median step between frames.
+const SEAM_LIMIT: f64 = 2.0;
+
+/// Whether `web`'s input is a sequence of frames: a folder, or a pattern with a `%`.
+pub fn is_frames(input: &Path) -> bool {
+    input.is_dir() || input.to_string_lossy().contains('%')
+}
+
+/// The frame files in playing order and the name the default output takes.
+pub fn resolve(input: &Path) -> Result<(Vec<PathBuf>, String)> {
+    if input.is_dir() {
+        let mut names = Vec::new();
+        for entry in fs::read_dir(input)? {
+            let entry = entry?;
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if !name.starts_with('.') && is_png(&name) && entry.path().is_file() {
+                names.push(name);
+            }
+        }
+        if names.is_empty() {
+            return Err(usage(format!("{}: no PNG frames in the folder", input.display())));
+        }
+        names.sort_by(|a, b| natural(a, b));
+        let paths = names.iter().map(|name| input.join(name)).collect();
+        return Ok((paths, folder_name(input)));
+    }
+    pattern(input)
+}
+
+/// `dir/name%04d.png`: every file the pattern matches, counted from the lowest number, which
+/// may be any; a number missing between the first and the last exits with 2.
+fn pattern(input: &Path) -> Result<(Vec<PathBuf>, String)> {
+    let shown = input.display();
+    let file = input.file_name().map(|name| name.to_string_lossy().into_owned());
+    let Some(file) = file.filter(|file| is_png(file)) else {
+        return Err(usage(format!("{shown}: a pattern of PNG frames ends in .png")));
+    };
+    let spec = Regex::new(r"%0?(\d*)d").expect("static pattern");
+    let found: Vec<_> = spec.find_iter(&file).collect();
+    if found.len() != 1 || file.matches('%').count() != 1 {
+        return Err(usage(format!("{shown}: the file name needs one %d or %04d")));
+    }
+    let spec_at = found[0];
+    let width: usize =
+        spec.captures(&file).and_then(|caps| caps[1].parse().ok()).unwrap_or_default();
+    let zero = spec_at.as_str().starts_with("%0");
+    let (before, after) = (&file[..spec_at.start()], &file[spec_at.end()..]);
+    let dir = img::parent(input);
+    let name = |number: u64| match zero {
+        true => format!("{before}{number:0width$}{after}"),
+        false => format!("{before}{number}{after}"),
+    };
+    let mut numbers = Vec::new();
+    let read = fs::read_dir(&dir).map_err(|e| usage(format!("{}: {e}", dir.display())))?;
+    for entry in read {
+        let entry_name = entry?.file_name().to_string_lossy().into_owned();
+        let digits = entry_name.strip_prefix(before).and_then(|rest| rest.strip_suffix(after));
+        let number = digits.filter(|d| d.bytes().all(|b| b.is_ascii_digit()) && !d.is_empty());
+        // The name printf would give that number: no number is read from a differently padded name.
+        if let Some(number) = number.and_then(|d| d.parse::<u64>().ok())
+            && name(number) == entry_name
+        {
+            numbers.push(number);
+        }
+    }
+    numbers.sort_unstable();
+    let Some(&first) = numbers.first() else {
+        return Err(usage(format!("{shown}: no file matches the pattern")));
+    };
+    for (expected, &number) in (first..).zip(&numbers) {
+        if number != expected {
+            return Err(usage(format!(
+                "{shown}: frame {} is missing (the numbering runs {first} to {} with a gap)",
+                name(expected),
+                numbers.last().copied().unwrap_or(first),
+            )));
+        }
+    }
+    let paths = numbers.iter().map(|&number| dir.join(name(number))).collect();
+    let stem = before.trim_end_matches(['-', '_', '.', ' ']);
+    let label = match stem.is_empty() {
+        true => folder_name(&dir),
+        false => stem.to_owned(),
+    };
+    Ok((paths, label))
+}
+
+fn folder_name(dir: &Path) -> String {
+    let name = fs::canonicalize(dir)
+        .ok()
+        .and_then(|dir| dir.file_name().map(|name| name.to_string_lossy().into_owned()));
+    name.filter(|name| !name.is_empty()).unwrap_or_else(|| "frames".into())
+}
+
+fn is_png(name: &str) -> bool {
+    Path::new(name).extension().is_some_and(|ext| ext.eq_ignore_ascii_case("png"))
+}
+
+/// Name order with the numbers counted: `frame2.png` before `frame10.png`.
+fn natural(a: &str, b: &str) -> Ordering {
+    let (mut a, mut b) = (a.as_bytes(), b.as_bytes());
+    while let (Some(&x), Some(&y)) = (a.first(), b.first()) {
+        if x.is_ascii_digit() && y.is_ascii_digit() {
+            let run = |s: &[u8]| s.iter().take_while(|c| c.is_ascii_digit()).count();
+            let (ra, rb) = (run(a), run(b));
+            let (da, db) = (&a[..ra], &b[..rb]);
+            let (ta, tb) = (trim_zeros(da), trim_zeros(db));
+            // A shorter number is the smaller; equal lengths compare as text.
+            let order = ta.len().cmp(&tb.len()).then_with(|| ta.cmp(tb));
+            if order != Ordering::Equal {
+                return order;
+            }
+            (a, b) = (&a[ra..], &b[rb..]);
+        } else {
+            if x != y {
+                return x.cmp(&y);
+            }
+            (a, b) = (&a[1..], &b[1..]);
+        }
+    }
+    a.len().cmp(&b.len())
+}
+
+fn trim_zeros(digits: &[u8]) -> &[u8] {
+    let zeros = digits.iter().take_while(|&&c| c == b'0').count();
+    &digits[zeros..]
+}
+
+/// What looking through the frames found.
+pub struct Scan {
+    pub width: u32,
+    pub height: u32,
+    /// Some frame has a pixel that is not opaque, so `web` flattens the frames onto `--bg`.
+    pub transparent: bool,
+    /// The step from the last frame to the first against the median step, with `--loop`.
+    pub seam: Option<Seam>,
+}
+
+pub struct Seam {
+    step: f64,
+    median: f64,
+}
+
+impl Seam {
+    /// The result line's text for a seam within the limit, or the problem the seam is.
+    pub fn verdict(&self, last: &Path) -> Result<String, String> {
+        let last = last.file_name().map(|n| n.to_string_lossy()).unwrap_or_default();
+        if self.step < REPEAT {
+            return Err(format!("loop: the last frame {last} repeats the first: drop it"));
+        }
+        if self.median <= 0.0 {
+            return Err(format!(
+                "loop seam {:.2} where the frames before it do not change from one to the next",
+                self.step
+            ));
+        }
+        let ratio = self.step / self.median;
+        if ratio > SEAM_LIMIT {
+            return Err(format!(
+                "loop seam {ratio:.1}x the median step: the last frame {last} jumps to the first"
+            ));
+        }
+        Ok(format!("loop seam {ratio:.1}x the median step"))
+    }
+}
+
+/// What one worker found in its run of frames.
+struct Part {
+    transparent: bool,
+    /// The step from each frame of the run to the one before it, with its index.
+    steps: Vec<(usize, f64)>,
+    first: Option<Vec<u8>>,
+    last: Option<Vec<u8>>,
+}
+
+/// Opens every frame: all must be the first frame's size, and transparent ones need `bg`. With
+/// `looped` it also measures the steps. Runs of frames go to a few threads of their own.
+pub fn scan(paths: &[PathBuf], bg: Option<Rgba<u8>>, looped: bool) -> Result<Scan> {
+    if looped && paths.len() < 2 {
+        return Err(usage("--loop needs at least two frames"));
+    }
+    let (width, height) = dimensions(&paths[0])?;
+    let workers = thread::available_parallelism().map_or(1, |n| n.get()).clamp(1, 4);
+    let run = paths.len().div_ceil(workers);
+    let parts: Vec<Result<Part>> = thread::scope(|scope| {
+        let handles: Vec<_> = (0..paths.len().div_ceil(run))
+            .map(|worker| {
+                let range = worker * run..((worker + 1) * run).min(paths.len());
+                scope.spawn(move || part(paths, range, (width, height), bg, looped))
+            })
+            .collect();
+        handles.into_iter().map(|handle| handle.join().expect("scan thread")).collect()
+    });
+    let mut parts = parts.into_iter().collect::<Result<Vec<_>>>()?;
+    let transparent = parts.iter().any(|part| part.transparent);
+    let seam = if looped {
+        let mut steps: Vec<(usize, f64)> =
+            parts.iter_mut().flat_map(|part| std::mem::take(&mut part.steps)).collect();
+        steps.sort_by_key(|&(index, _)| index);
+        let mut steps: Vec<f64> = steps.into_iter().map(|(_, step)| step).collect();
+        let first = parts.first_mut().and_then(|part| part.first.take());
+        let last = parts.last_mut().and_then(|part| part.last.take());
+        let (first, last) = first.zip(last).expect("a looped scan keeps both ends");
+        steps.sort_by(f64::total_cmp);
+        let middle = steps.len() / 2;
+        let median = match steps.len() % 2 {
+            0 => (steps[middle - 1] + steps[middle]) / 2.0,
+            _ => steps[middle],
+        };
+        Some(Seam { step: difference(&last, &first), median })
+    } else {
+        None
+    };
+    Ok(Scan { width, height, transparent, seam })
+}
+
+fn part(
+    paths: &[PathBuf],
+    range: std::ops::Range<usize>,
+    size: (u32, u32),
+    bg: Option<Rgba<u8>>,
+    looped: bool,
+) -> Result<Part> {
+    let mut part = Part { transparent: false, steps: Vec::new(), first: None, last: None };
+    let mut previous = None;
+    // A run after the first needs the frame before it for its first step.
+    if looped && range.start > 0 {
+        previous = load(&paths[range.start - 1], size, bg, true)?.pixels;
+    }
+    for index in range.clone() {
+        let frame = load(&paths[index], size, bg, looped)?;
+        part.transparent |= frame.transparent;
+        if let Some(pixels) = frame.pixels {
+            if let Some(previous) = &previous {
+                part.steps.push((index, difference(previous, &pixels)));
+            }
+            if index == 0 {
+                part.first = Some(pixels.clone());
+            }
+            if index + 1 == paths.len() {
+                part.last = Some(pixels.clone());
+            }
+            previous = Some(pixels);
+        }
+    }
+    Ok(part)
+}
+
+struct Frame {
+    transparent: bool,
+    /// The RGB bytes, over `bg` where the frame is transparent; only when asked for.
+    pixels: Option<Vec<u8>>,
+}
+
+fn dimensions(path: &Path) -> Result<(u32, u32)> {
+    Ok(decoder(path)?.dimensions())
+}
+
+fn decoder(path: &Path) -> Result<impl ImageDecoder + use<>> {
+    let bad = |e: &dyn std::fmt::Display| usage(format!("{}: {e}", path.display()));
+    let reader = ImageReader::open(path).map_err(|e| bad(&e))?;
+    reader.with_guessed_format().map_err(|e| bad(&e))?.into_decoder().map_err(|e| bad(&e))
+}
+
+/// Reads one frame. A PNG without an alpha channel is opaque and, unless the pixels are wanted,
+/// is not decoded; one with a channel is checked for a pixel that is not opaque.
+fn load(path: &Path, size: (u32, u32), bg: Option<Rgba<u8>>, pixels: bool) -> Result<Frame> {
+    let decoder = decoder(path)?;
+    let found = decoder.dimensions();
+    if found != size {
+        return Err(usage(format!(
+            "{}: {}x{}, but the first frame is {}x{}",
+            path.display(),
+            found.0,
+            found.1,
+            size.0,
+            size.1
+        )));
+    }
+    let alpha = decoder.color_type().has_alpha();
+    if !alpha && !pixels {
+        return Ok(Frame { transparent: false, pixels: None });
+    }
+    let image = DynamicImage::from_decoder(decoder)
+        .map_err(|e| usage(format!("{}: {e}", path.display())))?;
+    let transparent = alpha && image.to_rgba8().pixels().any(|pixel| pixel[3] < u8::MAX);
+    let Some(bg) = bg.filter(|_| transparent) else {
+        if transparent {
+            return Err(usage(format!(
+                "{}: the frame has transparency and an MP4 carries no alpha: \
+                 pass --bg COLOR to flatten the frames onto",
+                path.display()
+            )));
+        }
+        return Ok(Frame { transparent, pixels: pixels.then(|| image.to_rgb8().into_raw()) });
+    };
+    let flat = img::flatten(&image, bg);
+    Ok(Frame { transparent, pixels: pixels.then(|| flat.to_rgb8().into_raw()) })
+}
+
+/// The mean absolute difference of two frames' bytes, 0 to 255.
+fn difference(a: &[u8], b: &[u8]) -> f64 {
+    let total: u64 = a.iter().zip(b).map(|(&x, &y)| u64::from(x.abs_diff(y))).sum();
+    total as f64 / a.len().max(1) as f64
+}
+
+/// The concat demuxer's list for ffmpeg's stdin: each frame shown for one step of `fps`. The
+/// `file:` makes a path ffmpeg's own, since a list read from a pipe would otherwise open the
+/// frames as pipes. Single quotes in a name are escaped for the list's quoting. The demuxer
+/// ignores the time of the last entry, so the last frame is listed twice and the encode stops
+/// after the frames there are (`-frames:v`).
+pub fn list(paths: &[PathBuf], fps: f64) -> Result<Vec<u8>> {
+    let mut text = String::new();
+    for path in paths.iter().chain(paths.last()) {
+        let absolute = fs::canonicalize(path)?;
+        let quoted = absolute.to_string_lossy().replace('\'', "'\\''");
+        text.push_str(&format!("file 'file:{quoted}'\nduration {:.9}\n", 1.0 / fps));
+    }
+    Ok(text.into_bytes())
+}
+
+/// ffmpeg's colour for `bg`, which `web` draws the frames over.
+pub fn ffmpeg_color(bg: Rgba<u8>) -> String {
+    format!("0x{:02x}{:02x}{:02x}", bg[0], bg[1], bg[2])
+}
+
+/// The graph that puts the frames at the frame rate and, when `bg` is given, over its colour;
+/// `scale` is the end of it. Without `bg` the frames go straight to `scale`.
+pub fn graph(
+    bg: Option<Rgba<u8>>,
+    (width, height): (u32, u32),
+    fps: f64,
+    scale: &str,
+) -> (&'static str, String) {
+    match bg {
+        None => ("-vf", format!("fps={fps},{scale}")),
+        Some(bg) => (
+            "-filter_complex",
+            format!(
+                "color=c={}:s={width}x{height}:r={fps},format=rgb24[bg];\
+                 [0:v]fps={fps},format=rgba[fg];\
+                 [bg][fg]overlay=shortest=1:format=rgb,{scale}",
+                ffmpeg_color(bg)
+            ),
+        ),
+    }
+}
+
+/// The graph for one frame, such as a poster: over `bg` when given, and then `scale`.
+pub fn single(
+    bg: Option<Rgba<u8>>,
+    (width, height): (u32, u32),
+    scale: &str,
+) -> (&'static str, String) {
+    match bg {
+        None => ("-vf", scale.to_owned()),
+        Some(bg) => (
+            "-filter_complex",
+            format!(
+                "color=c={}:s={width}x{height},format=rgb24[bg];[0:v]format=rgba[fg];\
+                 [bg][fg]overlay=shortest=1:format=rgb,{scale}",
+                ffmpeg_color(bg)
+            ),
+        ),
+    }
+}
