@@ -17,6 +17,7 @@ macro_rules! kit_repo {
     };
 }
 
+mod body;
 mod browser;
 mod capture;
 mod checks;

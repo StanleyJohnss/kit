@@ -21,6 +21,7 @@ use crate::project::{absolute, home};
 mod check;
 mod find;
 mod refs;
+pub(crate) use refs::{anchor_at, titled};
 mod rules;
 mod show;
 
@@ -56,7 +57,7 @@ pub struct Common {
 
 /// The default limit: most sections fit, and it stays well under what Claude Code and Codex
 /// pass to the model from one command.
-const LIMIT: u64 = 16_384;
+pub(crate) const LIMIT: u64 = 16_384;
 
 /// The longest anchor a map prints.
 const LONG: usize = 48;
