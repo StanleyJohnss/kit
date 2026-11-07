@@ -470,15 +470,67 @@ fn on_head(run: &Run, sha: &str, code: &Code) -> bool {
     (run.head == sha && run.tree == CLEAN) || code.holds(run)
 }
 
-/// A stage's records, on this code and on older code they carry to, weighed in time order: a
-/// failure undoes what came before it, a full pass counts and clears it, and a decision counts
-/// unless a failure stands since the last full pass.
+/// A record of a stage, with its place in time among the stage's records.
+type Rec<'a> = (&'a StageRun, &'a Run, usize);
+
+/// A stage's records on one side, this code or older code that carries to it, weighed in time
+/// order: a failure undoes the passes and decisions before it, a full pass counts and clears
+/// the failure, a decision counts while no failure stands since the last full pass, and an
+/// `error`, kit's own, leaves the stage not run without failing it.
+#[derive(Default, Clone, Copy)]
+struct Side<'a> {
+    pass: Option<Rec<'a>>,
+    /// A decision after `pass`.
+    decision: Option<Rec<'a>>,
+    failed: Option<Rec<'a>>,
+}
+
+impl<'a> Side<'a> {
+    fn add(&mut self, rec: Rec<'a>) {
+        match rec.0.status.as_str() {
+            "failed" => *self = Side { failed: Some(rec), ..Side::default() },
+            "error" => (self.pass, self.decision) = (None, None),
+            _ if decision(rec.0) => {
+                if self.failed.is_none() {
+                    self.decision = Some(rec);
+                }
+            }
+            _ => *self = Side { pass: Some(rec), ..Side::default() },
+        }
+    }
+
+    fn any(&self) -> bool {
+        self.pass.is_some() || self.decision.is_some() || self.failed.is_some()
+    }
+}
+
+/// A stage's records on this code and on older code they carry to.
 #[derive(Default)]
 struct Tally<'a> {
-    counted: Option<(&'a StageRun, &'a Run)>,
-    failed: Option<(&'a StageRun, &'a Run)>,
-    /// Whether a record is on this code.
-    head: bool,
+    head: Side<'a>,
+    carried: Side<'a>,
+}
+
+impl<'a> Tally<'a> {
+    /// The record that decides the stage. The head's code decides first: its failure stands,
+    /// and a carried record never overrides its full pass. A carried failure with no full pass
+    /// on the head's code after it stands over the head's decision, as no decision stands over
+    /// a failure, and the head's full pass, if any, counts instead. Without a record on the
+    /// head's code, the carried ones decide.
+    fn verdict(&self) -> Option<Rec<'a>> {
+        let (head, carried) = (&self.head, &self.carried);
+        if head.failed.is_some() {
+            return head.failed;
+        }
+        if let Some(decision) = head.decision {
+            let stands = |failed: &Rec| head.pass.is_none_or(|pass| failed.2 > pass.2);
+            return match carried.failed.filter(stands) {
+                Some(failed) => head.pass.or(Some(failed)),
+                None => Some(decision),
+            };
+        }
+        head.pass.or(carried.decision).or(carried.pass).or(carried.failed)
+    }
 }
 
 /// What the runs say of `sha`'s code `code`: the runs on older code with the same kit.toml,
@@ -520,6 +572,7 @@ fn records<'a>(runs: &'a [Run], sha: &str, code: &Code) -> Records<'a> {
         }
     }
     let mut tally: Vec<((&str, &str), Tally)> = Vec::new();
+    let mut at_time = 0;
     for run in runs {
         let head = on_head(run);
         if !head && !source(run) {
@@ -530,7 +583,8 @@ fn records<'a>(runs: &'a [Run], sha: &str, code: &Code) -> Records<'a> {
             if head {
                 last.insert(want, stage.status.clone());
             }
-            if !weighs(stage) {
+            // An `error` on older code says nothing of this code.
+            if !weighs(stage) || (!head && stage.status == "error") {
                 continue;
             }
             let paths = rules.get(&want).and_then(|rule| rule.paths.as_deref());
@@ -546,31 +600,33 @@ fn records<'a>(runs: &'a [Run], sha: &str, code: &Code) -> Records<'a> {
                 }
             };
             let entry = &mut tally[at].1;
-            entry.head |= head;
-            if failure(stage) {
-                (entry.failed, entry.counted) = (Some((stage, run)), None);
-            } else if !decision(stage) {
-                (entry.failed, entry.counted) = (None, Some((stage, run)));
-            } else if entry.failed.is_none() {
-                entry.counted = Some((stage, run));
-            }
+            let side = if head { &mut entry.head } else { &mut entry.carried };
+            side.add((stage, run, at_time));
+            at_time += 1;
         }
     }
     Records { sources, required, rules, tally, last }
 }
 
-/// The failure that stands over a decision on the stage `name` of the project `project` on
-/// `sha`'s code `code`, from any machine: the newest failure or `error` on this code, or on
-/// older code it carries to, with no full pass after it; and whether it ran on this code.
+/// The failure that `kit pr merge` counts over a new decision on the stage `name` of the
+/// project `project` on `sha`'s code `code`, from any machine: the newest failure on this code
+/// with no full pass after it, or, with no full pass on this code and for a stage a merge
+/// requires, one on older code that carries to it; and whether it ran on this code.
 pub fn standing_failure<'a>(
     runs: &'a [Run],
     sha: &str,
     code: &Code,
-    (project, name): (&str, &str),
+    want: (&str, &str),
 ) -> Option<(&'a StageRun, &'a Run, bool)> {
-    let Records { tally, .. } = records(runs, sha, code);
-    let (_, entry) = tally.into_iter().find(|(want, _)| *want == (project, name))?;
-    entry.failed.map(|(stage, run)| (stage, run, on_head(run, sha, code)))
+    let Records { tally, required, .. } = records(runs, sha, code);
+    let (_, entry) = tally.into_iter().find(|(seen, _)| *seen == want)?;
+    if let Some((stage, run, _)) = entry.head.failed {
+        return Some((stage, run, true));
+    }
+    if entry.head.pass.is_some() || !required.contains(&want) {
+        return None;
+    }
+    entry.carried.failed.map(|(stage, run, _)| (stage, run, false))
 }
 
 /// `code` is `sha`'s: runs on the same code count as runs on it, and the passes of runs on
@@ -589,22 +645,23 @@ fn newest<'a>(runs: &'a [Run], sha: &str, code: &Code, diff: Option<&'a Diff>) -
     let mut results: Vec<Found> = Vec::new();
     for (want, entry) in tally {
         // Older code speaks only for the stages a merge needs.
-        if !entry.head && !required.contains(&want) {
+        if !entry.head.any() && !required.contains(&want) {
             continue;
         }
-        match entry.counted.or(entry.failed) {
-            Some((stage, run)) if on_head(run) => {
+        match entry.verdict() {
+            Some((stage, run, _)) if on_head(run) => {
                 let other = run.head != sha || run.tree != CLEAN;
                 let via = stage.via.clone().or_else(|| other.then(|| via("reused", stage, run)));
                 results.push((stage, run, via));
             }
-            Some((stage, run)) if !failure(stage) => {
+            Some((stage, run, _)) if !failure(stage) => {
                 results.push((stage, run, Some(via("carried", stage, run))));
             }
             // Still failing as far as its paths tell: the merge names the failure and where it
             // came from. A status the head's code has here says nothing of the code (skipped,
-            // not run, interrupted), as its results are above, so it does not hide the failure.
-            Some((stage, run)) => {
+            // not run, interrupted, an error), as its results are above, so it does not hide
+            // the failure.
+            Some((stage, run, _)) => {
                 last.insert(want, failed_on(stage, run));
             }
             None => {}
@@ -680,8 +737,8 @@ fn stage_name(project: &str, name: &str) -> String {
 }
 
 /// Whether `kit pr merge` weighs a stage's record: a pass or failure of a full run, a failure
-/// on targets, an `error`, and the decisions, a `targeted` pass with `--enough` and
-/// `unaffected`.
+/// on targets, an `error` on this code, which leaves the stage not run, and the decisions, a
+/// `targeted` pass with `--enough` and `unaffected`.
 fn weighs(stage: &StageRun) -> bool {
     match stage.status.as_str() {
         "ok" | "failed" | "error" | "unaffected" => true,
@@ -695,9 +752,10 @@ fn decision(stage: &StageRun) -> bool {
     matches!(stage.status.as_str(), "targeted" | "unaffected")
 }
 
-/// Whether the record is a failure, which no decision stands over.
+/// Whether the record is a failure, which no decision stands over; an `error` is kit's own and
+/// says nothing of the code.
 fn failure(stage: &StageRun) -> bool {
-    matches!(stage.status.as_str(), "failed" | "error")
+    stage.status == "failed"
 }
 
 /// What `kit pr merge` still needs: a stage without a pass or a decision, as its project, name
@@ -744,8 +802,8 @@ impl Lack {
 
 /// What keeps the runs on `sha` with a clean tree from being the proof `kit pr merge` takes:
 /// each stage the PR's `diff` needs (all required ones when None) without a pass or a decision
-/// as its newest result, and any other stage whose newest result is a failure or an `error`,
-/// then each project the diff touches without such a run; empty for a pass. When no run
+/// as its newest result, and any other stage whose newest result on the head's code is a
+/// failure, then each project the diff touches without such a run; empty for a pass. When no run
 /// requires a stage and the diff touches no project with stages that lacks a run, why: there is
 /// none, or an older kit wrote them. The stages may pass in several runs, and passes and
 /// decisions on the same code or carried to it from older code count (`newest`).
@@ -803,9 +861,9 @@ fn how(stage: &StageRun) -> String {
     }
 }
 
-/// The `## Checks` section for `sha`: the newest result of each stage that passed, failed or
-/// ended in an `error` of kit in runs on it with a clean tree, the stages `--all` runs that the
-/// PR's `diff` needs and that have none, with the status they last had, the projects it touches
+/// The `## Checks` section for `sha`: the result that decides each stage that passed, failed
+/// or was decided in runs on it with a clean tree, the stages `--all` runs that the PR's
+/// `diff` needs and that have none, with the status they last had (an `error` among them), the projects it touches
 /// that have no such run, a line naming the stages it does not need, and how many runs on it
 /// had a dirty tree. A pass on the same code in another run, or carried from older code, says
 /// so and names the commit it ran on.
@@ -1206,6 +1264,22 @@ mod tests {
         let runs = [unit(), decided(A, "unaffected", Some("c")), broke];
         let lacks = lacking(&runs, A, &head(&["README.md"]), None).unwrap();
         assert_eq!(lacks, ["docs FAILED on 89abcde, 2026-10-29 20:13 UTC"]);
+        // The head's own code decides first: a later carried pass does not clear its failure,
+        let older =
+            |status: &str| Run { code: Some("old-tree".into()), ..decided(B, status, None) };
+        let runs = [unit(), decided(A, "failed", None), older("ok")];
+        assert_eq!(lacking(&runs, A, &head(&["README.md"]), None).unwrap(), ["docs FAILED"]);
+        // and a later carried failure or error does not undo its full pass.
+        for status in ["failed", "error"] {
+            let runs = [unit(), decided(A, "ok", None), older(status)];
+            assert!(lacking(&runs, A, &head(&["README.md"]), None).unwrap().is_empty());
+            let pass = decided(A, "ok", None);
+            let runs = [unit(), pass, decided(A, "unaffected", Some("c")), older(status)];
+            assert!(lacking(&runs, A, &head(&["README.md"]), None).unwrap().is_empty());
+        }
+        // A carried error says nothing of the code, so a decision stands over it.
+        let runs = [unit(), decided(A, "unaffected", Some("c")), older("error")];
+        assert!(lacking(&runs, A, &head(&["README.md"]), None).unwrap().is_empty());
     }
 
     #[test]

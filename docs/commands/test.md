@@ -226,17 +226,21 @@ e2e ok 95.4s runtime/kit/test/20261029-200418/e2e.log
   - `kit test --unaffected NAME --reason "REASON"`, repeated for more stages with one reason,
     runs nothing and records that the stage needs no run on this code: `docs unaffected on this
     code: Rust comments only`. It needs git and a code git can write; it takes no other flag
-    but `--project` and `--json`. When a failure or `error` of the stage stands, from any
-    machine, `--on` hosts included, on this code or on code that carries to it, with no full
-    pass after it, kit warns that the merge counts it over the decision: `kit: warning: docs:
-    failed at 14:02 on this code (box); …`.
+    but `--project` and `--json`. When a failure of the stage stands, from any machine, `--on`
+    hosts included, on this code with no full pass after it, or, for a stage the merge requires
+    and with no full pass on this code, on code that carries to it, kit warns that the merge
+    counts it over the decision: `kit: warning: docs: failed at 14:02 on this code (box); …`.
 
   A decision carries to newer code as a pass does: while nothing its stage's `paths` match
   changes and kit.toml stays the same; a stage without `paths` never carries one. It counts
   only for `kit pr merge` and `--checks`: `kit test` still runs the stage, and `--plan` shows
-  its runs only. The merge weighs a stage's records on this code and on code that carries to
-  it in time order: a failure or `error` undoes what came before it, a full pass counts and
-  clears it, and a decision counts unless a failure stands since the last full pass.
+  its runs only. The merge weighs a stage's records in time order, those on this code first: a
+  failure there undoes the passes and decisions before it, a full pass counts and clears it, a
+  decision counts while no failure stands since the last full pass, and an `error`, kit's own,
+  leaves the stage not run without failing it. A record carried from older code never overrides
+  a full pass on this code, and a carried failure with no full pass on this code after it
+  stands over a decision here. Without a record on this code, the carried ones decide by the
+  same rule, and a carried `error` says nothing.
 - The flow for a change: `kit test --plan` shows the touched stages, what each costs and takes.
   For each touched stage decide: targets that cover the change, a full run, or `--unaffected`
   with a reason. While fixing, rerun only the targets that failed (`--stage NAME --target T`),

@@ -95,11 +95,15 @@ with `--enough`, `- backend ok on tests/test_export.py 3.1s, 2026-11-07 14:02 UT
 enough: only the export serializer changed`, and `--unaffected`, `- docs unaffected,
 2026-11-07 14:02 UTC on box: Rust comments only` (`unaffected, carried from 3f2a1c9, decided
 …` from older code). A pass on targets without `--enough` is no result: `- backend passed only
-its targets, with no --enough`. kit weighs a stage's records on this code and carried to it in
-time order: a failure or `error` undoes what came before it, a full pass clears it, and a
-decision does not stand over a failure since the last full pass, which shows as the failure. Each line ends with the log of
-the run it names, ` (log PATH)`, where there is one. The
-others that have no result go on one line,
+its targets, with no --enough`. kit weighs a stage's records in time order, those on the head's
+code first: a failure there undoes the passes and decisions before it, a full pass counts and
+clears it, a decision counts while no failure stands since the last full pass, and an `error`,
+kit's own, leaves the stage not run without failing it. A record carried from older code never
+overrides a full pass on the head's code, and a carried failure with no full pass on the head's
+code after it stands over a decision there, which shows as that failure. Without a record on the
+head's code, the carried ones decide by the same rule, and a carried `error` says nothing. Each
+line ends with the log of the run it names, ` (log PATH)`, where there is one. The others that
+have no result go on one line,
 `Not needed by the diff: fmt, clippy, test.` A `--changed` run that matched no stage records
 the stages it did not need, so a diff that needs none shows that line after
 `` `kit test` on SHA's code: the diff needs no stage. `` A record from before kit wrote

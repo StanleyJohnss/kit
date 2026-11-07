@@ -1120,7 +1120,8 @@ fn own_dir(base: PathBuf, shared: bool, root: &Path, name: &str) -> PathBuf {
 
 /// `--unaffected`: runs nothing, and records for `kit pr merge` that the stages it names need
 /// no run on this code, for the reason of `--reason`. A failure of one of them on this code, or
-/// one that carries to it, still stands over the decision there, as kit warns.
+/// for a stage a merge requires one that carries to it, still stands over the decision there,
+/// as kit warns.
 fn unaffected(ctx: &Ctx, project: &Project, args: &Args, all: &[Stage]) -> Result<()> {
     if !project.git {
         return Err(usage("--unaffected needs a git checkout: the decision is kept per code"));
