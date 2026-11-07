@@ -1006,9 +1006,9 @@ fn scripts(ctx: &Ctx, args: CountArgs, scope: &Scope) -> Result<()> {
         let runs = item.shell && SCRIPTS.iter().any(|ext| item.text.contains(ext));
         // Claude's subagents share their session's id and have a file each, in `subagents/`
         // or a workflow's folder under it; OpenCode's child sessions carry their top one's.
-        let own = own_agent(source);
+        let subagent = own_agent(source);
         (runs || !writes.is_empty()).then(|| Scratch {
-            scope: if own { source.path.to_string_lossy().into() } else { item.session },
+            scope: if subagent { source.path.to_string_lossy().into() } else { item.session },
             key: item.key,
             time: item.time,
             writes,
