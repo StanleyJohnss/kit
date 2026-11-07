@@ -124,7 +124,7 @@ exits 1 until `--force`; a folder outside any git tree, or a removed one, counts
 worktree, and outside a project every git tree is another. It exits 1 and names what it found
 when nothing listens on PORT, when the listener is another user's (its pid is unreadable), when
 the listener is an ancestor of kit, and when a container port forwarder holds the port
-(judged by the program a process runs, its executable on Linux, never by an argument:
+(judged by the program a process runs, never by an argument: its executable on Linux, the executable path from `ps -o comm=` on the Mac:
 rootless docker's `rootlessport`, `docker-proxy` and `rootlesskit`; Docker Desktop's
 `com.docker.*` and `vpnkit`; podman's `pasta` and `slirp4netns`; `gvproxy`; Lima's and Colima's
 `limactl`, `lima-hostagent` and `colima`): it then names the container from `docker ps
@@ -133,14 +133,10 @@ NAME` for a container labelled `kit.scratch=NAME`; without a container from dock
 forwarder and says to stop the container with the tool that runs it. All checks run before the
 first signal, so a refusal stops nothing. A group that fails to stop exits 1 after the lines of
 the groups already stopped; with `--json` it then prints an object `{"stopped": [...],
-"error": "..."}` instead of the array. After the stop kit looks at the port once more (for up
-to 1 second when the shell's group stayed, since a supervisor there such as nodemon, npm or
-`cargo watch` starts the server again): if something related listens on PORT again, one in a group kit stopped
-whole or one started by a process that was in a stopped group and stayed, it exits 1 naming the
-new pid, its command and its parent, which is the supervisor to stop. The wait is skipped when
-every listener's parent is the shell that runs kit (or kit's ancestors) or gone, since no
-supervisor exists then. A process that is unrelated and took the freed port is only noted
-(`port N now held by pid X CMD, not a restart`) and kit exits 0. NAME and `--port` exclude each other.
+"error": "..."}` instead of the array. After the stop kit looks at the port once more, for up
+to 1 second when a stopped listener's parent is a process outside kit's own lineage (a supervisor such as nodemon, npm or `cargo watch`
+may start the server again), and at once otherwise: if anything listens on PORT again it exits 1 with one line,
+`port N listens again: pid X CMD, parent pid Y CMD`, without saying whether that is a restart or another process. NAME and `--port` exclude each other.
 
 **`kit dev ls`** (`kit dev list`) lists the servers of every worktree on the machine, one line each: name,
 worktree, URL, pid, uptime, how long a warm server has been idle and when it stops (`idle 2m,
