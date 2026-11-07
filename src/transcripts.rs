@@ -28,6 +28,7 @@ pub enum Kind {
     Codex,
 }
 
+#[derive(Clone)]
 pub struct Source {
     pub path: PathBuf,
     pub kind: Kind,

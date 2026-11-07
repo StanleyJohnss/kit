@@ -12,28 +12,36 @@ read, which are all the files of the `--since` window whatever the scope; `--jso
 `project` (the name, or `null` for every project), `seen` (whether the files read hold an entry
 of the project, of any age and whether or not it matches, `null` for every project) and `read`
 (the files read). Each machine keeps only its own transcripts (box's sessions on box, the Mac's
-on the Mac), so a project worked on only on the Mac (verifio, folio) has no entries on box.
+on the Mac), so a project worked on only on the Mac (verifio, folio) has no entries on box;
+`--host` reads another machine's.
 When the files read hold no entry of the project, the last line says `no entries of project
 verifio in 1151 files read on this machine (transcripts are per machine; check the name)`, and
 kit exits 0.
 
 ```
 $ kit sessions grep 'kit shot' --since 3d --project acme-dashboard --in commands --limit 2
-2026-10-29 11:37 acme-dashboard 26326807 command/Bash: …/me/dev/acme-dashboard/.claude/worktrees/fu-select && kit shot http://127.0.0.1:5291/history?studio=ready --width 390 --out runtime/fu-select/probe-member…
-2026-10-29 11:34 acme-dashboard 26326807 command/Bash: …/me/dev/acme-dashboard/.claude/worktrees/fu-select && kit shot --help 2>&1 | head -50; grep -n -i 'studio' docs/development/setup.md | head -30; grep -n '…
+2026-10-29 11:37 acme-dashboard 26326807 #412 command/Bash: …/me/dev/acme-dashboard/.claude/worktrees/fu-select && kit shot http://127.0.0.1:5291/history?studio=ready --width 390 --out runtime/fu-select/probe-member…
+2026-10-29 11:34 acme-dashboard 9216e145/agent-a8893bec #146 command/Bash: …/me/dev/acme-dashboard/.claude/worktrees/fu-select && kit shot --help 2>&1 | head -50; grep -n -i 'studio' docs/development/setup.md | head -30; grep -n '…
 2 matches in 612 files read, project acme-dashboard; --all for every project; 2 more: narrow with --since, --project or --in, or raise --limit
 ```
 
-**`sessions grep PATTERN [--since 14d] [--project NAME | --all] [--in PART,...] [--limit 50]`**
+**`sessions grep PATTERN [--since 14d] [--project NAME | --all] [--in PART,...] [--limit 50] [--host ALIAS]`**
 prints the transcript entries that hold PATTERN, newest first:
 
 - PATTERN is literal and case-sensitive.
 - One line per match: the UTC time to the minute, the project, the first 8 characters of the
-  session id, the role (`prompt`, `reply`, `command/TOOL`, `output`) and ~160 characters around
+  session id, then for an entry of a Claude subagent's file `/agent-` and 8 characters of the
+  agent's id, the entry's number in its file (`#146`), the role (`prompt`, `reply`,
+  `command/TOOL`, `output`) and ~160 characters around
   the match with whitespace and control characters (so no escape sequence reaches the terminal)
-  folded into spaces. Matches of the same time sort by file, part and call or line id. The last
+  folded into spaces. `kit sessions show agent-a8893bec --entry 146` (or the session's id for
+  an entry without an agent) prints the entry whole. Matches of the same time sort by file,
+  part and call or line id. The last
   line counts the matches printed and, past `--limit`, the rest; `--json` prints `matches`
-  (with the full session id and the file) and `rest`.
+  (with the full session id, `agent`, the full `agent-<id>` or `null`, `entry` and the file)
+  and `rest`.
+- The numbers are `show`'s: after the search kit reads the files of the printed matches again,
+  whole, and counts their entries in file order.
 - `--since` takes `14d`, `12h` or a UTC date (`2026-10-20`). Files modified earlier are not
   opened, and entries older than that are left out.
 - `--project` takes a project's name, or a folder. A transcript's project is the folder under
@@ -63,17 +71,17 @@ it, in ~1.5 s from the page cache on 16 cores (release build, 56 MB of memory), 
 when a build has pushed the files out of the cache.
 
 ```
-$ kit sessions cmds --since 7d --project acme-dashboard --limit 3
-   count  errors  avg bytes  command
-   15409    1.1%       2239  head
-   10137    1.4%       1797  grep
-    9026    0.7%       4282  sed
-82275 commands in 22386 calls, 1390 files read, project acme-dashboard; --all for every project; 359 more rows, raise --limit
+$ kit sessions cmds --since 7d --all --limit 3
+   count  errors repeats  avg bytes    time  median     p90  command
+   18791    0.6%    0.0%       2703    7.9h    0.8s    1.8s  head
+   17189    0.8%    0.0%       2260   10.9h    0.8s    2.3s  grep
+   10805    0.4%    0.0%       4916    3.5h    0.7s    1.6s  sed
+97031 commands in 26407 calls, 1302 files read, all projects; 281 more rows, raise --limit
 ```
 
-**`sessions cmds [--since 14d] [--project NAME | --all] [--limit 50]`** counts shell commands by
-program and subcommand, most frequent first, with the share of errors and the average output
-in bytes:
+**`sessions cmds [--since 14d] [--project NAME | --all] [--limit 50] [--host ALIAS]`** counts
+shell commands by program and subcommand, most frequent first, with the share of errors, the
+share of repeats, the average output in bytes and the time the calls took:
 
 - Shell calls are Claude's Bash, Codex's `exec_command` and the commands of an `exec` call; an
   `exec` whose `cmd` is not a string literal is left out.
@@ -95,18 +103,31 @@ in bytes:
   with code N", an `exec` "Script failed" or "Script error", or an `"exit_code"` that is not 0.
   A call's error and output size count for every command in it, so `head` after a failing
   command shares its error.
-- The last line gives the commands, the calls, the files read and the scope; `--json` prints `commands`
-  (with `count`, `errors` and the total output `bytes`), `calls`, `total` and `rest`.
+- A call's time runs from the call's timestamp to its result's, to the millisecond, and counts
+  for every command in it, as its error does. `time` is the total, `median` and `p90` the
+  median and the 90th percentile by nearest rank, in seconds, minutes or hours; a call without
+  a result has no time, and a row without one shows `-`.
+- A call is a repeat when the same agent (a Claude subagent's file, else the session) made the
+  identical call before, whole text compared, with no file change between: no Edit, MultiEdit,
+  Write, NotebookEdit or apply_patch call, and no shell call that changes files, which is one
+  with `kit replace`, `sed -i` or `perl -i` (an option cluster with `i`, `--in-place`), `patch`,
+  `cp`, `mv`, `rm`, git's `checkout`, `switch`, `restore`, `merge`, `rebase`, `pull`, `reset`,
+  `stash`, `cherry-pick`, `revert`, `apply` or `am`, or a heredoc written to a file. An agent's
+  calls go in time order, then by call id. `repeats` is the share of the row's commands in
+  repeated calls.
+- The last line gives the commands, the calls, the files read and the scope; `--json` prints
+  `commands` (with `count`, `errors`, `repeats`, the total output `bytes`, `time_ms`, and
+  `median_ms` and `p90_ms`, `null` without a time), `calls`, `total` and `rest`.
 
 ```
 $ kit sessions cmds --match '^tea api' --since 10d --limit 3 --all
-day          count  errors  project
-2026-10-29      34    8.8%  acme-dashboard
-2026-10-29      14   21.4%  box
-2026-10-29      11    0.0%  toolkit
-2026-10-29 16:25 toolkit a5a71fe7: tea api --login selfhost --repo owner/toolkit repos/owner/toolkit/pulls/37
-2026-10-29 16:12 toolkit a5a71fe7: tea api --login selfhost repos/owner/vaultly/pulls/4
-2026-10-29 16:09 toolkit a5a71fe7: tea api -i --login selfhost --repo owner/toolkit repos/{owner}/{repo}/pulls/999999
+day          count  errors    time  median     p90  project
+2026-10-29      34    8.8%   51.0s    1.2s    2.9s  acme-dashboard
+2026-10-29      14   21.4%   20.3s    1.1s    2.4s  box
+2026-10-29      11    0.0%   13.9s    1.0s    2.0s  toolkit
+2026-10-29 16:25 toolkit a5a71fe7 #388: tea api --login selfhost --repo owner/toolkit repos/owner/toolkit/pulls/37
+2026-10-29 16:12 toolkit a5a71fe7/agent-a784cf71 #57: tea api --login selfhost repos/owner/vaultly/pulls/4
+2026-10-29 16:09 toolkit a5a71fe7 #371: tea api -i --login selfhost --repo owner/toolkit repos/{owner}/{repo}/pulls/999999
 408 commands in 289 calls, 732 files read, all projects; 18 more rows, raise --limit
 ```
 
@@ -116,11 +137,14 @@ day          count  errors  project
 - It runs on the commands counted above, each one's words joined by single spaces with the
   quotes gone, the wrappers and the program's folder kept: `'^tea api'` misses `env X=1 tea
   api`, and `(^|/)kit shot` finds `target/debug/kit shot`.
-- Rows go newest day first, then by count. A call's error counts for every command it found.
+- Rows go newest day first, then by count. A call's error and time count for every command it
+  found; the time columns are the ones above.
 - After the rows come three examples: the newest three different commands, ~160 characters
-  around the match, with the time, the project and the session as in `grep`.
-- `--json` prints `days` (`day`, `project`, `count`, `errors`), `examples` (`time`, `project`,
-  the full `session`, `command`), `calls`, `total` and `rest`.
+  around the match, with the time, the project, the session, the agent and the call's entry
+  number as in `grep`.
+- `--json` prints `days` (`day`, `project`, `count`, `errors`, `time_ms`, `median_ms`,
+  `p90_ms`), `examples` (`time`, `project`, the full `session`, `agent`, `entry`, `command`),
+  `calls`, `total` and `rest`.
 
 ```
 $ kit sessions scripts --since 7d --limit 3 --all
@@ -131,7 +155,7 @@ $ kit sessions scripts --since 7d --limit 3 --all
 2168 scripts run 5420 times, 1393 files read, all projects; 1160 more names, raise --limit
 ```
 
-**`sessions scripts [--since 14d] [--project NAME | --all] [--limit 50]`** counts the scratch scripts
+**`sessions scripts [--since 14d] [--project NAME | --all] [--limit 50] [--host ALIAS]`** counts the scratch scripts
 agents wrote, the second half of the adoption check:
 
 - A script is a file with the extension `.py`, `.js`, `.mjs`, `.cjs`, `.ts`, `.mts`, `.sh`,
@@ -165,7 +189,7 @@ session 8d41f0a7-5e3b-4c26-9a1d-6f20b7c4e913, project toolkit, 774 entries: /Use
 9 later entries: --from 766
 ```
 
-**`sessions show SESSION [--tail 50 | --from N|TIME | --entry N] [--in PART,...] [--subagents]`**
+**`sessions show SESSION [--tail 50 | --from N|TIME | --entry N] [--in PART,...] [--subagents] [--host ALIAS]`**
 prints one transcript's entries in file order, so an agent reads a session without a parser of
 its own:
 
@@ -199,6 +223,26 @@ its own:
   `tool`, `key`, `error` and the whole `text`), with `earlier` and `later`; with `--subagents`,
   `subagents` (`id`, `type`, `description`, `entries`, `prompt`, `file`) in place of the
   entries.
+
+```
+$ kit sessions grep 'kit task land' --since 3d --host box --limit 1
+2026-11-06 18:02 toolkit 8d41f0a7 #812 command/Bash: kit task land sessions-show
+1 matches in 1302 files read, project toolkit; --all for every project; 4 more: narrow with --since, --project or --in, or raise --limit
+```
+
+**`--host ALIAS`**, on each of the four subcommands, runs the same query on another machine's
+transcripts, as the Mac reads box's (box never needs the Mac):
+
+- ALIAS is a host from `~/.ssh/config`, or `USER@HOST`. kit runs `kit sessions` there over ssh
+  as `kit ssh read` connects, with BatchMode, so a host that asks for a password or a new host
+  key fails at once, and waits up to 600 s for it.
+- The query goes over as it was parsed here, with the scope: `--project NAME` with the name kit
+  found here (the current directory's project or `--project`'s), else `--all`, since the kit
+  there starts in its home folder. `--json` goes with it.
+- All of its stdout prints here, with `--json` whole, and its stderr goes to stderr. kit exits
+  with that kit's code: 0, 2 and 3 as they are, 1 for any other.
+- The kit there is the one on its PATH or in `~/.cargo/bin`; a host without kit exits 3, and
+  ssh that cannot connect or log in (its 255) exits 1.
 
 `cmds` and `scripts` parse every line of the scope. On box, over all 2,500 files and 7.7 GB, each takes ~9 s
 in a debug build on 16 cores; `cmds --since 7d` takes 2 s and 105 MB of memory.

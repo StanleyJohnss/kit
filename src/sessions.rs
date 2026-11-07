@@ -5,22 +5,24 @@ use std::cmp::Reverse;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::env;
 use std::fs;
+use std::hash::{DefaultHasher, Hash, Hasher};
+use std::io::{self, Write};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
+use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use regex::Regex;
 use serde::Serialize;
 use serde_json::{Value, json};
 
-use crate::output::{cut, print_json, usage};
+use crate::output::{cut, missing, print_json, usage};
 use crate::project::{absolute, home};
-use crate::shell;
 use crate::transcripts::{self, Item, Only, Role};
-use crate::{Ctx, output};
+use crate::{Ctx, output, shell, ssh, tools};
 
 #[derive(clap::Subcommand)]
 pub enum Command {
@@ -34,11 +36,22 @@ pub enum Command {
     Show(ShowArgs),
 }
 
+/// `--host`: the machine whose transcripts a query reads.
+#[derive(clap::Args)]
+pub struct Remote {
+    /// Read the transcripts of this host, an alias from ~/.ssh/config, with the kit installed
+    /// there.
+    #[arg(long, value_name = "ALIAS")]
+    host: Option<String>,
+}
+
 #[derive(clap::Args)]
 pub struct ShowArgs {
     /// A session id or a prefix of it, a subagent's `agent-<id>` or a prefix, or a transcript's
     /// path.
     session: String,
+    #[command(flatten)]
+    remote: Remote,
     /// How many entries to print: the last ones, or the first ones from --from.
     #[arg(long, default_value_t = 50, value_parser = clap::value_parser!(u64).range(1..))]
     tail: u64,
@@ -70,17 +83,31 @@ enum Start {
     Time(String),
 }
 
+/// `--since`: the UTC Unix time it starts at, and the value as given, which `--host` passes on.
+#[derive(Clone)]
+struct Since {
+    start: u64,
+    value: String,
+}
+
+/// The Unix time of a `--since`.
+fn start_of(since: Option<&Since>) -> Option<u64> {
+    since.map(|since| since.start)
+}
+
 #[derive(clap::Args)]
 pub struct CountArgs {
     /// Only the last N days (14d) or hours (12h), or since a UTC date (2026-10-20).
     #[arg(long, value_name = "WHEN", value_parser = since)]
-    since: Option<u64>,
+    since: Option<Since>,
     /// How many rows to print.
     #[arg(long, default_value_t = 50, value_parser = clap::value_parser!(u64).range(1..))]
     limit: u64,
     /// Read every project, not only the one around the current directory.
     #[arg(long)]
     all: bool,
+    #[command(flatten)]
+    remote: Remote,
 }
 
 #[derive(clap::Args)]
@@ -99,7 +126,7 @@ pub struct GrepArgs {
     pattern: String,
     /// Only the last N days (14d) or hours (12h), or since a UTC date (2026-10-20).
     #[arg(long, value_name = "WHEN", value_parser = since)]
-    since: Option<u64>,
+    since: Option<Since>,
     /// Search only these parts [default: all].
     #[arg(long = "in", value_enum, value_delimiter = ',', value_name = "PART")]
     parts: Vec<Role>,
@@ -109,6 +136,8 @@ pub struct GrepArgs {
     /// Read every project, not only the one around the current directory.
     #[arg(long)]
     all: bool,
+    #[command(flatten)]
+    remote: Remote,
 }
 
 #[derive(Serialize)]
@@ -116,10 +145,16 @@ struct Match<'a> {
     time: String,
     project: String,
     session: String,
+    /// The subagent whose file holds the entry, `agent-<id>`; None for a session's own file.
+    agent: Option<String>,
+    /// The entry's number in its file, as `show` numbers it.
+    entry: Option<u64>,
     role: Role,
     tool: Option<String>,
     fragment: String,
     file: &'a Path,
+    #[serde(skip)]
+    key: String,
 }
 
 /// Where a copy of an entry stands among the matches: newest first, then by file, part and key,
@@ -159,6 +194,15 @@ pub fn run(ctx: &Ctx, command: Command, project: Option<&Path>) -> Result<()> {
         None if all => None,
         None => ctx.project.as_ref().map(|found| named(found.repo_root())).transpose()?,
     };
+    let host = match &command {
+        Command::Grep(args) => &args.remote.host,
+        Command::Cmds(args) => &args.count.remote.host,
+        Command::Scripts(args) => &args.remote.host,
+        Command::Show(args) => &args.remote.host,
+    };
+    if let Some(host) = host {
+        return remote(ctx, host, &command, name.as_deref());
+    }
     let scope = Scope(name.map(|project| Only { project, found: AtomicBool::new(false) }));
     match command {
         Command::Grep(args) => grep(ctx, args, &scope),
@@ -166,6 +210,106 @@ pub fn run(ctx: &Ctx, command: Command, project: Option<&Path>) -> Result<()> {
         Command::Scripts(args) => scripts(ctx, args, &scope),
         Command::Show(args) => show(ctx, args),
     }
+}
+
+/// How long `--host` waits for the other machine's kit, in seconds.
+const REMOTE_TIMEOUT: u64 = 600;
+
+/// `--host`: runs the same query with the kit installed on `host` over ssh, as `kit ssh` runs
+/// its reads, and prints all of its output. The scope goes as `--project NAME` or `--all`,
+/// since that kit starts in the home folder. A host without kit exits 3.
+fn remote(ctx: &Ctx, host: &str, command: &Command, project: Option<&str>) -> Result<()> {
+    if !ssh::host_name(host) {
+        return Err(usage(format!("--host {host:?}: not a host")));
+    }
+    let ssh = tools::on_path("ssh").ok_or_else(|| missing("ssh is not on PATH"))?;
+    let words = remote_words(ctx.json, command, project);
+    let words = words.iter().map(|word| shell::quote(word)).collect::<Vec<_>>().join(" ");
+    // A login over ssh may leave ~/.cargo/bin, where cargo installs kit, off PATH. `sh -c`, as
+    // the login shell may be another.
+    let script = format!(
+        "PATH=\"$PATH:$HOME/.cargo/bin\"; command -v kit >/dev/null 2>&1 || exit 127; \
+         exec kit {words}"
+    );
+    let script = format!("sh -c {}", shell::quote(&script));
+    let null = Stdio::null();
+    let answer = ssh::call(&ssh, host, host, &script, null, false, true, REMOTE_TIMEOUT, "")?;
+    io::stdout().write_all(&answer.stdout)?;
+    for line in String::from_utf8_lossy(&answer.stderr).lines() {
+        eprintln!("{line}");
+    }
+    match answer.code {
+        0 => Ok(()),
+        127 => Err(missing(format!("{host}: kit is not installed there"))),
+        255 => bail!("{host}: ssh exited with 255: no connection or login"),
+        2 => Err(usage(format!("{host}: kit sessions exited with 2"))),
+        3 => Err(missing(format!("{host}: kit sessions exited with 3"))),
+        code => bail!("{host}: kit sessions exited with {code}"),
+    }
+}
+
+/// The arguments of the other machine's kit: the query as parsed here, with the scope.
+fn remote_words(json: bool, command: &Command, project: Option<&str>) -> Vec<String> {
+    let mut words = Vec::new();
+    if json {
+        words.push("--json".to_owned());
+    }
+    words.push("sessions".to_owned());
+    let since = |words: &mut Vec<String>, since: &Option<Since>| {
+        words.extend(since.iter().map(|since| format!("--since={}", since.value)));
+    };
+    let parts = |words: &mut Vec<String>, parts: &[Role]| {
+        let names = parts.iter().filter_map(clap::ValueEnum::to_possible_value);
+        let names = names.map(|name| name.get_name().to_owned()).collect::<Vec<_>>();
+        if !names.is_empty() {
+            words.push(format!("--in={}", names.join(",")));
+        }
+    };
+    let scope = |words: &mut Vec<String>| match project {
+        Some(name) => words.push(format!("--project={name}")),
+        None => words.push("--all".to_owned()),
+    };
+    match command {
+        Command::Grep(args) => {
+            words.push("grep".to_owned());
+            since(&mut words, &args.since);
+            parts(&mut words, &args.parts);
+            words.push(format!("--limit={}", args.limit));
+            scope(&mut words);
+            words.extend(["--".to_owned(), args.pattern.clone()]);
+        }
+        Command::Cmds(args) => {
+            words.push("cmds".to_owned());
+            since(&mut words, &args.count.since);
+            words.push(format!("--limit={}", args.count.limit));
+            words.extend(args.matching.iter().map(|regex| format!("--match={}", regex.as_str())));
+            scope(&mut words);
+        }
+        Command::Scripts(args) => {
+            words.push("scripts".to_owned());
+            since(&mut words, &args.since);
+            words.push(format!("--limit={}", args.limit));
+            scope(&mut words);
+        }
+        Command::Show(args) => {
+            words.push("show".to_owned());
+            // --tail conflicts with --entry and --subagents, so it goes only without them.
+            if args.entry.is_none() && !args.subagents {
+                words.push(format!("--tail={}", args.tail));
+            }
+            words.extend(args.from.iter().map(|from| match from {
+                Start::Entry(n) => format!("--from={n}"),
+                Start::Time(time) => format!("--from={time}"),
+            }));
+            words.extend(args.entry.iter().map(|n| format!("--entry={n}")));
+            parts(&mut words, &args.parts);
+            if args.subagents {
+                words.push("--subagents".to_owned());
+            }
+            words.extend(["--".to_owned(), args.session.clone()]);
+        }
+    }
+    words
 }
 
 /// The project whose entries are read, or every project.
@@ -216,20 +360,89 @@ fn sources(since: Option<u64>) -> Result<Vec<transcripts::Source>> {
     transcripts::sources(since.map(|secs| UNIX_EPOCH + Duration::from_secs(secs)))
 }
 
-/// A shell call's commands, the commands `--match` finds in one, or a call's output.
+/// A shell call's commands, the commands `--match` finds in one, a call that changes files
+/// without the shell, or a call's output.
 enum Piece {
-    Call { key: String, programs: Vec<(String, Option<String>)> },
+    Call { key: String, call: Call },
     Found { key: String, found: Found },
-    Result { key: String, error: bool, bytes: usize },
+    Edit { key: String, agent: u64, time: u64 },
+    Result { key: String, error: bool, bytes: usize, time: Option<u64> },
+}
+
+/// A shell call, for `cmds` without `--match`.
+struct Call {
+    programs: Vec<(String, Option<String>)>,
+    /// The agent that made it (see `agent_of`), the Unix time in milliseconds, and a hash of the
+    /// whole call's text.
+    agent: u64,
+    time: Option<u64>,
+    text: u64,
+    /// Whether one of its commands changes files.
+    edits: bool,
 }
 
 /// The commands of a shell call that `--match` finds.
 struct Found {
     time: String,
+    millis: Option<u64>,
     project: String,
     session: String,
+    file: PathBuf,
     /// Each command's words joined by spaces, and the match in them.
     commands: Vec<(String, Range<usize>)>,
+}
+
+/// The time calls took from a call to its result, in milliseconds: the total and, over the
+/// calls with a result, the median and the 90th percentile.
+#[derive(Default, Serialize)]
+struct Times {
+    time_ms: u64,
+    median_ms: Option<u64>,
+    p90_ms: Option<u64>,
+    #[serde(skip)]
+    all: Vec<u64>,
+}
+
+impl Times {
+    /// One call's time, counted `count` times: once for each of its commands.
+    fn add(&mut self, millis: Option<u64>, count: u64) {
+        if let Some(millis) = millis {
+            self.time_ms += millis * count;
+            self.all.extend((0..count).map(|_| millis));
+        }
+    }
+
+    fn merge(&mut self, other: Times) {
+        self.time_ms += other.time_ms;
+        self.all.extend(other.all);
+    }
+
+    /// Sets the median and the 90th percentile, by nearest rank.
+    fn finish(&mut self) {
+        self.all.sort_unstable();
+        let rank = |percent: usize| {
+            let at = (self.all.len() * percent).div_ceil(100);
+            self.all.get(at.saturating_sub(1)).copied()
+        };
+        (self.median_ms, self.p90_ms) = (rank(50), rank(90));
+    }
+
+    /// `2.1h  0.4s  3.0s`, with `-` where no call had a result.
+    fn columns(&self) -> String {
+        let span = |millis: Option<u64>| millis.map_or_else(|| "-".to_owned(), span);
+        let total = if self.all.is_empty() { None } else { Some(self.time_ms) };
+        format!("{:>7} {:>7} {:>7}", span(total), span(self.median_ms), span(self.p90_ms))
+    }
+}
+
+/// A time in milliseconds to one decimal of seconds, minutes or hours.
+fn span(millis: u64) -> String {
+    let seconds = millis as f64 / 1000.0;
+    match seconds {
+        _ if seconds < 60.0 => format!("{seconds:.1}s"),
+        _ if seconds < 3600.0 => format!("{:.1}m", seconds / 60.0),
+        _ => format!("{:.1}h", seconds / 3600.0),
+    }
 }
 
 #[derive(Serialize)]
@@ -238,6 +451,8 @@ struct Day {
     project: String,
     count: u64,
     errors: u64,
+    #[serde(flatten)]
+    times: Times,
 }
 
 #[derive(Serialize)]
@@ -245,7 +460,13 @@ struct Example {
     time: String,
     project: String,
     session: String,
+    agent: Option<String>,
+    entry: Option<u64>,
     command: String,
+    #[serde(skip)]
+    file: PathBuf,
+    #[serde(skip)]
+    key: String,
 }
 
 #[derive(Default, Serialize)]
@@ -253,18 +474,121 @@ struct Stats {
     command: String,
     count: u64,
     errors: u64,
+    /// Commands of calls that repeat the agent's previous identical call with no file change
+    /// between.
+    repeats: u64,
     /// Output bytes of all the calls.
     bytes: u64,
+    #[serde(flatten)]
+    times: Times,
 }
 
-/// A call's error and output size count for every command of the call. A program is split by
-/// subcommand when at least two in three of its commands have one. With `--match` it counts
-/// the commands the regex finds instead, per day and project.
+/// Claude's tools and Codex's that change files without the shell.
+const EDIT_TOOLS: [&str; 5] = ["Edit", "MultiEdit", "Write", "NotebookEdit", "apply_patch"];
+
+/// git's subcommands that change the working tree.
+const GIT_EDITS: [&str; 12] = [
+    "checkout",
+    "switch",
+    "restore",
+    "merge",
+    "rebase",
+    "pull",
+    "reset",
+    "stash",
+    "cherry-pick",
+    "revert",
+    "apply",
+    "am",
+];
+
+/// Whether a shell command changes files: `kit replace`, `sed -i`, `perl -i`, `patch`, `cp`,
+/// `mv`, `rm`, a git subcommand that changes the working tree, or a heredoc written to a file.
+fn edits(command: &shell::Simple) -> bool {
+    if command.heredoc && !command.targets.is_empty() {
+        return true;
+    }
+    let Some((program, sub)) = shell::program(&command.words) else { return false };
+    // A short option cluster with `i`, such as `-i`, `-i.bak` or `-pi`.
+    let in_place = || {
+        command.words.iter().any(|word| {
+            word.starts_with("--in-place")
+                || word.strip_prefix('-').is_some_and(|flags| {
+                    !flags.starts_with('-') && flags.split('.').next().unwrap_or("").contains('i')
+                })
+        })
+    };
+    match (program.as_str(), sub.as_deref()) {
+        ("kit", Some("replace")) | ("patch" | "cp" | "mv" | "rm", _) => true,
+        ("git", Some(sub)) => GIT_EDITS.contains(&sub),
+        ("sed" | "perl", _) => in_place(),
+        _ => false,
+    }
+}
+
+/// The agent behind an item, hashed: a Claude subagent's file (in `subagents/` or a
+/// workflow's folder under it), else the session.
+fn agent_of(source: &transcripts::Source, item: &Item) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    if subagent_file(&source.path) {
+        source.path.hash(&mut hasher);
+    } else {
+        item.session.hash(&mut hasher);
+    }
+    hasher.finish()
+}
+
+fn subagent_file(path: &Path) -> bool {
+    path.components().any(|part| part.as_os_str() == "subagents")
+}
+
+/// The calls that repeat the same agent's previous identical shell call with no file change
+/// between: no call of an edit tool and no shell call that changes files. Each agent's calls go
+/// in time order, then by key.
+fn repeats<'a>(
+    calls: &'a HashMap<String, Call>,
+    changes: &'a HashMap<String, (u64, u64)>,
+) -> HashSet<&'a str> {
+    // Each agent's calls: time, key, the shell call's text, and whether it changes files.
+    type Calls<'a> = Vec<(u64, &'a str, Option<u64>, bool)>;
+    let mut agents: HashMap<u64, Calls> = HashMap::new();
+    for (key, call) in calls {
+        let time = call.time.unwrap_or_default();
+        agents.entry(call.agent).or_default().push((time, key, Some(call.text), call.edits));
+    }
+    for (key, &(agent, time)) in changes {
+        agents.entry(agent).or_default().push((time, key, None, true));
+    }
+    let mut repeated = HashSet::new();
+    for calls in agents.values_mut() {
+        calls.sort_unstable_by(|a, b| (a.0, a.1).cmp(&(b.0, b.1)));
+        let mut change = None;
+        let mut last = HashMap::new();
+        for (at, &(_, key, text, edits)) in calls.iter().enumerate() {
+            if let Some(text) = text
+                && last
+                    .insert(text, at)
+                    .is_some_and(|before| change.is_none_or(|change| before > change))
+            {
+                repeated.insert(key);
+            }
+            if edits {
+                change = Some(at);
+            }
+        }
+    }
+    repeated
+}
+
+/// A call's error, output size and time count for every command of the call, and so does a
+/// repeat. A program is split by subcommand when at least two in three of its commands have
+/// one. With `--match` it counts the commands the regex finds instead, per day and project.
 fn cmds(ctx: &Ctx, args: CmdsArgs, scope: &Scope) -> Result<()> {
     let CmdsArgs { count: args, matching } = args;
-    let sources = sources(args.since)?;
-    let pieces = transcripts::scan(&sources, None, scope.only(), |_, item| {
-        if !wanted(&item, scope, args.since) {
+    let since = start_of(args.since.as_ref());
+    let sources = sources(since)?;
+    let pieces = transcripts::scan(&sources, None, scope.only(), |source, item| {
+        if !wanted(&item, scope, since) {
             return None;
         }
         match item.role {
@@ -279,54 +603,83 @@ fn cmds(ctx: &Ctx, args: CmdsArgs, scope: &Scope) -> Result<()> {
                         Some((text, at))
                     });
                     let commands = commands.collect::<Vec<_>>();
-                    return (!commands.is_empty()).then_some(Piece::Found {
+                    return (!commands.is_empty()).then(|| Piece::Found {
                         key: item.key,
                         found: Found {
+                            millis: millis(&item.time),
                             time: item.time,
                             project: item.project,
                             session: item.session,
+                            file: source.path.clone(),
                             commands,
                         },
                     });
                 }
                 let programs = commands.iter().filter_map(|command| shell::program(&command.words));
-                Some(Piece::Call { key: item.key, programs: programs.collect() })
+                let mut hasher = DefaultHasher::new();
+                item.text.trim().hash(&mut hasher);
+                let call = Call {
+                    programs: programs.collect(),
+                    agent: agent_of(source, &item),
+                    time: millis(&item.time),
+                    text: hasher.finish(),
+                    edits: commands.iter().any(edits),
+                };
+                Some(Piece::Call { key: item.key, call })
             }
-            Role::Output => {
-                Some(Piece::Result { key: item.key, error: item.error, bytes: item.text.len() })
+            Role::Command
+                if item.tool.as_deref().is_some_and(|tool| EDIT_TOOLS.contains(&tool)) =>
+            {
+                let (agent, time) = (agent_of(source, &item), millis(&item.time)?);
+                Some(Piece::Edit { key: item.key, agent, time })
             }
+            Role::Output => Some(Piece::Result {
+                key: item.key,
+                error: item.error,
+                bytes: item.text.len(),
+                time: millis(&item.time),
+            }),
             _ => None,
         }
     });
     let (mut calls, mut results, mut found) = (HashMap::new(), HashMap::new(), HashMap::new());
+    let mut changes = HashMap::new();
     for piece in pieces {
         match piece {
-            Piece::Call { key, programs } => {
-                calls.insert(key, programs);
+            Piece::Call { key, call } => {
+                calls.insert(key, call);
             }
             Piece::Found { key, found: call } => {
                 found.insert(key, call);
             }
-            Piece::Result { key, error, bytes } => {
-                results.insert(key, (error, bytes));
+            Piece::Edit { key, agent, time } => {
+                changes.insert(key, (agent, time));
+            }
+            Piece::Result { key, error, bytes, time } => {
+                results.insert(key, (error, bytes, time));
             }
         }
     }
     if matching.is_some() {
-        return matched(ctx, &found, &results, args.limit, sources.len(), scope);
+        return matched(ctx, &sources, &found, &results, args.limit, scope);
     }
+    let repeated = repeats(&calls, &changes);
     let mut programs: HashMap<&str, (u64, u64)> = HashMap::new();
     let mut stats: HashMap<(&str, Option<&str>), Stats> = HashMap::new();
-    for (key, commands) in &calls {
-        let (error, bytes) = results.get(key).copied().unwrap_or_default();
-        for (program, sub) in commands {
+    for (key, call) in &calls {
+        let (error, bytes, done) = results.get(key).copied().unwrap_or_default();
+        let took = done.zip(call.time).map(|(done, time)| done.saturating_sub(time));
+        let repeat = repeated.contains(key.as_str());
+        for (program, sub) in &call.programs {
             let share = programs.entry(program).or_default();
             share.0 += 1;
             share.1 += u64::from(sub.is_some());
             let entry = stats.entry((program, sub.as_deref())).or_default();
             entry.count += 1;
             entry.errors += u64::from(error);
+            entry.repeats += u64::from(repeat);
             entry.bytes += bytes as u64;
+            entry.times.add(took, 1);
         }
     }
     let mut rows: HashMap<String, Stats> = HashMap::new();
@@ -340,12 +693,15 @@ fn cmds(ctx: &Ctx, args: CmdsArgs, scope: &Scope) -> Result<()> {
         row.command = command;
         row.count += found.count;
         row.errors += found.errors;
+        row.repeats += found.repeats;
         row.bytes += found.bytes;
+        row.times.merge(found.times);
     }
     let mut rows = rows.into_values().collect::<Vec<_>>();
     rows.sort_by(|a, b| b.count.cmp(&a.count).then_with(|| a.command.cmp(&b.command)));
     let total = rows.iter().map(|row| row.count).sum::<u64>();
-    let (rows, rest) = limit(rows, args.limit);
+    let (mut rows, rest) = limit(rows, args.limit);
+    rows.iter_mut().for_each(|row| row.times.finish());
     if ctx.json {
         return print_json(&json!({
             "commands": rows, "calls": calls.len(), "total": total, "rest": rest,
@@ -356,10 +712,20 @@ fn cmds(ctx: &Ctx, args: CmdsArgs, scope: &Scope) -> Result<()> {
         println!("{}", scope.none("shell commands", sources.len()));
         return Ok(());
     }
-    println!("{:>8} {:>7} {:>10}  command", "count", "errors", "avg bytes");
+    println!(
+        "{:>8} {:>7} {:>7} {:>10} {:>7} {:>7} {:>7}  command",
+        "count", "errors", "repeats", "avg bytes", "time", "median", "p90"
+    );
     for row in &rows {
-        let errors = row.errors as f64 * 100.0 / row.count as f64;
-        println!("{:>8} {errors:>6.1}% {:>10}  {}", row.count, row.bytes / row.count, row.command);
+        let share = |part: u64| part as f64 * 100.0 / row.count as f64;
+        let (errors, repeats) = (share(row.errors), share(row.repeats));
+        println!(
+            "{:>8} {errors:>6.1}% {repeats:>6.1}% {:>10} {}  {}",
+            row.count,
+            row.bytes / row.count,
+            row.times.columns(),
+            row.command
+        );
     }
     let more = if rest > 0 { format!("; {rest} more rows, raise --limit") } else { String::new() };
     println!("{total} commands in {} calls, {}{more}", calls.len(), scope.read(sources.len()));
@@ -367,28 +733,32 @@ fn cmds(ctx: &Ctx, args: CmdsArgs, scope: &Scope) -> Result<()> {
 }
 
 /// `cmds --match`: the commands found per day and project, newest day first, and the newest
-/// three different commands as examples. A call's error counts for every command of the call.
+/// three different commands as examples. A call's error and time count for every command of
+/// the call.
 fn matched(
     ctx: &Ctx,
+    sources: &[transcripts::Source],
     found: &HashMap<String, Found>,
-    results: &HashMap<String, (bool, usize)>,
+    results: &HashMap<String, (bool, usize, Option<u64>)>,
     rows: u64,
-    files: usize,
     scope: &Scope,
 ) -> Result<()> {
+    let files = sources.len();
     let mut days: HashMap<(&str, &str), Day> = HashMap::new();
     for (key, call) in found {
-        let error = results.get(key).is_some_and(|&(error, _)| error);
+        let (error, _, done) = results.get(key).copied().unwrap_or_default();
         let day = call.time.get(..10).unwrap_or(&call.time);
         let row = days.entry((day, &call.project)).or_insert_with(|| Day {
             day: day.to_owned(),
             project: call.project.clone(),
             count: 0,
             errors: 0,
+            times: Times::default(),
         });
         let count = call.commands.len() as u64;
         row.count += count;
         row.errors += if error { count } else { 0 };
+        row.times.add(done.zip(call.millis).map(|(done, time)| done.saturating_sub(time)), count);
     }
     let mut days = days.into_values().collect::<Vec<_>>();
     days.sort_by(|a, b| {
@@ -398,17 +768,29 @@ fn matched(
     let mut calls = found.iter().collect::<Vec<_>>();
     calls.sort_by(|(a_key, a), (b_key, b)| (&b.time, b_key).cmp(&(&a.time, a_key)));
     let mut seen = HashSet::new();
-    let commands =
-        calls.iter().flat_map(|(_, call)| call.commands.iter().map(move |at| (call, at)));
-    let examples = commands.filter(|(_, (text, _))| seen.insert(text.as_str())).take(3);
-    let examples = examples.map(|(call, (text, at))| Example {
+    let commands = calls
+        .iter()
+        .flat_map(|(key, call)| call.commands.iter().map(move |at| (key.as_str(), call, at)));
+    let examples = commands.filter(|(_, _, (text, _))| seen.insert(text.as_str())).take(3);
+    let examples = examples.map(|(key, call, (text, at))| Example {
         time: call.time.clone(),
         project: call.project.clone(),
         session: call.session.clone(),
+        agent: agent_name(&call.file),
+        entry: None,
         command: fragment(text, at.clone()),
+        file: call.file.clone(),
+        key: key.to_owned(),
     });
-    let examples = examples.collect::<Vec<_>>();
-    let (days, rest) = limit(days, rows);
+    let mut examples = examples.collect::<Vec<_>>();
+    let wanted = examples.iter().map(|example| (&example.file, Role::Command, &example.key));
+    let numbers = numbers(sources, wanted);
+    for example in &mut examples {
+        let id = (example.file.clone(), Role::Command, example.key.clone());
+        example.entry = numbers.get(&id).copied();
+    }
+    let (mut days, rest) = limit(days, rows);
+    days.iter_mut().for_each(|day| day.times.finish());
     if ctx.json {
         return print_json(&json!({
             "days": days, "examples": examples, "calls": found.len(), "total": total, "rest": rest,
@@ -419,15 +801,19 @@ fn matched(
         println!("{}", scope.none("matching commands", files));
         return Ok(());
     }
-    println!("{:<10} {:>7} {:>7}  project", "day", "count", "errors");
+    println!(
+        "{:<10} {:>7} {:>7} {:>7} {:>7} {:>7}  project",
+        "day", "count", "errors", "time", "median", "p90"
+    );
     for row in &days {
         let errors = row.errors as f64 * 100.0 / row.count as f64;
-        println!("{} {:>7} {errors:>6.1}%  {}", row.day, row.count, row.project);
+        let times = row.times.columns();
+        println!("{} {:>7} {errors:>6.1}% {times}  {}", row.day, row.count, row.project);
     }
     for example in &examples {
         let time = example.time.get(..16).unwrap_or(&example.time).replacen('T', " ", 1);
-        let session = example.session.get(..8).unwrap_or(&example.session);
-        println!("{time} {} {session}: {}", example.project, example.command);
+        let at = place(&example.session, example.agent.as_deref(), example.entry);
+        println!("{time} {} {at}: {}", example.project, example.command);
     }
     let more = if rest > 0 { format!("; {rest} more rows, raise --limit") } else { String::new() };
     println!("{total} commands in {} calls, {}{more}", found.len(), scope.read(files));
@@ -474,9 +860,10 @@ const SCRIPTS: [&str; 11] =
 /// agent's shell commands that name its file name, one that writes or patches a script of
 /// that name only when it names it twice.
 fn scripts(ctx: &Ctx, args: CountArgs, scope: &Scope) -> Result<()> {
-    let sources = sources(args.since)?;
+    let since = start_of(args.since.as_ref());
+    let sources = sources(since)?;
     let found = transcripts::scan(&sources, None, scope.only(), |source, item| {
-        if !wanted(&item, scope, args.since) || item.role != Role::Command {
+        if !wanted(&item, scope, since) || item.role != Role::Command {
             return None;
         }
         let mut writes = Vec::new();
@@ -514,7 +901,7 @@ fn scripts(ctx: &Ctx, args: CountArgs, scope: &Scope) -> Result<()> {
         let runs = item.shell && SCRIPTS.iter().any(|ext| item.text.contains(ext));
         // Claude's subagents share their session's id and have a file each, in `subagents/`
         // or a workflow's folder under it.
-        let subagent = source.path.components().any(|part| part.as_os_str() == "subagents");
+        let subagent = subagent_file(&source.path);
         (runs || !writes.is_empty()).then(|| Scratch {
             scope: if subagent { source.path.to_string_lossy().into() } else { item.session },
             key: item.key,
@@ -678,12 +1065,13 @@ fn grep(ctx: &Ctx, args: GrepArgs, scope: &Scope) -> Result<()> {
     if args.pattern.is_empty() {
         return Err(usage("the pattern is empty"));
     }
-    let sources = sources(args.since)?;
+    let since = start_of(args.since.as_ref());
+    let sources = sources(since)?;
     let limit = usize::try_from(args.limit).unwrap_or(usize::MAX);
     let found = Mutex::new(Kept { best: HashMap::new(), top: BTreeMap::new() });
     transcripts::scan(&sources, Some(&args.pattern), scope.only(), |source, item| {
         if !args.parts.is_empty() && !args.parts.contains(&item.role)
-            || !wanted(&item, scope, args.since)
+            || !wanted(&item, scope, since)
         {
             return None::<()>;
         }
@@ -711,9 +1099,12 @@ fn grep(ctx: &Ctx, args: GrepArgs, scope: &Scope) -> Result<()> {
             time: item.time,
             project: item.project,
             session: item.session,
+            agent: agent_name(copy.1),
+            entry: None,
             role: item.role,
             tool: item.tool,
             file: copy.1,
+            key: order.3.clone(),
         };
         top.insert(order, found);
         if top.len() > limit {
@@ -723,7 +1114,12 @@ fn grep(ctx: &Ctx, args: GrepArgs, scope: &Scope) -> Result<()> {
     });
     let Kept { best, top } = found.into_inner().unwrap_or_else(PoisonError::into_inner);
     let rest = best.len() - top.len();
-    let matches = top.into_values().collect::<Vec<_>>();
+    let mut matches = top.into_values().collect::<Vec<_>>();
+    let numbers =
+        numbers(&sources, matches.iter().map(|found| (found.file, found.role, &found.key)));
+    for found in &mut matches {
+        found.entry = numbers.get(&(found.file.to_owned(), found.role, found.key.clone())).copied();
+    }
     if ctx.json {
         return print_json(&json!({
             "matches": matches, "rest": rest,
@@ -732,12 +1128,12 @@ fn grep(ctx: &Ctx, args: GrepArgs, scope: &Scope) -> Result<()> {
     }
     for found in &matches {
         let time = found.time.get(..16).unwrap_or(&found.time).replacen('T', " ", 1);
-        let session = found.session.get(..8).unwrap_or(&found.session);
+        let at = place(&found.session, found.agent.as_deref(), found.entry);
         let role = match &found.tool {
             Some(tool) => format!("{}/{tool}", role_name(found.role)),
             None => role_name(found.role).to_owned(),
         };
-        println!("{time} {} {session} {role}: {}", found.project, found.fragment);
+        println!("{time} {} {at} {role}: {}", found.project, found.fragment);
     }
     if matches.is_empty() {
         println!("{}", scope.none("matches", sources.len()));
@@ -958,6 +1354,64 @@ fn find(session: &str) -> Result<transcripts::Source> {
     })
 }
 
+/// The numbers `show` gives the wanted entries, each named by its file, part and key: its place
+/// among all the entries of its file, in file order. Only the files of the wanted entries are
+/// read again, whole; the first of two entries with the same part and key in a file counts.
+fn numbers<'a, P: AsRef<Path>>(
+    sources: &[transcripts::Source],
+    wanted: impl IntoIterator<Item = (P, Role, &'a String)>,
+) -> HashMap<(PathBuf, Role, String), u64> {
+    let mut keys: HashMap<PathBuf, HashSet<(Role, String)>> = HashMap::new();
+    for (file, role, key) in wanted {
+        keys.entry(file.as_ref().to_owned()).or_default().insert((role, key.clone()));
+    }
+    let files = sources.iter().filter(|source| keys.contains_key(&source.path));
+    let files = files.cloned().collect::<Vec<_>>();
+    // Each file is read by one thread, so its items come in file order.
+    let items = transcripts::scan(&files, None, None, |source, item| {
+        let id = (item.role, item.key);
+        let hit = keys.get(&source.path).is_some_and(|keys| keys.contains(&id));
+        Some((source.path.as_path(), hit.then_some(id)))
+    });
+    let mut counts: HashMap<&Path, u64> = HashMap::new();
+    let mut numbers = HashMap::new();
+    for (path, hit) in items {
+        let n = counts.entry(path).or_default();
+        *n += 1;
+        if let Some((role, key)) = hit {
+            numbers.entry((path.to_owned(), role, key)).or_insert(*n);
+        }
+    }
+    numbers
+}
+
+/// The subagent whose transcript a file is, `agent-<id>`; None for a session's own file.
+fn agent_name(path: &Path) -> Option<String> {
+    let id = session_id(path);
+    id.starts_with("agent-").then(|| id.to_owned())
+}
+
+/// Where an entry is, as `grep` prints it: `9216e145`, a subagent's `9216e145/agent-a8893bec`,
+/// then its number, `#146`.
+fn place(session: &str, agent: Option<&str>, entry: Option<u64>) -> String {
+    let mut place = session.get(..8).unwrap_or(session).to_owned();
+    if let Some(agent) = agent {
+        place = format!("{place}/{}", agent.get(..14).unwrap_or(agent));
+    }
+    if let Some(n) = entry {
+        place = format!("{place} #{n}");
+    }
+    place
+}
+
+/// The Unix time in milliseconds of a UTC timestamp such as `2026-10-28T21:57:45.864Z`.
+fn millis(time: &str) -> Option<u64> {
+    let fraction = time.get(19..).and_then(|rest| rest.strip_prefix('.')).unwrap_or_default();
+    let digits = fraction.chars().take_while(char::is_ascii_digit).take(3).collect::<String>();
+    let millis = format!("{digits:0<3}").parse::<u64>().unwrap_or_default();
+    Some(seconds(time)? * 1000 + millis)
+}
+
 /// A transcript's id: a Claude file's name without `.jsonl` (the session id, or a subagent's
 /// `agent-<id>`), or the uuid at the end of Codex's `rollout-<time>-<uuid>`.
 fn session_id(path: &Path) -> &str {
@@ -1054,7 +1508,7 @@ fn pattern(value: &str) -> Result<Regex, String> {
 }
 
 /// `--since`: the UTC Unix time it starts at.
-fn since(value: &str) -> Result<u64, String> {
+fn since(value: &str) -> Result<Since, String> {
     let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
     let ago = |count: &str, unit: u64| {
         Some(now.saturating_sub(count.parse::<u64>().ok()?.checked_mul(unit)?))
@@ -1064,7 +1518,9 @@ fn since(value: &str) -> Result<u64, String> {
         (_, Some(hours)) => ago(hours, 3_600),
         _ => date(value),
     };
-    start.ok_or_else(|| format!("expected 14d, 12h or a date such as 2026-10-20, got {value}"))
+    let start = start
+        .ok_or_else(|| format!("expected 14d, 12h or a date such as 2026-10-20, got {value}"))?;
+    Ok(Since { start, value: value.to_owned() })
 }
 
 /// `--from`: an entry's number, or a UTC date and time to the hour, minute or second, with a
