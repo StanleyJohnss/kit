@@ -78,6 +78,8 @@ pub struct Args {
     reduced_motion: Option<bool>,
     #[command(flatten)]
     time: page::clock::Time,
+    #[command(flatten)]
+    auth: page::auth::Flag,
     /// Capture the whole page instead of the viewport. --full=false turns off kit.toml's full.
     #[arg(long, value_name = "BOOL", num_args = 0..=1, require_equals = true)]
     #[arg(default_missing_value = "true")]
@@ -125,7 +127,8 @@ pub struct Args {
     /// Wait until a JavaScript expression is truthy, such as window.ready; a promise is awaited.
     #[arg(long, value_name = "EXPR")]
     wait_js: Option<String>,
-    /// Milliseconds to wait once fonts have loaded [default: 400].
+    /// A fixed pause in milliseconds once fonts have loaded, 0 for none [default: until
+    /// animations end and the layout holds still for two frames, 400 at most].
     #[arg(long, value_name = "MS")]
     settle: Option<u64>,
     /// png, or jpeg with an optional quality such as jpeg:70 [default: png, or jpeg for a .jpg --out].
@@ -677,6 +680,11 @@ fn plan(ctx: &Ctx, args: Args) -> Result<Plan> {
     for &engine in &engines {
         page::check_cookies(&setup, engine, urls.iter().copied())?;
     }
+    // A session goes to the target's origin, the server's once it starts.
+    let mut auth = page::auth::read(&args.auth)?;
+    if let Some(auth) = &mut auth {
+        auth.bind([url.as_str()], &engines)?;
+    }
     // What the engines cannot do exits 2 here, before a browser or server starts.
     let mut asks = page::Asks { views: views.clone(), clip: args.clip, ..Default::default() };
     if let Some(steps) = &steps {
@@ -725,11 +733,19 @@ fn plan(ctx: &Ctx, args: Args) -> Result<Plan> {
         others = other_pages(&other.url, &wanted)?;
     }
     pages.extend(others);
+    if let Some(auth) = &mut auth {
+        auth.bind(
+            [url.as_str()].into_iter().chain(other.as_ref().map(|o| o.url.as_str())),
+            &engines,
+        )?;
+        auth.opens(steps.iter().flat_map(|steps| steps.urls()));
+    }
+    setup.auth = auth.map(page::auth::Auth::ready);
     let load = Load {
         url,
         wait_for: args.wait_for,
         wait_js: args.wait_js,
-        settle: args.settle.or(pick!(settle)).map_or(page::SETTLE, Duration::from_millis),
+        settle: args.settle.or(pick!(settle)).map_or(page::SETTLE, page::Settle::ms),
         timeout: Duration::from_secs(args.timeout),
         setup,
     };

@@ -10,6 +10,7 @@ mod expect;
 mod live;
 mod status;
 
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::io::Read;
 use std::time::{Duration, Instant};
@@ -25,6 +26,7 @@ use crate::Ctx;
 use crate::browser::{self, View};
 use crate::output::{Fail, cut, print_json, short, usage};
 use crate::page::{self, Engine, Launch, Load, Setup, Stop, evaluate};
+use crate::views::{self, Tabs, Timings, millis};
 use crate::{dev, origin, probe, process, slot, tools};
 
 /// The checks of one width: a function of `{forbidden, allow, exclude, dashes}` and
@@ -116,7 +118,7 @@ pub enum Command {
     /// Check every page of a site: the response, errors, sideways overflow, the text,
     /// accessibility by axe, the h1, description, images, links, Open Graph image and 404 page;
     /// with --live, a production site over HTTP, alone or after TARGET.
-    Check(Args),
+    Check(Box<Args>),
     /// Each URL's final status after its redirects, the time, the certificate and the IP, 8
     /// URLs at a time; exit 1 when one did not load or answered outside --expect.
     Status(status::Args),
@@ -169,6 +171,8 @@ pub struct Args {
     reduced_motion: Option<bool>,
     #[command(flatten)]
     time: page::clock::Time,
+    #[command(flatten)]
+    auth: page::auth::Flag,
     /// Viewport widths, comma-separated, a phone under 600 [default: [site] widths, else
     /// 1440,390,360].
     #[arg(long, value_delimiter = ',')]
@@ -180,6 +184,10 @@ pub struct Args {
     /// Seconds to wait for a browser slot, a sitemap, and each page and its network idle.
     #[arg(long, default_value_t = 30, value_parser = clap::value_parser!(u64).range(1..))]
     timeout: u64,
+    /// Views (page × width) to check at once, each in a tab under a browser slot of its own; 1
+    /// checks them in order [default: 4, or 1 with [page] setup].
+    #[arg(long, value_name = "N", value_parser = clap::value_parser!(u64).range(1..))]
+    jobs: Option<u64>,
 }
 
 /// `[site]` in kit.toml: the settings of `kit site check`; the pages are `[page] pages`.
@@ -315,19 +323,32 @@ struct Report {
     warnings: Vec<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     notes: Vec<String>,
+    /// How long each width that loaded took in the browser, in each engine.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    timings: Vec<Took>,
 }
 
 impl Report {
     fn new(url: &str) -> Report {
-        let (problems, warnings, notes) = (vec![], vec![], vec![]);
+        let (problems, warnings, notes, timings) = (vec![], vec![], vec![], vec![]);
         let (rule, method, status) = (false, None, None);
-        Report { url: url.to_owned(), rule, method, status, problems, warnings, notes }
+        Report { url: url.to_owned(), rule, method, status, problems, warnings, notes, timings }
     }
+}
+
+/// How long the browser took over a page at one width in one engine, in milliseconds;
+/// `capture` is the checks and `encode` is 0.
+#[derive(Clone, Copy, Serialize)]
+struct Took {
+    width: u32,
+    engine: Engine,
+    #[serde(flatten)]
+    timings: Timings,
 }
 
 pub fn run(ctx: &Ctx, group: Group) -> Result<()> {
     let args = match group.command {
-        Some(Command::Check(args)) => args,
+        Some(Command::Check(args)) => *args,
         Some(Command::Status(args)) => return status::run(ctx, args),
         // `--help-steps` alone ended in main, before the project lookup.
         None => return Err(usage("kit site needs a subcommand: check or status")),
@@ -342,6 +363,9 @@ pub fn run(ctx: &Ctx, group: Group) -> Result<()> {
     let browsed = target.is_some() || args.serve.is_some();
     if !args.width.is_empty() && !browsed {
         return Err(usage("--width goes with TARGET or --serve"));
+    }
+    if args.auth.auth.is_some() && !browsed {
+        return Err(usage("--auth goes with TARGET or --serve: it signs in the browser's tabs"));
     }
     let config = ctx.project.as_ref().map(|project| &project.config);
     let listed = config.map_or(&[][..], |config| config.page.pages.listed());
@@ -383,10 +407,13 @@ pub fn run(ctx: &Ctx, group: Group) -> Result<()> {
     }
     let timeout = Duration::from_secs(args.timeout);
     let most = |default| args.max_pages.map_or(default, |most| most as usize);
-    let browsing = browsed.then(|| Browsing::new(ctx, &args, timeout)).transpose()?;
+    let mut browsing = browsed.then(|| Browsing::new(ctx, &args, timeout)).transpose()?;
     // A visit's error becomes a page's problem, so a cookie an engine refuses on the browsed
-    // pages exits 2 here, before a server starts or a sitemap is fetched. A sitemap's pages
-    // are moved onto the base; a served site is on localhost, as the stand-in is.
+    // pages, and a session file kit refuses, exit 2 here, before a browser or server starts
+    // or a sitemap is fetched. A sitemap's pages are moved onto the base; a served site is on
+    // localhost, as the stand-in is. The session goes to the browsed site's host, the
+    // server's once it starts; never to --live's, which is checked as crawlers see it.
+    let mut auth = page::auth::read(&args.auth)?;
     if let Some(browsing) = &browsing {
         let browsed: Vec<String> = match &args.serve {
             Some(_) => vec![dev::stand_in("/")?],
@@ -396,6 +423,11 @@ pub fn run(ctx: &Ctx, group: Group) -> Result<()> {
         };
         for &(engine, _) in &browsing.browsers {
             page::check_cookies(&browsing.setup, engine, browsed.iter().map(String::as_str))?;
+        }
+        if let Some(auth) = &mut auth {
+            let engines: Vec<Engine> =
+                browsing.browsers.iter().map(|(engine, _)| *engine).collect();
+            auth.bind(browsed.first().map(String::as_str), &engines)?;
         }
         browsing.check_settings()?;
     }
@@ -409,6 +441,13 @@ pub fn run(ctx: &Ctx, group: Group) -> Result<()> {
         }
         None => target.zip(target_pages),
     };
+    if let Some(browsing) = &mut browsing
+        && let Some(mut auth) = auth
+    {
+        let engines: Vec<Engine> = browsing.browsers.iter().map(|(engine, _)| *engine).collect();
+        auth.bind(base.iter().map(|(base, _)| base.as_str()), &engines)?;
+        browsing.setup.auth = Some(auth.ready());
+    }
     let (mut groups, mut failure) = (Vec::new(), None);
     if let Some(((base, listed), browsing)) = base.zip(browsing) {
         let reports;
@@ -505,6 +544,8 @@ struct Browsing {
     skip: Vec<Smoke>,
     /// The body of `[site] script`.
     hatch: Option<String>,
+    /// The views checked at once.
+    jobs: usize,
 }
 
 impl Browsing {
@@ -543,7 +584,8 @@ impl Browsing {
         let views = widths.iter().map(|&width| phone(width)).collect();
         page::check(&engines, &page::Asks { views, ..Default::default() })?;
         let browsers = page::browsers(&engines)?;
-        Ok(Browsing { widths, browsers, setup, script, timeout, skip, hatch })
+        let jobs = views::jobs(args.jobs, &setup);
+        Ok(Browsing { widths, browsers, setup, script, timeout, skip, hatch, jobs })
     }
 
     /// Runs the checks once on a blank page, before a server starts or a sitemap is fetched, so
@@ -592,7 +634,7 @@ impl Browsing {
         // A browser that does not start, or no slot, fails the pages too, so it ends the check
         // here, before a server starts.
         match probe()? {
-            Err(error) if matches!(error.downcast_ref(), Some(Fail::Usage(_))) => Err(error),
+            Err(error) if is_usage(&error) => Err(error),
             Err(error) => {
                 let tag = page::engine_tag(&self.browsers, engine);
                 eprintln!("kit: [site] settings not checked on a blank page{tag}: {error:#}");
@@ -613,42 +655,78 @@ fn browse(
     most: usize,
     live: Option<&Url>,
 ) -> Result<(Vec<Report>, Option<anyhow::Error>)> {
-    let Browsing { widths, browsers, setup, script, timeout, skip, hatch } = browsing;
+    let Browsing { widths, browsers, setup, script, timeout, skip, hatch, jobs } = browsing;
     let (urls, notes) = pages(base, listed, most, timeout, setup.locale.as_ref())?;
     // The production site's origin of --live, beside those each page names.
     let live: Vec<String> =
         live.map(|live| live.origin().ascii_serialization()).into_iter().collect();
-    // One engine's reports and what its pages give to fetch; axe audits when `audit`.
-    let check = |launch: Launch<'_>, audit: bool| {
+    // A page's load, built for each view that loads it, so that only the views under way hold
+    // a copy of the axe source.
+    let load = |url: &Url, audit: bool| {
+        let mut load = Load {
+            url: url.to_string(),
+            wait_for: None,
+            wait_js: None,
+            settle: page::SETTLE,
+            timeout,
+            setup: setup.clone(),
+        };
+        load.setup.scripts.extend(audit.then(|| AXE.to_owned()));
+        load.setup.scripts.push(FAILED_IMAGES.to_owned());
+        load
+    };
+    // One engine's reports and what its pages give to fetch; axe audits when `audit`. The views,
+    // each page at each width, run as many at once as `tabs` allows and fold in their order as
+    // they finish, so the reports are those of one view after the other.
+    let check = |launch: Launch<'_>, engine: Engine, audit: bool, tabs: &Tabs| {
         page::run(launch, async |browser| {
-            let (mut reports, mut founds) = (Vec::new(), Vec::new());
-            for url in &urls {
-                let mut load = Load {
-                    url: url.to_string(),
-                    wait_for: None,
-                    wait_js: None,
-                    settle: page::SETTLE,
-                    timeout,
-                    setup: setup.clone(),
-                };
-                load.setup.scripts.extend(audit.then(|| AXE.to_owned()));
-                load.setup.scripts.push(FAILED_IMAGES.to_owned());
-                let mut report = Report::new(bare(url).as_str());
-                let mut found = Found { home: live.clone(), ..Found::default() };
-                // Each axe line with the widths that found it, and the widths audited.
-                let (mut found_axe, mut audited) = (Vec::<(String, Vec<u32>)>::new(), Vec::new());
-                // The viewport tag is asked about once, at the first phone width.
-                let mut viewport_asked = false;
-                for &width in &widths {
+            let count = urls.len() * widths.len();
+            // The pages that failed at a width: their views that start later load nothing.
+            let failed: Vec<Cell<bool>> = urls.iter().map(|_| Cell::new(false)).collect();
+            let fold =
+                RefCell::new(Fold { seen: (0..count).map(|_| None).collect(), ..<_>::default() });
+            // Wakes the views that wait for the fold to reach their page's earlier phone widths.
+            let folded = tokio::sync::Notify::new();
+            let results = views::run(tabs, count, async |index, waited| {
+                let (at, nth) = (index / widths.len(), index % widths.len());
+                // A width after the page's error loads nothing, and the fold passes it by.
+                if failed[at].get() {
+                    return Ok(());
+                }
+                let seen = {
+                    let width = widths[nth];
                     let phone = width < browser::PHONE;
-                    let ask_viewport = phone && !viewport_asked;
                     let view = View::new(width, 900, None, phone, false);
                     let hatch = hatch.as_deref().map(|body| self::hatch(body, view));
+                    let load = load(&urls[at], audit);
                     let visit = page::visit(browser, &load, view, async |page| {
+                        let started = Instant::now();
                         let checked = checked(evaluate(page, script.clone()).await?)?;
                         let overflow = probe::overflow(page).await?;
+                        // A phone width asks about the viewport tag as one view after the other
+                        // does: when none of the page's earlier phone widths was usable. It waits
+                        // here, holding its tab, until the fold has passed them. A view waits only
+                        // for views before it, which started before it and never wait for it, so
+                        // the fold always moves on and the wait ends.
+                        let (mut ask, mut waited, waiting) = (false, false, Instant::now());
+                        if phone {
+                            ask = loop {
+                                let next = folded.notified();
+                                if let Some(ask) = fold.borrow().asks(index, &widths) {
+                                    break ask;
+                                }
+                                waited = true;
+                                next.await;
+                            };
+                        }
+                        // The checks keep the rest of their --timeout, as if they had not waited.
+                        let wait = if waited { waiting.elapsed() } else { Duration::ZERO };
+                        if waited {
+                            let left = timeout.saturating_sub(started.elapsed() - wait);
+                            page.bound(Instant::now() + left, timeout);
+                        }
                         let no_viewport =
-                            ask_viewport && evaluate::<bool>(page, NO_VIEWPORT.to_owned()).await?;
+                            ask && evaluate::<bool>(page, NO_VIEWPORT.to_owned()).await?;
                         // A failed audit, such as the page's own axe-core already running, is one
                         // problem and keeps what the width found.
                         let axe: Vec<String> = match audit {
@@ -662,94 +740,50 @@ fn browse(
                             Some(hatch) => evaluate(page, hatch.clone()).await?,
                             None => vec![],
                         };
-                        Ok((checked, overflow, no_viewport, axe, own))
+                        Ok((checked, overflow, no_viewport, axe, own, started.elapsed() - wait))
                     });
-                    let visit = match visit.await {
-                        Ok(visit) => visit,
-                        // A setting an engine refused, such as the time zone, is no problem of the
-                        // page: it stops the check with exit 2.
-                        Err(error) if matches!(error.downcast_ref(), Some(Fail::Usage(_))) => {
-                            return Err(error);
+                    match visit.await {
+                        Ok(visit) => {
+                            let timings = Timings::new(waited, visit.timings);
+                            let timings = Timings { capture: millis(visit.value.5), ..timings };
+                            Seen::Loaded(Box::new(visit), Took { width, engine, timings })
                         }
                         Err(error) => {
-                            report.problems.push(format!("{width} {error:#}"));
-                            break;
-                        }
-                    };
-                    let (mut checked, overflow, no_viewport, axe, script) = visit.value;
-                    for (href, link) in checked.links.drain(..) {
-                        if !found.links.iter().any(|(known, _)| *known == href) {
-                            found.links.push((href, link));
+                            failed[at].set(failed[at].get() || !is_usage(&error));
+                            Seen::Failed(error)
                         }
                     }
-                    found.og = found.og.or(checked.og.take());
-                    if found.at.is_none() {
-                        found.at = Url::parse(&checked.url).ok();
+                };
+                let drained = {
+                    let mut fold = fold.borrow_mut();
+                    // A view the fold already passed by, after its page's error, is dropped.
+                    if index >= fold.next {
+                        fold.seen[index] = Some(seen);
                     }
-                    for origin in checked.home.drain(..) {
-                        once(&mut found.home, origin);
-                    }
-                    // A page that answered 404 is no link that resolves; status 0 is unknown.
-                    if checked.status == 0 || (200..300).contains(&checked.status) {
-                        once(&mut found.loaded, report.url.clone());
-                        once(&mut found.loaded, checked.url.clone());
-                    }
-                    if report.status.is_none() && checked.status != 0 {
-                        report.status = Some(checked.status);
-                        if checked.status != 200 {
-                            report.problems.push(format!("status {}", checked.status));
-                        }
-                    }
-                    // A page that is missing or failing logs its own load as a console error too,
-                    // with the URL it ended up at after redirects.
-                    let own = [format!("({url})"), format!("({})", checked.url)];
-                    let failed = report.status.is_some_and(|status| status != 200);
-                    let errors = visit.errors.into_iter().filter(|error| {
-                        !failed || !own.iter().any(|own| error.ends_with(own.as_str()))
-                    });
-                    let overflow = overflow.map(|line| format!("{width} {line}"));
-                    for problem in errors.chain(checked.problems).chain(overflow).chain(script) {
-                        once(&mut report.problems, problem);
-                    }
-                    for warning in visit.warnings {
-                        once(&mut report.warnings, warning);
-                    }
-                    // A missing or failing page, such as a bare 404, needs no viewport tag, and a
-                    // later phone width asks again; status 0 is unknown, as for file://.
-                    let usable = checked.status == 0 || (200..300).contains(&checked.status);
-                    viewport_asked |= ask_viewport && usable;
-                    if no_viewport && usable {
-                        once(&mut report.problems, NO_VIEWPORT_LINE.to_owned());
-                    }
-                    if !axe.iter().any(|line| line.starts_with(AXE_FAILED)) {
-                        audited.push(width);
-                    }
-                    // One line per rule, with the first width's elements: the count of elements
-                    // and the first of them often differ between widths.
-                    for line in axe {
-                        match found_axe.iter_mut().find(|(found, _)| group(found) == group(&line)) {
-                            Some((_, at)) if at.last() != Some(&width) => at.push(width),
-                            Some(_) => {}
-                            None => found_axe.push((line, vec![width])),
-                        }
-                    }
-                }
-                for (line, at) in found_axe {
-                    once(&mut report.problems, at_widths(line, &at, &audited));
-                }
-                reports.push(report);
-                founds.push(found);
+                    fold.drain(&urls, &widths, &live, &failed)
+                };
+                folded.notify_waiters();
+                drained
+            })
+            .await;
+            // A setting an engine refused, such as the time zone, is no problem of the page and
+            // stops the check with exit 2.
+            if let Some(error) = results.into_iter().find_map(Result::err) {
+                return Err(error);
             }
+            let Fold { reports, founds, .. } = fold.into_inner();
             anyhow::Ok((reports, founds))
         })
     };
-    // The engines check every page one after the other under the one slot, Chromium first, and
-    // axe audits in the first alone. One that fails, to start or with a mistake of the run,
+    // The engines check every page one after the other under the same slots, Chromium first,
+    // and axe audits in the first alone. One that fails, to start or with a mistake of the run,
     // ends the checks after what those before it found.
-    let slot = slot::browser(timeout)?;
+    let tabs = Tabs::take(jobs, timeout)?;
     let (mut runs, mut failure) = (Vec::new(), None);
     for (index, &(engine, ref found)) in browsers.iter().enumerate() {
-        match check(Launch::new(engine, found, timeout), index == 0).and_then(|run| run) {
+        match check(Launch::new(engine, found, timeout), engine, index == 0, &tabs)
+            .and_then(|run| run)
+        {
             Ok(run) => runs.push((engine, run)),
             Err(error) if runs.is_empty() => return Err(error),
             Err(error) => {
@@ -758,7 +792,7 @@ fn browse(
             }
         }
     }
-    drop(slot);
+    drop(tabs);
     let (mut reports, found) = merge(runs);
     fetched(base, &mut reports, found, &skip, &setup, timeout)?;
     if let Some(first) = reports.first_mut() {
@@ -769,6 +803,212 @@ fn browse(
 
 /// One engine's reports and what its pages give to fetch, one of each per page.
 type Pages = (Vec<Report>, Vec<Found>);
+
+/// What the checks of one width give: the script's findings, the overflow, whether a phone
+/// width's HTML page lacks a viewport tag, the axe lines, the hatch's and how long they took.
+type Checks = (Checked, Option<String>, bool, Vec<String>, Vec<String>, Duration);
+
+/// One view, a page at a width, as it ended.
+enum Seen {
+    Loaded(Box<page::Visit<Checks>>, Took),
+    /// The view's error, the page's or a mistake of the run.
+    Failed(anyhow::Error),
+}
+
+/// The views of one engine's run folded in their order as they finish, into one report and
+/// one `Found` per page.
+#[derive(Default)]
+struct Fold {
+    /// The views that ended and wait for those before them.
+    seen: Vec<Option<Seen>>,
+    /// The first view not folded yet.
+    next: usize,
+    page: Option<Folding>,
+    reports: Vec<Report>,
+    founds: Vec<Found>,
+    /// A mistake of the run ended it.
+    stopped: bool,
+}
+
+impl Fold {
+    /// Whether the phone width `index` asks about the viewport tag as one view after the other
+    /// does, once the fold has passed the page's earlier phone widths; None until then. A view
+    /// of a page that failed before it, or of a run that stopped, is dropped and asks nothing.
+    fn asks(&self, index: usize, widths: &[u32]) -> Option<bool> {
+        let start = index - index % widths.len();
+        let last = widths[..index - start].iter().rposition(|&width| width < browser::PHONE);
+        match last {
+            _ if self.stopped || self.next > index => Some(false),
+            Some(last) if self.next <= start + last => None,
+            // The fold is inside the page or at its start, so a `page` past its start is its own.
+            _ => Some(
+                !(self.next > start && self.page.as_ref().is_some_and(|page| page.viewport_asked)),
+            ),
+        }
+    }
+
+    /// Folds the views that ended, in order, up to the first still under way; the widths after
+    /// a page's error need none. A mistake of the run that one view after the other would have
+    /// met ends the run with it.
+    fn drain(
+        &mut self,
+        urls: &[Url],
+        widths: &[u32],
+        live: &[String],
+        failed: &[Cell<bool>],
+    ) -> Result<()> {
+        while !self.stopped && self.next < self.seen.len() {
+            let (at, nth) = (self.next / widths.len(), self.next % widths.len());
+            let page = self.page.get_or_insert_with(|| Folding::new(&urls[at], live));
+            // What ended of a width after the page's error is dropped.
+            let seen = self.seen[self.next].take();
+            if !page.ended {
+                let Some(seen) = seen else { break };
+                if let Err(error) = page.add(widths[nth], seen) {
+                    self.stopped = true;
+                    return Err(error);
+                }
+                if page.ended {
+                    failed[at].set(true);
+                }
+            }
+            self.next += 1;
+            if nth + 1 == widths.len()
+                && let Some(page) = self.page.take()
+            {
+                let (report, found) = page.end();
+                self.reports.push(report);
+                self.founds.push(found);
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Whether `error` is a mistake of the run, such as a setting an engine refused, rather than a
+/// problem of the page: it ends the check with exit 2.
+fn is_usage(error: &anyhow::Error) -> bool {
+    matches!(error.downcast_ref(), Some(Fail::Usage(_)))
+}
+
+/// One page's widths folded in their order.
+struct Folding {
+    url: String,
+    report: Report,
+    found: Found,
+    /// Each axe line with the widths that found it, and the widths audited.
+    axe: Vec<(String, Vec<u32>)>,
+    audited: Vec<u32>,
+    /// The viewport tag is asked about once, at the first usable phone width.
+    viewport_asked: bool,
+    /// A width failed: one view after the other loads none after it.
+    ended: bool,
+}
+
+impl Folding {
+    fn new(url: &Url, live: &[String]) -> Folding {
+        Folding {
+            url: url.to_string(),
+            report: Report::new(bare(url).as_str()),
+            found: Found { home: live.to_vec(), ..Found::default() },
+            axe: Vec::new(),
+            audited: Vec::new(),
+            viewport_asked: false,
+            ended: false,
+        }
+    }
+
+    /// Adds what the page gave at `width`, the next of its widths, before any error of the
+    /// page; a mistake of the run comes back as the error.
+    fn add(&mut self, width: u32, seen: Seen) -> Result<()> {
+        // One view after the other asks about the viewport tag here, and a failed question
+        // fails the view.
+        let ask_viewport = width < browser::PHONE && !self.viewport_asked;
+        let (visit, took) = match seen {
+            Seen::Loaded(visit, took) => (*visit, took),
+            Seen::Failed(error) => return self.fail(width, error),
+        };
+        let (report, found, url) = (&mut self.report, &mut self.found, &self.url);
+        report.timings.push(took);
+        let (mut checked, overflow, no_viewport, axe, script, _) = visit.value;
+        for (href, link) in checked.links.drain(..) {
+            if !found.links.iter().any(|(known, _)| *known == href) {
+                found.links.push((href, link));
+            }
+        }
+        found.og = found.og.take().or(checked.og.take());
+        if found.at.is_none() {
+            found.at = Url::parse(&checked.url).ok();
+        }
+        for origin in checked.home.drain(..) {
+            once(&mut found.home, origin);
+        }
+        // A page that answered 404 is no link that resolves; status 0 is unknown.
+        if checked.status == 0 || (200..300).contains(&checked.status) {
+            once(&mut found.loaded, report.url.clone());
+            once(&mut found.loaded, checked.url.clone());
+        }
+        if report.status.is_none() && checked.status != 0 {
+            report.status = Some(checked.status);
+            if checked.status != 200 {
+                report.problems.push(format!("status {}", checked.status));
+            }
+        }
+        // A page that is missing or failing logs its own load as a console error too, with the
+        // URL it ended up at after redirects.
+        let own = [format!("({url})"), format!("({})", checked.url)];
+        let failed = report.status.is_some_and(|status| status != 200);
+        let errors = visit
+            .errors
+            .into_iter()
+            .filter(|error| !failed || !own.iter().any(|own| error.ends_with(own.as_str())));
+        let overflow = overflow.map(|line| format!("{width} {line}"));
+        for problem in errors.chain(checked.problems).chain(overflow).chain(script) {
+            once(&mut report.problems, problem);
+        }
+        for warning in visit.warnings {
+            once(&mut report.warnings, warning);
+        }
+        // A missing or failing page, such as a bare 404, needs no viewport tag, and a later
+        // phone width asks again; status 0 is unknown, as for file://.
+        let usable = checked.status == 0 || (200..300).contains(&checked.status);
+        self.viewport_asked |= ask_viewport && usable;
+        if ask_viewport && no_viewport && usable {
+            once(&mut report.problems, NO_VIEWPORT_LINE.to_owned());
+        }
+        if !axe.iter().any(|line| line.starts_with(AXE_FAILED)) {
+            self.audited.push(width);
+        }
+        // One line per rule, with the first width's elements: the count of elements and the
+        // first of them often differ between widths.
+        for line in axe {
+            match self.axe.iter_mut().find(|(found, _)| group(found) == group(&line)) {
+                Some((_, at)) if at.last() != Some(&width) => at.push(width),
+                Some(_) => {}
+                None => self.axe.push((line, vec![width])),
+            }
+        }
+        Ok(())
+    }
+
+    /// The page's error at `width`, which ends its widths, or a mistake of the run, such as a
+    /// setting an engine refused, which comes back.
+    fn fail(&mut self, width: u32, error: anyhow::Error) -> Result<()> {
+        if is_usage(&error) {
+            return Err(error);
+        }
+        self.report.problems.push(format!("{width} {error:#}"));
+        self.ended = true;
+        Ok(())
+    }
+
+    fn end(mut self) -> (Report, Found) {
+        for (line, at) in self.axe {
+            once(&mut self.report.problems, at_widths(line, &at, &self.audited));
+        }
+        (self.report, self.found)
+    }
+}
 
 /// One report and one `Found` per page from the engines' runs, each in the pages' order. A
 /// problem or warning every engine found prints as it is, one only some found once per engine
@@ -806,6 +1046,7 @@ fn merge(runs: Vec<(Engine, Pages)>) -> Pages {
             tagged([(first, warnings)].into_iter().chain(theirs(|r| &r.warnings)).collect());
         for (_, (reports, _)) in &others {
             report.status = report.status.or(reports[index].status);
+            report.timings.extend(&reports[index].timings);
         }
     }
     for (_, (_, theirs)) in others {
@@ -879,7 +1120,10 @@ enum Fetch {
 /// image on the page's production site (the origins of its canonical link, og:url and
 /// --live), or on any origin when the page names none, moves onto the origin the page has, as
 /// a sitemap's URLs do. `base`'s user name and password go to its origin and to the same host
-/// and port upgraded from http to https; the `[page]` cookies go where the browser sends them.
+/// and port upgraded from http to https; the `[page]` cookies go where the browser sends them,
+/// and `--auth`'s session never goes. Under `--auth` the made-up page is not asked, and a link
+/// on a session host (`Auth::bound`), asked as a guest, is a problem only for 404, 410, 5xx
+/// or a failure; the first report gets a note that counts the ones with another status.
 fn fetched(
     base: &Url,
     reports: &mut Vec<Report>,
@@ -946,11 +1190,12 @@ fn fetched(
             add(url.clone(), Fetch::Image);
         }
     }
-    if !skip.contains(&Smoke::NotFound) {
+    if !skip.contains(&Smoke::NotFound) && setup.auth.is_none() {
         let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
         let random = nanos.unwrap_or_default().subsec_nanos() ^ std::process::id();
         add(base.join(&format!("{NO_SUCH_PAGE}{random:08x}"))?, Fetch::Missing);
     }
+    // `--auth`'s session never goes with these requests: a link to /logout would end it.
     let cookies = setup.cookies.iter().map(|(name, value)| format!("{name}={value}"));
     let cookies = cookies.collect::<Vec<_>>().join("; ");
     let cookies = (!cookies.is_empty()).then(|| HeaderValue::from_str(&cookies)).transpose()?;
@@ -968,14 +1213,27 @@ fn fetched(
         true => url[url::Position::BeforePath..].to_owned(),
         false => bare(url).to_string(),
     };
+    // Under --auth a session host's pages answer kit's guest requests as a guest: only a page
+    // that is gone or failing counts.
+    let session = |url: &Url| {
+        let auth = setup.auth.as_ref();
+        auth.is_some_and(|auth| url.host_str().is_some_and(|host| auth.bound(host)))
+    };
+    let counted = |status: Option<u16>| {
+        status.is_none_or(|status| matches!(status, 404 | 410) || status >= 500)
+    };
+    let mut guest = HashSet::new();
     for ((report, found), image) in reports.iter_mut().zip(&found).zip(&images) {
         for (href, link) in &found.links {
             let Some(url) = on_site(href).filter(|_| !loaded.contains(href.as_str())) else {
                 continue;
             };
-            if let Some((_, Some(problem))) = answer(&url, Fetch::Link) {
-                report.problems.push(format!("link: {link} -> {}: {problem}", shown(&url)));
+            let Some((status, Some(problem))) = answer(&url, Fetch::Link) else { continue };
+            if session(&url) && !counted(status) {
+                guest.insert(url);
+                continue;
             }
+            report.problems.push(format!("link: {link} -> {}: {problem}", shown(&url)));
         }
         match image {
             None if found.og.as_deref() == Some("") => {
@@ -989,6 +1247,13 @@ fn fetched(
                 }
             }
         }
+    }
+    if let (false, Some(first)) = (guest.is_empty(), reports.first_mut()) {
+        let (count, s) = (guest.len(), if guest.len() == 1 { "" } else { "s" });
+        let why = "only 404, 410, 5xx and failures count";
+        first
+            .notes
+            .push(format!("{count} link{s} on session hosts asked without the session: {why}"));
     }
     if let Some((url, _)) = jobs.iter().find(|(_, fetch)| *fetch == Fetch::Missing) {
         let mut report = Report::new(bare(url).as_str());

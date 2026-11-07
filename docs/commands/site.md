@@ -1,7 +1,7 @@
 # kit site check — site checks
 
 `kit site check [TARGET | --serve[=NAME]] [--live URL [--resolve HOST:IP] [--cacert FILE]
-[--header 'Name: value']...] [--page PATH]... [--max-pages N] [--width W,...] [--engine chromium,webkit] [--reduced-motion] [--clock ISO] [--timezone TZ] [--locale TAG] [--timeout 30]` opens every
+[--header 'Name: value']...] [--page PATH]... [--max-pages N] [--width W,...] [--engine chromium,webkit] [--reduced-motion] [--clock ISO] [--timezone TZ] [--locale TAG] [--auth FILE] [--timeout 30] [--jobs N]` opens every
 page of a site at each width and checks it the way `~/dev/appdock/tests/smoke.spec.ts` and
 `tests/a11y.spec.ts` do. The widths are `--width`, else `widths` in `[site]` of `kit.toml`, else 1440, 390 and 360,
 each once in its first order; a width outside 1 to 10000 and an empty `widths` exit 2, and so
@@ -17,8 +17,8 @@ dashes = false
 ```
 
 `--engine chromium,webkit`, comma-separated or repeated, checks the pages in the browser
-engines given, as in `kit shot`: Chromium by default, both one after the other under one
-browser slot, Chromium first, each page at every width. The pages are listed once. A problem or
+engines given, as in `kit shot`: Chromium by default, both one after the other, Chromium
+first, each page at every width. The pages are listed once. A problem or
 warning both engines found prints once as it is; one that only one engine found names it after
 the width when the line has one (`/ 390 webkit overflow 28px: div +28`), else first
 (`/about/ webkit console error: …`), so a problem whose text differs between the engines prints
@@ -35,8 +35,8 @@ been tried; the Mac's is unverified.
 
 TARGET is a site such as `localhost:4321` or `https://example.com`. `--serve[=NAME]` checks the
 project's dev server NAME of `[dev.servers]` (`web`, the `[dev]` command, by default) in its
-place, as in `kit shot`: the one this worktree runs, or one kit starts and stops after the
-results have printed. `--live` checks a production site over HTTP as well, or alone. The pages
+place, as in `kit shot`: the one this worktree runs, or one kit starts and keeps warm for the
+next call. `--live` checks a production site over HTTP as well, or alone. The pages
 are, in order:
 
 - `--page PATH`, repeated for more pages, on TARGET, the dev server and `--live` alike, each
@@ -64,8 +64,10 @@ are, in order:
 - TARGET alone, with a note on stderr.
 
 Each page opens as in `kit probe` (a fresh browser context, the `[page]` setup with
-`--reduced-motion`, `--clock`, `--timezone` and `--locale`, network idle, fonts, a fresh start
-when the dev server reloads the page). The problems, one line each, after the page's path:
+`--reduced-motion`, `--clock`, `--timezone`, `--locale` and `--auth`, network idle, fonts, a
+fresh start when the dev server reloads the page). `--auth FILE`'s session, described in
+"Common flags and files" of docs/commands.md, goes to the browser's tabs alone, never to
+kit's HTTP requests or to `--live`. The problems, one line each, after the page's path:
 
 ```
 / dash: span "…tickets during April–September 2025 than…"
@@ -165,7 +167,16 @@ kit: problems on 4 of 22 pages
   to TARGET's host at any scheme and port, and, when TARGET is https or a loopback host
   (where the cookies are Secure), only to https or loopback URLs on it. `[page] setup` is not
   replayed for these requests, so a link that needs the login a setup step makes gets the
-  answer a guest gets. A GET that answers 5xx or 429, or fails to connect or send other than
+  answer a guest gets. `--auth`'s session never goes with them either, so a link to
+  `/logout` cannot end it. Under `--auth` kit does not ask the made-up page, and a link on a
+  session host (the browsed host and its site family, as "Common flags and files" of
+  docs/commands.md defines them) is a problem only when it answers 404, 410 or 5xx or fails
+  to load: any other status, such as a 401 or a 403 a guest gets, goes into one note on the
+  first page, with a count and no URLs: `3 links on session hosts asked without the
+  session: only 404, 410, 5xx and failures count`. A site that answers guests 404 for its
+  signed-in pages shows them as broken links. Links to other hosts are asked as before. A
+  GET that
+  answers 5xx or 429, or fails to connect or send other than
   by a timeout, is asked a second time, since a busy site fails some of 8 requests at once;
   after a 5xx or 429 kit waits for its `Retry-After` when that is 5 seconds or less, else 1
   second;
@@ -212,8 +223,17 @@ leave the exit code alone. Problems on any page exit 1. `--json` prints an array
 object per page: `url`, `status`, `problems`, `warnings`, when there are any `notes`, and
 for a `[[site.expect]]` rule `rule: true` and, other than GET, its `method`; `status` is
 left out when the page
-did not load at its first width or the browser does not know it, as for `file://`. `--timeout`
+did not load at its first width or the browser does not know it, as for `file://`; `timings`
+holds, for each width that loaded, its `width`, `engine` and the milliseconds of `kit shot`'s
+`timings`, where `capture` is the checks and `encode` is 0. `--timeout`
 bounds the browser slot, each sitemap and each page load.
+
+`--jobs N` checks up to N views (a page at a width) at once, each in a tab under a browser slot
+of its own, as `kit shot` does: 4 by default, 1 with `[page] setup`, whose page may change what
+another view sees. The output is that of `--jobs 1`, which checks them in order: the widths of a
+page after its error are not loaded, or, when already under way, left out with any mistake of
+the run they met, and a mistake of the run at a width `--jobs 1` reaches, such as a setting the
+browser refuses, starts no more views and exits 2.
 
 `--live URL` takes an `https://` URL and checks the site as search engines and link previews
 meet it, with plain HTTP requests and no browser, as `Mozilla/5.0 (compatible; kit/VERSION)`.

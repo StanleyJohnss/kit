@@ -1,5 +1,5 @@
 //! Opening a page and waiting until it is ready, the same way for every browser command:
-//! network idle, an element to wait for, fonts and a pause, and a fresh start when the dev
+//! network idle, an element to wait for, fonts and a still layout, and a fresh start when the dev
 //! server reloads the page.
 
 use std::cell::Cell;
@@ -18,6 +18,7 @@ use crate::output::usage;
 use crate::project::{Project, absolute};
 use crate::{tools, webkit};
 
+pub mod auth;
 pub mod bound;
 pub mod cdp;
 pub mod clock;
@@ -29,8 +30,28 @@ pub mod route;
 use net::{Listening, Net};
 use route::{Route, Routing};
 
-/// The pause once fonts have loaded, unless a command is told otherwise.
-pub const SETTLE: Duration = Duration::from_millis(400);
+/// What a page waits for once fonts have loaded, unless a command is told otherwise.
+pub const SETTLE: Settle = Settle::Still;
+
+/// The longest `Settle::Still` waits, and the fixed pause kit used to make.
+pub const PAUSE: Duration = Duration::from_millis(400);
+
+/// The wait once fonts have loaded.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Settle {
+    /// Until the page's finite animations and transitions have ended and its layout has held
+    /// still for two frames, `PAUSE` at most.
+    Still,
+    /// A fixed pause, as `--settle MS` asks.
+    Pause(Duration),
+}
+
+impl Settle {
+    /// `--settle MS`.
+    pub fn ms(ms: u64) -> Settle {
+        Settle::Pause(Duration::from_millis(ms))
+    }
+}
 
 /// How long a step waits for the document request of a page that announced it is leaving: a
 /// `beforeunload` that runs longer, or a leave that never sends one, no longer holds it.
@@ -209,13 +230,13 @@ fn strings<'de, D: serde::Deserializer<'de>>(
 }
 
 /// The name prefixes, in any case, of the cookies Chromium takes only as Secure.
-const SECURE_PREFIXES: [&str; 3] = ["__Secure-", "__Host-", "__Http-"];
+pub(crate) const SECURE_PREFIXES: [&str; 3] = ["__Secure-", "__Host-", "__Http-"];
 
 /// The name prefixes, in any case, of the cookies Chromium takes only as HttpOnly.
 const HTTP_ONLY_PREFIXES: [&str; 2] = ["__Http-", "__Host-Http-"];
 
 /// Whether `text` starts with one of `prefixes`, in any case, as Chromium compares them.
-fn prefixed(text: &str, prefixes: &[&str]) -> bool {
+pub(crate) fn prefixed(text: &str, prefixes: &[&str]) -> bool {
     let starts = |prefix: &&str| {
         text.get(..prefix.len()).is_some_and(|start| start.eq_ignore_ascii_case(prefix))
     };
@@ -231,30 +252,37 @@ fn cookies<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
 ) -> Result<Vec<(String, String)>, D::Error> {
     let cookies = strings(deserializer)?;
+    for (name, value) in &cookies {
+        if let Some(problem) = cookie_problem(name, value) {
+            let name = if name.is_empty() { "\"\"" } else { name };
+            return Err(serde::de::Error::custom(format!("{name}: {problem}")));
+        }
+    }
+    Ok(cookies)
+}
+
+/// What Chromium's `Network.setCookies` refuses in a cookie's name and value on any origin,
+/// as `cookies` describes; the message never quotes the value.
+pub(crate) fn cookie_problem(name: &str, value: &str) -> Option<&'static str> {
     let bad = |text: &str| {
         text.contains(';')
             || text.chars().any(|char| char.is_ascii_control())
             || text.starts_with(' ')
             || text.ends_with(' ')
     };
-    for (name, value) in &cookies {
-        let problem = if bad(name) || name.contains('=') {
-            "the name must have no `=`, `;`, ASCII control characters or spaces at its ends"
-        } else if bad(value) {
-            "the value must have no `;`, ASCII control characters or spaces at its ends"
-        } else if name.len() + value.len() > 4096 {
-            "the name and value must fit in 4096 bytes"
-        } else if name.is_empty() && value.is_empty() {
-            "a cookie without a name needs a value"
-        } else if name.is_empty() && (value.contains('=') || prefixed(value, &SECURE_PREFIXES)) {
-            "a cookie without a name needs a value without `=` that does not start with __Secure-, __Host- or __Http-"
-        } else {
-            continue;
-        };
-        let name = if name.is_empty() { "\"\"" } else { name };
-        return Err(serde::de::Error::custom(format!("{name}: {problem}")));
-    }
-    Ok(cookies)
+    Some(if bad(name) || name.contains('=') {
+        "the name must have no `=`, `;`, ASCII control characters or spaces at its ends"
+    } else if bad(value) {
+        "the value must have no `;`, ASCII control characters or spaces at its ends"
+    } else if name.len() + value.len() > 4096 {
+        "the name and value must fit in 4096 bytes"
+    } else if name.is_empty() && value.is_empty() {
+        "a cookie without a name needs a value"
+    } else if name.is_empty() && (value.contains('=') || prefixed(value, &SECURE_PREFIXES)) {
+        "a cookie without a name needs a value without `=` that does not start with __Secure-, __Host- or __Http-"
+    } else {
+        return None;
+    })
 }
 
 /// What the project's pages get before their own scripts run.
@@ -280,6 +308,8 @@ pub struct Setup {
     pub init: Option<String>,
     /// `[page] setup`: what kit opens and sends before an http or https target.
     pub before: Vec<Before>,
+    /// `--auth FILE`: the session each tab starts with, bound to the run's targets.
+    pub auth: Option<Arc<auth::Auth>>,
 }
 
 /// The page's locale, a BCP 47 tag, and where it was set, for messages.
@@ -371,6 +401,7 @@ pub fn setup(
         freeze_scripts: false,
         init,
         before,
+        auth: None,
     })
 }
 
@@ -459,8 +490,8 @@ pub struct Load {
     pub wait_for: Option<String>,
     /// A JavaScript expression to wait for until it is truthy, after `wait_for`.
     pub wait_js: Option<String>,
-    /// The pause once fonts have loaded.
-    pub settle: Duration,
+    /// The wait once fonts have loaded.
+    pub settle: Settle,
     /// The bound on the load and network idle.
     pub timeout: Duration,
     /// Scripts, cookies and emulation the page gets before it loads.
@@ -1134,7 +1165,7 @@ impl Prelude {
                     url: url.into(),
                     wait_for: None,
                     wait_js: None,
-                    settle: Duration::ZERO,
+                    settle: Settle::Pause(Duration::ZERO),
                     timeout,
                     setup: pages.clone(),
                 })),
@@ -1503,7 +1534,7 @@ impl Watch {
     }
 
     /// Waits until the document of the pending navigation is ready as after `open`: network
-    /// idle, the element to wait for, fonts and the pause. Returns false when no navigation is
+    /// idle, the element to wait for, fonts and the settle. Returns false when no navigation is
     /// pending, or when its requests all ended without a document, as a `mailto:` link, a
     /// download or an answer with no content do. One that failed otherwise is an error.
     pub async fn follow(&self, page: &Page, deadline: Instant) -> Result<bool, Stop> {
@@ -1527,7 +1558,7 @@ impl Watch {
     }
 
     /// `--freeze-scripts`, once the page is ready: stops its clock with `clock::pause`, then
-    /// waits again for the network, fonts and the pause, since the timers that ran may have
+    /// waits again for the network, fonts and the settle, since the timers that ran may have
     /// started requests. A page those timers navigated is followed and taken as it is, with its
     /// scripts running and a warning, rather than started over.
     async fn freeze(&self, page: &Page, deadline: Instant) -> Result<(), Stop> {
@@ -1643,16 +1674,24 @@ impl Watch {
     }
 }
 
-/// A cookie of the setup as the page at one URL gets it.
+/// A cookie as a page gets it: one of the setup's, or of `--auth`'s session file. No type that
+/// holds a cookie's value derives Debug, so none can print one.
 pub struct Cookie {
-    /// The page's URL, whose site the cookie is set for.
+    /// The page's URL, whose host the cookie is set for when `domain` is None.
     pub url: String,
+    /// The domain a session file gives the cookie, set as Playwright sets it.
+    pub domain: Option<String>,
+    pub path: String,
     pub name: String,
     pub value: String,
     /// Set on the origins the engine sends Secure cookies to: https, and loopback in Chromium.
     pub secure: bool,
     /// Set for the names Chromium takes only as HttpOnly.
     pub http_only: bool,
+    /// Seconds since the epoch; None for a session cookie.
+    pub expires: Option<f64>,
+    /// Strict, Lax or None, as a session file gives it.
+    pub same_site: Option<&'static str>,
 }
 
 /// Whether the browser trusts `url`'s origin with Secure cookies: https, or a loopback host.
@@ -1666,33 +1705,56 @@ pub fn trusted_origin(url: &url::Url) -> bool {
         }
 }
 
-/// The setup's cookies for the page at `url` in `engine`, none unless it is http or https.
-/// Chromium sends Secure cookies to https and loopback origins, WebKit to https alone, as
+/// A cookie, path `/`, for the host of the page at `url` in `engine`, with a name and value
+/// `from` names in messages. Chromium sends Secure cookies to https and loopback origins, WebKit to https alone, as
 /// Playwright sets them; a name with a Secure prefix on another origin exits 2, since the
 /// engine refuses or never sends it there.
+fn host_cookie(
+    from: &str,
+    engine: Engine,
+    url: &url::Url,
+    (name, value): (&str, &str),
+    http_only: bool,
+) -> Result<Cookie> {
+    let secure = match engine {
+        Engine::Chromium => trusted_origin(url),
+        Engine::Webkit => url.scheme() == "https",
+    };
+    if !secure && prefixed(name, &SECURE_PREFIXES) {
+        let origin = url.origin().ascii_serialization();
+        let needs = match engine {
+            Engine::Chromium => "https or a loopback host",
+            Engine::Webkit => "https under WebKit",
+        };
+        return Err(usage(format!("{from} needs {needs}, not {origin}")));
+    }
+    Ok(Cookie {
+        url: url.to_string(),
+        domain: None,
+        path: "/".into(),
+        name: name.to_owned(),
+        value: value.to_owned(),
+        secure,
+        http_only: http_only || prefixed(name, &HTTP_ONLY_PREFIXES),
+        expires: None,
+        same_site: None,
+    })
+}
+
+/// The setup's cookies for the page at `url` in `engine`, none unless it is http or https, as
+/// `host_cookie` makes them. A name `--auth`'s session gives this host already is left to it.
 pub fn cookies_for(setup: &Setup, engine: Engine, url: &str) -> Result<Vec<Cookie>> {
     let Ok(parsed) = url::Url::parse(url) else { return Ok(Vec::new()) };
     if !matches!(parsed.scheme(), "http" | "https") {
         return Ok(Vec::new());
     }
-    let secure = match engine {
-        Engine::Chromium => trusted_origin(&parsed),
-        Engine::Webkit => parsed.scheme() == "https",
+    let own = |(name, _): &&(String, String)| {
+        !setup.auth.as_ref().is_some_and(|auth| auth.covers(name, &parsed))
     };
     let cookie = |(name, value): &(String, String)| {
-        if !secure && prefixed(name, &SECURE_PREFIXES) {
-            let origin = parsed.origin().ascii_serialization();
-            let needs = match engine {
-                Engine::Chromium => "https or a loopback host",
-                Engine::Webkit => "https under WebKit",
-            };
-            return Err(usage(format!("[page] cookies: {name} needs {needs}, not {origin}")));
-        }
-        let http_only = prefixed(name, &HTTP_ONLY_PREFIXES);
-        let (url, name, value) = (url.to_owned(), name.clone(), value.clone());
-        Ok(Cookie { url, name, value, secure, http_only })
+        host_cookie(&format!("[page] cookies: {name}"), engine, &parsed, (name, value), false)
     };
-    setup.cookies.iter().map(cookie).collect()
+    setup.cookies.iter().filter(own).map(cookie).collect()
 }
 
 /// Exits 2 when `engine` would refuse or never send a cookie of the setup on a page at one of
@@ -1819,7 +1881,7 @@ fn same_document(shown: &str, url: &str) -> bool {
 }
 
 /// The steps once the network is idle: Chromium's error page, the element to wait for, fonts
-/// and the pause. `name` is the page in messages.
+/// and the settle. `name` is the page in messages.
 async fn ready(
     page: &Page,
     load: &Load,
@@ -1848,7 +1910,7 @@ async fn ready(
     settle(page, load, deadline, warnings).await
 }
 
-/// The end of `ready`: fonts, then the pause.
+/// The end of `ready`: fonts, then `load.settle`.
 async fn settle(
     page: &Page,
     load: &Load,
@@ -1864,9 +1926,99 @@ async fn settle(
         }
         Err(_) => warnings.lock().unwrap().push("fonts were still loading".into()),
     }
-    tokio::time::sleep(load.settle).await;
+    match load.settle {
+        Settle::Pause(pause) => tokio::time::sleep(pause).await,
+        Settle::Still => {
+            // The script ends itself at `PAUSE`. A page too busy to answer by `STILL_BOUND` goes
+            // on as after the fixed pause, once kit has told the script to stop; a script that
+            // failed in the page makes the fixed pause kit used to make instead.
+            let start = Instant::now();
+            let script = format!("{STILL}({})", PAUSE.as_millis());
+            let still = evaluate::<Option<bool>>(page, script);
+            match tokio::time::timeout(STILL_BOUND, still).await {
+                Ok(still) => {
+                    if still?.is_none() {
+                        tokio::time::sleep(PAUSE.saturating_sub(start.elapsed())).await;
+                    }
+                }
+                Err(_) => {
+                    let stop = "globalThis[Symbol.for('kit.still.stop')]?.(), true";
+                    let stop = evaluate::<bool>(page, stop.into());
+                    let _ = tokio::time::timeout(Duration::from_millis(100), stop).await;
+                }
+            }
+        }
+    }
     Ok(())
 }
+
+/// How long kit waits for `STILL`, which ends itself at `PAUSE`, before it goes on without it.
+const STILL_BOUND: Duration = PAUSE.saturating_add(Duration::from_millis(200));
+
+/// `Settle::Still`, a function of the most milliseconds it waits: resolves to true once no
+/// finite animation or transition on the document's timeline runs, no element or text changed,
+/// the window did not scroll and every HTML element's layout box stayed where it was, for two
+/// frames in a row, to false when the time ran out first or kit stopped it, and to null when
+/// it failed. An infinite animation, a scroll-driven one, a transform (which leaves the layout
+/// box alone) and SVG geometry do not hold it. Frames, timers and time come from the browser's
+/// own `requestAnimationFrame`, `setTimeout` and `performance`, which kit's clock keeps in
+/// `builtins` when it replaces them. A timer ends the wait at the bound even when no frame
+/// comes, and `globalThis[Symbol.for('kit.still.stop')]()` ends it at once.
+const STILL: &str = "(async (most) => {
+  let observer;
+  let timer;
+  const builtins = globalThis.__pwClock?.builtins ?? globalThis;
+  const key = Symbol.for('kit.still.stop');
+  let stop;
+  try {
+    let over = false;
+    const end = new Promise((resolve) => {
+      timer = builtins.setTimeout(resolve, most);
+      stop = resolve;
+    });
+    globalThis[key] = stop;
+    end.then(() => (over = true));
+    const frame = () =>
+      Promise.race([new Promise((resolve) => builtins.requestAnimationFrame(resolve)), end]);
+    const moving = () =>
+      document.getAnimations().some((animation) => {
+        if (animation.playState !== 'running') return false;
+        if (!(animation.timeline instanceof DocumentTimeline)) return false;
+        return animation.effect?.getComputedTiming().endTime !== Infinity;
+      });
+    const layout = () => {
+      const root = document.documentElement;
+      let hash = 0;
+      const add = (value) => (hash = (Math.imul(hash, 31) + Math.round(value * 4)) | 0);
+      [root?.scrollWidth ?? 0, root?.scrollHeight ?? 0, scrollX, scrollY].forEach(add);
+      for (const node of document.querySelectorAll('*')) {
+        if (!(node instanceof HTMLElement)) continue;
+        [node.offsetLeft, node.offsetTop, node.offsetWidth, node.offsetHeight].forEach(add);
+      }
+      return hash;
+    };
+    let changed = false;
+    observer = new MutationObserver(() => (changed = true));
+    const all = { subtree: true, childList: true, attributes: true, characterData: true };
+    observer.observe(document, all);
+    let last = layout();
+    let still = 0;
+    while (true) {
+      await frame();
+      if (over) return false;
+      const now = layout();
+      still = changed || moving() || now !== last ? 0 : still + 1;
+      [changed, last] = [false, now];
+      if (still === 2) return true;
+    }
+  } catch {
+    return null;
+  } finally {
+    builtins.clearTimeout(timer);
+    observer?.disconnect();
+    if (globalThis[key] === stop) delete globalThis[key];
+  }
+})";
 
 /// `shown(node)`: whether an element is visible, as Playwright's `visible` state: a box that is
 /// not empty and no `visibility: hidden`. An element with `display: contents` has no box, and

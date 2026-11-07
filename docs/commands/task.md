@@ -214,7 +214,8 @@ It
   prints (`--json`: its object), builds nothing and exits 1; a previous candidate stays as it
   was;
 - replaces kit's previous candidate at the same path, a detached worktree of this repository,
-  with `git worktree remove --force --force`; it refuses with exit 2, removing nothing, when
+  with `git worktree remove --force --force`, after stopping its dev servers (a line on stderr
+  for each; one that does not stop keeps it, and kit exits 1); it refuses with exit 2, removing nothing, when
   the current directory is inside it, or when the folder there is no worktree of this
   repository or has a branch checked out;
 - a failing bootstrap command exits 1 and leaves the candidate in place;
@@ -228,7 +229,8 @@ It
 ```
 
 `kit task land NAME` and `--drop` remove the task's candidate, the detached worktree at that
-path for NAME, by force, when they remove the task's worktree or it has none, and print
+path for NAME, by force, when they remove the task's worktree or it has none, after its dev
+servers stop as the task's worktree's do (a server that does not stop keeps it), and print
 `deleted candidate PATH`; when the task's worktree stays, or the current directory is inside
 the candidate, they print `kept candidate PATH` with the reason. A candidate of a task whose
 worktree went outside kit stays until `git worktree remove --force` or the next candidate of
@@ -260,6 +262,19 @@ recently updated one in any state, and
   (Gitea's merge commit from `kit pr merge --update`) is fetched from `refs/pull/N/head`;
   `git worktree remove` runs without `--force`, so changes and untracked files keep it, but
   ignored files in it (`.env`, `runtime/`, `node_modules/`) are deleted with it;
+- stops, once nothing else it can check keeps the worktree (it is not locked and has no
+  changes or untracked files, which `git worktree remove` would refuse), the dev servers that
+  run in it or a folder of it (`kit dev start` or `--serve`, warm or kept), as `kit dev stop`
+  does, and removes their logs and locks, with a line `stopped dev server NAME pid PID` each.
+  First it takes the start flock of each server whose lock file names a project root in the
+  worktree (a start writes its root there), waiting up to 120 seconds for a start in progress,
+  then of each server it finds by pidfile, and holds them until the worktree has gone, so no
+  `--serve` starts one meanwhile; a server whose flock it could not take is not waited for
+  again, and the logs and locks of a server that may still run stay. When
+  `git worktree remove` still fails after that, the worktree stays with its servers stopped. A server kit could not stop, or one whose
+  pidfile it cannot read (named by its pidfile, `dev-HASH-NAME`, when HASH is that of the
+  worktree's project root), gets a `kept` line saying how to stop it, and keeps the worktree;
+  a worktree that stays for any reason keeps its servers;
 - keeps any other worktree with the branch checked out, at whatever path, with a `kept` line
   naming it, and then keeps the local branch and `runtime/NAME/` too;
 - deletes the local branch only after `git merge-base --is-ancestor` finds it in
@@ -271,11 +286,12 @@ recently updated one in any state, and
   at any depth), when the current directory is inside it, or when
   it or `runtime/` is a symbolic link, and never deletes `runtime/kit/`, kit's own output
   directory, which a task named `kit` keeps (on macOS, which ignores case, `KIT` too);
-- prints one line per item, `deleted`, `skipped` (nothing there) or `kept` with the reason,
-  and exits 1 when something was kept:
+- prints one line per item, `deleted`, `stopped`, `skipped` (nothing there) or `kept` with the
+  reason, and exits 1 when something was kept:
 
 ```
 skipped origin/kit-pr: not on origin
+stopped dev server web pid 274530
 deleted /home/me/dev/toolkit/.claude/worktrees/kit-pr
 deleted branch kit-pr
 deleted runtime/kit-pr/
@@ -300,7 +316,8 @@ and what stays; a worktree whose folder is gone holds nothing to lose. It
 - removes the task's worktree with `git worktree remove`, without `--force`; a detached HEAD
   goes only when it is in the local branch or the remote tip it deletes (fetched first when it
   is not here), and the line names its SHA; any other detached HEAD keeps the worktree, and with it `runtime/NAME/`, since it
-  may hold a later task with the same name;
+  may hold a later task with the same name; the worktree's dev servers stop first, as in
+  `land`;
 - deletes the local branch with `git branch -D`;
 - keeps another worktree with the branch checked out, and then the local branch and
   `runtime/NAME/`, and treats `runtime/NAME/` by `land`'s rules otherwise;
