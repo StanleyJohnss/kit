@@ -1,4 +1,4 @@
-# kit ssh run, kit ssh read, kit ssh put, kit ssh diff — servers
+# kit ssh run, kit ssh read, kit ssh put, kit ssh diff, kit ssh get — servers
 
 **`ssh run ALIAS [--dir DIR] [--write] [--sudo] [--out F] [--timeout 60] [--lines 80] SCRIPT`**
 runs a local script on a host, and **`ssh run ALIAS [flags] -- PROGRAM [ARGS...]`** runs a
@@ -349,4 +349,63 @@ missing on host lib/mail.js
 only on host public/robots.txt
 web:/srv/app/current/server vs HEAD:server: 40 same, 1 differ, 1 missing, 1 only on host
 kit: web:/srv/app/current/server: 3 of 43 files not the same as HEAD:server
+```
+
+**`ssh get ALIAS REMOTE... [--out DIR|FILE] [--sudo] [--max-mb 100] [--timeout 60]`** copies
+files from a host to here and writes nothing on the host, so auto mode can take it for a read.
+
+- REMOTE is a file, a glob the host expands (quote it, so the local shell leaves it alone), or
+  a directory, which comes whole with its tree. A relative REMOTE, or one starting with `~/`,
+  is in the ssh user's home directory, also with `--sudo`. A word that names an existing path
+  is that path even if it holds glob characters; otherwise it is a glob, expanded by the
+  host's sh without word splitting, so a name with spaces or parentheses comes whole. A word
+  that matches nothing fails with the host's `No such file or directory`. A socket, a pipe or
+  another file that is neither a regular file nor a directory fails. A link named by REMOTE is
+  followed; inside a directory links are left out, and so are empty directories.
+- A first ssh call (`ssh -o BatchMode=yes -T`, a POSIX sh script kit builds and quotes, `find`
+  with NUL-ended records) lists what the words name with the sizes, so a name with a space,
+  quote or newline comes through. Then each file goes in an ssh call of its own. The host
+  hashes the file with `sha256sum` and sends the hash on stderr before the content on stdout;
+  kit writes the content to a temporary file `.kit-PID-N.tmp` in the target's directory,
+  hashes it, and renames it into place only when the hashes match. A transfer cut short, or a
+  file that changed on the host meanwhile, fails with `the file arrived changed or cut short;
+  PATH is as it was`, and the temporary file goes (also on a signal and a timeout).
+- The files go to `ssh/ALIAS/` in kit's output directory (`$CLAUDE_JOB_DIR/tmp/kit/`, else the
+  project's `runtime/kit/`, else the system temporary directory), a file under its name, a
+  directory under its name with its tree. With `--out` they go there instead: a directory (made
+  if missing; a path ending in `/` is one), or, for a single REMOTE that is a single file, the
+  file itself when `--out` is no existing directory. Without `--out` kit writes nothing under
+  git. Two files for one local path, such as `/a/x.log` and `/b/x.log`, and a file and a
+  directory for one place exit 2 before anything is copied; the same file named twice is
+  copied once.
+- A local file with the host's content stays and is reported `unchanged`: the host gets its
+  hash and sends no content. Another content replaces the file whole, which keeps its
+  permissions; a new file gets the host's mode (owner and times are not copied, so a file that
+  is private on the host is private here).
+- A directory first prints `HOST:PATH: directory, N files, SIZE`, and kit refuses it, exit 2,
+  when its files add up to more than `--max-mb` (100): the message names the count and size,
+  and the flag raises the limit. The limit covers each directory's tree, not files named or
+  matched one by one.
+- `--sudo` lists and reads through `sudo -n -- sh -c …`, as `ssh put --sudo` does, with the
+  same `HOST: sudo needs a password (sudo -n)` exit 1. Without it, a file the user may not
+  read fails with the host's `Permission denied` and a hint to use `--sudo`. A directory with
+  an entry the user cannot list fails the listing, nothing is copied.
+- One line per file, as `put` prints them, the paths as the host and kit's output directory
+  have them (a name with a control character is quoted with escapes); the files go in order
+  and the first failure stops the run with exit 1 and the host's error. When ssh exits 255,
+  kit prints ssh's own error lines before `no connection or login`. `--json` prints an array
+  of `host`, `remote`, `local` (absolute), `result` (`new`, `written`, `unchanged`), `bytes`,
+  `was_bytes` (the size of the file replaced), `sha256` and `seconds`, with the files done
+  before a failure. `--timeout` bounds the listing and each file's ssh call; a timeout or a
+  signal kills ssh's process group as `ssh run` does, which also gives `ssh get` the pidfile
+  of an `ssh read`. The host needs a POSIX sh, `find`, `stat -c` and `sha256sum`, as `put`
+  does; BusyBox's `find` and `stat` do.
+
+```
+$ kit ssh get box-root /srv/orbit/logs/latest.log '/srv/orbit/*.toml' --sudo
+box-root:/srv/orbit/logs/latest.log -> runtime/kit/ssh/box-root/latest.log: new, 412 KB
+box-root:/srv/orbit/orbit.toml -> runtime/kit/ssh/box-root/orbit.toml: written, 2 KB (was 2 KB)
+$ kit ssh get box-root /srv/orbit/data
+box-root:/srv/orbit/data: directory, 31 files, 8.2 MB
+box-root:/srv/orbit/data/a.tsv -> runtime/kit/ssh/box-root/data/a.tsv: unchanged
 ```
