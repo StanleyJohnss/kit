@@ -1,17 +1,46 @@
 //! The line of a file that comes closest to a text `kit replace` did not find, so a wrong
 //! space, quote or indent is fixed in one try.
 
+use std::collections::{HashMap, HashSet};
+
 use crate::replace::cut;
 
 /// Below this share of common character pairs, a line is no near miss.
 const SIMILAR: f64 = 0.4;
-/// Lines of the wanted text to compare; a longer text is judged by its first ones.
+/// Lines of the wanted text, among those the file lacks, to compare; the first ones are
+/// judged when more are missing.
 const MOST_LINES: usize = 30;
+/// What a line that only contains the wanted line can score at most: 1.0 is for a line that
+/// differs in spacing alone.
+const CONTAINING: f64 = 0.99;
+
+type Pair = (char, char);
+
+/// A wanted line, squashed, with its character pairs sorted and counted.
+struct Asked {
+    flat: String,
+    sorted: Vec<Pair>,
+    counts: HashMap<Pair, i32>,
+}
+
+impl Asked {
+    fn new(line: &str) -> Asked {
+        let flat = squash(line);
+        let mut sorted = pairs(&flat);
+        sorted.sort_unstable();
+        let mut counts = HashMap::new();
+        for &pair in &sorted {
+            *counts.entry(pair).or_insert(0) += 1;
+        }
+        Asked { flat, sorted, counts }
+    }
+}
 
 /// Describes the line of `data` (after the first `skip` lines) that is closest to `wanted`,
-/// with its number, or says that no line is close. A text of several lines is compared line
-/// by line, and the description is of the old line that fits worst, as that is the one to fix.
-pub fn closest_line(wanted: &str, data: &[u8], skip: usize) -> String {
+/// with its number, or says that no line is close. `what` names the wanted text in the
+/// description, such as "old text" or "--from anchor". A text of several lines is compared
+/// line by line, and the description is of the line that fits worst, as that is the one to fix.
+pub fn closest_line(what: &str, wanted: &str, data: &[u8], skip: usize) -> String {
     let text = String::from_utf8_lossy(data);
     let lines: Vec<(usize, &str)> =
         text.lines().enumerate().skip(skip).map(|(index, line)| (index + 1, line)).collect();
@@ -19,33 +48,45 @@ pub fn closest_line(wanted: &str, data: &[u8], skip: usize) -> String {
         .lines()
         .enumerate()
         .filter(|(_, line)| !line.trim().is_empty())
-        .take(MOST_LINES)
         .map(|(index, line)| (index + 1, line))
         .collect();
-    if lines.is_empty() || asked.is_empty() {
+    if asked.is_empty() {
+        return format!("the {what} has no non-blank line");
+    }
+    if lines.is_empty() {
         return "the file has no line to compare with".to_owned();
     }
+    let present: HashSet<&str> = lines.iter().map(|(_, line)| *line).collect();
+    let missing: Vec<(usize, &str)> =
+        asked.iter().filter(|(_, ask)| !present.contains(ask)).take(MOST_LINES).copied().collect();
+    if missing.is_empty() {
+        return format!(
+            "every line of the {what} is in the file, but not together as written (check the \
+             order, the line breaks and the blank lines between them)"
+        );
+    }
     let squashed: Vec<String> = lines.iter().map(|(_, line)| squash(line)).collect();
-    let grams: Vec<Vec<(char, char)>> = squashed.iter().map(|line| bigrams(line)).collect();
-    // For each wanted line: its score against the best line (2.0 for a line that is there
-    // byte for byte), and which line that is.
+    let sorted: Vec<Vec<Pair>> = squashed
+        .iter()
+        .map(|line| {
+            let mut grams = pairs(line);
+            grams.sort_unstable();
+            grams
+        })
+        .collect();
+    // For each line the file lacks: its score against the best line, and which line that is.
     let mut worst: Option<(f64, usize, usize)> = None;
-    for (at, &(_, ask)) in asked.iter().enumerate() {
-        let (flat, ask_grams) = (squash(ask), bigrams(&squash(ask)));
+    for (at, &(_, ask)) in missing.iter().enumerate() {
+        let ask = Asked::new(ask);
         let mut best = (-1.0, 0);
-        for (index, (_, line)) in lines.iter().enumerate() {
-            let score = if *line == ask {
-                2.0
-            } else if squashed[index] == flat {
+        for index in 0..lines.len() {
+            let score = if squashed[index] == ask.flat {
                 1.0
             } else {
-                dice(&ask_grams, &grams[index])
+                score(&ask, &squashed[index], &sorted[index], best.0)
             };
             if score > best.0 {
                 best = (score, index);
-            }
-            if score == 2.0 {
-                break;
             }
         }
         if worst.is_none_or(|(score, ..)| best.0 < score) {
@@ -53,16 +94,10 @@ pub fn closest_line(wanted: &str, data: &[u8], skip: usize) -> String {
         }
     }
     let Some((score, at, index)) = worst else { return String::new() };
-    let (ask_number, ask) = asked[at];
+    let (ask_number, ask) = missing[at];
     let (number, line) = lines[index];
-    if score == 2.0 {
-        return "every line of the old text is in the file, but not together as written (check \
-                the order, the line breaks and the blank lines between them)"
-            .to_owned();
-    }
-    let several = wanted.lines().filter(|line| !line.trim().is_empty()).count() > 1;
-    let who =
-        if several { format!("old line {ask_number} {:?}", cut(ask, 100)) } else { String::new() };
+    let several = asked.len() > 1;
+    let who = format!("line {ask_number} of the {what} {:?}", cut(ask, 100));
     if score < SIMILAR {
         return match several {
             true => format!("{who} has no similar line"),
@@ -82,19 +117,56 @@ fn squash(line: &str) -> String {
     line.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-/// The sorted pairs of neighbouring characters of a line.
-fn bigrams(line: &str) -> Vec<(char, char)> {
+/// The pairs of neighbouring characters of a line, in order.
+fn pairs(line: &str) -> Vec<Pair> {
     let chars: Vec<char> = line.chars().collect();
-    let mut pairs: Vec<(char, char)> = chars.windows(2).map(|pair| (pair[0], pair[1])).collect();
-    pairs.sort_unstable();
-    pairs
+    chars.windows(2).map(|pair| (pair[0], pair[1])).collect()
 }
 
-/// The Dice coefficient of two sorted lists of character pairs: 2 * common / total.
-fn dice(a: &[(char, char)], b: &[(char, char)]) -> f64 {
-    if a.is_empty() || b.is_empty() {
+/// How much of `ask` a line holds, from 0 to 1. A line no longer than the wanted one is
+/// scored by the Dice coefficient, 2 * common / total, of their character pairs. A longer line
+/// by the share of the wanted pairs in its best stretch of that length, so a short text that
+/// is part of a long line (`foo(bar, 1)` in `let r = foo(bar,1).unwrap();`) still shows.
+/// A longer line that cannot beat `floor` scores 0.
+fn score(ask: &Asked, flat: &str, sorted: &[Pair], floor: f64) -> f64 {
+    let (wanted, held) = (ask.sorted.len(), sorted.len());
+    if wanted == 0 || held == 0 {
         return 0.0;
     }
+    let all = common(&ask.sorted, sorted);
+    if held <= wanted {
+        return 2.0 * all as f64 / (wanted + held) as f64;
+    }
+    // No stretch holds more of the wanted pairs than the whole line, so a line that cannot
+    // beat the best so far or the near-miss bar is not worth the scan.
+    let share = all as f64 / wanted as f64;
+    if share < SIMILAR || share <= floor {
+        return 0.0;
+    }
+    let line = pairs(flat);
+    let mut have: HashMap<Pair, i32> = HashMap::new();
+    let (mut now, mut most) = (0, 0);
+    for (index, &pair) in line.iter().enumerate() {
+        let held = have.entry(pair).or_insert(0);
+        if *held < ask.counts.get(&pair).copied().unwrap_or(0) {
+            now += 1;
+        }
+        *held += 1;
+        if index >= wanted {
+            let out = line[index - wanted];
+            let held = have.entry(out).or_insert(0);
+            *held -= 1;
+            if *held < ask.counts.get(&out).copied().unwrap_or(0) {
+                now -= 1;
+            }
+        }
+        most = most.max(now);
+    }
+    (most as f64 / wanted as f64).min(CONTAINING)
+}
+
+/// The number of pairs two sorted lists share.
+fn common(a: &[Pair], b: &[Pair]) -> usize {
     let (mut i, mut j, mut common) = (0, 0, 0);
     while i < a.len() && j < b.len() {
         match a[i].cmp(&b[j]) {
@@ -107,5 +179,5 @@ fn dice(a: &[(char, char)], b: &[(char, char)]) -> f64 {
             }
         }
     }
-    2.0 * common as f64 / (a.len() + b.len()) as f64
+    common
 }

@@ -27,11 +27,11 @@ impl Needle {
         }
     }
 
-    /// How a miss of this anchor reads: the closest line of the file, after `skip` lines,
-    /// for a text; a regex has none.
-    fn near(&self, source: &str, data: &[u8], skip: usize) -> String {
+    /// How a miss of this anchor, called `what`, reads: the closest line of the file, after
+    /// `skip` lines, for a text; a regex has none.
+    fn near(&self, what: &str, source: &str, data: &[u8], skip: usize) -> String {
         match self {
-            Needle::Text(_) => format!("; {}", closest_line(source, data, skip)),
+            Needle::Text(_) => format!("; {}", closest_line(what, source, data, skip)),
             Needle::Regex(_) => String::new(),
         }
     }
@@ -74,15 +74,23 @@ impl Span {
     /// Why `data` holds no span: the anchor that is not found, with the closest line.
     pub fn explain(&self, data: &[u8]) -> String {
         let flag = if self.through { "--through" } else { "--until" };
-        let quote = |source: &str| {
-            format!("'{}'", crate::replace::cut(crate::replace::headline(source).unwrap_or(""), 60))
-        };
+        let quote = crate::replace::name;
         let Some(start) = self.from.find(data, 0) else {
-            let near = self.from.near(&self.from_source, data, 0);
+            let near = self.from.near("--from anchor", &self.from_source, data, 0);
             return format!("--from {} not found{near}", quote(&self.from_source));
         };
-        let line = data[..start.end].iter().filter(|&&byte| byte == b'\n').count() + 1;
-        let near = self.until.near(&self.until_source, data, line - 1);
-        format!("{flag} {} not found after --from at line {line}{near}", quote(&self.until_source))
+        let line_of = |at: usize| data[..at].iter().filter(|&&byte| byte == b'\n').count() + 1;
+        let line = line_of(start.start);
+        let until = quote(&self.until_source);
+        // An anchor that is in the file, but ahead of where the span could end.
+        if let Some(before) = self.until.find(data, 0) {
+            let seen = line_of(before.start);
+            return format!(
+                "{flag} {until} is found only at line {seen}, before the end of the --from match \
+                 (line {line})"
+            );
+        }
+        let near = self.until.near(&format!("{flag} anchor"), &self.until_source, data, line - 1);
+        format!("{flag} {until} not found after --from at line {line}{near}")
     }
 }

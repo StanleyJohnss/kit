@@ -11,11 +11,10 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use anyhow::{Result, anyhow};
-use clap::ArgGroup;
+use clap::{ArgGroup, ArgMatches, FromArgMatches};
 use memchr::memmem;
 use regex::bytes::Regex;
 use serde::{Deserialize, Serialize, Serializer};
@@ -30,21 +29,66 @@ use span::{Needle, Span};
 
 /// A value with its place among the values of all the text flags of the command line, so
 /// `--old` and `--old-file` (or `--new` and `--new-file`) pair by the order the agent wrote
-/// them in. clap parses the values in command-line order, and each parse takes the next number.
+/// them in.
 #[derive(Clone)]
 struct Given<T> {
     at: usize,
     value: T,
 }
 
-static GIVEN: AtomicUsize = AtomicUsize::new(0);
-
-fn given_text(value: &str) -> Result<Given<String>, String> {
-    Ok(Given { at: GIVEN.fetch_add(1, Ordering::Relaxed), value: value.to_owned() })
+/// The values of the text flags with their command-line places.
+#[derive(Default)]
+struct Placed {
+    old: Vec<Given<String>>,
+    old_file: Vec<Given<PathBuf>>,
+    new: Vec<Given<String>>,
+    new_file: Vec<Given<PathBuf>>,
+    span_from: Vec<Given<String>>,
+    until: Vec<Given<String>>,
+    through: Vec<Given<String>>,
 }
 
-fn given_path(value: &str) -> Result<Given<PathBuf>, String> {
-    Ok(Given { at: GIVEN.fetch_add(1, Ordering::Relaxed), value: PathBuf::from(value) })
+/// The arguments of `kit replace`: the flags, and where each text flag stood.
+pub struct Args {
+    flags: Flags,
+    placed: Placed,
+}
+
+impl FromArgMatches for Args {
+    fn from_arg_matches(matches: &ArgMatches) -> Result<Self, clap::Error> {
+        let flags = Flags::from_arg_matches(matches)?;
+        let placed = Placed {
+            old: place(matches, "old", &flags.old),
+            old_file: place(matches, "old_file", &flags.old_file),
+            new: place(matches, "new", &flags.new),
+            new_file: place(matches, "new_file", &flags.new_file),
+            span_from: place(matches, "span_from", &flags.span_from),
+            until: place(matches, "until", &flags.until),
+            through: place(matches, "through", &flags.through),
+        };
+        Ok(Args { flags, placed })
+    }
+
+    fn update_from_arg_matches(&mut self, matches: &ArgMatches) -> Result<(), clap::Error> {
+        *self = Self::from_arg_matches(matches)?;
+        Ok(())
+    }
+}
+
+impl clap::Args for Args {
+    fn augment_args(command: clap::Command) -> clap::Command {
+        Flags::augment_args(command)
+    }
+
+    fn augment_args_for_update(command: clap::Command) -> clap::Command {
+        Flags::augment_args_for_update(command)
+    }
+}
+
+/// The values of flag `id` with their places on the command line.
+fn place<T: Clone>(matches: &ArgMatches, id: &str, values: &[T]) -> Vec<Given<T>> {
+    let places = matches.indices_of(id).into_iter().flatten();
+    places.zip(values).map(|(at, value)| Given { at, value: value.clone() }).collect()
 }
 
 #[derive(clap::Args)]
@@ -55,40 +99,40 @@ fn given_path(value: &str) -> Result<Given<PathBuf>, String> {
         .args(["old", "old_file", "section", "span_from", "pairs"])
 ))]
 #[command(group(ArgGroup::new("put").required(true).multiple(true).args(["new", "new_file", "pairs"])))]
-pub struct Args {
+struct Flags {
     /// Files, folders (their files under git) or quoted globs such as 'docs/**/*.md'.
     #[arg(required = true, value_name = "PATH")]
     paths: Vec<String>,
     /// The text to replace; repeat --old and --new for several pairs, applied in order.
-    #[arg(long, value_name = "TEXT", allow_hyphen_values = true, value_parser = given_text)]
-    old: Vec<Given<String>>,
+    #[arg(long, value_name = "TEXT", allow_hyphen_values = true)]
+    old: Vec<String>,
     /// Replace this file's text; repeatable, and mixes with --old: the n-th old text goes with
     /// the n-th new text in command-line order.
-    #[arg(long, value_name = "FILE", value_parser = given_path)]
-    old_file: Vec<Given<PathBuf>>,
+    #[arg(long, value_name = "FILE")]
+    old_file: Vec<PathBuf>,
     /// Replace the Markdown section under this heading, heading included, such as '## Usage'.
     #[arg(long, value_name = "HEADING", allow_hyphen_values = true)]
     #[arg(conflicts_with_all = ["regex", "count", "old", "old_file", "span_from", "pairs"])]
     section: Option<String>,
     /// Replace a span, from the start of the first match of this anchor; --until or --through
     /// ends it.
-    #[arg(long = "from", value_name = "TEXT", allow_hyphen_values = true, value_parser = given_text)]
+    #[arg(long = "from", value_name = "TEXT", allow_hyphen_values = true)]
     #[arg(conflicts_with_all = ["old", "old_file", "section", "pairs"])]
-    span_from: Vec<Given<String>>,
+    span_from: Vec<String>,
     /// End the span at the start of the first match of this anchor after --from, which stays.
-    #[arg(long, value_name = "TEXT", allow_hyphen_values = true, value_parser = given_text)]
+    #[arg(long, value_name = "TEXT", allow_hyphen_values = true)]
     #[arg(requires = "span_from")]
-    until: Vec<Given<String>>,
+    until: Vec<String>,
     /// End the span after the first match of this anchor after --from.
-    #[arg(long, value_name = "TEXT", allow_hyphen_values = true, value_parser = given_text)]
+    #[arg(long, value_name = "TEXT", allow_hyphen_values = true)]
     #[arg(requires = "span_from")]
-    through: Vec<Given<String>>,
+    through: Vec<String>,
     /// The text to put in.
-    #[arg(long, value_name = "TEXT", allow_hyphen_values = true, value_parser = given_text)]
-    new: Vec<Given<String>>,
+    #[arg(long, value_name = "TEXT", allow_hyphen_values = true)]
+    new: Vec<String>,
     /// Put in this file's text; repeatable, and mixes with --new.
-    #[arg(long, value_name = "FILE", value_parser = given_path)]
-    new_file: Vec<Given<PathBuf>>,
+    #[arg(long, value_name = "FILE")]
+    new_file: Vec<PathBuf>,
     /// A TOML file of [[pair]] tables with old (or from and until or through), new, and
     /// optional count and regex.
     #[arg(long, value_name = "FILE", conflicts_with_all = ["old", "old_file", "new", "new_file"])]
@@ -171,6 +215,10 @@ struct Change {
     /// The new text of a file kit writes; None for a file without matches or an unchanged one.
     #[serde(skip)]
     text: Option<Vec<u8>>,
+    /// Why each pair found nothing in this file, kept for a named file or the first one, as
+    /// the failure message needs it: the anchor or text that is missing and its closest line.
+    #[serde(skip)]
+    why: Vec<Option<String>>,
     #[serde(skip)]
     stamp: Stamp,
     /// The hash of the text kit read, for a write that left the stamp as it was.
@@ -216,9 +264,9 @@ struct Report<'a> {
 
 pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
     let pairs = Pair::from_args(&args)?;
-    let targets = expand(&args.paths)?;
+    let targets = expand(&args.flags.paths)?;
     // kit replace calls on this machine take turns, so two of them on one file keep both edits.
-    let _lock = slot::replace(Duration::from_secs(args.timeout))?;
+    let _lock = slot::replace(Duration::from_secs(args.flags.timeout))?;
     let (changes, written, failure) = replace(&targets, &pairs)?;
     // On a mismatch the named files show with their zeros, so the agent sees which one missed.
     // After a failed rename only the files already written show.
@@ -291,9 +339,13 @@ fn replace(
         }
         let hash = hash(&data);
         let mut counts = Vec::with_capacity(pairs.len());
+        let mut why = Vec::with_capacity(pairs.len());
         let mut text: Option<Vec<u8>> = None;
         for pair in pairs {
-            let (count, edited) = pair.edit.apply(text.as_deref().unwrap_or(&data));
+            let now = text.as_deref().unwrap_or(&data);
+            let (count, edited) = pair.edit.apply(now);
+            let wanted = count == 0 && (target.named || changes.is_empty());
+            why.push(wanted.then(|| pair.edit.why(now)).flatten());
             counts.push(count);
             text = edited.or(text);
         }
@@ -305,7 +357,7 @@ fn replace(
         let path = target.path.clone();
         let named = target.named;
         let pairs = counts;
-        changes.push(Change { path, named, count, pairs, same_text, text, stamp, hash });
+        changes.push(Change { path, named, count, pairs, same_text, text, why, stamp, hash });
     }
     let problems: Vec<String> = pairs
         .iter()
@@ -387,15 +439,15 @@ fn mismatch(changes: &[Change], index: usize, pairs: &[Pair]) -> Option<String> 
             .collect();
         return Some(match (changes, files.is_empty()) {
             ([only], true) => {
-                let why = why_missed(&only.path, pairs, index)
-                    .map_or(String::new(), |why| format!("; {why}"));
+                let why = only.why[index].as_ref().map_or(String::new(), |why| format!("; {why}"));
                 format!("{}: {problem}{why}", only.path.display())
             }
             ([only], false) => format!("{}: {problem}", only.path.display()),
             (_, true) => {
-                let first = &changes[0].path;
-                let why = why_missed(first, pairs, index)
-                    .map_or(String::new(), |why| format!("; {}: {why}", first.display()));
+                let first = &changes[0];
+                let why = first.why[index]
+                    .as_ref()
+                    .map_or(String::new(), |why| format!("; {}: {why}", first.path.display()));
                 format!("{problem}{why}")
             }
             (_, false) => format!("{problem} ({})", files.join(", ")),
@@ -415,7 +467,7 @@ fn mismatch(changes: &[Change], index: usize, pairs: &[Pair]) -> Option<String> 
     }
     if let Some(change) = changes.iter().find(|change| change.named && found(change) == 0) {
         let path = change.path.display();
-        let why = why_missed(&change.path, pairs, index);
+        let why = change.why[index].clone();
         return Some(match (why, &pair.edit) {
             (Some(why), Edit::Text { .. }) => format!("{path}: no match; {why}"),
             (Some(why), _) => format!("{path}: {why}"),
@@ -425,35 +477,15 @@ fn mismatch(changes: &[Change], index: usize, pairs: &[Pair]) -> Option<String> 
     (total == 0).then(|| "no match".to_owned())
 }
 
-/// Why pair `index` finds nothing in the file: the anchor or text that is not there and its
-/// closest line, computed on the text the earlier pairs leave. None when the pair has no more
-/// to say than "no match".
-fn why_missed(path: &Path, pairs: &[Pair], index: usize) -> Option<String> {
-    let (mut data, _) = read(path).ok()?;
-    for pair in &pairs[..index] {
-        if let (_, Some(edited)) = pair.edit.apply(&data) {
-            data = edited;
-        }
-    }
-    match &pairs[index].edit {
-        Edit::Text { old, .. } => {
-            let old = String::from_utf8_lossy(old);
-            Some(miss::closest_line(&old, &data, 0))
-        }
-        Edit::Span(span) => Some(span.explain(&data)),
-        Edit::Regex { .. } | Edit::Section { .. } => None,
-    }
-}
-
 impl Pair {
     /// The pairs of a call: a section, the --old and --new pairs in order, the spans, or a
     /// --pairs file.
     fn from_args(args: &Args) -> Result<Vec<Pair>> {
-        if let Some(path) = &args.pairs {
-            return Pair::from_file(path, args.count, args.regex);
+        if let Some(path) = &args.flags.pairs {
+            return Pair::from_file(path, args.flags.count, args.flags.regex);
         }
-        let news = texts(&args.new, &args.new_file)?;
-        if let Some(heading) = &args.section {
+        let news = texts(&args.placed.new, &args.placed.new_file)?;
+        if let Some(heading) = &args.flags.section {
             let [new] = <[String; 1]>::try_from(news)
                 .map_err(|_| usage("--section takes one --new or --new-file"))?;
             let heading = heading.trim().to_owned();
@@ -463,24 +495,11 @@ impl Pair {
             let label = format!("'{heading}'");
             return Ok(vec![Pair { edit: Edit::Section { heading, new }, count: None, label }]);
         }
-        let sources: Vec<Source> = if args.span_from.is_empty() {
-            texts(&args.old, &args.old_file)?.into_iter().map(Source::Old).collect()
+        let put = &args.placed;
+        let sources: Vec<Source> = if put.span_from.is_empty() {
+            texts(&put.old, &put.old_file)?.into_iter().map(Source::Old).collect()
         } else {
-            let froms = ordered(&args.span_from);
-            let mut ends: Vec<(usize, &String, bool)> = Vec::new();
-            ends.extend(args.until.iter().map(|end| (end.at, &end.value, false)));
-            ends.extend(args.through.iter().map(|end| (end.at, &end.value, true)));
-            ends.sort_by_key(|end| end.0);
-            if froms.len() != ends.len() {
-                let (from, end) = (froms.len(), ends.len());
-                return Err(usage(format!(
-                    "{from} --from and {end} --until or --through: give them in pairs"
-                )));
-            }
-            let spans = froms.into_iter().zip(ends);
-            spans
-                .map(|(from, (_, end, through))| Source::Span { from, end: end.clone(), through })
-                .collect()
+            spans(put)?
         };
         if sources.len() != news.len() {
             let (olds, news) = (sources.len(), news.len());
@@ -492,7 +511,7 @@ impl Pair {
         let pairs = sources.into_iter().zip(news).enumerate();
         pairs
             .map(|(index, (source, new))| {
-                Pair::new(index, several, source, new, args.count, args.regex)
+                Pair::new(index, several, source, new, args.flags.count, args.flags.regex)
             })
             .collect()
     }
@@ -553,11 +572,6 @@ impl Pair {
         count: Option<usize>,
         regex: bool,
     ) -> Result<Pair> {
-        // An old text of blank lines only shows its escapes, such as "\n  ".
-        let name = |old: &str| match headline(old) {
-            Some(line) => format!("'{}'", cut(line, 60)),
-            None => cut(&format!("{old:?}"), 40),
-        };
         let label = match &source {
             Source::Old(old) => name(old),
             Source::Span { from, end, .. } => format!("{}..{}", name(from), name(end)),
@@ -606,6 +620,15 @@ impl Pair {
     }
 }
 
+/// How a text is named in a message: its first non-blank line, quoted; a text of blank lines
+/// only shows its escapes, such as "\n  ".
+fn name(text: &str) -> String {
+    match headline(text) {
+        Some(line) => format!("'{}'", cut(line, 60)),
+        None => cut(&format!("{text:?}"), 40),
+    }
+}
+
 /// The first line of a text that is not blank, trimmed.
 fn headline(text: &str) -> Option<&str> {
     text.lines().map(str::trim).find(|line| !line.is_empty())
@@ -624,11 +647,33 @@ fn cut(text: &str, max: usize) -> String {
     }
 }
 
-/// The values of a flag in command-line order.
-fn ordered(values: &[Given<String>]) -> Vec<String> {
-    let mut values: Vec<&Given<String>> = values.iter().collect();
-    values.sort_by_key(|given| given.at);
-    values.into_iter().map(|given| given.value.clone()).collect()
+/// The spans of a call: each --from with the --until or --through that follows it, so
+/// `--from A --until B --from C --through D`; any other order is a usage error.
+fn spans(put: &Placed) -> Result<Vec<Source>> {
+    // Each flag of the call by its place; Some(through) for an end, None for a --from.
+    let mut flags: Vec<(usize, &String, Option<bool>)> = Vec::new();
+    flags.extend(put.span_from.iter().map(|given| (given.at, &given.value, None)));
+    flags.extend(put.until.iter().map(|given| (given.at, &given.value, Some(false))));
+    flags.extend(put.through.iter().map(|given| (given.at, &given.value, Some(true))));
+    flags.sort_by_key(|flag| flag.0);
+    let (froms, ends) = (put.span_from.len(), put.until.len() + put.through.len());
+    if froms != ends {
+        return Err(usage(format!(
+            "{froms} --from and {ends} --until or --through: give them in pairs"
+        )));
+    }
+    flags
+        .chunks(2)
+        .map(|pair| match pair {
+            [(_, from, None), (_, end, Some(through))] => {
+                Ok(Source::Span { from: (*from).clone(), end: (*end).clone(), through: *through })
+            }
+            _ => Err(usage(
+                "give each --from before its --until or --through, as in \
+                 --from A --until B --from C --through D",
+            )),
+        })
+        .collect()
 }
 
 /// The texts of one side of the pairs, in command-line order: the --old (or --new) values
@@ -642,6 +687,19 @@ fn texts(values: &[Given<String>], files: &[Given<PathBuf>]) -> Result<Vec<Strin
 }
 
 impl Edit {
+    /// Why this edit finds nothing in `data`: the anchor or text that is not there and its
+    /// closest line. None when it has no more to say than "no match".
+    fn why(&self, data: &[u8]) -> Option<String> {
+        match self {
+            Edit::Text { old, .. } => {
+                let old = String::from_utf8_lossy(old);
+                Some(miss::closest_line("old text", &old, data, 0))
+            }
+            Edit::Span(span) => Some(span.explain(data)),
+            Edit::Regex { .. } | Edit::Section { .. } => None,
+        }
+    }
+
     /// The number of matches in `data` and the text with them replaced, or None when nothing
     /// was replaced.
     fn apply(&self, data: &[u8]) -> (usize, Option<Vec<u8>>) {

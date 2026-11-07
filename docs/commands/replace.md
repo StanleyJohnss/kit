@@ -53,8 +53,8 @@ name, and box's worktree isolation refused `sed` with a computed value 76 times.
   that cuts the text between two anchors. The span starts at the first match of `--from` and
   ends at the start of the first match of `--until` after it, which stays in the file, or, with
   `--through`, after that match, which goes with the span. Repeat the group for several spans,
-  in order: the n-th `--from` goes with the n-th of the `--until` and `--through` flags together
-  and with the n-th new text, and unequal numbers exit 2. A call is either spans or `--old`
+  each `--from` before its `--until` or `--through` (`--from A --until B --from C --through D`):
+  the n-th group goes with the n-th new text, and unequal numbers or another order exit 2. A call is either spans or `--old`
   pairs; `--pairs` tables mix both. `--regex` makes the anchors regexes, and the new text is
   then literal, with no `$1`. The second anchor is searched from the end of the first, and the
   next span from the end of the last, so spans do not overlap. Unless `--count N` says
@@ -103,12 +103,17 @@ replacements of each pair, in order.
 
 A miss says what to fix. A text that is not found comes with the closest line of the file
 and its number, found in the text the pairs before it leave; for an old text of several
-lines it names the old line that fits worst and its closest line. Closeness is the share of
+lines it names the old line that fits worst and its closest line; every line the file lacks is
+compared, up to the first 30 of them. Closeness is the share of
 character pairs two lines have in common after runs of white space become one space, so a
 line that differs only in spacing or indent reads `(only the spacing differs)`, and a line
-below 40 percent is no near miss and the message says so. A span names the anchor it did not
-find: `--from`, or `--until` or `--through` after the line where `--from` matched, whose
-closest line is searched below it. A regex anchor or old text gets no closest line.
+below 40 percent is no near miss and the message says so. A wanted line shorter than a file
+line is scored against that line's best stretch of its length, so a short text that sits in a
+longer line still shows. A span names the anchor it did not
+find: `--from`, or `--until` or `--through` after the line where `--from` starts, whose
+closest line is searched below it; an `--until` that exists only before the end of the
+`--from` match says where. A regex anchor gets no closest line. An old text of blank lines
+only says it has no non-blank line.
 
 ```
 $ kit replace r.rs --old 'let x = "b";' --new z
