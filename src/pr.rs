@@ -1,6 +1,6 @@
 //! `kit pr`: open, update, list, show, comment on and merge pull requests on Gitea.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -1000,13 +1000,14 @@ fn merge(ctx: &Ctx, repo: &Repo, args: MergeArgs) -> Result<()> {
         repo.send("POST", &endpoint, &request).map(drop)
     };
     let mut forecast = Forecast::default();
+    let left = || deadline.saturating_duration_since(Instant::now());
     let by_others = merge_when_ready(
         &args,
         &head,
-        || deadline.saturating_duration_since(Instant::now()),
+        left,
         pr,
         || read(repo, number),
-        |pr| forecast.conflicts(repo, pr),
+        |pr| forecast.conflicts(repo, pr, !left().is_zero()),
         post,
     )?;
     if by_others {
@@ -1031,33 +1032,38 @@ fn merge(ctx: &Ctx, repo: &Repo, args: MergeArgs) -> Result<()> {
 
 /// The merge-tree predictions `kit pr merge` makes while it waits for a PR Gitea calls not
 /// mergeable. For each (head, base) pair it fetches what is missing here, the base's branch and
-/// the PR's `refs/pull/N/head`, which Gitea keeps for forks and deleted branches too, on every
-/// call until the commits are here, and predicts once; it warns once for each reason it gives.
+/// the PR's `refs/pull/N/head`, which Gitea keeps for forks and deleted branches too, once,
+/// whether it works or not, and predicts once; a failed fetch is warned about with its cause
+/// and leaves that pair without a prediction. Each reason is warned about once.
 #[derive(Default)]
 struct Forecast {
-    warned: Option<String>,
+    tried: Option<(String, String, Option<String>)>,
+    warned: HashSet<String>,
     last: Option<(String, String, Vec<String>)>,
 }
 
 impl Forecast {
     /// The files that conflict, or None when the commits are missing or git cannot predict.
-    fn conflicts(&mut self, repo: &Repo, pr: &Pull) -> Option<Vec<String>> {
+    /// `may_fetch` is false once the time is out.
+    fn conflicts(&mut self, repo: &Repo, pr: &Pull, may_fetch: bool) -> Option<Vec<String>> {
         let (head, base) = (&pr.head.sha, &pr.base.sha);
         if let Some((seen_head, seen_base, files)) = &self.last
             && (seen_head, seen_base) == (head, base)
         {
             return Some(files.clone());
         }
-        let failed = fetch_missing(repo, pr);
-        match predicted(repo, pr, failed.as_deref()) {
+        if may_fetch && self.tried.as_ref().is_none_or(|(h, b, _)| (h, b) != (head, base)) {
+            self.tried = Some((head.clone(), base.clone(), fetch_missing(repo, pr)));
+        }
+        let failed = self.tried.as_ref().and_then(|(_, _, failed)| failed.as_deref());
+        match predicted(repo, pr, failed) {
             Ok(files) => {
                 self.last = Some((head.clone(), base.clone(), files.clone()));
                 Some(files)
             }
             Err(why) => {
-                if self.warned.as_ref() != Some(&why) {
+                if self.warned.insert(why.clone()) {
                     eprintln!("kit: warning: {why}");
-                    self.warned = Some(why);
                 }
                 None
             }
@@ -1115,7 +1121,7 @@ const PAUSE: Duration = Duration::from_secs(if cfg!(test) { 0 } else { 2 });
 /// head, retries the merge on that answer, reading the PR again each time. A PR Gitea reports
 /// not mergeable fails at once when `conflicts` finds files that conflict (None: it cannot
 /// tell, an empty list: Gitea may still be checking). A head other than `head`, or a PR closed
-/// meanwhile, stops it; any other error fails at once. The first merge goes out whatever the time `left`; a
+/// meanwhile, stops it, and so does a PR turned draft; any other error fails at once. The first merge goes out whatever the time `left`; a
 /// retry only while some is left.
 fn merge_when_ready(
     args: &MergeArgs,
@@ -1128,9 +1134,10 @@ fn merge_when_ready(
 ) -> Result<bool> {
     let number = args.number;
     let waiting = args.wait || args.update;
+    // The last "try again later" Gitea answered a merge with.
+    let mut refusal = None;
     loop {
-        let was_mergeable = pr.mergeable;
-        let refused = if !pr.mergeable {
+        if !pr.mergeable {
             if !waiting {
                 bail!("#{number} is not mergeable: conflicts, or Gitea is still checking (--wait)");
             }
@@ -1142,18 +1149,15 @@ fn merge_when_ready(
                     files.join(", ")
                 );
             }
-            anyhow!("#{number} is not mergeable after {}s", args.timeout)
         } else {
             match post() {
-                Err(error) if waiting && checking(&error) => {
-                    error.context(format!("#{number} not merged after {}s", args.timeout))
-                }
+                Err(error) if waiting && checking(&error) => refusal = Some(error),
                 done => return done.map(|()| false),
             }
-        };
+        }
         let remaining = left();
         if remaining.is_zero() {
-            return Err(refused);
+            return Err(timed_out(args, &pr, refusal));
         }
         thread::sleep(PAUSE.min(remaining));
         pr = read()?;
@@ -1168,21 +1172,29 @@ fn merge_when_ready(
         if pr.head.sha != head {
             bail!("#{number}: the head moved to {} while kit waited", pr.head.sha);
         }
-        // No merge after --timeout; the error tells the state of the read just made.
+        pr.require_ready()?;
+        // No merge after --timeout.
         if left().is_zero() {
-            let state = if pr.mergeable {
-                format!(
-                    "#{number} is mergeable now, but --timeout {}s ran out before kit merged \
-                     it: run kit pr merge again",
-                    args.timeout
-                )
-            } else if was_mergeable {
-                format!("#{number} is not mergeable after {}s", args.timeout)
-            } else {
-                return Err(refused);
-            };
-            return Err(refused.context(state));
+            return Err(timed_out(args, &pr, refusal));
         }
+    }
+}
+
+/// The error for a wait that ran out of time: the state of the last read of `pr`, with the
+/// last refusal of a merge, if there was one, as its cause.
+fn timed_out(args: &MergeArgs, pr: &Pull, refusal: Option<anyhow::Error>) -> anyhow::Error {
+    let (number, timeout) = (args.number, args.timeout);
+    let state = if pr.mergeable {
+        format!(
+            "#{number} is mergeable, but --timeout {timeout}s ran out before kit merged it: run \
+             kit pr merge again"
+        )
+    } else {
+        format!("#{number} is not mergeable after {timeout}s")
+    };
+    match refusal {
+        Some(error) => error.context(state),
+        None => anyhow!(state),
     }
 }
 
@@ -1311,7 +1323,9 @@ mod tests {
         assert_eq!(run(true, vec![], vec![Err(other)]).sent, 1);
         // Past --timeout the last "try again later" fails.
         let done = wait_with(&spent, true, pull(A, true), None, vec![], vec![Err(later())]);
-        assert!(format!("{:#}", done.result.unwrap_err()).contains("not merged after 9s"));
+        let text = format!("{:#}", done.result.unwrap_err());
+        assert!(text.contains("is mergeable, but --timeout 9s ran out"), "{text}");
+        assert!(text.contains("Please try again later"), "{text}");
         assert_eq!(done.sent, 1);
         // No merge goes out after --timeout, even when the PR turns mergeable during the read:
         // the time is left at the first look and gone after the read.
@@ -1320,7 +1334,7 @@ mod tests {
         let reads = vec![pull(A, true)];
         let done = wait_with(&once, true, pull(A, true), None, reads, vec![Err(later())]);
         let text = format!("{:#}", done.result.unwrap_err());
-        assert!(text.contains("mergeable now, but --timeout 9s ran out"), "{text}");
+        assert!(text.contains("is mergeable, but --timeout 9s ran out"), "{text}");
         assert!(text.contains("Please try again later"), "{text}");
         assert_eq!(done.sent, 1);
     }
