@@ -18,7 +18,7 @@ use crate::browser::{self, View};
 use crate::output::{Fail, print_json, short, usage};
 use crate::page::{self, Clip, Engine, Grab, Launch, Load, Page, Stop, evaluate};
 use crate::project::default_out;
-use crate::shot::{url_stem, worst};
+use crate::shot::url_stem;
 use crate::views::{self, Tabs, Timings, millis};
 use crate::{dev, img};
 
@@ -462,7 +462,7 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
                 Err(error) => failures.push(error),
             }
         }
-        (probes, views::first_failure(failures))
+        (probes, failures)
     };
     // The engines run one after the other under the same slots, Chromium first, as in kit shot.
     // A failure in one does not keep the next from running, unless it is a mistake of the run,
@@ -472,17 +472,19 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
     for &(engine, ref found) in &browsers {
         let launch = Launch::new(engine, found, load.timeout);
         match page::run(launch, async |browser| measure(browser, engine, &tabs).await) {
-            Ok((more, failure)) => {
+            Ok((more, failed)) => {
                 probes.extend(more);
-                let ends = failure.as_ref().is_some_and(|error| error.is::<Fail>());
-                failures.extend(failure);
+                let ends = failed.first().is_some_and(|error| error.is::<Fail>());
+                if !failed.is_empty() {
+                    failures.push(failed);
+                }
                 if ends {
                     break;
                 }
             }
             Err(error) if probes.is_empty() && failures.is_empty() => return Err(error),
             Err(error) => {
-                failures.push(error);
+                failures.push(vec![error]);
                 break;
             }
         }
@@ -490,7 +492,7 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
     drop(tabs);
     differ(&mut probes);
     print(ctx.json, &probes, &styles, &browsers)?;
-    if let Some(error) = worst(failures) {
+    if let Some(error) = views::failure(failures) {
         return Err(error);
     }
     let failing = probes.iter().filter(|probe| probe.report.problems() > 0).count();

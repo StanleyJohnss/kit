@@ -485,10 +485,10 @@ pub struct Visit<T> {
     pub timings: Timings,
 }
 
-/// How long the parts of a visit's last attempt took before its work.
+/// How long the parts of a visit took before its work.
 #[derive(Clone, Copy, Default)]
 pub struct Timings {
-    /// `[page] setup` and the navigation.
+    /// The tab, `[page] setup` and the navigation, the attempts a reload ended included.
     pub load: Duration,
     /// Network idle.
     pub quiet: Duration,
@@ -1069,13 +1069,14 @@ pub async fn visit<'a, T>(
     let work = async |page: &Page, _: &Watch| work(page).await;
     let browser = browser.into();
     let prelude = Prelude::new(&load.url, load.timeout, &load.setup)?;
+    let started = Instant::now();
     retry(browser, view, &load.setup, deadline, async |page| {
-        let started = Instant::now();
         let warnings = prelude.run(page, deadline).await?;
-        let setup = started.elapsed();
+        // The load takes in each attempt's tab and setup, and the attempts a reload ended.
+        let before = started.elapsed();
         let mut visit = open(page, load, deadline, &work).await?;
         visit.warnings.splice(0..0, warnings);
-        visit.timings.load += setup;
+        visit.timings.load += before;
         Ok(visit)
     })
     .await

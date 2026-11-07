@@ -98,6 +98,18 @@ impl Slot {
         self.locks.len()
     }
 
+    /// Lets go of the slots past the first `count`, keeping one at least.
+    pub fn keep(&mut self, count: usize) {
+        if count.max(1) >= self.locks.len() {
+            return;
+        }
+        for lock in self.locks.split_off(count.max(1)) {
+            if !self.claimed {
+                let _ = lock.set_len(0);
+            }
+        }
+    }
+
     /// The first locked file, for a process that should hold the slot after kit ends.
     pub fn file(&self) -> &File {
         &self.locks[0]

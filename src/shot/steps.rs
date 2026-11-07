@@ -2007,7 +2007,7 @@ impl Run<'_> {
         let path = self.dir.join(format!("{name}{}.{extension}", self.suffix));
         let mut written = Vec::new();
         self.captures.borrow_mut().push((self.out.borrow().len(), path.clone()));
-        let result = write_capture(&shots[0].0, warnings, self.plan, &path, &mut written);
+        let result = write_capture(&shots[0].0, warnings, self.plan.writing(), &path, &mut written);
         self.out.borrow_mut().extend(written.into_iter().map(Entry::File));
         result.map_err(Stop::Failed)
     }

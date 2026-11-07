@@ -4,10 +4,10 @@
 per file: path, width×height in pixels, size and warnings; `--json` prints an array of `path`,
 `width`, `height`, `bytes` and `warnings`, and on each capture (not its strips) `timings` in
 milliseconds: `slot`, the wait for the call's first browser slot and then for a tab to free
-up, so with fewer tabs than views it takes in the views before; `load`, the tab, `[page] setup` and the
-navigation; `quiet`, network idle; `settle`, the element and expression to wait for, fonts and
-the pause; `capture`, kit's changes to the page and the screenshot; `encode`, writing the file
-and its strips. It replaces `~/dev/appdock/scripts/shot.mjs` (the
+up, so with fewer tabs than views it takes in the views before; `load`, the tab, `[page]
+setup` and the navigation, an attempt a dev server's reload ended included; `quiet`, network
+idle; `settle`, the element and expression to wait for, fonts and the pause; `capture`, kit's
+changes to the page and the screenshot; `encode`, writing the file and its strips. It replaces `~/dev/appdock/scripts/shot.mjs` (the
 vaultly copy differs only in the consent key) and starts Chromium with the switches, emulation
 and full-page sizing of Playwright 1.64, so with the same settings its captures match the
 script's. With `--engine webkit` it takes them in Playwright's WebKit build as well or instead.
@@ -329,9 +329,12 @@ Flags, with what agents used in ~480 scratch scripts:
   in docs/commands.md). It is 4 by default and 1 when `[page] setup` is set, since a setup page
   such as `/?studio=reset` changes server state another view would see in the middle of its
   capture; give `--jobs` to run such views at once anyway. The files, lines, warnings and exit
-  codes are those of `--jobs 1`, which takes the views in order. A failure starts no more
-  views: the captures under way beside it finish and are listed, in the views' order, and kit
-  exits with the first failure, printing on stderr those beside it whose cause differs.
+  codes are those of `--jobs 1`, which takes the views in order. A failure, a `--sheet` that
+  fails included, starts no more views: the captures under way beside it finish and are
+  listed, in the views' order, and kit exits with the first failure, printing on stderr those
+  beside it whose cause differs. With two engines a page gets its sheet, or its `sheet left
+  out` line, as with `--jobs 1`: a Chromium capture that ran beside a failure counts as not
+  taken.
   `--steps` still runs its views in order.
 - `--out`: a `.png`, `.jpg` or `.jpeg` path is the file of a single capture. Any other `--out`
   is a directory; without `--out` it is `shot/` in the output directory. Several captures to a

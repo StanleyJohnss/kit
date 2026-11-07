@@ -244,9 +244,10 @@ transcript study AGENTS.md describes.
   after its `--timeout`, exiting with 1. `kit shot` and `kit probe` run up to `--jobs N` views
   at once (4 by default, 1 with `[page] setup`), each a target at one width, scheme and engine
   in a tab of its own: they take more slots only while they are free and no other command
-  waits for its turn, run on those they got and start the next view as a tab frees up, so
-  `--jobs 1` is the old order. `kit film render --jobs N` waits for one slot per tab. There
-  are `KIT_BROWSER_SLOTS` slots, by default half the cores and at least 2.
+  waits for its turn, run on those they got, start the next view as a tab frees up and let go
+  of the slots the remaining views no longer need; `--jobs 1` is the old order. `kit film
+  render --jobs N` waits for one slot per tab. There are `KIT_BROWSER_SLOTS` slots, by default
+  half the cores and at least 2.
 - `kit film render`, `film web` and `film probe` take one of the machine's video slots,
   `<state>/slots/video-N.lock`, for their x264 encode or full decoding pass, and cap ffmpeg's
   decoder, filters (`-filter_threads`) and encoder at `-threads` of the cores divided by the
