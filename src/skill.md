@@ -16,7 +16,7 @@ errors with `2>/dev/null`.
 
 - One operation is one command with flags and paths, no shell. It waits inside itself, bounded by `--timeout`, so you need no `sleep`.
 - Output is one line per result (path, width×height, bytes, warnings); `--json` prints the same as JSON.
-- Exit codes: 0 done, 1 a check found problems, 2 bad arguments (the error ends with `see kit skill CMD`), 3 a missing tool (`kit doctor` says which).
+- Exit codes: 0 done, 1 a check found problems, 2 bad arguments (an error about the flags ends with `see kit skill CMD`), 3 a missing tool (`kit doctor` says which).
 - Results go to `--out`, else `$CLAUDE_JOB_DIR/tmp/kit/`, else the project's `runtime/kit/` when git ignores `runtime/`, else the system temporary directory. Only `kit replace`, `kit init` and `kit task sync` write tracked files.
 - The project is found from the current directory, or from `--project DIR`; its settings live in `kit.toml` at its root.
 - `kit COMMAND --help` explains every flag, `kit --version` names the build.
