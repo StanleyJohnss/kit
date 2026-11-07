@@ -19,6 +19,7 @@ pub use hint::not_a_command;
 use super::{Plan, engine_tag, hide_caret, screenshot, write_capture};
 use crate::browser::View;
 use crate::output::{self, Fail, FileResult, file_line, print_json, short, usage};
+use crate::page::cdp::FrameGone;
 use crate::page::input::Combo;
 use crate::page::route::{Reply, Route, Tally};
 use crate::page::{self, Browser, DEEP, Engine, Load, Page, SHOWN, Stop, Watch, evaluate};
@@ -986,7 +987,7 @@ pub enum Entry {
 
 #[derive(Serialize)]
 pub struct Line {
-    /// `ok`, `fail`, `value` or `warning`.
+    /// `ok`, `fail`, `value`, `warning` or `skipped`.
     result: &'static str,
     /// None for a line of the whole run, as the unused-route warning.
     view: Option<String>,
@@ -1031,12 +1032,35 @@ pub fn print(json: bool, entries: &[Entry], failure: Option<anyhow::Error>) -> R
     if json {
         print_json(&entries)?;
     } else {
+        // The views left unrun share one line, which the JSON gives a line each.
+        // A line of another text, as another engine's, starts a line of its own.
+        let mut skipped: Vec<(&str, &str)> = Vec::new();
+        let flush = |skipped: &mut Vec<(&str, &str)>| {
+            if let Some((_, text)) = skipped.first() {
+                let views: Vec<&str> = skipped.iter().map(|(view, _)| *view).collect();
+                println!("{}: {}", views.join(", "), short(text));
+            }
+            skipped.clear();
+        };
         for entry in entries {
             match entry {
-                Entry::File(file) => println!("{}", file_line(file)),
-                Entry::Line(line) => println!("{}", line.text()),
+                Entry::Line(Line { result: "skipped", view: Some(view), text, .. }) => {
+                    if skipped.first().is_some_and(|(_, first)| first != text) {
+                        flush(&mut skipped);
+                    }
+                    skipped.push((view, text));
+                }
+                Entry::File(file) => {
+                    flush(&mut skipped);
+                    println!("{}", file_line(file));
+                }
+                Entry::Line(line) => {
+                    flush(&mut skipped);
+                    println!("{}", line.text());
+                }
             }
         }
+        flush(&mut skipped);
         if ok + failed > 0 {
             println!("{ok} OK, {failed} FAIL");
         }
@@ -1133,9 +1157,9 @@ fn strip_of(strip: &str, base: &str) -> bool {
 }
 
 /// Runs the steps once per view in `engine` and lists the captures, checks and values. A failed
-/// step stops its stage, from one open to the next, and the other stages and views go on; a
-/// failed check stops nothing. An error that stops every view, as a selector the browser cannot
-/// parse, is the `Err`.
+/// step stops its stage, from one open to the next, and the other stages go on; the views after
+/// a view with a failure are not run without `--keep-going`. A failed check stops nothing. An
+/// error that stops every view, as a selector the browser cannot parse, is the `Err`.
 pub async fn run(
     browser: Browser<'_>,
     plan: &Plan,
@@ -1152,9 +1176,18 @@ pub async fn run(
     let out = RefCell::new(Vec::new());
     let mut failures = Vec::new();
     let suffixes = view_suffixes(&plan.views);
+    let label =
+        |view: &View| format!("{}px{}{tag}", view.width, if view.dark { " dark" } else { "" });
+    // The name of a view in the not-run line, which says "light" when the run has both schemes.
+    let schemes_vary = plan.views.iter().any(|view| view.dark != plan.views[0].dark);
+    let named = |view: &View| match schemes_vary && !view.dark {
+        true => format!("{}px light{tag}", view.width),
+        false => label(view),
+    };
+    let mut stopped = false;
     for (index, &view) in plan.views.iter().enumerate() {
         let suffix = format!("{}{}", suffixes[index], engine.suffix());
-        let name = format!("{}px{}{tag}", view.width, if view.dark { " dark" } else { "" });
+        let name = label(&view);
         let view = Cell::new(view);
         let run = Run {
             plan,
@@ -1171,11 +1204,31 @@ pub async fn run(
         };
         let errors = run_view(browser, &run, index == 0).await?;
         failures.extend(errors.iter().map(|error| format!("{name}, {error:#}")));
+        // A failed step is likely to fail again in the views after it, each after the same
+        // wait, so they stay unrun unless `--keep-going` asks for them.
+        if !errors.is_empty() && index + 1 < plan.views.len() && !plan.keep_going {
+            let text = format!(
+                "not run after the failure at {} (--keep-going runs every view)",
+                named(&plan.views[index])
+            );
+            for rest in plan.views[index + 1..].iter().map(named) {
+                run.out.borrow_mut().push(Entry::Line(Line {
+                    result: "skipped",
+                    view: Some(rest),
+                    step: None,
+                    action: None,
+                    text: text.clone(),
+                }));
+            }
+            stopped = true;
+            break;
+        }
     }
-    // A route step that a failed step before it kept from running says nothing.
+    // A route step that a failed step before it kept from running says nothing, and after a
+    // failure stopped the views the failure is the thing to fix first.
     for (number, shown, route) in &steps.routes {
         let tally = route.tally();
-        if tally.ran && tally.hits == 0 {
+        if tally.ran && tally.hits == 0 && !stopped {
             out.borrow_mut().push(Entry::Line(Line {
                 result: "warning",
                 view: None,
@@ -1820,18 +1873,29 @@ impl Run<'_> {
                 let aim = async {
                     let [reached, x, y, wide, high, scale]: [f64; 6] =
                         find(page, Some(watch), to, AHEAD, deadline, None).await?;
-                    // Placing that fails, as for a point the frame does not show, takes the
-                    // start move, and the scroll after it fails the step again where the frame
-                    // is gone; a navigation stops the step here.
+                    // Placing that fails because the frame does not show the point takes the
+                    // start move; a frame that left the page or a navigation stops the step here.
                     if reached == 1.0 {
                         match page.place([x, y]).await {
                             Ok(at) => return Ok((None, Some(at))),
+                            Err(Stop::Failed(error)) if error.is::<FrameGone>() => {
+                                return Err(Stop::Failed(error));
+                            }
                             Err(Stop::Failed(_)) => {}
                             Err(stop) => return Err(stop),
                         }
                     }
                     let [wide, high, scale] = screen.unwrap_or([wide, high, scale]);
-                    let to = [pressed[0] + x - start[0], pressed[1] + y - start[1]];
+                    // The press may have scrolled the page or frame, so the direction is of the
+                    // source where it is now, not where it was before the press. It is looked up
+                    // once: a source that is gone has nothing to wait for with the button held.
+                    let once = Instant::now();
+                    let source = match find(page, Some(watch), from, MIDDLE, once, None).await {
+                        Ok(source) => source,
+                        Err(Stop::Failed(_)) => start,
+                        Err(stop) => return Err(stop),
+                    };
+                    let to = [pressed[0] + x - source[0], pressed[1] + y - source[1]];
                     Ok((Some(toward(pressed, to, [wide, high], scale)), None))
                 };
                 let (begin, at) = match aim.await {
@@ -2007,7 +2071,7 @@ impl Run<'_> {
         let path = self.dir.join(format!("{name}{}.{extension}", self.suffix));
         let mut written = Vec::new();
         self.captures.borrow_mut().push((self.out.borrow().len(), path.clone()));
-        let result = write_capture(&shots[0].0, warnings, self.plan, &path, &mut written);
+        let result = write_capture(&shots[0].0, warnings, self.plan.writing(), &path, &mut written);
         self.out.borrow_mut().extend(written.into_iter().map(Entry::File));
         result.map_err(Stop::Failed)
     }
@@ -2434,6 +2498,16 @@ const AHEAD: &str = "const view = visualViewport;
     ? [view.width / 2, view.height / 2]
     : [box.x + box.width / 2 - view.offsetLeft, box.y + box.height / 2 - view.offsetTop];
   return [0, x, y, view.width, view.height, view.scale];";
+
+/// Where `point()` aims at an element now, scrolled or not and covered or not, in the CSS pixels
+/// of the visual viewport as `AHEAD` gives a target that would scroll: the middle of the first
+/// box with an area, else of the bounding box, as `reach()` takes it. Null for an element with no
+/// box at all.
+const MIDDLE: &str = "const view = visualViewport;
+  const boxes = [...element.getClientRects()].filter((box) => box.width > 0 && box.height > 0);
+  const box = boxes[0] ?? element.getBoundingClientRect();
+  if (box.width === 0 && box.height === 0) return null;
+  return [box.x + box.width / 2 - view.offsetLeft, box.y + box.height / 2 - view.offsetTop];";
 
 /// How far the move that starts a drag goes on its longer axis, in CSS pixels and at least in
 /// pixels of the screen: past the 40 WebKit wants on one axis to drag a link, counted on the

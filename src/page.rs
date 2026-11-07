@@ -482,6 +482,18 @@ pub struct Visit<T> {
     pub value: T,
     pub warnings: Vec<String>,
     pub errors: Vec<String>,
+    pub timings: Timings,
+}
+
+/// How long the parts of a visit took before its work.
+#[derive(Clone, Copy, Default)]
+pub struct Timings {
+    /// The tab, `[page] setup` and the navigation, the attempts a reload ended included.
+    pub load: Duration,
+    /// Network idle.
+    pub quiet: Duration,
+    /// The element and expression to wait for, fonts, the pause and `--freeze-scripts`.
+    pub settle: Duration,
 }
 
 /// `path` joined to `base` when it is a path on that site. An absolute URL or `//host` names a
@@ -1057,10 +1069,14 @@ pub async fn visit<'a, T>(
     let work = async |page: &Page, _: &Watch| work(page).await;
     let browser = browser.into();
     let prelude = Prelude::new(&load.url, load.timeout, &load.setup)?;
+    let started = Instant::now();
     retry(browser, view, &load.setup, deadline, async |page| {
         let warnings = prelude.run(page, deadline).await?;
+        // The load takes in each attempt's tab and setup, and the attempts a reload ended.
+        let before = started.elapsed();
         let mut visit = open(page, load, deadline, &work).await?;
         visit.warnings.splice(0..0, warnings);
+        visit.timings.load += before;
         Ok(visit)
     })
     .await
@@ -1343,6 +1359,7 @@ async fn open_with<T>(
     work: &impl AsyncFn(&Page, &Watch) -> Result<T, Stop>,
     follows: bool,
 ) -> Result<Visit<T>, Stop> {
+    let started = Instant::now();
     page.bound(deadline, load.timeout);
     let net = Arc::new(Mutex::new(Net::default()));
     let _listening = page.listen(net.clone()).await?;
@@ -1378,6 +1395,7 @@ async fn open_with<T>(
         let opened = page.goto(&load.url, deadline).await;
         opened.map_err(|error| anyhow!("opening {}: {error}", load.bare_url()))?;
     }
+    let loaded = Instant::now();
     let watch = Watch {
         load: load.clone(),
         net,
@@ -1390,10 +1408,13 @@ async fn open_with<T>(
         watch.idle(None, seen, deadline, &load.bare_url()).await?
     };
     *watch.document.lock().unwrap() = (document, watch.net.lock().unwrap().requested());
+    let idled = Instant::now();
     let ready = match watch.ready(page, deadline, &load.bare_url()).await {
         Ok(()) => watch.freeze(page, deadline).await,
         Err(stop) => Err(stop),
     };
+    let timings =
+        Timings { load: loaded - started, quiet: idled - loaded, settle: idled.elapsed() };
     // The work after the load gets a --timeout of its own, as a script that waits in the page;
     // a setup page's, which only reads its status, stays within the setup's deadline.
     if !follows {
@@ -1437,7 +1458,7 @@ async fn open_with<T>(
     // The listener task takes the errors the browser already sent before the list is read.
     tokio::task::yield_now().await;
     let errors = watch.net.lock().unwrap().errors().to_vec();
-    Ok(Visit { value, warnings: watch.warnings.into_inner().unwrap(), errors })
+    Ok(Visit { value, warnings: watch.warnings.into_inner().unwrap(), errors, timings })
 }
 
 /// The main frame's documents while a visit's work runs, so that a step that navigates can wait

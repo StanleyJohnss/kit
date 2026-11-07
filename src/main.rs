@@ -60,6 +60,7 @@ mod task;
 mod test;
 mod tools;
 mod transcripts;
+mod views;
 mod wait;
 mod webkit;
 
@@ -307,7 +308,11 @@ fn steps_help(cli: &Cli) -> Option<anyhow::Result<()>> {
     match &cli.command {
         Command::Steps { .. } | Command::ShotSteps { .. } => Some(Err(shot::not_a_steps_command())),
         Command::Shot(args) if args.help_steps => Some(skill::run(cli.json, Some("steps"))),
-        Command::Site(group) if group.help_steps => Some(skill::run(cli.json, Some("steps"))),
+        Command::Site(group) => match group.wants_steps_help() {
+            Ok(true) => Some(skill::run(cli.json, Some("steps"))),
+            Ok(false) => None,
+            Err(error) => Some(Err(error)),
+        },
         _ => None,
     }
 }

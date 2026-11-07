@@ -79,6 +79,8 @@ impl Repo {
 
     /// The items of a list `endpoint` that `keep` accepts, page by page in the server's order,
     /// until `limit` of them are in hand; the pages are `limit` items long when that is under 50.
+    /// A server may cap the page size below what kit asks for, so a short page ends the list only
+    /// when an earlier page was longer; otherwise the next page, which may be empty, decides.
     pub fn pages_up_to<T: DeserializeOwned>(
         &self,
         endpoint: &str,
@@ -87,15 +89,15 @@ impl Repo {
     ) -> Result<Vec<T>> {
         let size = limit.map_or(50, |n| n.clamp(1, 50));
         let mut all = Vec::new();
+        let mut longest = 0;
         for page in 1.. {
             let list = self.get(&format!("{endpoint}&limit={size}&page={page}"))?;
             let items: Vec<T> =
                 serde_json::from_value(list).with_context(|| format!("reading {endpoint}"))?;
-            if items.is_empty() {
-                break;
-            }
+            let last = items.is_empty() || items.len() < longest;
+            longest = longest.max(items.len());
             all.extend(items.into_iter().filter(&keep));
-            if limit.is_some_and(|n| all.len() >= n) {
+            if last || limit.is_some_and(|n| all.len() >= n) {
                 break;
             }
         }
@@ -130,7 +132,7 @@ impl Repo {
                     Some(message) => format!("{method} {endpoint}: {code} {reason}: {message}"),
                     None => format!("{method} {endpoint}: {code} {reason}"),
                 };
-                Err(Status { code, text }.into())
+                Err(Status::new(code, text).into())
             }
             Some(_) if exit.success() => {
                 if let Some(error) = written {
@@ -214,7 +216,14 @@ struct Answer {
 #[derive(Debug)]
 pub struct Status {
     pub code: u16,
-    pub(crate) text: String,
+    text: String,
+}
+
+impl Status {
+    /// The error for HTTP status `code`, whose message line is `text`.
+    pub fn new(code: u16, text: impl Into<String>) -> Self {
+        Status { code, text: text.into() }
+    }
 }
 
 impl std::fmt::Display for Status {
@@ -620,6 +629,25 @@ pub fn replace_files(
     let new = trim(read_text(new_file)?);
     let body = replace_in(body, &old, &new, number, "--old-file")?;
     Ok((body, old.len(), new.len()))
+}
+
+/// The body after `--replace OLD NEW` or `--old-file` with `--new-file`, whichever was given,
+/// and a phrase for what changed; None when neither was. clap keeps the two apart.
+pub fn replaced(
+    body: &str,
+    replace: Option<&[String]>,
+    files: (Option<&Path>, Option<&Path>),
+    number: u64,
+) -> Result<Option<(String, String)>> {
+    if let Some([old, new]) = replace {
+        let body = replace_once(body, old, new, number)?;
+        return Ok(Some((body, format!("{old:?} with {new:?}"))));
+    }
+    if let (Some(old), Some(new)) = files {
+        let (body, old, new) = replace_files(body, old, new, number)?;
+        return Ok(Some((body, format!("{old} bytes with {new} bytes"))));
+    }
+    Ok(None)
 }
 
 /// `text` cut to its first non-blank line and 60 characters, quoted, for a message; blank lines
