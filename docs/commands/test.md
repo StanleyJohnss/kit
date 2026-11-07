@@ -203,7 +203,8 @@ e2e ok 95.4s runtime/kit/test/20261029-200418/e2e.log
   neither. Neither prints with `--json`.
 - `--stage NAME`, repeated for more, runs the named stages, manual ones too, with the stages
   they need, which run fully; a name kit.toml lacks exits 2. With `--target T`, repeated for
-  more, each named stage runs its `targets` command with the targets in it, and `--target` on
+  more, each named stage runs its `targets` command with the targets in it, sorted and each
+  once, so their order and repeats change nothing kit reuses or waits on, and `--target` on
   a named stage without `targets` exits 2. A run on targets takes the slots, port, env, HOME,
   lock, log, output and timeout of a full run, prints `unit ok 3.1s LOG  on tests/a.py`, and
   is recorded with its targets as `targeted` when it passed, `failed` when not. A full pass on

@@ -528,7 +528,11 @@ pub fn run(ctx: &Ctx, mut args: Args) -> Result<()> {
     {
         return Err(usage(format!("no stage has the profile {profile}")));
     }
-    // The stages --stage names, manual ones too, each with the targets of --target.
+    // The stages --stage names, manual ones too, each with the targets of --target, sorted
+    // and once each, so neither their order nor a repeat changes what a run reuses or waits on.
+    let mut targets = args.target.clone();
+    targets.sort();
+    targets.dedup();
     let mut named: Vec<Stage> = Vec::new();
     for name in args.stage.iter().chain(&args.unaffected) {
         let Some(stage) = all.iter().find(|stage| stage.name == *name) else {
@@ -540,7 +544,7 @@ pub fn run(ctx: &Ctx, mut args: Args) -> Result<()> {
             return Err(usage(format!("stage {name}: {what}")));
         }
         if args.stage.contains(name) && !named.iter().any(|known| known.name == *name) {
-            named.push(Stage { picked: args.target.clone(), ..stage.clone() });
+            named.push(Stage { picked: targets.clone(), ..stage.clone() });
         }
     }
     let blank = |text: &String| text.trim().is_empty();
