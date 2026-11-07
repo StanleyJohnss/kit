@@ -62,13 +62,14 @@ impl Combo {
         Some(Combo { modifiers, key: get_key_definition(key)? })
     }
 
-    /// Whether the combo copies, cuts or pastes: Control or Meta with C, V or X, or Shift or
-    /// Control with Insert.
+    /// Whether the combo copies, cuts or pastes: Control or Meta with C, V or X, Shift or
+    /// Control with Insert, or Shift with Delete.
     pub fn uses_clipboard(&self) -> bool {
         let held = |name: &str| self.modifiers.iter().any(|(_, key)| key.key == name);
         match self.key.code {
             "KeyC" | "KeyV" | "KeyX" => held("Control") || held("Meta"),
             "Insert" => held("Shift") || held("Control"),
+            "Delete" => held("Shift"),
             _ => false,
         }
     }

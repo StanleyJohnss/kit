@@ -751,7 +751,7 @@ fn plan(ctx: &Ctx, args: Args) -> Result<Plan> {
     };
     // Steps may change server state, so they take their views at once only when `--jobs` asks.
     let (jobs, keep_going) = match &steps {
-        Some(steps) => steps.jobs(views::jobs(args.jobs.or(Some(1)), &load.setup), args.keep_going),
+        Some(steps) => steps.jobs(args.jobs, args.keep_going),
         None => (views::jobs(args.jobs, &load.setup), args.keep_going),
     };
     Ok(Plan {
