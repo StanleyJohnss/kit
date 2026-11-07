@@ -1736,6 +1736,42 @@ mod tests {
     }
 
     #[test]
+    fn a_stage_stands_on_a_pass_only_with_the_stages_it_is_tied_to() {
+        let stage = |name: &str, needs: &str| format!("[{name}]\ncommand = \"true\"\n{needs}");
+        let config = stages(
+            &[
+                stage("build", ""),
+                stage("unit", "needs = [\"build\"]\n"),
+                stage("seed", ""),
+                stage("e2e", "needs = [\"seed\"]\n"),
+                stage("report", "needs = [\"e2e\"]\n"),
+                stage("docs", ""),
+            ]
+            .concat(),
+        );
+        let picked: Vec<&Stage> = config.stages.iter().collect();
+        let names: Vec<&str> = picked.iter().map(|stage| stage.name.as_str()).collect();
+        assert_eq!(names, ["build", "unit", "seed", "e2e", "report", "docs"]);
+        // The stages that run when `runs` does, the others standing on their passes.
+        let tied = |runs: &str| {
+            let mut found: Vec<Option<()>> =
+                names.iter().map(|name| (*name != runs).then_some(())).collect();
+            tie_to_needs(&picked, &mut found);
+            let ran = names.iter().zip(&found).filter(|(_, found)| found.is_none());
+            ran.map(|(name, _)| *name).collect::<Vec<_>>()
+        };
+        // unit runs: build, which it needs, runs; the rest stand.
+        assert_eq!(tied("unit"), ["build", "unit"]);
+        // seed runs: e2e, which needs it, runs, and so does report, which needs e2e.
+        assert_eq!(tied("seed"), ["seed", "e2e", "report"]);
+        // report runs: e2e, which it needs, runs, and so does seed, which e2e needs.
+        assert_eq!(tied("report"), ["seed", "e2e", "report"]);
+        // e2e runs: seed and report with it, build, unit and docs stand.
+        assert_eq!(tied("e2e"), ["seed", "e2e", "report"]);
+        assert_eq!(tied("docs"), ["docs"]);
+    }
+
+    #[test]
     fn with_every_stage_manual_a_run_requires_its_whole_profile() {
         let stage = |name, profile| {
             format!("[{name}]\ncommand = \"true\"\nmanual = true\nprofiles = [\"{profile}\"]\n")
