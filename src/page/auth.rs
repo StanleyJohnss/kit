@@ -65,6 +65,8 @@ pub struct Auth {
     targets: Vec<url::Url>,
     /// The hosts the run's steps open besides the targets'.
     opened: Vec<String>,
+    /// The origins of the pages the run's steps open, ports included.
+    opened_origins: Vec<String>,
     /// localStorage items, each origin's.
     storage: Storage,
 }
@@ -85,6 +87,7 @@ pub fn read(flag: &Flag) -> Result<Option<Auth>> {
         plain: Vec::new(),
         targets: Vec::new(),
         opened: Vec::new(),
+        opened_origins: Vec::new(),
         storage: Vec::new(),
     };
     let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs_f64();
@@ -505,7 +508,10 @@ pub fn listed(cookies: &Value, engine: Engine, hosts: &[String]) -> Result<(Vec<
         };
         match kept.iter().position(same) {
             // The unpartitioned cookie wins over a partitioned one of the same name and place.
-            Some(at) if kept[at].1 && key.is_none() => kept[at] = (cookie, false),
+            Some(at) if kept[at].1 && key.is_none() => {
+                kept[at] = (cookie, false);
+                left += 1;
+            }
             Some(_) => left += 1,
             None => kept.push((cookie, key.is_some())),
         }
@@ -669,8 +675,13 @@ impl Auth {
     /// targets'.
     pub fn opens<'a>(&mut self, urls: impl IntoIterator<Item = &'a str>) {
         let urls = urls.into_iter().filter_map(|url| url::Url::parse(url).ok());
-        let hosts = urls.filter(|url| matches!(url.scheme(), "http" | "https"));
-        for host in hosts.filter_map(|url| url.host_str().map(str::to_owned)) {
+        let pages = urls.filter(|url| matches!(url.scheme(), "http" | "https"));
+        for url in pages {
+            let origin = url.origin().ascii_serialization();
+            if !self.opened_origins.contains(&origin) {
+                self.opened_origins.push(origin);
+            }
+            let Some(host) = url.host_str().map(str::to_owned) else { continue };
             if !self.opened.contains(&host) {
                 self.opened.push(host);
             }
@@ -715,8 +726,8 @@ impl Auth {
     }
 
     /// The origin whose first top document gets the file's localStorage of `origin`, None for
-    /// none: `origin` itself when its host is `bound`. A loopback origin that no target opens
-    /// goes to the one loopback target of the same scheme and host at another port, since
+    /// none: `origin` itself when its host is `bound`. A loopback origin that no target or step
+    /// opens goes to the one loopback target of the same scheme and host at another port, since
     /// `--serve` and dev servers take a free port each run, when the file has no other origin
     /// there; with several such targets or origins it goes nowhere.
     fn seeded(&self, origin: &str) -> Option<String> {
@@ -727,7 +738,8 @@ impl Auth {
         let ports: Vec<String> = (self.targets.iter().filter(|target| same(target)))
             .map(|target| target.origin().ascii_serialization())
             .collect();
-        if !loopback(&url) || ports.is_empty() || ports.iter().any(|port| port == origin) {
+        let opened = ports.iter().chain(&self.opened_origins).any(|opened| opened == origin);
+        if !loopback(&url) || ports.is_empty() || opened {
             return Some(origin.to_owned());
         }
         let stored = self

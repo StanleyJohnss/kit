@@ -184,7 +184,8 @@ The actions:
   tab, then writes a file of mode 0600 from its creation beside FILE and renames it over
   FILE, so a failed or restarted view, or one where a fresh tab without the session took the
   place of a tab that stopped answering, leaves the old FILE as it was, and no run leaves a
-  half-written or readable file; such a view prints that save-auth wrote nothing. A saved
+  half-written or readable file; such a view says why save-auth wrote nothing and fails
+  (exit 1). A saved
   session prints `1440px step 5 (save-auth "session.json"): saved session to session.json: 4
   cookies for panel.example.com, localStorage of https://panel.example.com`, with no name or
   value. As with `--auth`, kit exits 2 (3 without git) inside a git repository that does not

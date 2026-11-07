@@ -240,7 +240,7 @@ transcript study AGENTS.md describes.
   folder, across filesystems and without the `GIT_DIR`, `GIT_WORK_TREE`, `GIT_INDEX_FILE`
   and `GIT_CEILING_DIRECTORIES` of its environment, and only git's "not a git repository"
   lets a file through unasked. Keep it in `runtime/` or the job's tmp folder. A loopback
-  origin's localStorage that no target opens goes to the one loopback target of the same
+  origin's localStorage that no target or step opens goes to the one loopback target of the same
   host at another port, as a `--serve` run takes a free port; with several, kit leaves it
   out with a warning. A `save-auth` step of `kit shot --steps --save-auth` writes the
   storage state of a sign-in through a form (docs/commands/steps.md).

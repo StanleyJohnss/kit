@@ -1512,13 +1512,17 @@ impl Run<'_> {
         if !self.saves || !self.steps.saves_auth {
             return;
         }
-        let failed = self.swapped.get() || view_failed(&self.out.borrow()[start..], failures);
+        let unwritten = match view_failed(&self.out.borrow()[start..], failures) {
+            true => Some("the view failed"),
+            false => self.swapped.get().then_some(
+                "a fresh tab without the session took the place of one that stopped answering",
+            ),
+        };
         let saved = self.saved.take();
-        if failed && saved.is_empty() {
-            let text = "save-auth wrote nothing, since the view failed".into();
-            self.line("warning", None, text);
+        if let Some(why) = unwritten.filter(|_| saved.is_empty()) {
+            self.line("warning", None, format!("save-auth wrote nothing: {why}"));
         }
-        finish_saves(saved, failed, &mut self.out.borrow_mut(), failures);
+        finish_saves(saved, unwritten, &mut self.out.borrow_mut(), failures);
     }
 
     /// Adds a line of the view, for a step or of the whole view.
@@ -1999,7 +2003,7 @@ impl Run<'_> {
                 let _: bool = page::evaluate_as_user(page, script).await?;
             }
             Action::SaveAuth(path, shown) if self.saves => {
-                let saved = save_auth(page, self.steps).await?;
+                let saved = save_auth(page, self.steps, &self.plan.load.url).await?;
                 let at = self.out.borrow().len();
                 self.line("saved", Some(step), format!("saved session to {shown}: {}", saved.line));
                 let label = step.label.clone();
@@ -2251,25 +2255,28 @@ fn view_failed(out: &[Entry], failures: &[anyhow::Error]) -> bool {
     !failures.is_empty() || out.iter().any(failed)
 }
 
-/// Writes each pending session unless the view `failed`, in which case its line says it wrote
-/// nothing and the file stays as it was; a write that fails is a failure of the view.
+/// Writes each pending session, unless `unwritten` says why it must not, in which case the
+/// file stays as it was. A session not written, for that reason or a failed write, is a
+/// failure of the view, and its line says so.
 fn finish_saves(
     saved: Vec<Pending>,
-    failed: bool,
+    unwritten: Option<&str>,
     out: &mut [Entry],
     failures: &mut Vec<anyhow::Error>,
 ) {
     for Pending { at, label, path, saved } in saved {
         let Some(Entry::Line(line)) = out.get_mut(at) else { continue };
+        let why = match unwritten {
+            Some(why) => why.to_owned(),
+            None => match auth::write(&path, &saved) {
+                Ok(()) => continue,
+                Err(error) => format!("{error:#}"),
+            },
+        };
         // A warning line names no step, so the text does.
-        if failed {
-            line.result = "warning";
-            line.text = format!("{label} wrote nothing, since the view failed");
-        } else if let Err(error) = auth::write(&path, &saved) {
-            line.result = "warning";
-            line.text = format!("{label} wrote nothing");
-            failures.push(anyhow!("{label}: {error:#}"));
-        }
+        line.result = "warning";
+        line.text = format!("{label} wrote nothing: {why}");
+        failures.push(anyhow!("{label} wrote nothing: {why}"));
     }
 }
 
@@ -2277,7 +2284,7 @@ fn finish_saves(
 /// the tab's current one) and their site family, and the current document's localStorage, to
 /// be written once the view ends well. The page's URL comes from the browser, and no name or
 /// value reaches a message.
-async fn save_auth(page: &Page, steps: &Steps) -> Result<auth::Saved, Stop> {
+async fn save_auth(page: &Page, steps: &Steps, target: &str) -> Result<auth::Saved, Stop> {
     let at = page.url().await.and_then(|url| url::Url::parse(&url).ok());
     let at = at.filter(|url| matches!(url.scheme(), "http" | "https"));
     let Some(at) = at else {
@@ -2288,25 +2295,26 @@ async fn save_auth(page: &Page, steps: &Steps) -> Result<auth::Saved, Stop> {
     let script = "(() => { try { const items = []; \
                   for (let i = 0; i < localStorage.length; i++) { const name = localStorage.key(i); \
                   items.push([name, localStorage.getItem(name)]); } \
-                  return JSON.stringify(items); } catch { return ''; } })()";
+                  return JSON.stringify([location.origin, items]); } catch { return ''; } })()";
     let unread = || Stop::Failed(anyhow!("the page's localStorage could not be read"));
     let read: String = evaluate(page, script.into()).await.map_err(|stop| match stop {
         Stop::Failed(_) => unread(),
         stop => stop,
     })?;
-    // The items must be the document's that kit named: a navigation while kit read them fails.
-    if page.url().await.as_deref() != Some(at.as_str()) {
-        return Err(Stop::Failed(anyhow!("the page navigated while kit read its session")));
-    }
     let read: serde_json::Value = serde_json::from_str(&read).map_err(|_| unread())?;
-    let items = read
+    let origin = at.origin().ascii_serialization();
+    // The items must be the document's that kit named: a navigation while kit read them fails.
+    if read[0].as_str() != Some(origin.as_str()) {
+        return Err(Stop::Failed(anyhow!("the page navigated while kit read its localStorage")));
+    }
+    let items = read[1]
         .as_array()
         .ok_or_else(unread)?
         .iter()
         .map(|item| Some((item[0].as_str()?.to_owned(), item[1].as_str()?.to_owned())));
     let items = items.collect::<Option<Vec<_>>>().ok_or_else(unread)?;
-    let local = auth::Local { origin: at.origin().ascii_serialization(), items };
-    let opened = steps.urls().filter_map(|url| url::Url::parse(url).ok());
+    let local = auth::Local { origin, items };
+    let opened = steps.urls().chain([target]).filter_map(|url| url::Url::parse(url).ok());
     let mut hosts: Vec<String> =
         opened.chain([at.clone()]).filter_map(|url| url.host_str().map(str::to_owned)).collect();
     hosts.sort();
@@ -2851,7 +2859,7 @@ mod tests {
         let label = "step 1".to_owned();
         finish_saves(
             vec![Pending { at: 0, label, path: path.clone(), saved }],
-            failed,
+            failed.then_some("the view failed"),
             &mut out,
             &mut Vec::new(),
         );
