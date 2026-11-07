@@ -12,9 +12,12 @@ transcripts hold 957 more inline Pillow snippets.
   take as many of their folders as tell them apart: `before/home.png` and `after/home.png` give
   `before-home-crop.png` and `after-home-crop.png`. `--box` and `--frac` repeat, `--box` ones
   first, to cut several regions out of each file: `NAME-crop-1`, `NAME-crop-2`…, and then
-  `--out` must be a directory. `--zoom N` enlarges each crop N times (above 0) with `zoom`'s
-  filter rule, so nearest-neighbour for a crop of up to 64 px and Lanczos otherwise, and
-  `--filter nearest|smooth` picks one; `--bg COLOR` flattens transparent frames as in `zoom`.
+  `--out` must be a directory; a run warns of numbered crops an earlier run left past its last
+  one, and of `NAME-crop-1` left when it writes the single `NAME-crop`. `--zoom N` enlarges each
+  crop N times (above 0) with `zoom`'s filter rule, so nearest-neighbour for a crop of up to
+  64 px and Lanczos otherwise, and `--filter nearest|smooth` picks one; an SVG is drawn at the
+  zoomed size, as `zoom` does, rather than enlarged. `--bg COLOR` flattens transparent frames as
+  in `zoom`.
   A box outside any of the images exits with 2 before anything is written, and so does an `--out`
   with an image extension for several files. `--sheet` also lays the crops out on
   `crop-sheet.png` beside them, each under its name (`home`, or `before/home`; with several boxes

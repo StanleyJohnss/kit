@@ -364,27 +364,58 @@ fn crop(ctx: &Ctx, args: CropArgs) -> Result<()> {
     }
     // Every box and the sheet are checked and sized before anything is written. The jobs of a
     // file's boxes follow each other, so the file is decoded once.
-    let mut boxes = Vec::new();
     let mut crops = Vec::new();
     let mut labels = Vec::new();
     for (job, name) in jobs.into_iter().zip(&names) {
+        // An SVG is drawn at the zoomed size, so the crop is cut from sharp pixels, and its box
+        // is scaled with it.
+        let mut input = job.input.clone();
+        let drawn = input.scaled(zoom);
+        let drawn_larger = input.svg.is_some() && zoom != 1.0;
+        if drawn_larger {
+            check_size(drawn.0, drawn.1, job.format)?;
+            input.draw_at(drawn);
+        }
+        let scale = |side: u32, drawn: u32| f64::from(drawn) / f64::from(side);
+        let (sx, sy) = (scale(input.width, drawn.0), scale(input.height, drawn.1));
         for (number, &spec) in specs.iter().enumerate() {
             let several = args.files.len() > 1;
             let area = region(spec, &job.input, several)?;
-            let to = (scale_side(f64::from(area[2]), zoom), scale_side(f64::from(area[3]), zoom));
+            let (area, to) = if drawn_larger {
+                let edge = |at: u32, factor: f64, max: u32| {
+                    ((f64::from(at) * factor).round() as u32).min(max)
+                };
+                let [x, y, w, h] = area;
+                let (left, top) = (edge(x, sx, drawn.0 - 1), edge(y, sy, drawn.1 - 1));
+                let right = edge(x + w, sx, drawn.0).max(left + 1);
+                let bottom = edge(y + h, sy, drawn.1).max(top + 1);
+                ([left, top, right - left, bottom - top], (right - left, bottom - top))
+            } else {
+                let side = |side: u32| scale_side(f64::from(side), zoom);
+                (area, (side(area[2]), side(area[3])))
+            };
             check_size(to.0, to.1, job.format)?;
             let path = match specs.len() {
                 1 => job.path.clone(),
-                _ => numbered(&job.path, number + 1),
+                _ => numbered(&job.path, number + 1, job.format),
             };
-            let mut crop = Job::new(job.input.clone(), path, job.format);
+            let mut crop = Job::new(input.clone(), path, job.format);
             crop.to = to;
-            boxes.push(area);
+            crop.area = Some(area);
             crops.push(crop);
             labels.push(match specs.len() {
                 1 => name.clone(),
                 _ => format!("{name} #{}", number + 1),
             });
+        }
+        // Crops of an earlier run that this one does not replace pass for its results.
+        let next = match specs.len() {
+            1 => numbered(&job.path, 1, job.format),
+            count => numbered(&job.path, count + 1, job.format),
+        };
+        if !exact {
+            let warning = stale_after(&next, "crops");
+            crops.last_mut().expect("a file has a box").warnings.extend(warning);
         }
     }
     check_paths(&crops, &[], exact)?;
@@ -400,10 +431,9 @@ fn crop(ctx: &Ctx, args: CropArgs) -> Result<()> {
         return Err(usage(format!("{path}: the sheet would replace it; pass another --out")));
     }
     let layout = args.sheet.then(|| crop_layout(&crops, specs.len(), &sheet)).flatten();
-    let mut next = boxes.iter();
     let (filter, bg) = (args.filter, args.bg);
     let (mut files, mut failure) = write_all(&crops, None, |job, image| {
-        let &[x, y, w, h] = next.next().expect("write_all makes each job once, in order");
+        let [x, y, w, h] = job.area?;
         let cut = image.crop_imm(x, y, w, h);
         Some(remake(job, &cut, filter, bg).unwrap_or(cut))
     });
@@ -421,10 +451,8 @@ fn crop(ctx: &Ctx, args: CropArgs) -> Result<()> {
 }
 
 /// `path` with `-N` before its extension: `home-crop.png` is `home-crop-2.png`.
-fn numbered(path: &Path, number: usize) -> PathBuf {
-    let name = format!("{}-{number}", path.file_stem().unwrap_or_default().to_string_lossy());
-    let extension = path.extension().unwrap_or_default().to_string_lossy();
-    parent(path).join(format!("{name}.{extension}"))
+fn numbered(path: &Path, number: usize, format: Format) -> PathBuf {
+    parent(path).join(format!("{}-{number}.{}", stem(path), format.extension()))
 }
 
 /// The sizes of the crops of `jobs` on the sheet at `path` and its layout: a row for each file
@@ -874,9 +902,14 @@ fn part_path(base: &Path, index: usize, format: Format) -> PathBuf {
 /// A warning when a strip after the last `count` of `base` exists: a longer image sliced there
 /// before left strips that would pass for this one's.
 fn stale_parts(base: &Path, count: usize, format: Format) -> Option<String> {
-    let next = part_path(base, count + 1, format);
+    stale_after(&part_path(base, count + 1, format), "parts")
+}
+
+/// A warning when `next`, the file a run would write after its last, exists: an earlier run
+/// left it, with the `what` after it.
+fn stale_after(next: &Path, what: &str) -> Option<String> {
     let name = next.file_name().unwrap_or_default().to_string_lossy().into_owned();
-    next.exists().then(|| format!("{name} and later parts are from an earlier run"))
+    next.exists().then(|| format!("{name} and later {what} are from an earlier run"))
 }
 
 /// Cuts the strip of `job` out of `image`, scaled by `scale`.
@@ -1177,6 +1210,8 @@ struct Job {
     format: Format,
     /// For a strip: its top row and height in the input.
     rows: Option<(u32, u32)>,
+    /// For a crop: its box in the image `load` returns.
+    area: Option<[u32; 4]>,
     /// The size of the result of `zoom` and `convert`.
     to: (u32, u32),
     /// Whether a result that is not older than the input is kept.
@@ -1188,7 +1223,7 @@ struct Job {
 impl Job {
     fn new(input: Input, path: PathBuf, format: Format) -> Job {
         let to = (input.width, input.height);
-        Job { input, path, format, rows: None, to, fresh: false, warnings: Vec::new() }
+        Job { input, path, format, rows: None, area: None, to, fresh: false, warnings: Vec::new() }
     }
 }
 
