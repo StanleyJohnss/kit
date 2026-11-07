@@ -884,6 +884,8 @@ mod tests {
                 log: PathBuf::new(),
                 url: None,
                 ready: false,
+                idle: None,
+                spec: None,
             }))
         };
         assert!(remove_stale(&kept, live).is_none());

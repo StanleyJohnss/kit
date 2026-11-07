@@ -35,8 +35,8 @@ been tried; the Mac's is unverified.
 
 TARGET is a site such as `localhost:4321` or `https://example.com`. `--serve[=NAME]` checks the
 project's dev server NAME of `[dev.servers]` (`web`, the `[dev]` command, by default) in its
-place, as in `kit shot`: the one this worktree runs, or one kit starts and stops after the
-results have printed. `--live` checks a production site over HTTP as well, or alone. The pages
+place, as in `kit shot`: the one this worktree runs, or one kit starts and keeps warm for the
+next call. `--live` checks a production site over HTTP as well, or alone. The pages
 are, in order:
 
 - `--page PATH`, repeated for more pages, on TARGET, the dev server and `--live` alike, each
