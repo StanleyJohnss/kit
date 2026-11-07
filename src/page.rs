@@ -2,7 +2,7 @@
 //! network idle, an element to wait for, fonts and a pause, and a fresh start when the dev
 //! server reloads the page.
 
-use std::cell::{Cell, RefCell};
+use std::cell::Cell;
 use std::collections::HashSet;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
@@ -588,8 +588,7 @@ impl Browser<'_> {
                 Driver::Webkit(browser.page(view, setup, bound.clone()).await?)
             }
         };
-        let (routes, shut, seeded) = (Routing::default(), Cell::new(false), RefCell::default());
-        Ok(Page { driver, routes, bound, shut, seeded })
+        Ok(Page { driver, routes: Routing::default(), bound, shut: Cell::new(false) })
     }
 }
 
@@ -662,8 +661,6 @@ pub struct Page {
     bound: Arc<bound::Bound>,
     /// Whether `shut` closed the page already, which leaves `close` nothing to do.
     shut: Cell<bool>,
-    /// The origins the page has opened a document of, whose `--auth` localStorage is set.
-    seeded: RefCell<HashSet<String>>,
 }
 
 enum Driver {
@@ -1015,24 +1012,6 @@ impl Page {
             Driver::Chromium(tab) => tab.remove_script(id).await,
             Driver::Webkit(tab) => tab.remove_script(id).await,
         }
-    }
-
-    /// Opens `url` as `goto` does, the first time the page opens its origin with `--auth`'s
-    /// localStorage items for it set before the page's scripts. The script that sets them goes
-    /// once the navigation is done, so a later document, after a logout that cleared them, does
-    /// not get them back.
-    async fn open_url(&self, setup: &Setup, url: &str, deadline: Instant) -> Result<()> {
-        let origin = url::Url::parse(url).map(|url| url.origin().ascii_serialization());
-        let first =
-            origin.as_ref().is_ok_and(|origin| self.seeded.borrow_mut().insert(origin.clone()));
-        let script = (setup.auth.as_ref().zip(origin.ok()))
-            .filter(|_| first)
-            .and_then(|(auth, origin)| auth.storage(&origin));
-        let Some(script) = script else { return self.goto(url, deadline).await };
-        let id = self.add_script(script).await?;
-        let opened = self.goto(url, deadline).await;
-        self.remove_script(&id).await?;
-        opened
     }
 
     /// Reports the main frame's documents, the requests and the page's errors to `net` until
@@ -1407,7 +1386,7 @@ async fn open_with<T>(
     } else {
         // The network-idle wait below decides whether the page came: it fails when no document
         // arrived and goes on with a busy page and a warning.
-        let opened = page.open_url(&load.setup, &load.url, deadline).await;
+        let opened = page.goto(&load.url, deadline).await;
         opened.map_err(|error| anyhow!("opening {}: {error}", load.bare_url()))?;
     }
     let watch = Watch {
@@ -1685,8 +1664,8 @@ pub fn trusted_origin(url: &url::Url) -> bool {
         }
 }
 
-/// A cookie, path `/`, for the host of the page at `url` in `engine`, from `from`'s name and
-/// value. Chromium sends Secure cookies to https and loopback origins, WebKit to https alone, as
+/// A cookie, path `/`, for the host of the page at `url` in `engine`, with a name and value
+/// `from` names in messages. Chromium sends Secure cookies to https and loopback origins, WebKit to https alone, as
 /// Playwright sets them; a name with a Secure prefix on another origin exits 2, since the
 /// engine refuses or never sends it there.
 fn host_cookie(
@@ -1706,8 +1685,7 @@ fn host_cookie(
             Engine::Chromium => "https or a loopback host",
             Engine::Webkit => "https under WebKit",
         };
-        let name = auth::named(name).unwrap_or("a name with a Secure prefix");
-        return Err(usage(format!("{from}: {name} needs {needs}, not {origin}")));
+        return Err(usage(format!("{from} needs {needs}, not {origin}")));
     }
     Ok(Cookie {
         url: url.to_string(),
@@ -1733,7 +1711,7 @@ pub fn cookies_for(setup: &Setup, engine: Engine, url: &str) -> Result<Vec<Cooki
         !setup.auth.as_ref().is_some_and(|auth| auth.covers(name, &parsed))
     };
     let cookie = |(name, value): &(String, String)| {
-        host_cookie("[page] cookies", engine, &parsed, (name, value), false)
+        host_cookie(&format!("[page] cookies: {name}"), engine, &parsed, (name, value), false)
     };
     setup.cookies.iter().filter(own).map(cookie).collect()
 }

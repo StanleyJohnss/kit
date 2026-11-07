@@ -168,9 +168,11 @@ kit: problems on 4 of 22 pages
   (where the cookies are Secure), only to https or loopback URLs on it. `[page] setup` is not
   replayed for these requests, so a link that needs the login a setup step makes gets the
   answer a guest gets. `--auth`'s session never goes with them either, so a link to
-  `/logout` cannot end it; under `--auth`, a link on TARGET's host that fails with 401 or
-  403, or after a redirect to another path, and a made-up page that answers 401 or 403,
-  print as notes ending `not checked: needs the session` instead of problems. A GET that
+  `/logout` cannot end it, and under `--auth` kit asks neither the links on the browsed
+  host nor the made-up page, whose answers would be a guest's; the browser views still
+  check those pages. The first page gets one note instead, with a count and no URLs:
+  `3 links on 127.0.0.1:8080 not checked over HTTP: --auth pages need the session`. Links
+  to other hosts are asked as before. A GET that
   answers 5xx or 429, or fails to connect or send other than
   by a timeout, is asked a second time, since a busy site fails some of 8 requests at once;
   after a 5xx or 429 kit waits for its `Retry-After` when that is 5 seconds or less, else 1

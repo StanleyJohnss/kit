@@ -203,27 +203,34 @@ transcript study AGENTS.md describes.
   - Playwright's storage state: `cookies` as given (domain, path, expires, httpOnly, secure,
     sameSite), set as Playwright's `addCookies` sets them, a domain with a leading dot for
     its subdomains too and one without it for that host alone, and the `localStorage` of
-    `origins`, set before the page's scripts in the first document of each origin a tab
-    opens, so a value the page renews or clears, at a logout, stays as the page left it;
+    `origins` (entries of one origin merge, a later item winning), set before the page's
+    scripts, `[page] init` included, in the first top document of each origin a tab shows,
+    after a redirect or a click to another origin too; a value the page renews or clears
+    later, at a logout, stays as the page left it;
   - a Netscape cookie file as `curl -c` or Python's `MozillaCookieJar` writes it,
     `#HttpOnly_` lines included; an expiry of 0 or none is a session cookie.
 
-  Each tab gets the file's cookies once, before its first page, so a session the site renews
-  stays renewed in that tab; the next tab starts from the file again, so a session whose
-  refresh token is used once and replaced (rotation) can be signed out by a later tab
-  replaying the old one: take a fresh file for each call there. The cookies win over
-  `[page] cookies` of the same name on the same host. Only the browser tabs get the session:
-  `kit site check`'s link, image, robots and sitemap requests go without it, so a link to
-  `/logout` cannot end it, and `--live` checks production as crawlers see it, signed out;
-  `--auth` without TARGET or `--serve` exits 2. Expired cookies are dropped with one warning
-  that counts them. A malformed file exits 2 naming its line or key, and so does a cookie
-  the browser would refuse: a `__Secure-` or `__Http-` name without Secure, `__Http-` or
-  `__Host-Http-` without HttpOnly, `__Host-` without Secure, the path `/` and a host-only
-  domain. A target that is a file exits 2 too: a session needs an http or https page.
-  Session files hold secrets: kit prints none of their values, or a cookie name that could
-  hold one (with `=`, `;`, whitespace or control characters), in text, `--json`, errors or
-  warnings, and a FILE inside a git repository that git does not ignore, or cannot be asked
-  about, exits 2; keep it in `runtime/` or the job's tmp folder.
+  A stored cookie goes only to the browsed hosts: one whose domain is such a host or a
+  parent domain of it. kit leaves out the others with one warning that counts them. Each
+  tab gets the cookies once, before its first page, so a cookie the site renews stays
+  renewed in that tab. Within one call every new tab starts again from the file, so a site
+  that rotates refresh tokens (each refresh replaces the token and revokes the old one) may
+  sign the session out once the first tab refreshes it, and the later tabs fail; running
+  them one at a time does not help. For such a site take a file whose access token is
+  still valid, so that no tab needs to refresh. The cookies win over `[page] cookies` of the
+  same name on the same host. Only the browser tabs get the session: `kit site check`'s
+  HTTP requests go without it, so a link to `/logout` cannot end it, and `--live` checks
+  production as crawlers see it, signed out; `--auth` without TARGET or `--serve` exits 2.
+  Expired cookies are dropped with one warning that counts them. A malformed file exits 2
+  naming its line (Netscape), an index such as `cookies[3]`, or "one of its keys", and so
+  does a cookie the browser would refuse: a `__Secure-` or `__Http-` name without Secure,
+  `__Http-` or `__Host-Http-` without HttpOnly, `__Host-` without Secure, the path `/` and
+  a host-only domain. A target that is a file exits 2 too: a session needs an http or https
+  page. Session files hold secrets: kit prints none of their values or cookie names, in
+  text, `--json`, errors or warnings. A FILE inside a git repository that git does not
+  ignore exits 2, and so does one kit cannot ask git about (git missing, a broken `.git`,
+  a name that is not UTF-8); only git's "not a git repository" lets a file through
+  unasked. Keep it in `runtime/` or the job's tmp folder.
 - The browser commands share one Chromium per machine, one per executable, switches (the proxy
   among them) and rendering environment: `TZ`, `LANG`, `LANGUAGE`, `LC_*` and `FONTCONFIG_*`,
   which Chromium takes from the command that starts it, so a command with other values gets a

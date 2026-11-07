@@ -383,7 +383,7 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
     if let Some(auth) = &mut auth {
         auth.bind([url.as_str()], &engines)?;
     }
-    setup.auth = auth.map(std::sync::Arc::new);
+    setup.auth = auth.map(page::auth::Auth::ready);
     let load = Load {
         url,
         wait_for: args.wait_for.clone(),
