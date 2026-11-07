@@ -5,8 +5,10 @@ use std::collections::HashSet;
 use std::ffi::OsString;
 use std::io::{self, ErrorKind, PipeReader, Read};
 use std::os::fd::AsRawFd;
+use std::panic::{self, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::Mutex;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -38,6 +40,13 @@ const LINE_BYTES: usize = 4 * LINE_CHARS;
 
 /// How long a `plan` command may take without `--timeout`.
 const PLAN_TIMEOUT: u64 = 60;
+
+/// How many `plan` commands run at once without `--jobs`.
+const PLAN_JOBS: u64 = 4;
+
+/// The reads of a pipe kit still makes after a plan's leader exited and its group was swept:
+/// what a helper outside the group keeps writing is not waited for.
+const DRAIN_READS: usize = 64;
 
 /// What `kit test` read before it would start the stages.
 pub struct Plan<'a, 'c> {
@@ -105,33 +114,33 @@ struct Line {
 impl Plan<'_, '_> {
     pub fn show(&self) -> Result<()> {
         let files = self.changes.map(|(_, _, files)| &files[..]);
-        if self.stages.iter().any(|stage| stage.plan.is_some()) {
+        let mut lines: Vec<Line> = self.all.iter().map(|stage| self.line(stage, files)).collect();
+        // A stage the host refuses makes a run exit 2 before any stage starts, so none runs.
+        if let Some(refused) = lines.iter().find(|line| line.action == "blocked") {
+            let why =
+                format!("{} is blocked, so a run exits 2 before any stage starts", refused.name);
+            for line in &mut lines {
+                if matches!(line.action, "runs" | "reused" | "carried") {
+                    (line.action, line.why) = ("blocked", Some(why.clone()));
+                }
+            }
+        }
+        // The stages a run would run, with their plan commands.
+        let planned: Vec<usize> = (self.all.iter().zip(&lines).enumerate())
+            .filter(|(_, (stage, line))| stage.plan.is_some() && line.action == "runs")
+            .map(|(index, _)| index)
+            .collect();
+        if !planned.is_empty() {
             process::catch_signals();
         }
-        let mut lines: Vec<Line> = self.all.iter().map(|stage| self.line(stage, files)).collect();
-        // The plan commands of the stages a run would run, side by side, each spawned on the
-        // thread that waits for it so that it dies with kit.
-        let timeout = Duration::from_secs(self.args.timeout.unwrap_or(PLAN_TIMEOUT));
-        let (root, vars) = (self.root, self.vars);
-        let planned: Vec<(usize, Result<Vec<String>>)> = thread::scope(|scope| {
-            let threads: Vec<_> = (self.all.iter().zip(&lines).enumerate())
-                .filter_map(|(index, (stage, line))| {
-                    let command = stage.plan.as_deref().filter(|_| line.action == "runs")?;
-                    let run = move || dry_run(root, vars, timeout, stage, command);
-                    Some((index, scope.spawn(run)))
-                })
-                .collect();
-            let joined = threads.into_iter().map(|(index, thread)| {
-                let name = &self.all[index].name;
-                (
-                    index,
-                    thread.join().unwrap_or_else(|_| Err(anyhow!("the plan of {name} panicked"))),
-                )
-            });
-            joined.collect()
-        });
-        for (index, plan) in planned {
-            lines[index].plan = plan?;
+        for (index, plan) in self.dry_runs(&planned) {
+            lines[index].plan = match plan {
+                Ok(plan) => plan,
+                Err(error) => vec![format!("kit: plan failed: {error:#}")],
+            };
+        }
+        if process::interrupted() != 0 {
+            bail!("interrupted");
         }
         let report = Report {
             base: self.changes.map(|(base, _, _)| base.as_str()),
@@ -175,6 +184,50 @@ impl Plan<'_, '_> {
             }
         }
         Ok(())
+    }
+
+    /// The output of the `plan` commands of the stages `all[index]` for each index, up to
+    /// `--jobs` at once, 4 by default, and those of the stages with a `lock` one at a time. Each
+    /// is spawned on the worker thread that waits for it, so that it dies with kit.
+    fn dry_runs(&self, planned: &[usize]) -> Vec<(usize, Result<Vec<String>>)> {
+        let timeout = Duration::from_secs(self.args.timeout.unwrap_or(PLAN_TIMEOUT));
+        let (root, vars) = (self.root, self.vars);
+        // What a worker takes at once: a stage, or every stage with a lock, in turn.
+        let (locked, free): (Vec<usize>, Vec<usize>) =
+            planned.iter().partition(|&&index| self.all[index].lock.is_some());
+        let mut units: Vec<Vec<usize>> = free.into_iter().map(|index| vec![index]).collect();
+        if !locked.is_empty() {
+            units.insert(0, locked);
+        }
+        let jobs = (self.args.jobs.unwrap_or(PLAN_JOBS) as usize).min(units.len());
+        let queue = Mutex::new(units.into_iter());
+        let done = Mutex::new(Vec::new());
+        thread::scope(|scope| {
+            for _ in 0..jobs {
+                scope.spawn(|| {
+                    loop {
+                        let Some(unit) = queue.lock().ok().and_then(|mut queue| queue.next())
+                        else {
+                            return;
+                        };
+                        for index in unit {
+                            if process::interrupted() != 0 {
+                                return;
+                            }
+                            let stage = &self.all[index];
+                            let command = stage.plan.as_deref().unwrap_or_default();
+                            let run = || dry_run(root, vars, timeout, stage, command);
+                            let plan = panic::catch_unwind(AssertUnwindSafe(run))
+                                .unwrap_or_else(|_| Err(anyhow!("its thread panicked")));
+                            if let Ok(mut done) = done.lock() {
+                                done.push((index, plan));
+                            }
+                        }
+                    }
+                });
+            }
+        });
+        done.into_inner().unwrap_or_default()
     }
 
     fn line(&self, stage: &Stage, files: Option<&[String]>) -> Line {
@@ -294,7 +347,11 @@ impl Plan<'_, '_> {
 
 /// The first lines the stage's `plan` command prints, at the project root with the variables
 /// the stage would get and its env without `{port}`, read from a pipe: kit keeps the first
-/// `PLAN_LINES` and drops the rest, but reads to the end, so the command's exit shows.
+/// `PLAN_LINES` and drops the rest, but reads to the end, so the command's exit shows. The read
+/// ends when the pipe does, or when the command's shell exits: what it left in its group then
+/// goes, and only what is in the pipe already is read, so a helper of its own that keeps the
+/// pipe open does not hold the plan. On a timeout or a signal the group gets SIGINT, SIGTERM
+/// and SIGKILL, as a stage does.
 fn dry_run(
     root: &Path,
     vars: &[(&str, Option<OsString>)],
@@ -322,14 +379,19 @@ fn dry_run(
     // Its copies of the pipe's writing end, so the read sees the output end.
     drop(sh);
     let mut child = spawned.context("starting sh")?;
+    let pid = child.id() as libc::pid_t;
     let mut lines = Lines::default();
-    let read = lines.read(&mut reader, deadline);
-    // At the end of the output the command gets until the deadline to exit; else it ends now.
+    let read = lines.read(&mut reader, deadline, || process::exited(pid).unwrap_or(true));
+    // At the end of the output the command gets until the deadline to exit; once its shell
+    // exited, it is done; else it ends now.
     let until = match read {
-        Ok(true) => deadline,
+        Ok(ReadEnd::End | ReadEnd::Exited) => deadline,
         _ => Instant::now(),
     };
-    let (end, status, _) = process::finish(&mut child, started, until, process::Stop::Sweep)?;
+    let (end, status, _) = process::finish(&mut child, started, until, process::Stop::Grace)?;
+    if let Ok(ReadEnd::Exited) = read {
+        lines.drain(&mut reader);
+    }
     read?;
     let mut lines = lines.lines;
     match end {
@@ -355,33 +417,72 @@ struct Lines {
     partial: Vec<u8>,
 }
 
+/// How `Lines::read` stopped.
+enum ReadEnd {
+    /// The pipe ended.
+    End,
+    /// The command's shell exited with the pipe still open.
+    Exited,
+    /// The deadline passed or kit got a signal.
+    Cut,
+}
+
 impl Lines {
-    /// Reads `reader` until its end, true, or until `deadline` passes or kit gets a signal,
-    /// false.
-    fn read(&mut self, reader: &mut PipeReader, deadline: Instant) -> Result<bool> {
-        let mut buffer = [0; 8192];
+    /// Reads `reader` until its end, until `exited` says the command's shell exited, or until
+    /// `deadline` passes or kit gets a signal.
+    fn read(
+        &mut self,
+        reader: &mut PipeReader,
+        deadline: Instant,
+        exited: impl Fn() -> bool,
+    ) -> Result<ReadEnd> {
         loop {
             let left = deadline.saturating_duration_since(Instant::now());
             if left.is_zero() || process::interrupted() != 0 {
-                return Ok(false);
+                return Ok(ReadEnd::Cut);
             }
-            let wait = left.min(Duration::from_millis(100)).as_millis() as libc::c_int;
-            let mut poll =
-                libc::pollfd { fd: reader.as_raw_fd(), events: libc::POLLIN, revents: 0 };
-            // SAFETY: poll writes only into `poll`, which outlives the call.
-            if unsafe { libc::poll(&mut poll, 1, wait) } <= 0 {
-                continue;
-            }
-            match reader.read(&mut buffer) {
-                Ok(0) => {
+            let wait = left.min(Duration::from_millis(100));
+            match self.read_some(reader, wait)? {
+                Some(false) => {
                     self.end_line();
-                    return Ok(true);
+                    return Ok(ReadEnd::End);
                 }
-                Ok(read) => self.add(&buffer[..read]),
-                Err(error) if error.kind() == ErrorKind::Interrupted => {}
-                Err(error) => return Err(error).context("reading the plan's output"),
+                _ if exited() => return Ok(ReadEnd::Exited),
+                _ => {}
             }
         }
+    }
+
+    /// Reads what `reader` holds within `wait`: Some(true) when it read bytes, Some(false) at
+    /// the pipe's end, None when nothing came.
+    fn read_some(&mut self, reader: &mut PipeReader, wait: Duration) -> Result<Option<bool>> {
+        let mut buffer = [0; 8192];
+        let mut poll = libc::pollfd { fd: reader.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+        let wait = wait.as_millis() as libc::c_int;
+        // SAFETY: poll writes only into `poll`, which outlives the call.
+        if unsafe { libc::poll(&mut poll, 1, wait) } <= 0 {
+            return Ok(None);
+        }
+        match reader.read(&mut buffer) {
+            Ok(0) => Ok(Some(false)),
+            Ok(read) => {
+                self.add(&buffer[..read]);
+                Ok(Some(true))
+            }
+            Err(error) if error.kind() == ErrorKind::Interrupted => Ok(None),
+            Err(error) => Err(error).context("reading the plan's output"),
+        }
+    }
+
+    /// Reads what the pipe holds now, after the command's group has gone, up to `DRAIN_READS`
+    /// reads.
+    fn drain(&mut self, reader: &mut PipeReader) {
+        for _ in 0..DRAIN_READS {
+            if !matches!(self.read_some(reader, Duration::ZERO), Ok(Some(true))) {
+                break;
+            }
+        }
+        self.end_line();
     }
 
     fn add(&mut self, mut bytes: &[u8]) {

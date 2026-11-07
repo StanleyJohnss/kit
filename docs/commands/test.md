@@ -93,8 +93,13 @@ e2e ok 95.4s runtime/kit/test/20261029-200418/e2e.log
   at the project root also with `--on`, with the variables a stage gets and the stage's `env`
   but values with `{port}`. kit reads its output to the end and shows its first 10 lines that
   are not blank, each cut to 200 characters, with `kit: plan ended with exit N` or `kit: plan
-  timed out after Ns` after them, so keep its exit status: no `| tail -1`. The plan commands
-  of the stages run side by side and get 60 s each, or `--timeout`. A plan command must write
+  timed out after Ns` after them, so keep its exit status: no `| tail -1`. Up to `--jobs`
+  plan commands run at once, 4 by default, those of stages with `lock` one at a time, and each
+  gets 60 s, or `--timeout`; one that runs out gets SIGINT, SIGTERM at 3 s and SIGKILL at 5 s,
+  as a stage does. kit stops reading once the plan's shell exits: it kills what the shell left in
+  its group and shows only what the pipe already holds, so a helper that keeps the pipe open
+  does not hold the plan. A plan kit cannot start shows `kit: plan failed: …` under its stage,
+  and the others still show. A plan command must write
   nothing and build nothing: it is the one thing `--plan` runs. It is not part of the stage's
   definition.
 - `--changed` takes the files changed since the merge base with origin's default branch
@@ -130,7 +135,8 @@ e2e ok 95.4s runtime/kit/test/20261029-200418/e2e.log
 
   What a run would do: `runs`, `reuses its pass`, `carries its pass`, `skipped`, or `blocked`
   with `--on` for a stage the host cannot run (`{port} cannot be reserved on ALIAS, so a run
-  exits 2`), and why, where the matches don't say it: `any change picks it`, `needed by e2e`,
+  exits 2`), and then every other stage a run would run, reuse or carry is `blocked` too (`e2e is
+  blocked, so a run exits 2 before any stage starts`) and no plan command runs; and why, where the matches don't say it: `any change picks it`, `needed by e2e`,
   `manual: …`, `not in profile P`, `no file under its paths changed` (`no file changed` for a
   stage without `paths`), `paths = []: only --all runs it`, `tied by needs to a stage that
   runs` or `--force` for a stage with a pass that runs anyway. Then the

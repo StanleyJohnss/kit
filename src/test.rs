@@ -65,9 +65,10 @@ pub struct Args {
     /// Run the stages even where they passed on this code, or a pass carries to it.
     #[arg(long)]
     force: bool,
-    /// Run up to N stages at once, each under its slots and after the stages it needs.
-    #[arg(long, value_name = "N", default_value_t = 1, value_parser = clap::value_parser!(u64).range(1..))]
-    jobs: u64,
+    /// Run up to N stages at once, each under its slots and after the stages it needs
+    /// [default: 1; with --plan, up to 4 plan commands at once].
+    #[arg(long, value_name = "N", value_parser = clap::value_parser!(u64).range(1..))]
+    jobs: Option<u64>,
     /// The directory for the runs' logs [default: test/ in kit's output directory].
     #[arg(long)]
     out: Option<PathBuf>,
@@ -731,7 +732,8 @@ pub fn run(ctx: &Ctx, mut args: Args) -> Result<()> {
                 // The stages it needs come earlier in run order, so they are in `done` or running.
                 let waiting =
                     stage.needs.iter().any(|need| result_of(need, &stages, &done).is_none());
-                if waiting || running >= args.jobs || (locked && stage.lock.is_some()) {
+                let jobs = args.jobs.unwrap_or(1);
+                if waiting || running >= jobs || (locked && stage.lock.is_some()) {
                     continue;
                 }
                 started_at[index] = true;
