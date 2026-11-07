@@ -248,10 +248,9 @@ Flags, with what agents used in ~480 scratch scripts:
   Playwright's `clock.pauseAt` does: each timer, interval and animation frame due by then runs
   once, at that moment, and none runs after. An exception one of them throws is a
   `page error:` warning. Since those timers may start requests, kit then waits up to 3 s more
-  for network idle: no request in flight for 500 ms counted from when the clock moved, so the
-  requests the timers started have time to be reported (a page with a long poll never gets
-  there, and has a warning; a network with no request since the clock moved has none), then
-  for fonts and `--settle`, before it hides, unsticks or scrolls anything. A frame drawn from the
+  for no request to be in flight for 500 ms counted from when the clock moved (a page with a
+  long poll never gets there, and has a warning), then for fonts and `--settle`, before it
+  hides, unsticks or scrolls anything. A frame drawn from the
   `requestAnimationFrame` timestamp or `performance.now()`, which read 10000, is then the same
   in every run, and with `--clock` so is one drawn from `Date`. A frame that counts its
   callbacks still depends on how long the page took to load. A page or same-origin frame
@@ -369,16 +368,16 @@ Each capture:
    unsticks with `--unstick`, then for
    each screenshot scrolls to the match with `--selector`, freezes the animations with `--freeze` and takes it.
    A still page is one where, for two frames in a row, no finite animation or transition on
-   the document's timeline runs, no element or text of the document changes, the page does
-   not scroll and no layout box moves or resizes: an HTML element's offset box, an SVG
-   element's `getBBox`, the document's scroll size. An infinite animation, a scroll-driven one
-   and a transform do not hold the wait by themselves, but an infinite one that moves layout
-   boxes, such as one of `width` or `top`, holds it to the 400 ms bound. A wait that fails in
-   the page, or a page that draws no frames, gets the fixed 400 ms pause instead. The wait
-   sees none of these, so a page with them needs `--settle MS` or a `--wait-js` expression
-   that is true once it is drawn: content a timer, an idle callback or a worker adds after the
-   page held still; what draws without moving a box (a canvas, WebGL, video, SMIL color or
-   `transform` animations, style sheet rules a script changes); and
+   the document's timeline runs, no element or text of the document changes, the window does
+   not scroll and no HTML element's offset box moves or resizes, nor the document's scroll
+   size. An infinite animation, a scroll-driven one and a transform do not hold the wait by
+   themselves, but an infinite one that moves layout boxes, such as one of `width` or `top`,
+   holds it to the 400 ms bound. A wait that fails in the page gets the fixed 400 ms pause
+   instead. The wait sees none of these, so a page with them needs `--settle MS` or a
+   `--wait-js` expression that is true once it is drawn: content a timer, an idle callback or
+   a worker adds after the page held still; what draws without moving an HTML box (a canvas,
+   WebGL, video, SVG geometry and SMIL animations, style sheet rules a script changes); the
+   scrolling of an element inside the page; and
    changes inside shadow roots or iframes, of which only the host's or frame's box counts;
 4. starts over, up to three times, when the dev server reloads the page in between.
 

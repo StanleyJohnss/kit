@@ -223,23 +223,22 @@ impl Net {
     /// its load event fired, or its own document request failed, and no request but the held
     /// ones has been in flight for 500 ms since it committed.
     pub fn idle(&self) -> bool {
-        let Some((loader, _)) = &self.current else { return false };
+        let Some((loader, committed)) = &self.current else { return false };
         let ours = |(id, from, _): &(String, String, Instant)| {
             from == loader && self.failed.contains_key(id)
         };
         let failed = self.documents.iter().any(ours);
-        (self.loaded.contains(loader) || failed) && self.quiet().is_some_and(|quiet| quiet >= QUIET)
+        let quiet = self.quiet_since(*committed).is_some_and(|since| since >= QUIET);
+        (self.loaded.contains(loader) || failed) && quiet
     }
 
-    /// How long no request but the held ones has been in flight: since the last one ended,
-    /// however long ago, or since the document the main frame shows committed, when that came
-    /// later; None while one is, or before a document commits.
-    pub fn quiet(&self) -> Option<Duration> {
-        let (_, committed) = self.current.as_ref()?;
+    /// How long no request but the held ones has been in flight, counted from `start` at the
+    /// earliest; None while one is.
+    pub fn quiet_since(&self, start: Instant) -> Option<Duration> {
         if self.in_flight.keys().any(|id| !self.held.contains(id)) {
             return None;
         }
-        Some(self.changed.map_or(*committed, |changed| changed.max(*committed)).elapsed())
+        Some(self.changed.map_or(start, |changed| changed.max(start)).elapsed())
     }
 
     /// How many document requests of the main frame have started.

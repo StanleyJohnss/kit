@@ -1568,26 +1568,21 @@ impl Watch {
         settle(page, &self.load, deadline, &self.warnings).await
     }
 
-    /// Waits until no request that network idle counts has been in flight for 500 ms, counted
-    /// from now at the earliest so that the requests the clock's timers just started have
-    /// time to be reported, for 3 s at most and not past `deadline`, so that a long poll or a
-    /// request that never ends costs no more. A network still busy then is a warning; one
-    /// with no request in flight and none ended since now is idle, however short the wait.
+    /// Waits until no request that network idle counts has been in flight for 500 ms since
+    /// now, for 3 s at most and not past `deadline`, so that a long poll or a request that
+    /// never ends costs no more; a network still busy then is a warning.
     async fn quiet(&self, deadline: Instant) {
         let start = Instant::now();
         let until = (start + Duration::from_secs(3)).min(deadline.max(start));
         loop {
-            let waited = start.elapsed();
-            let quiet = self.net.lock().unwrap().quiet();
-            if quiet.is_some_and(|quiet| quiet.min(waited) >= net::QUIET) {
+            let quiet = self.net.lock().unwrap().quiet_since(start);
+            if quiet.is_some_and(|quiet| quiet >= net::QUIET) {
                 return;
             }
             if Instant::now() >= until {
-                if quiet.is_none_or(|quiet| quiet < waited) {
-                    let warning = "the network was still busy after --freeze-scripts stopped \
-                                   the clock, so requests its timers started may be missing";
-                    self.warnings.lock().unwrap().push(warning.into());
-                }
+                let warning = "the network was still busy after --freeze-scripts stopped the clock, \
+                               so requests its timers started may be missing";
+                self.warnings.lock().unwrap().push(warning.into());
                 return;
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
@@ -1871,19 +1866,23 @@ async fn settle(
     match load.settle {
         Settle::Pause(pause) => tokio::time::sleep(pause).await,
         Settle::Still => {
-            // The script ends itself at `PAUSE`; the bound here only covers a page that stops
-            // answering. A script that fails makes the fixed pause kit used to make instead.
+            // The script ends itself at `PAUSE`. A page too busy to answer by `STILL_BOUND` goes
+            // on as after the fixed pause, once kit has told the script to stop; a script that
+            // failed in the page makes the fixed pause kit used to make instead.
             let start = Instant::now();
             let script = format!("{STILL}({})", PAUSE.as_millis());
             let still = evaluate::<Option<bool>>(page, script);
-            let failed = match tokio::time::timeout(STILL_BOUND, still).await {
-                Ok(Ok(still)) => still.is_none(),
-                Ok(Err(Stop::Failed(_))) => true,
-                Ok(Err(stop)) => return Err(stop),
-                Err(_) => false,
-            };
-            if failed {
-                tokio::time::sleep(PAUSE.saturating_sub(start.elapsed())).await;
+            match tokio::time::timeout(STILL_BOUND, still).await {
+                Ok(still) => {
+                    if still?.is_none() {
+                        tokio::time::sleep(PAUSE.saturating_sub(start.elapsed())).await;
+                    }
+                }
+                Err(_) => {
+                    let stop = "globalThis[Symbol.for('kit.still.stop')]?.(), true";
+                    let stop = evaluate::<bool>(page, stop.into());
+                    let _ = tokio::time::timeout(Duration::from_millis(100), stop).await;
+                }
             }
         }
     }
@@ -1891,24 +1890,30 @@ async fn settle(
 }
 
 /// How long kit waits for `STILL`, which ends itself at `PAUSE`, before it goes on without it.
-const STILL_BOUND: Duration = Duration::from_millis(600);
+const STILL_BOUND: Duration = PAUSE.saturating_add(Duration::from_millis(200));
 
 /// `Settle::Still`, a function of the most milliseconds it waits: resolves to true once no
 /// finite animation or transition on the document's timeline runs, no element or text changed,
-/// the page did not scroll and every element's layout box stayed where it was, for two frames
-/// in a row, to false when the time ran out first, and to null when it failed. An infinite
-/// animation, a scroll-driven one and a transform (which leaves the layout box alone) do not
-/// hold it. An SVG element's box is its `getBBox`, which its own transform leaves alone too.
-/// Frames, timers and time come from the browser's own `requestAnimationFrame`, `setTimeout`
-/// and `performance`, which kit's clock keeps in `builtins` when it replaces them. A timer
-/// ends the wait at the bound even when no frame comes, and the wait stops observing then.
+/// the window did not scroll and every HTML element's layout box stayed where it was, for two
+/// frames in a row, to false when the time ran out first or kit stopped it, and to null when
+/// it failed. An infinite animation, a scroll-driven one, a transform (which leaves the layout
+/// box alone) and SVG geometry do not hold it. Frames, timers and time come from the browser's
+/// own `requestAnimationFrame`, `setTimeout` and `performance`, which kit's clock keeps in
+/// `builtins` when it replaces them. A timer ends the wait at the bound even when no frame
+/// comes, and `globalThis[Symbol.for('kit.still.stop')]()` ends it at once.
 const STILL: &str = "(async (most) => {
   let observer;
   let timer;
   const builtins = globalThis.__pwClock?.builtins ?? globalThis;
+  const key = Symbol.for('kit.still.stop');
+  let stop;
   try {
     let over = false;
-    const end = new Promise((resolve) => (timer = builtins.setTimeout(resolve, most)));
+    const end = new Promise((resolve) => {
+      timer = builtins.setTimeout(resolve, most);
+      stop = resolve;
+    });
+    globalThis[key] = stop;
     end.then(() => (over = true));
     const frame = () =>
       Promise.race([new Promise((resolve) => builtins.requestAnimationFrame(resolve)), end]);
@@ -1920,21 +1925,12 @@ const STILL: &str = "(async (most) => {
       });
     const layout = () => {
       const root = document.documentElement;
-      const scroller = document.scrollingElement;
       let hash = 0;
       const add = (value) => (hash = (Math.imul(hash, 31) + Math.round(value * 4)) | 0);
       [root?.scrollWidth ?? 0, root?.scrollHeight ?? 0, scrollX, scrollY].forEach(add);
-      [scroller?.scrollLeft ?? 0, scroller?.scrollTop ?? 0].forEach(add);
       for (const node of document.querySelectorAll('*')) {
-        if (node instanceof HTMLElement) {
-          [node.offsetLeft, node.offsetTop, node.offsetWidth, node.offsetHeight].forEach(add);
-        } else if (node instanceof SVGGraphicsElement) {
-          // An engine may refuse the box of an element it does not render.
-          const box = (() => {
-            try { return node.getBBox(); } catch { return null; }
-          })();
-          [box?.x ?? 0, box?.y ?? 0, box?.width ?? 0, box?.height ?? 0].forEach(add);
-        }
+        if (!(node instanceof HTMLElement)) continue;
+        [node.offsetLeft, node.offsetTop, node.offsetWidth, node.offsetHeight].forEach(add);
       }
       return hash;
     };
@@ -1957,6 +1953,7 @@ const STILL: &str = "(async (most) => {
   } finally {
     builtins.clearTimeout(timer);
     observer?.disconnect();
+    if (globalThis[key] === stop) delete globalThis[key];
   }
 })";
 
