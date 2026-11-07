@@ -108,8 +108,11 @@ pub enum Command {
 )))]
 pub struct Args {
     /// The site, such as localhost:4321 or https://example.com; optional with --live.
-    #[arg(required_unless_present_any = ["live", "serve"], conflicts_with = "serve")]
+    #[arg(required_unless_present_any = ["live", "serve", "help_steps"], conflicts_with = "serve")]
     target: Option<String>,
+    /// Print the grammar of a steps file, as `kit skill steps` does.
+    #[arg(long, hide = true, alias = "steps-help")]
+    help_steps: bool,
     /// Check the project's dev server NAME of [dev.servers], web by default, in place of
     /// TARGET: the one this worktree runs, or one kit dev starts and kit stops after the run.
     #[arg(long, value_name = "NAME", num_args = 0..=1, require_equals = true)]
@@ -298,6 +301,9 @@ pub fn run(ctx: &Ctx, command: Command) -> Result<()> {
         Command::Check(args) => args,
         Command::Status(args) => return status::run(ctx, args),
     };
+    if args.help_steps {
+        return crate::skill::run(ctx.json, Some("steps"));
+    }
     let target = args.target.as_deref().map(site_url).transpose()?;
     let live = args.live.as_deref().map(|live| {
         let url = Url::parse(live).ok().filter(|url| url.scheme() == "https");

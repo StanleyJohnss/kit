@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 
 mod hint;
 
-pub use hint::{not_a_command, sheet};
+pub use hint::not_a_command;
 
 use super::{Plan, engine_tag, hide_caret, screenshot, write_capture};
 use crate::browser::View;
@@ -389,7 +389,7 @@ pub fn read(path: &Path, flag: &str, target: &str, slice: bool, mobile: bool) ->
     let text = std::fs::read_to_string(path)
         .map_err(|error| usage(format!("{flag} {file_name}: {error}")))?;
     let file: File = toml::from_str(&text)
-        .map_err(|error| usage(hint::toml_error(&file_name.to_string(), &text, &error)))?;
+        .map_err(|error| hint::toml_error(&file_name.to_string(), &text, &error))?;
     let base = url::Url::parse(target).map_err(|error| usage(format!("{target}: {error}")))?;
     let first = Stage { label: "the target".into(), url: target.into(), steps: Vec::new() };
     let mut stages = vec![first];
@@ -402,9 +402,8 @@ pub fn read(path: &Path, flag: &str, target: &str, slice: bool, mobile: bool) ->
     let dir = path.parent().unwrap_or(Path::new("."));
     for (index, mut fields) in file.steps.into_iter().enumerate() {
         let number = index + 1;
-        let fail = |message: String| {
-            usage(hint::grammar(&format!("{file_name}: step {number}: {message}")))
-        };
+        let fail =
+            |message: String| output::usage_steps(format!("{file_name}: step {number}: {message}"));
         let timeout = fields.timeout.map(Duration::from_millis);
         let frame = match fields.frame.take() {
             Some(Frame::One(css)) => vec![css],
@@ -424,8 +423,10 @@ pub fn read(path: &Path, flag: &str, target: &str, slice: bool, mobile: bool) ->
         if frame.iter().any(|css| css.trim().is_empty()) {
             return Err(fail("frame: a selector is blank".into()));
         }
-        for css in action.selectors().into_iter().chain(frame.iter().map(String::as_str)) {
-            if let Some(why) = hint::selector(key, css) {
+        let framed = frame.iter().map(|css| ("frame", css.as_str()));
+        let acted = action.selectors().into_iter().map(|css| (key, css));
+        for (name, css) in acted.chain(framed) {
+            if let Some(why) = hint::selector(name, css) {
                 return Err(fail(why));
             }
             selectors.push((format!("{file_name}: step {number}"), css.to_owned()));
@@ -641,7 +642,7 @@ fn parse(
         return Err(with_example(message));
     }
     if on.is_some() && press.is_none() && dispatch.is_none() {
-        return Err("on goes with press and dispatch".into());
+        return Err(with_example("on goes with press and dispatch"));
     }
     let quoted = |value: &str| format!(" {value:?}");
     let mut actions = Vec::new();
@@ -1214,7 +1215,7 @@ async fn check_selectors(page: &Page, steps: &Steps) -> Result<Option<anyhow::Er
 }})()"
     );
     let invalid: String = evaluate(page, script).await?;
-    Ok((!invalid.is_empty()).then(|| usage(hint::grammar(&invalid))))
+    Ok((!invalid.is_empty()).then(|| output::usage_steps(invalid)))
 }
 
 /// Runs every stage in one tab and returns the failed steps, followed by the reload or other

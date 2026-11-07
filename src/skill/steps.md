@@ -65,8 +65,8 @@ with `wait = "CSS"` or `expect-url`. A file without `shot` steps writes no image
 
 ## Mistakes and the form that works
 
-kit does not translate Playwright's selectors or keys; an error names the form below and ends
-with `kit skill steps`.
+kit does not translate Playwright's selectors or keys; an error names the form below, and its pointer is `kit skill steps`.
+`kit shot --help-steps` prints this sheet.
 
 - `click = "button:has-text('Save')"`, `text=Save`: write `click-text = "Save"`. Check text with `expect-text = "Saved"`, and `in = "#toast"` looks in one element. `click-text` takes no `in`: for one of several matches click a more specific CSS selector.
 - `li >> nth=1`, `:nth-match(`: use `li:nth-child(2)` or a more specific selector such as `[data-id=second] button`.

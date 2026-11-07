@@ -1,61 +1,52 @@
-//! What an error in a steps file says besides what went wrong: the form that works, and where
-//! the grammar is. Agents bring Playwright's selectors and keys with them, and kit names the
-//! step that takes their place instead of translating them.
+//! What an error in a steps file says besides what went wrong: the form that works. Agents bring
+//! Playwright's selectors and keys with them, and kit names the step that takes their place
+//! instead of translating them. The usage pointer after the error leads to the steps sheet.
 
 use std::sync::LazyLock;
 
 use regex::Regex;
 
 use crate::docs::distance;
-
-/// The last line of an error in a steps file.
-const GRAMMAR: &str = "`kit skill steps` prints the grammar of a steps file.";
-
-/// Ends an error message with the pointer to the grammar, on a line of its own after an example
-/// and in the same line after a short message.
-pub fn grammar(message: &str) -> String {
-    match message.contains('\n') {
-        true => format!("{message}\n{GRAMMAR}"),
-        false => match message.trim_end_matches('.') {
-            question if question.ends_with('?') => format!("{question} {GRAMMAR}"),
-            message => format!("{message}. {GRAMMAR}"),
-        },
-    }
-}
-
-/// The steps sheet that `--help-steps` prints.
-pub fn sheet() -> &'static str {
-    crate::skill::sheet("steps").unwrap_or_default()
-}
+use crate::output::usage_steps;
 
 /// The error of `kit steps` and `kit shot-steps`, which are not commands.
 pub fn not_a_command() -> anyhow::Error {
-    crate::output::usage(format!(
+    usage_steps(
         "`kit steps` and `kit shot-steps` are not commands: steps run through `kit shot URL \
-         --steps FILE.toml`. {GRAMMAR}"
-    ))
+         --steps FILE.toml`",
+    )
 }
 
 /// The error for a TOML file kit could not read into steps: an unknown key gets its place in
 /// the grammar, any other error TOML's own words.
-pub fn toml_error(file: &str, text: &str, error: &toml::de::Error) -> String {
+pub fn toml_error(file: &str, text: &str, error: &toml::de::Error) -> anyhow::Error {
     let message = error.message();
     let unknown = message
         .strip_prefix("unknown field `")
         .and_then(|rest| rest.split_once('`'))
         .zip(error.span());
     let Some(((key, rest), span)) = unknown else {
-        return grammar(format!("{file}: {error}").trim_end());
+        return usage_steps(format!("{file}: {error}").trim_end());
     };
     let known: Vec<&str> = rest.split('`').skip(1).step_by(2).collect();
-    let before = &text[..span.start.min(text.len())];
-    let line = before.lines().count().max(1);
-    let steps = before.lines().filter(|line| matches!(line.trim(), "[[steps]]" | "[[step]]"));
-    let place = match steps.count() {
-        0 => format!("{file}:{line}"),
-        number => format!("{file}: step {number} (line {line})"),
+    let start = span.start.min(text.len());
+    let line = 1 + text[..start].matches('\n').count();
+    let place = match step_at(text, start) {
+        Some(number) => format!("{file}: step {number} (line {line})"),
+        None => format!("{file}:{line}"),
     };
-    grammar(&format!("{place}: unknown key `{key}`. {}", unknown_key(key, &known)))
+    usage_steps(format!("{place}: unknown key `{key}`. {}", unknown_key(key, &known)))
+}
+
+/// The number of the step that holds the byte `at` of the file: the last `[[steps]]` or
+/// `[[step]]` table that starts at or before it.
+fn step_at(text: &str, at: usize) -> Option<usize> {
+    let table = toml::de::DeTable::parse(text).ok()?;
+    let steps = ["steps", "step"].into_iter().find_map(|name| table.get_ref().get(name))?;
+    let toml::de::DeValue::Array(steps) = steps.get_ref() else {
+        return None;
+    };
+    Some(steps.iter().take_while(|step| step.span().start <= at).count()).filter(|&n| n > 0)
 }
 
 /// What to write instead of an unknown key: the step key that does what the key's name says,
@@ -89,7 +80,7 @@ fn unknown_key(key: &str, known: &[&str]) -> String {
         "goto" | "navigate" | "visit" | "url" | "go" | "page" => {
             "open = \"/path\", resolved against the target"
         }
-        "type" | "input" | "enter" | "write" | "type-text" | "fill-text" => {
+        "type" | "input" | "write" | "type-text" | "fill-text" => {
             "fill = \"CSS\" with text = \"…\""
         }
         "screenshot" | "capture" | "snap" | "take-shot" | "save" => "shot = \"NAME\"",
@@ -99,13 +90,18 @@ fn unknown_key(key: &str, known: &[&str]) -> String {
         }
         "hidden" | "not-visible" | "expect-not-visible" | "expect-gone" | "gone"
         | "expect-absent" | "wait-hidden" => "expect-hidden = \"CSS\"",
+        "enter" | "return" => {
+            "press = \"Enter\" with on = \"CSS\" to focus the field first; fill types text"
+        }
         "key" | "press-key" | "keypress" | "keyboard" => {
             "press = \"Enter\", with on = \"CSS\" to focus an element first"
         }
         "scroll-to" | "scroll-into-view" | "scroll-down" => {
             "scroll = \"CSS\", \"bottom\" or \"top\""
         }
-        "focus" => "expect-focus = \"CSS\"",
+        "focus" | "focus-on" => {
+            "click = \"CSS\" to focus an element (expect-focus = \"CSS\" only checks the focus)"
+        }
         "expect-class" | "class" => "expect-attr = \"CSS\" with attr = \"class\" and value = \"…\"",
         "width" | "height" => {
             "--width and --height in the command, or viewport = \"WxH\" in a step"
@@ -199,17 +195,25 @@ fn unquoted(css: &str) -> String {
         .collect()
 }
 
-/// The text a Playwright text selector looks for: its first quoted string, or what follows
-/// `text=`.
+/// The text a Playwright text selector looks for: the argument of its `:has-text(` or the value
+/// of its `text=`, up to the quote that opens it.
 fn label(css: &str) -> String {
-    static QUOTED: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"['"]([^'"]*)['"]"#).unwrap());
-    if let Some(found) = QUOTED.captures(css) {
-        return found[1].to_owned();
-    }
-    match css.split_once("text=") {
-        Some((_, rest)) => rest.split(">>").next().unwrap_or_default().trim().to_owned(),
-        None => "Label".into(),
-    }
+    static OPEN: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+            r"(?i):(?:has-text|has-not-text|text|text-is|text-matches|contains)\(|(?:^|\s)text=|internal:text=",
+        )
+        .unwrap()
+    });
+    let Some(open) = OPEN.find(css) else {
+        return "Label".into();
+    };
+    let rest = css[open.end()..].trim_start();
+    let text = match rest.chars().next() {
+        Some(quote @ ('\'' | '"')) => rest[1..].split(quote).next(),
+        _ if open.as_str().ends_with('(') => rest.split(')').next(),
+        _ => rest.split(">>").next(),
+    };
+    text.unwrap_or_default().trim().to_owned()
 }
 
 /// A step that works, for a pairing error that begins with `key`: `text goes with fill`,

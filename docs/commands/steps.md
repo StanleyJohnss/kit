@@ -408,9 +408,11 @@ follow every view's lines.
 ## Errors that name the form that works
 
 Agents arrive with Playwright's selectors and keys, and kit does not translate them: an error in
-a steps file says what the file wrote, what kit takes in its place and ends with the line
-"`kit skill steps` prints the grammar of a steps file." Every one exits with 2 before the
-browser starts, except a selector the browser cannot parse.
+a steps file says what the file wrote and what kit takes in its place. Every one exits with 2
+before the browser starts, except a selector the browser cannot parse, and its usage pointer is
+`kit: see kit skill steps`, not the sheet of the command typed. An unknown key names its step
+by the table that holds it (`[[steps]]`, comments and spaces in the header allowed) and its
+line.
 
 - **Playwright's selector syntax** in any selector of a step (`click`, `wait`, `frame`, `in`, a
   check's selector): `:has-text(`, `:text(`, `:text-is(`, `:text-matches(`, `:contains(`,
@@ -429,7 +431,8 @@ browser starts, except a selector the browser cannot parse.
   with `exact = true`, `wait-for` and `wait-selector` for `wait = "CSS"`, `sleep` for
   `wait = MS`, `goto` and `visit` for `open`, `type` and `input` for `fill` with `text`,
   `screenshot` for `shot`, `eval` for `js`, `assert` and `exists` for `expect-visible`,
-  `expect-gone` for `expect-hidden`, `key` for `press`. `pad`, `full`, `width`, `dpr`,
+  `expect-gone` for `expect-hidden`, `key` and `enter` for `press` (`enter` with `on`), `focus` for
+  `click`, since `expect-focus` only checks. `pad`, `full`, `width`, `dpr`,
   `mobile` and `scheme` are options of the `kit shot` call, which the error says. For any
   other key the closest known key within a few edits is offered (`clik`: `click`), and a key
   spelled with an underscore (`click_text`) is told its dash form. A top-level key other than
@@ -441,6 +444,6 @@ browser starts, except a selector the browser cannot parse.
   action` end with a two-step example.
 
 `kit steps` and `kit shot-steps` are not commands: they exit with 2 and name
-`kit shot URL --steps FILE.toml`. `kit shot --help-steps` and `kit site --help-steps` (also
-`--steps-help`; `kit site` takes no steps file) print the steps sheet of `kit skill`, the
-grammar in one page.
+`kit shot URL --steps FILE.toml`. `kit shot --help-steps` and `kit site check --help-steps`
+(hidden, also `--steps-help`, with `--json` as `kit skill steps --json`; `kit site` takes no
+steps file) print the steps sheet of `kit skill`, the grammar in one page.

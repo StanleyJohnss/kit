@@ -171,6 +171,18 @@ enum Command {
     /// Find and print sections of the project's Markdown docs, by the anchors Gitea gives them.
     #[command(subcommand)]
     Docs(docs::Command),
+    /// Not a command: steps files run through `kit shot URL --steps FILE`.
+    #[command(hide = true)]
+    Steps {
+        #[arg(num_args = 0.., allow_hyphen_values = true)]
+        rest: Vec<String>,
+    },
+    /// Not a command: steps files run through `kit shot URL --steps FILE`.
+    #[command(name = "shot-steps", hide = true)]
+    ShotSteps {
+        #[arg(num_args = 0.., allow_hyphen_values = true)]
+        rest: Vec<String>,
+    },
 }
 
 /// What every command gets: the output mode and the project around the starting directory.
@@ -229,9 +241,6 @@ fn quiet_broken_pipe() {
 }
 
 fn kit_main() -> ExitCode {
-    if let Some(code) = steps_hint(std::env::args().skip(1)) {
-        return code;
-    }
     // A usage error about the arguments, clap's or a command's, ends with a pointer to the
     // command's sheet; one about the project or kit.toml does not.
     let sheet = skill::command_of(std::env::args_os());
@@ -275,35 +284,9 @@ fn kit_main() -> ExitCode {
         Command::Replace(args) => replace::run(&ctx, args),
         Command::Sessions(command) => sessions::run(&ctx, command, cli.project.as_deref()),
         Command::Docs(command) => docs::run(&ctx, command),
+        Command::Steps { .. } | Command::ShotSteps { .. } => Err(shot::not_a_steps_command()),
     });
     output::exit(result)
-}
-
-/// The steps hint, before clap sees the arguments, for what agents try: `kit steps` and
-/// `kit shot-steps` are not commands, and `--help-steps` or `--steps-help` on `kit shot` and
-/// `kit site` prints the steps sheet. None for any other call.
-fn steps_hint(args: impl Iterator<Item = String>) -> Option<ExitCode> {
-    let mut args = args.peekable();
-    while let Some(arg) = args.next_if(|arg| arg.starts_with('-')) {
-        match arg.as_str() {
-            "--json" => {}
-            "--project" => {
-                args.next();
-            }
-            _ if arg.starts_with("--project=") => {}
-            _ => return None,
-        }
-    }
-    match args.next()?.as_str() {
-        "steps" | "shot-steps" => Some(output::exit(Err(shot::not_a_steps_command()))),
-        "shot" | "site"
-            if args.any(|arg| matches!(arg.as_str(), "--help-steps" | "--steps-help")) =>
-        {
-            print!("{}", shot::steps_sheet());
-            Some(ExitCode::SUCCESS)
-        }
-        _ => None,
-    }
 }
 
 impl Ctx {
