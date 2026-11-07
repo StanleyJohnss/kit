@@ -1,6 +1,7 @@
 //! `kit ssh get`: copies files from a host and writes nothing there. One ssh call runs a POSIX
 //! sh script that expands the REMOTE words (a glob, a directory) and lists the files with their
-//! sizes; then each file comes in an ssh call of its own, its content on stdout into a temporary
+//! sizes; then each file comes in an ssh call of its own over the same connection (ssh's
+//! ControlMaster), its content on stdout into a temporary
 //! file beside its target, which is checked against the SHA-256 the host computed and renamed
 //! into place.
 
@@ -15,14 +16,14 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, bail};
 use serde::Serialize;
 
-use super::put::{sha256, unreached};
+use super::put::{Failed, Unreached, sha256, unreached};
 use super::{PREFIX, SUDO, host_name, spawn_ssh, ssh_args, sudo_refused};
 use crate::Ctx;
 use crate::capture::signalled;
 use crate::img::{temp_file, temp_file_mode};
 use crate::output::{deadline, missing, print_json, size, usage};
 use crate::process::{self, End, Stop};
-use crate::project::{default_out, words};
+use crate::project::{default_out, socket_dir, words};
 use crate::shell::quote;
 use crate::tools;
 
@@ -44,7 +45,7 @@ pub struct GetArgs {
     /// Refuse a directory whose files add up to more than this many MB.
     #[arg(long, value_name = "MB", default_value_t = 100)]
     max_mb: u64,
-    /// Seconds before kit stops the ssh of the listing and of each file.
+    /// Seconds before kit stops the whole run: the listing and every file.
     #[arg(long, default_value_t = 60, value_parser = clap::value_parser!(u64).range(1..))]
     timeout: u64,
 }
@@ -97,15 +98,33 @@ fn shown(name: &str) -> String {
 /// for a file, `D PATH PHYSICAL` for a directory followed by `f SIZE RELATIVE` for each regular
 /// file below it (links are left out), PHYSICAL being the directory's real path. A word that is
 /// no existing path is a glob: it expands without field splitting, so a name with spaces comes
-/// through whole. A path found nowhere, a socket or a failure of find stops it with a message
-/// on stderr.
+/// through whole. A path found nowhere (or under a directory the user cannot search, which is
+/// `Permission denied`), a socket or a failure of find stops it with a message on stderr; a file
+/// that vanished while find walked is reported as `kit:skipped LINE` and left out.
 const LIST: &str = r#"h=$1; shift
 list() {
-  if find . -maxdepth 0 -printf '' 2>/dev/null; then
-    find -H "$1" -type f -printf 'f\0%s\0%P\0'
-  else
-    find -H "$1" -type f -exec sh -c 'd=$1; shift; for p; do s=$(stat -c %s -- "$p") || continue; printf "f\0%s\0%s\0" "$s" "${p#"$d"/}"; done' sh "$1" {} +
-  fi || { printf '%s: not every file could be listed\n' "$1" >&2; exit 1; }
+  { err=$(
+    if find . -maxdepth 0 -printf '' 2>/dev/null; then
+      find -H "$1" -type f -printf 'f\0%s\0%P\0'
+    else
+      find -H "$1" -type f -exec sh -c 'd=${1%/}; shift; st=0; for p; do if s=$(stat -c %s -- "$p" 2>/dev/null); then printf "f\0%s\0%s\0" "$s" "${p#"$d"/}"; elif [ -e "$p" ]; then echo "stat: $p: cannot be read" >&2; st=1; else echo "find: $p: No such file or directory" >&2; fi; done; exit "$st"' sh "$1" {} +
+    fi 2>&1 >&3 3>&-
+  ); st=$?; } 3>&1
+  printf '%s\n' "$err" | grep 'No such file or directory$' | while IFS= read -r l; do printf 'kit:skipped %s\n' "$l" >&2; done
+  bad=$(printf '%s\n' "$err" | grep -v 'No such file or directory$')
+  if [ -n "$bad" ]; then printf '%s\n' "$bad" >&2; exit 1; fi
+  [ "$st" = 0 ] || [ -n "$err" ] || { printf '%s: not every file could be listed\n' "$1" >&2; exit 1; }
+}
+missing() {
+  d=$1
+  while :; do
+    case $d in */*) d=${d%/*}; [ -n "$d" ] || d=/ ;; *) d=. ;; esac
+    if [ -d "$d" ]; then
+      [ -x "$d" ] || { printf '%s: Permission denied\n' "$1" >&2; exit 1; }
+      break
+    fi
+  done
+  printf '%s: No such file or directory\n' "$1" >&2; exit 1
 }
 emit() {
   if [ -d "$1" ]; then
@@ -124,7 +143,7 @@ for p; do
   if [ -e "$p" ]; then emit "$p"; continue; fi
   IFS=
   for m in $p; do
-    [ -e "$m" ] || { printf '%s: No such file or directory\n' "$m" >&2; exit 1; }
+    [ -e "$m" ] || missing "$m"
     IFS=$ifs
     emit "$m"
     IFS=
@@ -137,8 +156,9 @@ done
 /// as `$2` (empty when there is none). It prints `kit:get RESULT HASH MODE` on stderr, `unchanged`
 /// without sending anything when the hashes match, else `sent` and then the content on stdout.
 /// The hash comes before the content, so a file that changes in between arrives with the wrong
-/// hash and replaces nothing.
+/// hash and replaces nothing. A file that is gone prints `kit:get gone` and exits 0.
 const FETCH: &str = r#"f=$1 l=$2
+[ -e "$f" ] || [ -L "$f" ] || { echo "kit:get gone" >&2; exit 0; }
 [ -f "$f" ] || { printf '%s is not a regular file\n' "$f" >&2; exit 1; }
 o=$(sha256sum < "$f") || exit 1
 h=${o%% *}
@@ -168,9 +188,26 @@ pub fn run(ctx: &Ctx, args: GetArgs) -> Result<()> {
     if args.remote.iter().any(|remote| remote.is_empty() || remote.contains('\0')) {
         return Err(usage("REMOTE: empty"));
     }
-    deadline(Duration::from_secs(args.timeout))?;
+    let end = deadline(Duration::from_secs(args.timeout))?;
     let ssh = tools::on_path("ssh").ok_or_else(|| missing("ssh is not on PATH"))?;
-    let source = Source { ssh: &ssh, host: &args.alias, sudo: args.sudo, timeout: args.timeout };
+    // One connection serves the whole run: the listing starts a master that the files use and
+    // that `close` ends, or that ends by itself 30 seconds after the last. The socket is this
+    // run's own.
+    let control = socket_dir().ok().map(|dir| dir.join(format!("%C-{}", std::process::id())));
+    let source = Source {
+        ssh: &ssh,
+        host: &args.alias,
+        sudo: args.sudo,
+        timeout: args.timeout,
+        end,
+        control,
+    };
+    let result = copy(ctx, &args, &source);
+    source.close();
+    result
+}
+
+fn copy(ctx: &Ctx, args: &GetArgs, source: &Source) -> Result<()> {
     let found = source.list(&args.remote)?;
 
     // Everything is checked before the first file comes.
@@ -191,23 +228,33 @@ pub fn run(ctx: &Ctx, args: GetArgs) -> Result<()> {
             notes.push(format!("{at}: directory, {} files, {}", files.len(), size(total)));
         }
     }
-    let items = destinations(ctx, &args, &found)?;
+    let items = destinations(ctx, args, &found)?;
     if !ctx.json {
         for note in &notes {
             println!("{note}");
         }
     }
-    let mut done = Vec::new();
+    let mut done: Vec<Entry> = Vec::new();
     for item in items {
         match source.fetch(&item) {
-            Ok(got) => {
+            Ok(Some(got)) => {
                 if !ctx.json {
                     println!("{}", got.line());
                 }
-                done.push(got);
+                done.push(Entry::Got(got));
             }
+            Ok(None) => {}
             Err(error) => {
                 if ctx.json {
+                    if let Some(unreached) = error.downcast_ref::<Unreached>() {
+                        done.push(Entry::Failed(Failed {
+                            host: args.alias.clone(),
+                            local: item.dest.clone(),
+                            remote: plain(&item.path).to_string(),
+                            result: "failed",
+                            errors: unreached.lines.clone(),
+                        }));
+                    }
                     print_json(&done)?;
                 }
                 return Err(error);
@@ -218,6 +265,14 @@ pub fn run(ctx: &Ctx, args: GetArgs) -> Result<()> {
         print_json(&done)?;
     }
     Ok(())
+}
+
+/// An entry of `--json`: a file copied, or the file whose ssh could not connect or log in.
+#[derive(Serialize)]
+#[serde(untagged)]
+enum Entry {
+    Got(Got),
+    Failed(Failed),
 }
 
 /// A path on the host as shown: without the `./` kit gives a relative one.
@@ -232,11 +287,16 @@ fn base(path: &str) -> Option<&str> {
 
 /// Where each file goes: below `--out` or `ssh/ALIAS/` in kit's output directory, a file
 /// under its own name, a directory under its name with its tree. `--out` names the file itself
-/// for a single REMOTE that is a single file.
+/// for a single REMOTE word that has no glob characters and names a single file; a glob always
+/// means a directory.
 fn destinations(ctx: &Ctx, args: &GetArgs, found: &[Found]) -> Result<Vec<Item>> {
-    let single = match (found, args.remote.as_slice(), &args.out) {
-        ([Found::File { path }], [_], Some(out))
-            if !out.as_os_str().as_encoded_bytes().ends_with(b"/") && !out.is_dir() =>
+    // Absolute, so `local` in `--json` is; the printed line shows it relative to the cwd.
+    let into =
+        args.out.as_ref().is_some_and(|out| out.as_os_str().as_encoded_bytes().ends_with(b"/"));
+    let out = args.out.as_deref().map(std::path::absolute).transpose().context("--out")?;
+    let single = match (found, args.remote.as_slice(), &out) {
+        ([Found::File { path }], [word], Some(out))
+            if !into && !word.contains(['*', '?', '[']) && !out.is_dir() =>
         {
             Some(Item { path: path.clone(), dest: out.clone() })
         }
@@ -245,15 +305,15 @@ fn destinations(ctx: &Ctx, args: &GetArgs, found: &[Found]) -> Result<Vec<Item>>
     if let Some(item) = single {
         return Ok(vec![item]);
     }
-    let root = match &args.out {
+    let root = match out {
         Some(out) => {
             if out.exists() && !out.is_dir() {
                 return Err(usage(format!(
-                    "--out {}: a file; several files or a directory need a directory",
+                    "--out {}: a file; a glob, several files or a directory need a directory",
                     out.display()
                 )));
             }
-            out.clone()
+            out
         }
         None => crate::project::absolute(&default_out(ctx.project.as_ref(), "ssh")?)
             .join(words(&args.alias)),
@@ -280,28 +340,31 @@ fn destinations(ctx: &Ctx, args: &GetArgs, found: &[Found]) -> Result<Vec<Item>>
             }
         }
     }
-    // The same file named twice is copied once; two files for one place are an error.
-    let mut taken: HashMap<PathBuf, String> = HashMap::new();
+    // The same file named twice is copied once; two files for one place are an error. Places
+    // are compared without case, as a Mac's file system does, so `README` and `readme` cannot
+    // overwrite each other there.
+    let mut taken: HashMap<String, (PathBuf, String)> = HashMap::new();
     let mut unique = Vec::new();
     for item in items {
-        match taken.get(&item.dest) {
-            Some(path) if *path == item.path => {}
-            Some(path) => {
+        match taken.get(&folded(&item.dest)) {
+            Some((_, path)) if *path == item.path => {}
+            Some((dest, path)) => {
+                let case = if *dest == item.dest { "" } else { " (the names differ only in case)" };
                 return Err(usage(format!(
-                    "{} and {}: both would be {}; name one of them, or use --out",
+                    "{} and {}: both would be {}{case}; name one of them, or use --out",
                     plain(path),
                     plain(&item.path),
                     item.dest.display()
                 )));
             }
             None => {
-                taken.insert(item.dest.clone(), item.path.clone());
+                taken.insert(folded(&item.dest), (item.dest.clone(), item.path.clone()));
                 unique.push(item);
             }
         }
     }
     for item in &unique {
-        if item.dest.ancestors().skip(1).any(|ancestor| taken.contains_key(ancestor)) {
+        if item.dest.ancestors().skip(1).any(|ancestor| taken.contains_key(&folded(ancestor))) {
             return Err(usage(format!(
                 "{}: a file and a directory both want {}",
                 plain(&item.path),
@@ -309,8 +372,12 @@ fn destinations(ctx: &Ctx, args: &GetArgs, found: &[Found]) -> Result<Vec<Item>>
             )));
         }
     }
-    let items = unique;
-    Ok(items)
+    Ok(unique)
+}
+
+/// A place without regard to case.
+fn folded(path: &Path) -> String {
+    path.to_string_lossy().to_lowercase()
 }
 
 /// The host and how to reach it.
@@ -319,9 +386,60 @@ struct Source<'a> {
     host: &'a str,
     sudo: bool,
     timeout: u64,
+    /// When the run must be over.
+    end: Instant,
+    /// ssh's ControlPath, None without a directory for it.
+    control: Option<PathBuf>,
 }
 
+/// The longest `ssh -O exit` may take to end the master.
+const CLOSE: Duration = Duration::from_secs(5);
+
 impl Source<'_> {
+    /// The options of every ssh call: the control socket, when kit has a directory for it.
+    fn options(&self) -> Vec<String> {
+        let Some(path) = &self.control else { return Vec::new() };
+        ["ControlMaster=auto", &format!("ControlPath={}", path.display()), "ControlPersist=30"]
+            .iter()
+            .flat_map(|option| ["-o".to_string(), option.to_string()])
+            .collect()
+    }
+
+    /// Ends the master connection the run started, if one runs, in a group of its own that
+    /// kit kills after CLOSE.
+    fn close(&self) {
+        let Some(path) = &self.control else { return };
+        let mut command = Process::new(self.ssh);
+        command
+            .args(["-o", &format!("ControlPath={}", path.display()), "-O", "exit", "--"])
+            .arg(self.host)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        let Ok(mut child) = process::own_group(&mut command).spawn() else { return };
+        // Not `process::finish`, which gives up at once after a signal kit caught, when this
+        // is most needed.
+        let end = Instant::now() + CLOSE;
+        while matches!(child.try_wait(), Ok(None)) {
+            if Instant::now() >= end {
+                // SAFETY: the child leads a group of its own.
+                unsafe { libc::kill(-(child.id() as libc::pid_t), libc::SIGKILL) };
+                let _ = child.wait();
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// The time left of `--timeout`; fails when it is up.
+    fn left(&self) -> Result<Duration> {
+        let left = self.end.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            bail!("{}: --timeout {}s is up", self.host, self.timeout);
+        }
+        Ok(left)
+    }
+
     /// `HOST:PATH`, for a message or a line.
     fn label(&self, path: &str) -> String {
         format!("{}:{}", self.host, plain(path))
@@ -338,20 +456,31 @@ impl Source<'_> {
         // The login shell expands "$HOME" and splits the words; the script gets them whole.
         let command =
             format!("{}sh -c {} kit \"$HOME\" {}", self.sudo(), quote(LIST), patterns.join(" "));
-        let answer = super::call(
+        let answer = super::exchange(
             self.ssh,
             self.host,
-            &at,
+            &self.options(),
             &command,
             Stdio::null(),
             false,
             true,
-            self.timeout,
-            "; nothing was copied",
-        )?;
+            self.left()?,
+            Stop::Leader,
+        )?
+        .ok_or_else(|| {
+            anyhow::anyhow!("{at}: ssh stopped after {}s; nothing was copied", self.timeout)
+        })?;
+        if answer.status.code().is_none() {
+            bail!("{at}: ssh {}", signalled(answer.status));
+        }
         let stderr = String::from_utf8_lossy(&answer.stderr);
-        let errors: Vec<&str> = stderr.lines().filter(|line| !line.trim().is_empty()).collect();
+        let lines: Vec<&str> = stderr.lines().filter(|line| !line.trim().is_empty()).collect();
+        let errors: Vec<&str> =
+            lines.iter().copied().filter(|line| !line.starts_with("kit:skipped ")).collect();
         self.check(&at, answer.code, &errors)?;
+        for line in lines.iter().filter_map(|line| line.strip_prefix("kit:skipped ")) {
+            eprintln!("warning: {}: skipped, it vanished: {}", self.host, shown(line));
+        }
         parse(&at, &answer.stdout)
     }
 
@@ -374,8 +503,11 @@ impl Source<'_> {
     }
 
     /// Copies one file: its content goes to a temporary file beside `dest`, and only a file
-    /// whose hash is the host's replaces `dest`.
-    fn fetch(&self, item: &Item) -> Result<Got> {
+    /// whose hash is the host's replaces `dest`. None, with a warning, for a file the host no
+    /// longer has. A signal is caught until the file is in place, and ends the copy between
+    /// its steps with the temporary file removed.
+    fn fetch(&self, item: &Item) -> Result<Option<Got>> {
+        let _signals = process::Signals::catch();
         let at = self.label(&item.path);
         let dest = &item.dest;
         let previous = match fs::metadata(dest) {
@@ -413,6 +545,10 @@ impl Source<'_> {
             lines.iter().copied().filter(|line| !line.starts_with("kit:get ")).collect();
         self.check(&at, code, &errors)?;
         let answer = lines.iter().find_map(|line| line.strip_prefix("kit:get "));
+        if answer == Some("gone") {
+            eprintln!("warning: {}: skipped, it vanished", shown(&at));
+            return Ok(None);
+        }
         let words: Vec<&str> = answer.unwrap_or_default().split(' ').collect();
         let [result, hash, mode] = words[..] else {
             bail!("{at}: the host answered {:?}", answer.unwrap_or_default());
@@ -428,7 +564,7 @@ impl Source<'_> {
             seconds,
         };
         if result == "unchanged" && hash == local_hash {
-            return Ok(got("unchanged", was_bytes.unwrap_or_default()));
+            return Ok(Some(got("unchanged", was_bytes.unwrap_or_default())));
         }
         if result != "sent" {
             bail!("{at}: the host answered {:?}", answer.unwrap_or_default());
@@ -439,20 +575,25 @@ impl Source<'_> {
         if copy_hash != hash {
             bail!("{at}: the file arrived changed or cut short; {} is as it was", dest.display());
         }
-        // A replaced file keeps its permissions; a new one gets the host's.
+        if process::interrupted() != 0 {
+            bail!("interrupted");
+        }
+        // A replaced file keeps its permissions; a new one gets the host's without setuid and
+        // setgid, and always readable and writable by its owner, so a host file of mode 000 can
+        // be read here and fetched again.
         let mode = match &previous {
             Some(meta) => meta.permissions().mode() & 0o7777,
-            None => u32::from_str_radix(mode, 8).unwrap_or(0o600) & 0o777,
+            None => (u32::from_str_radix(mode, 8).unwrap_or(0o600) & 0o777) | 0o600,
         };
         fs::set_permissions(&temp.0, fs::Permissions::from_mode(mode))?;
         fs::rename(&temp.0, dest).with_context(|| format!("replacing {}", dest.display()))?;
         temp.keep();
-        Ok(got(if previous.is_some() { "written" } else { "new" }, bytes))
+        Ok(Some(got(if previous.is_some() { "written" } else { "new" }, bytes)))
     }
 
     /// Runs `command` on the host over ssh with its stdout in `stdout`, and returns ssh's exit
     /// code, its stderr (the first MiB) and the seconds it took. A timeout or a signal kills
-    /// ssh's group; `log` names the pidfile's file.
+    /// ssh; `log` names the pidfile's file.
     fn call(
         &self,
         at: &str,
@@ -464,30 +605,30 @@ impl Source<'_> {
         let reader = File::open(&path);
         fs::remove_file(&path)?;
         let mut reader = reader.with_context(|| format!("reading {}", path.display()))?;
-        let signals = process::Signals::catch();
         process::stop_orphan_leaders(PREFIX)?;
         if process::interrupted() != 0 {
             bail!("interrupted");
         }
         let begin = Instant::now();
-        let limit = deadline(Duration::from_secs(self.timeout))?;
+        let limit = begin + self.left()?;
         let mut ssh = Process::new(self.ssh);
-        ssh.args(ssh_args(&[], self.host, command))
+        ssh.args(ssh_args(&self.options(), self.host, command))
             .stdin(Stdio::null())
             .stdout(stdout)
             .stderr(errors);
         let (mut child, key) = spawn_ssh(&mut ssh, true, log, || {})?;
         let pid = child.id() as libc::pid_t;
-        let finished = process::finish(&mut child, begin, limit, Stop::Kill);
+        // Stop::Leader: a ControlMaster this ssh started, and its ProxyCommand, stay for the
+        // next file.
+        let finished = process::finish(&mut child, begin, limit, Stop::Leader);
         let forgotten = key.map_or(Ok(()), |key| process::forget(&key, pid));
-        drop(signals);
         if process::interrupted() != 0 {
             bail!("interrupted");
         }
         let (end, status, seconds) = finished?;
         forgotten?;
         if matches!(end, End::TimedOut) {
-            bail!("{at}: ssh stopped after {}s; the file is not replaced", self.timeout);
+            bail!("{at}: ssh stopped at --timeout {}s; the file is not replaced", self.timeout);
         }
         let Some(code) = status.code() else {
             bail!("{at}: ssh {}", signalled(status));
@@ -563,6 +704,29 @@ fn parse(at: &str, stdout: &[u8]) -> Result<Vec<Found>> {
 mod tests {
     use super::*;
 
+    /// `README` and `readme` of one host directory would be one file on a case-insensitive file
+    /// system, the second overwriting the first: the run is refused before any copy.
+    #[test]
+    fn names_that_differ_only_in_case_are_refused() {
+        let ctx = Ctx { json: false, project: None, start: PathBuf::from(".") };
+        let args = GetArgs {
+            alias: "stub".into(),
+            remote: vec!["/srv/docs".into()],
+            out: Some(PathBuf::from("/tmp/kit-get-case-never-made")),
+            sudo: false,
+            max_mb: 100,
+            timeout: 10,
+        };
+        let dir = |names: &[&str]| Found::Dir {
+            path: "/srv/docs".into(),
+            physical: "/srv/docs".into(),
+            files: names.iter().map(|name| (name.to_string(), 1)).collect(),
+        };
+        let error = destinations(&ctx, &args, &[dir(&["README", "readme"])]).err().unwrap();
+        assert!(error.to_string().contains("differ only in case"), "{error}");
+        assert_eq!(destinations(&ctx, &args, &[dir(&["README", "notes"])]).unwrap().len(), 2);
+    }
+
     /// A transfer cut short replaces nothing: the file that was there stays as it was and no
     /// temporary file stays beside it. A stub ssh runs the remote command locally, with a `cat`
     /// that sends half the content and exits 0, as a connection closed early would; the same
@@ -594,7 +758,14 @@ mod tests {
         fs::write(&remote, "listen 81;\n").unwrap();
         fs::write(&dest, "listen 80;\n").unwrap();
         fs::set_permissions(&dest, fs::Permissions::from_mode(0o640)).unwrap();
-        let source = Source { ssh: &ssh, host: "stub", sudo: false, timeout: 10 };
+        let source = Source {
+            ssh: &ssh,
+            host: "stub",
+            sudo: false,
+            timeout: 10,
+            end: Instant::now() + Duration::from_secs(10),
+            control: None,
+        };
         let item = Item { path: remote.to_str().unwrap().to_string(), dest: dest.clone() };
 
         fs::write(dir.join("cut"), "").unwrap();
@@ -605,11 +776,11 @@ mod tests {
         assert_eq!(names.len(), 1, "{names:?}");
 
         fs::remove_file(dir.join("cut")).unwrap();
-        let got = source.fetch(&item).unwrap();
+        let got = source.fetch(&item).unwrap().unwrap();
         assert_eq!((got.result, got.bytes, got.was_bytes), ("written", 11, Some(11)));
         assert_eq!(fs::read_to_string(&dest).unwrap(), "listen 81;\n");
         assert_eq!(fs::metadata(&dest).unwrap().permissions().mode() & 0o777, 0o640);
-        assert_eq!(source.fetch(&item).unwrap().result, "unchanged");
+        assert_eq!(source.fetch(&item).unwrap().unwrap().result, "unchanged");
         fs::remove_dir_all(&dir).unwrap();
     }
 }

@@ -241,21 +241,21 @@ enum Entry {
 }
 
 #[derive(Serialize)]
-struct Failed {
-    host: String,
-    local: PathBuf,
-    remote: String,
+pub(super) struct Failed {
+    pub(super) host: String,
+    pub(super) local: PathBuf,
+    pub(super) remote: String,
     /// `failed`.
-    result: &'static str,
+    pub(super) result: &'static str,
     /// ssh's own error lines.
-    errors: Vec<String>,
+    pub(super) errors: Vec<String>,
 }
 
 /// ssh exited 255: no connection or login, with ssh's lines.
 #[derive(Debug)]
-struct Unreached {
+pub(super) struct Unreached {
     at: String,
-    lines: Vec<String>,
+    pub(super) lines: Vec<String>,
 }
 
 impl std::fmt::Display for Unreached {
