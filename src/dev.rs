@@ -36,6 +36,12 @@ const START_TIMEOUT: u64 = 120;
 /// How long a server may take to end after SIGTERM before it gets SIGKILL.
 const GRACE: Duration = Duration::from_secs(5);
 
+/// How often kit checks whether a server answers during the first `FAST_FOR` of the wait.
+const FAST_POLL: Duration = Duration::from_millis(25);
+
+/// How long kit checks every `FAST_POLL` before it checks every `wait::POLL`.
+const FAST_FOR: Duration = Duration::from_secs(1);
+
 /// Seconds a server `--serve` started stays up after the last kit command used it, unless
 /// `KIT_DEV_IDLE` says otherwise.
 const IDLE: u64 = 600;
@@ -1016,6 +1022,7 @@ fn until_ready(
     timeout: u64,
 ) -> Result<()> {
     let target = Arc::new(wait::Target::url(url.to_owned(), Some(200), vec![])?);
+    let begun = Instant::now();
     loop {
         let left = deadline.saturating_duration_since(Instant::now());
         let checked = check(&target, left);
@@ -1040,7 +1047,10 @@ fn until_ready(
         if Instant::now() >= deadline {
             bail!("{url}: gave up after {timeout}s: {seen}");
         }
-        thread::sleep(wait::POLL.min(deadline.saturating_duration_since(Instant::now())));
+        // A fast server answers within its first second, and a check every `wait::POLL` would
+        // add up to 200 ms to its start.
+        let poll = if begun.elapsed() < FAST_FOR { FAST_POLL } else { wait::POLL };
+        thread::sleep(poll.min(deadline.saturating_duration_since(Instant::now())));
     }
 }
 
