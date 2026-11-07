@@ -457,5 +457,6 @@ line.
 --help-steps`, `kit site --help-steps` and `kit site check --help-steps` (hidden, also
 `--steps-help`, with `--json` as `kit skill steps --json`; `kit site` takes no steps file) print
 the steps sheet of `kit skill`, the grammar in one page. The flag goes right after `site` or
-after `check`: `kit site --help-steps check` and `kit site status --help-steps` exit with 2. The hint and the sheet need no project:
-a broken kit.toml around the directory does not stop them.
+after `check`: `kit site --help-steps check URL` and `kit site status --help-steps` exit with 2.
+The hint and the sheet need no project: a broken kit.toml around the directory does not stop
+them.
