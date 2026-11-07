@@ -60,6 +60,7 @@ mod task;
 mod test;
 mod tools;
 mod transcripts;
+mod views;
 mod wait;
 mod webkit;
 

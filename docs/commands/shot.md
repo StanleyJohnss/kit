@@ -2,7 +2,12 @@
 
 `kit shot TARGET [flags]` takes one screenshot per width and color scheme and prints one line
 per file: path, width×height in pixels, size and warnings; `--json` prints an array of `path`,
-`width`, `height`, `bytes` and `warnings`. It replaces `~/dev/appdock/scripts/shot.mjs` (the
+`width`, `height`, `bytes` and `warnings`, and on each capture (not its strips) `timings` in
+milliseconds: `slot`, the wait for the call's first browser slot and then for a tab to free
+up, so with fewer tabs than views it takes in the views before; `load`, the tab, `[page]
+setup` and the navigation, an attempt a dev server's reload ended included; `quiet`, network
+idle; `settle`, the element and expression to wait for, fonts and the pause; `capture`, kit's
+changes to the page and the screenshot; `encode`, writing the file and its strips. It replaces `~/dev/appdock/scripts/shot.mjs` (the
 vaultly copy differs only in the consent key) and starts Chromium with the switches, emulation
 and full-page sizing of Playwright 1.64, so with the same settings its captures match the
 script's. With `--engine webkit` it takes them in Playwright's WebKit build as well or instead.
@@ -67,9 +72,8 @@ the `[task]` sparse patterns and bootstrap commands of `kit.toml` as `kit task s
 starts the same server there, from this worktree's `kit.toml`, on a port of its own. It shoots
 every page with the same flags into `OUT/current/` and `OUT/<REF>/` (REF as a file name:
 `main~3` is `main-3`), after removing the PNG and JPEG files an earlier run left there and in
-`OUT/diff/`. The two sides are shot at once in the one browser, a context per page, when two of
-the machine's browser slots are free right away; otherwise kit waits for one, as other runs do,
-and shoots the sides one after the other. It compares the two folders as
+`OUT/diff/`. The pages of both sides are views of one run, current first, shot at once up to
+`--jobs` in the one browser, a context per page. It compares the two folders as
 `kit img diff DIR_A DIR_B` does, with the pictures and `sheet.png` of the pages that differ in
 `OUT/diff/`. It prints that comparison's lines instead of the captures, after
 the lines of the captures that carry warnings, such as an HTTP 404 (with `--json` those go to
@@ -140,9 +144,10 @@ Flags, with what agents used in ~480 scratch scripts:
   A width or scheme listed twice exits with 2, from the flags or from `kit.toml`.
 - `--engine chromium,webkit`, comma-separated or repeated: the browser engines, Chromium by
   default, in every mode (`--pages`, `--serve`, `--compare`, which compares each engine's
-  captures with the same engine's, and `--steps`). Both run one after the other under one
-  browser slot, Chromium first: kit closes its contexts in the shared Chromium, which stays
-  running under its keeper until it idles, and then starts WebKit. A failed capture or step in
+  captures with the same engine's, and `--steps`). Both run one after the other, Chromium
+  first, each with its views at once up to `--jobs`: kit closes its contexts in the shared
+  Chromium, which stays running under its keeper until it idles, and then starts WebKit, which
+  holds several pages at once as Chromium does. A failed capture or step in
   Chromium does not keep WebKit from running; kit lists both engines' files and lines and exits
   with the first error that has an exit code of its own, else the first, after printing the
   other on stderr. A WebKit that fails to start ends the run after Chromium's results.
@@ -320,6 +325,18 @@ Flags, with what agents used in ~480 scratch scripts:
   after it from running, unless `--keep-going` runs every view.
 - `--timeout S`, 30 by default, bounds the wait for a browser slot, the page load and network
   idle; `--wait-for` and `--wait-js` get at least 5 seconds more.
+- `--jobs N` captures up to N views at once, a view being the target, or a page of `--pages`,
+  at one width and scheme, each in a tab under a browser slot of its own (see the browser slots
+  in docs/commands.md). It is 4 by default and 1 when `[page] setup` is set, since a setup page
+  such as `/?studio=reset` changes server state another view would see in the middle of its
+  capture; give `--jobs` to run such views at once anyway. The files, lines, warnings and exit
+  codes are those of `--jobs 1`, which takes the views in order. A failure, a `--sheet` that
+  fails included, starts no more views: the captures under way beside it finish and are
+  listed, in the views' order, and kit exits with the first failure, printing on stderr those
+  beside it whose cause differs. With two engines a page gets its sheet, or its `sheet left
+  out` line, as with `--jobs 1`: a Chromium capture that ran beside a failure counts as not
+  taken.
+  `--steps` still runs its views in order.
 - `--out`: a `.png`, `.jpg` or `.jpeg` path is the file of a single capture. Any other `--out`
   is a directory; without `--out` it is `shot/` in the output directory. Several captures to a
   file name, and every capture in a directory, get `-WIDTH` before the extension, then `-dark`

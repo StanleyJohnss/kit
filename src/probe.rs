@@ -18,8 +18,9 @@ use crate::browser::{self, View};
 use crate::output::{Fail, print_json, short, usage};
 use crate::page::{self, Clip, Engine, Grab, Launch, Load, Page, Stop, evaluate};
 use crate::project::default_out;
-use crate::shot::{url_stem, worst};
-use crate::{dev, img, slot};
+use crate::shot::url_stem;
+use crate::views::{self, Tabs, Timings, millis};
+use crate::{dev, img};
 
 mod ax;
 mod cls;
@@ -104,6 +105,10 @@ pub struct Args {
     /// Seconds to wait for a browser slot, and for the page and network idle at each width.
     #[arg(long, default_value_t = 30, value_parser = clap::value_parser!(u64).range(1..))]
     timeout: u64,
+    /// Widths to measure at once, each in a tab under a browser slot of its own; 1 measures
+    /// them in order [default: 4, or 1 with [page] setup].
+    #[arg(long, value_name = "N", value_parser = clap::value_parser!(u64).range(1..))]
+    jobs: Option<u64>,
     /// Save a PNG of each finding shown, its box and 24 px around it, and add its path to the
     /// line.
     #[arg(long)]
@@ -316,6 +321,8 @@ struct Probe {
     /// What its lines start with: `390`, or `390 webkit` when two engines run.
     #[serde(skip)]
     label: String,
+    /// How long the parts of the width's visit took; `capture` is the measuring.
+    timings: Timings,
 }
 
 pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
@@ -383,11 +390,12 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
     let shown = if crops.is_some() { SHOWN } else { 0 };
     let stem = url_stem(&load.url);
     let two = browsers.len() > 1;
-    // One engine's widths, those measured before a failure included.
-    let measure = async |browser: page::Browser<'_>, engine: Engine| {
+    // One engine's widths, as many at once as `tabs` allows; those measured before a failure,
+    // and beside it, included.
+    let measure = async |browser: page::Browser<'_>, engine: Engine, tabs: &Tabs| {
         let tag = page::engine_tag(&browsers, engine);
-        let mut probes = Vec::new();
-        for &width in &widths {
+        let results = views::run(tabs, widths.len(), async |index, waited| {
+            let width = widths[index];
             let view = View::new(width, args.height, None, args.mobile, false);
             let options = serde_json::json!({
                 "selects": args.select,
@@ -402,6 +410,7 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
             // after a reload get what the earlier attempts left, as the page load does.
             let deadline = Instant::now() + load.timeout;
             let visit = page::visit(browser, &load, view, async |page| {
+                let started = Instant::now();
                 let mut report = match evaluate(page, script.clone()).await? {
                     Answer::Report(report) => *report,
                     Answer::Invalid { invalid } => return Err(Stop::Failed(usage(invalid))),
@@ -434,49 +443,56 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
                     report.cls = cls;
                     failed.extend(warnings);
                 }
-                Ok((report, failed))
+                Ok((report, failed, started.elapsed()))
             });
-            match visit.await {
-                Ok(visit) => {
-                    let (report, failed) = visit.value;
-                    let mut warnings = visit.warnings;
-                    warnings.extend(visit.errors);
-                    warnings.extend(failed);
-                    let (label, differs) = (format!("{width}{tag}"), Vec::new());
-                    probes.push(Probe { width, engine, report, warnings, differs, label });
-                }
-                Err(error) => return (probes, Some(error.context(format!("{width}px{tag}")))),
+            let visit = visit.await.map_err(|error| error.context(format!("{width}px{tag}")))?;
+            let (report, failed, took) = visit.value;
+            let timings = Timings { capture: millis(took), ..Timings::new(waited, visit.timings) };
+            let mut warnings = visit.warnings;
+            warnings.extend(visit.errors);
+            warnings.extend(failed);
+            let (label, differs) = (format!("{width}{tag}"), Vec::new());
+            Ok(Probe { width, engine, report, warnings, differs, label, timings })
+        })
+        .await;
+        let (mut probes, mut failures) = (Vec::new(), Vec::new());
+        for result in results {
+            match result {
+                Ok(probe) => probes.push(probe),
+                Err(error) => failures.push(error),
             }
         }
-        (probes, None)
+        (probes, failures)
     };
-    // The engines run one after the other under the one slot, Chromium first, as in kit shot.
+    // The engines run one after the other under the same slots, Chromium first, as in kit shot.
     // A failure in one does not keep the next from running, unless it is a mistake of the run,
     // as a selector the page cannot parse, or a browser that fails to start.
-    let slot = slot::browser(load.timeout)?;
+    let tabs = Tabs::take(views::jobs(args.jobs, &load.setup), load.timeout)?;
     let (mut probes, mut failures) = (Vec::new(), Vec::new());
     for &(engine, ref found) in &browsers {
         let launch = Launch::new(engine, found, load.timeout);
-        match page::run(launch, async |browser| measure(browser, engine).await) {
-            Ok((more, failure)) => {
+        match page::run(launch, async |browser| measure(browser, engine, &tabs).await) {
+            Ok((more, failed)) => {
                 probes.extend(more);
-                let ends = failure.as_ref().is_some_and(|error| error.is::<Fail>());
-                failures.extend(failure);
+                let ends = failed.first().is_some_and(|error| error.is::<Fail>());
+                if !failed.is_empty() {
+                    failures.push(failed);
+                }
                 if ends {
                     break;
                 }
             }
             Err(error) if probes.is_empty() && failures.is_empty() => return Err(error),
             Err(error) => {
-                failures.push(error);
+                failures.push(vec![error]);
                 break;
             }
         }
     }
-    drop(slot);
+    drop(tabs);
     differ(&mut probes);
     print(ctx.json, &probes, &styles, &browsers)?;
-    if let Some(error) = worst(failures) {
+    if let Some(error) = views::failure(failures) {
         return Err(error);
     }
     let failing = probes.iter().filter(|probe| probe.report.problems() > 0).count();
