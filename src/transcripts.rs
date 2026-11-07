@@ -108,6 +108,9 @@ pub struct Item {
     pub error: bool,
     /// The `file_path` of a Claude tool such as Write.
     pub path: Option<String>,
+    /// Output whose time does not end its call's run: an OpenCode tool part without its own
+    /// start or completion time. `cmds` leaves the call untimed.
+    pub untimed: bool,
 }
 
 /// The transcript files modified at or after `since`: every `*.jsonl` under `projects/` of
@@ -555,7 +558,8 @@ fn message(
             Some("tool") => {
                 let (name, state) = (text(&part["name"]), &part["state"]);
                 let input = &state["input"];
-                let called = millis(&part["time"]["created"]).map_or_else(|| time.clone(), utc);
+                let started = millis(&part["time"]["created"]).or(millis(&part["time"]["ran"]));
+                let called = started.map_or_else(|| time.clone(), utc);
                 let command = arguments(input, "command");
                 let tool = Some(name.to_owned());
                 let mut call = item(&called, Role::Command, key.clone(), tool, command);
@@ -571,8 +575,11 @@ fn message(
                 if state["content"].is_null() && status != "error" {
                     continue;
                 }
-                // A result without its own time has none: the message's would time it wrong.
-                let done = millis(&part["time"]["completed"]).map(utc).unwrap_or_default();
+                // The message's completion orders a result without its own, but the call's
+                // duration comes only from the part's own times.
+                let completed = millis(&part["time"]["completed"]);
+                let done = completed.or(millis(&data["time"]["completed"]));
+                let done = done.map_or_else(|| called.clone(), utc);
                 let mut result = output(&state["content"]);
                 if result.is_empty() {
                     result = text(&state["error"]).to_owned();
@@ -580,6 +587,7 @@ fn message(
                 let mut result = item(&done, Role::Output, key, None, result);
                 let exit = state["metadata"]["exit"].as_i64();
                 result.error = status == "error" || exit.is_some_and(|code| code != 0);
+                result.untimed = started.is_none() || completed.is_none();
                 if !emit(result) {
                     return false;
                 }
@@ -801,6 +809,7 @@ impl Line<'_> {
             shell: false,
             error: false,
             path: None,
+            untimed: false,
         }
     }
 }

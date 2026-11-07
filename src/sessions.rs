@@ -360,13 +360,10 @@ impl Scope {
     }
 }
 
-/// Whether an item belongs to the scope and is not older than `--since`. A result without a
-/// time (an OpenCode tool part without its own) goes with its call, which has one.
+/// Whether an item belongs to the scope and is not older than `--since`.
 fn wanted(item: &Item, scope: &Scope, since: Option<u64>) -> bool {
-    let undated = item.role == Role::Output && item.time.is_empty();
     scope.name().is_none_or(|name| name == item.project)
-        && (undated
-            || since.is_none_or(|since| seconds(&item.time).is_some_and(|time| time >= since)))
+        && since.is_none_or(|since| seconds(&item.time).is_some_and(|time| time >= since))
 }
 
 fn sources(since: Option<u64>) -> Result<Vec<transcripts::Source>> {
@@ -733,7 +730,7 @@ fn cmds(ctx: &Ctx, args: CmdsArgs, scope: &Scope) -> Result<()> {
                 key: item.key,
                 error: item.error,
                 bytes: item.text.len(),
-                time: millis(&item.time),
+                time: if item.untimed { None } else { millis(&item.time) },
             }),
             _ => None,
         }

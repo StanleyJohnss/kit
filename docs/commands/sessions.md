@@ -329,6 +329,7 @@ The formats, as of October 2026:
   `data.text`. An assistant's `content` holds `reasoning` (skipped), `text` (a reply) and `tool`
   items: `name` (`shell`, `read`, `edit`, `write`, `patch`, `subagent`, …), `state` with
   `status`, `input` (a shell call's `command`; another tool's string values make its command,
-  one per line), `content` (the output) and `metadata.exit`, and `time` with `created` and
-  `completed`, which time the call and its output; an output without its own `completed` has
-  no time and leaves its call untimed. A call still running has no output.
+  one per line), `content` (the output) and `metadata.exit`, and `time` with `created` (else
+  `ran`) and `completed`, which time the call and its output. An output without its own
+  `completed` takes the message's `time.completed`, and a call without both times of its own
+  has no duration in `cmds`. A call still running has no output.
