@@ -195,11 +195,15 @@ impl Tab {
             let languages = json!({ "browserContextId": context, "languages": [locale.tag] });
             self.pipe.call("Playwright.setLanguages", languages, deadline).await?;
         }
-        // The session's cookies once per tab, so one the site renews stays renewed.
+        // The session's cookies once per tab, so one the site renews stays renewed. WebKit's
+        // refusal may quote them; a timeout or its exit does not.
         if let Some(auth) = &setup.auth {
             let params = super::page::cookie_params(context, &auth.cookies(Engine::Webkit)?)?;
             let set = self.pipe.call("Playwright.setCookies", params, deadline).await;
-            set.map_err(|_| auth.refused(Engine::Webkit))?;
+            set.map_err(|error| match error.is::<super::pipe::Refused>() {
+                true => auth.refused(Engine::Webkit),
+                false => error,
+            })?;
         }
         let started = Instant::now();
         let page = json!({ "browserContextId": context });

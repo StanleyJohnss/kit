@@ -194,27 +194,37 @@ transcript study AGENTS.md describes.
     skips `.git`, `node_modules` and `target` directories its wildcards would enter.
 - `--auth FILE` (also `--cookies` and `--storage-state`) on `kit shot`, `kit probe` and
   `kit site check` opens the pages signed in, in every mode (`--steps`, `--serve`, `--pages`,
-  both sides of `--compare`, `--live`), in both engines and in every tab of a call. kit tells
+  both sides of `--compare`), in both engines and in every browser tab of a call. kit tells
   three formats apart by content:
-  - a JSON object of cookie names and values, as acme's `login_helper.py` writes it: the cookies
-    go to the target's origin only (the server's with `--serve`), host-only, path `/`,
+  - a JSON object of cookie names and values, as acme's `login_helper.py` writes it: host cookies
+    of the target's host (the server's with `--serve`), sent to it at every port, path `/`,
     HttpOnly, and Secure on https and loopback (https alone under WebKit); kit never sets
-    them on another origin, even when a scenario opens one;
+    them on another host, even when a scenario opens one;
   - Playwright's storage state: `cookies` as given (domain, path, expires, httpOnly, secure,
-    sameSite), set as Playwright's `addCookies` sets them, and the `localStorage` of
-    `origins`, set on each origin before the page's scripts run, once per tab, so a value the
-    page renews stays;
-  - a Netscape cookie file as `curl -c` writes it, `#HttpOnly_` lines included.
+    sameSite), set as Playwright's `addCookies` sets them, a domain with a leading dot for
+    its subdomains too and one without it for that host alone, and the `localStorage` of
+    `origins`, set before the page's scripts in the first document of each origin a tab
+    opens, so a value the page renews or clears, at a logout, stays as the page left it;
+  - a Netscape cookie file as `curl -c` or Python's `MozillaCookieJar` writes it,
+    `#HttpOnly_` lines included; an expiry of 0 or none is a session cookie.
 
-  Each tab gets the cookies once, before its first page, so a session the site renews stays
-  renewed. They win over `[page] cookies` of the same name on the same origin. `kit site
-  check` also sends them with its link and image requests, and `--live` with its requests to
-  the live host over https. Expired cookies are dropped with one warning that counts them.
-  A malformed file exits 2 naming its line or key, and so does a target that is a file: a
-  session needs an http or https page. Session files hold secrets: kit prints none of their
-  values, in text, `--json`, errors or warnings, and a FILE inside a git repository that git
-  does not ignore exits 2; keep it in `runtime/` or the job's tmp folder. A `save-auth` step
-  of `kit shot --steps` writes the storage state of a sign-in through a form
+  Each tab gets the file's cookies once, before its first page, so a session the site renews
+  stays renewed in that tab; the next tab starts from the file again, so a session whose
+  refresh token is used once and replaced (rotation) can be signed out by a later tab
+  replaying the old one: take a fresh file for each call there. The cookies win over
+  `[page] cookies` of the same name on the same host. Only the browser tabs get the session:
+  `kit site check`'s link, image, robots and sitemap requests go without it, so a link to
+  `/logout` cannot end it, and `--live` checks production as crawlers see it, signed out;
+  `--auth` without TARGET or `--serve` exits 2. Expired cookies are dropped with one warning
+  that counts them. A malformed file exits 2 naming its line or key, and so does a cookie
+  the browser would refuse: a `__Secure-` or `__Http-` name without Secure, `__Http-` or
+  `__Host-Http-` without HttpOnly, `__Host-` without Secure, the path `/` and a host-only
+  domain. A target that is a file exits 2 too: a session needs an http or https page.
+  Session files hold secrets: kit prints none of their values, or a cookie name that could
+  hold one (with `=`, `;`, whitespace or control characters), in text, `--json`, errors or
+  warnings, and a FILE inside a git repository that git does not ignore, or cannot be asked
+  about, exits 2; keep it in `runtime/` or the job's tmp folder. A `save-auth` step of
+  `kit shot --steps` writes the storage state of a sign-in through a form
   (docs/commands/steps.md).
 - The browser commands share one Chromium per machine, one per executable, switches (the proxy
   among them) and rendering environment: `TZ`, `LANG`, `LANGUAGE`, `LC_*` and `FONTCONFIG_*`,

@@ -1,7 +1,8 @@
-//! `--auth FILE`: a signed-in session for `kit shot`, `kit probe` and `kit site check`. Each
-//! tab gets the file's cookies before its first page, and its localStorage items before the
-//! scripts of each page on their origin. Session files hold secrets: no type here derives
-//! Debug, and every message names a file, line, key or cookie name, never a value.
+//! `--auth FILE`: a signed-in session for the browser tabs of `kit shot`, `kit probe` and
+//! `kit site check`. Each tab gets the file's cookies before its first page, and its
+//! localStorage items before the scripts of the first page it opens on their origin. Session
+//! files hold secrets: no type here derives Debug, and every message names a file, line, key
+//! or a cookie name `named` lets through, never a value.
 
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -9,7 +10,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use anyhow::{Result, anyhow};
 use serde_json::{Map, Value};
 
-use super::{Cookie, Engine, SECURE_PREFIXES, cookie_problem, host_cookie, prefixed};
+use super::{
+    Cookie, Engine, HTTP_ONLY_PREFIXES, SECURE_PREFIXES, cookie_problem, host_cookie, prefixed,
+};
 use crate::output::usage;
 
 /// `--auth FILE`, also taken as `--cookies` and `--storage-state`.
@@ -34,9 +37,12 @@ struct Stored {
 }
 
 impl Stored {
-    /// Whether the browser sends the cookie to `host`.
+    /// Whether the browser sends the cookie to `host`: a domain with a leading dot covers its
+    /// subdomains, one without it is host-only, as both engines set it.
     fn on(&self, host: &str) -> bool {
-        let domain = self.domain.trim_start_matches('.');
+        let Some(domain) = self.domain.strip_prefix('.') else {
+            return host.eq_ignore_ascii_case(&self.domain);
+        };
         host.eq_ignore_ascii_case(domain)
             || host.len() > domain.len()
                 && host[host.len() - domain.len()..].eq_ignore_ascii_case(domain)
@@ -53,9 +59,9 @@ pub struct Auth {
     file: String,
     /// Playwright's and Netscape's cookies.
     stored: Vec<Stored>,
-    /// The cookies of a `{name: value}` file, set host-only on each target's origin.
+    /// The cookies of a `{name: value}` file, set host-only on each target's host.
     plain: Vec<(String, String)>,
-    /// The origins of the run's targets, as URLs with the path `/`.
+    /// The origins of the run's browsed targets, as URLs with the path `/`.
     targets: Vec<url::Url>,
     /// localStorage items, each origin's.
     storage: Storage,
@@ -105,11 +111,13 @@ pub fn read(flag: &Flag) -> Result<Option<Auth>> {
             auth.storage = storage_state(&object, &mut keep).map_err(|what| fail(&what))?;
         } else {
             for (name, value) in object {
+                // serde_json sorts the keys, so a position would not match the file's.
+                let at = named(&name).unwrap_or("a key kit does not print").to_owned();
                 let Value::String(value) = value else {
-                    return Err(fail(&format!("{name}: the value must be a string")));
+                    return Err(fail(&format!("{at}: the value must be a string")));
                 };
                 if let Some(problem) = cookie_problem(&name, &value) {
-                    return Err(fail(&format!("{name}: {problem}")));
+                    return Err(fail(&format!("{at}: {problem}")));
                 }
                 auth.plain.push((name, value));
             }
@@ -132,18 +140,21 @@ pub fn read(flag: &Flag) -> Result<Option<Auth>> {
 /// Outside a repository, or where git cannot run, the file is taken.
 fn ignored(path: &Path) -> Result<(), String> {
     let path = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-    let (Some(dir), Some(name)) = (path.parent(), path.file_name().and_then(|name| name.to_str()))
-    else {
-        return Ok(());
-    };
-    ignored_in(dir, name)
+    let (Some(dir), Some(name)) = (path.parent(), path.file_name()) else { return Ok(()) };
+    ignored_in(dir, name.to_str())
 }
 
-/// `ignored` for the file `name` in `dir`, which need not exist yet.
-fn ignored_in(dir: &Path, name: &str) -> Result<(), String> {
+/// `ignored` for the file `name` in `dir`, which need not exist yet. Inside a repository, a
+/// name git cannot be asked about (None: not UTF-8) is refused too.
+fn ignored_in(dir: &Path, name: Option<&str>) -> Result<(), String> {
     let dir = if dir.as_os_str().is_empty() { Path::new(".") } else { dir };
-    if crate::gitea::git(dir, &["rev-parse", "--show-toplevel"]).is_err()
-        || crate::gitea::git(dir, &["check-ignore", "-q", "--", name]).is_ok()
+    if crate::gitea::git(dir, &["rev-parse", "--show-toplevel"]).is_err() {
+        return Ok(());
+    }
+    // `./` keeps a name that starts with `:` from reading as pathspec magic.
+    let asked = name.map(|name| format!("./{name}"));
+    if asked
+        .is_some_and(|name| crate::gitea::git(dir, &["check-ignore", "-q", "--", &name]).is_ok())
     {
         return Ok(());
     }
@@ -152,24 +163,40 @@ fn ignored_in(dir: &Path, name: &str) -> Result<(), String> {
         .into())
 }
 
+/// `name` when a message may quote it: a cookie name with no `=`, `;`, whitespace or control
+/// characters, which could hold a value or a whole `name=value` pair.
+pub(crate) fn named(name: &str) -> Option<&str> {
+    let bad = |char: char| char == '=' || char == ';' || char.is_whitespace() || char.is_control();
+    (!name.is_empty() && !name.contains(bad)).then_some(name)
+}
+
 /// Refuses what the browser would refuse or never send: names and values as `cookie_problem`
-/// says, a Secure prefix or SameSite=None without Secure, a path that does not start with `/`.
+/// says, Chromium's name prefixes (`__Secure-` and `__Http-` need Secure, `__Http-` and
+/// `__Host-Http-` HttpOnly, `__Host-` Secure, the path `/` and no subdomains), SameSite=None
+/// without Secure, a path that does not start with `/`. `at` names the cookie's place.
 fn check(cookie: &Stored, at: &str) -> Result<(), String> {
     let name = &cookie.name;
     if let Some(problem) = cookie_problem(name, &cookie.value) {
         return Err(format!("{at}: {problem}"));
     }
+    let host = prefixed(name, &["__Host-"]);
     if !cookie.secure && prefixed(name, &SECURE_PREFIXES) {
-        return Err(format!("{at}: {name} needs secure"));
+        return Err(format!("{at}: the name's prefix needs secure"));
+    }
+    if !cookie.http_only && prefixed(name, &HTTP_ONLY_PREFIXES) {
+        return Err(format!("{at}: the name's prefix needs httpOnly"));
+    }
+    if host && (cookie.path != "/" || cookie.domain.starts_with('.')) {
+        return Err(format!("{at}: __Host- needs the path / and a domain without a leading dot"));
     }
     if !cookie.secure && cookie.same_site == Some("None") {
-        return Err(format!("{at}: {name}: SameSite None needs secure"));
+        return Err(format!("{at}: SameSite None needs secure"));
     }
     if !cookie.path.starts_with('/') {
-        return Err(format!("{at}: {name}: the path must start with /"));
+        return Err(format!("{at}: the path must start with /"));
     }
     if cookie.domain.trim_start_matches('.').is_empty() {
-        return Err(format!("{at}: {name}: no domain"));
+        return Err(format!("{at}: no domain"));
     }
     Ok(())
 }
@@ -184,7 +211,7 @@ fn storage_state(
         let at = format!("cookies[{index}]");
         let Value::Object(cookie) = cookie else { return Err(format!("{at}: expected an object")) };
         let name = text(cookie, "name", &at)?.ok_or(format!("{at}.name: missing"))?;
-        let at = format!("{at} ({name})");
+        let at = named(&name).map_or(at.clone(), |name| format!("{at} ({name})"));
         let value = text(cookie, "value", &at)?.ok_or(format!("{at}.value: missing"))?;
         let flag = |key| match cookie.get(key) {
             None | Some(Value::Null) => Ok(false),
@@ -253,8 +280,9 @@ fn text(object: &Map<String, Value>, key: &str, at: &str) -> Result<Option<Strin
     }
 }
 
-/// A Netscape cookie file as `curl -c` writes it: domain, subdomains, path, secure, expiry (0
-/// for a session cookie), name and value, tab-separated, `#HttpOnly_` before an HttpOnly
+/// A Netscape cookie file as `curl -c` writes it: domain, subdomains, path, secure, expiry in
+/// seconds (0, or empty as Python's MozillaCookieJar writes it, for a session cookie; a
+/// fraction is dropped), name and value, tab-separated, `#HttpOnly_` before an HttpOnly
 /// cookie's domain, `#` before a comment.
 fn netscape(
     text: &str,
@@ -281,8 +309,14 @@ fn netscape(
             "FALSE" => Ok(false),
             _ => Err(format!("{at}: {key}: expected TRUE or FALSE")),
         };
-        let expires: u64 =
-            expires.parse().map_err(|_| format!("{at}: expiry: expected seconds"))?;
+        let expires = match expires.trim() {
+            "" => 0.0,
+            expires => expires
+                .parse::<f64>()
+                .ok()
+                .filter(|expires| expires.is_finite())
+                .ok_or(format!("{at}: expiry: expected seconds"))?,
+        };
         let domain = match flag(subdomains, "subdomains")? && !domain.starts_with('.') {
             true => format!(".{domain}"),
             false => domain.to_owned(),
@@ -292,12 +326,13 @@ fn netscape(
             value: value.to_owned(),
             domain,
             path: path.to_owned(),
-            expires: (expires > 0).then_some(expires as f64),
+            expires: (expires >= 1.0).then_some(expires.floor()),
             http_only,
             secure: flag(secure, "secure")?,
             same_site: None,
         };
-        keep(stored, &format!("{at} ({name})"))?;
+        let at = named(name).map_or(at.clone(), |name| format!("{at} ({name})"));
+        keep(stored, &at)?;
     }
     Ok(())
 }
@@ -309,7 +344,7 @@ pub fn save_target(path: &Path) -> Result<PathBuf, String> {
     let name = path.file_name().and_then(|name| name.to_str()).ok_or("not a file name")?;
     let dir = path.parent().filter(|dir| !dir.as_os_str().is_empty()).unwrap_or(Path::new("."));
     let dir = std::fs::canonicalize(dir).map_err(|error| format!("{}: {error}", dir.display()))?;
-    ignored_in(&dir, name)?;
+    ignored_in(&dir, Some(name))?;
     Ok(dir.join(name))
 }
 
@@ -485,7 +520,7 @@ impl Auth {
     }
 
     /// The cookies a fresh tab of `engine` gets before its first page: the stored ones as
-    /// Playwright sets them, the plain ones HttpOnly and host-only on each target's origin.
+    /// Playwright sets them, the plain ones HttpOnly and host-only on each target's host.
     pub fn cookies(&self, engine: Engine) -> Result<Vec<Cookie>> {
         let from = format!("--auth {}", self.file);
         let mut cookies = Vec::new();
@@ -508,8 +543,8 @@ impl Auth {
         Ok(cookies)
     }
 
-    /// The error of a browser that refused the cookies, without what it said, which may
-    /// quote them.
+    /// The error of a browser whose protocol refused the cookies, without what it said, which
+    /// may quote them.
     pub fn refused(&self, engine: Engine) -> anyhow::Error {
         anyhow!("--auth {}: {} refused the session's cookies", self.file, engine.name())
     }
@@ -523,49 +558,23 @@ impl Auth {
         plain || self.stored.iter().any(|stored| stored.name == name && stored.on(host))
     }
 
-    /// The `name=value` pairs the browser would send `url` from the session.
-    pub fn pairs(&self, url: &url::Url) -> Vec<String> {
-        let mut pairs = Vec::new();
-        if self.targets.iter().any(|target| target.origin() == url.origin()) {
-            pairs.extend(self.plain.iter().map(|(name, value)| format!("{name}={value}")));
-        }
-        let (host, path) = (url.host_str().unwrap_or_default(), url.path());
-        // RFC 6265's path match: the cookie's path, whole or up to a `/`.
-        let on_path = |cookie: &str| {
-            path.strip_prefix(cookie).is_some_and(|rest| {
-                rest.is_empty() || cookie.ends_with('/') || rest.starts_with('/')
-            })
-        };
-        let sent = |stored: &&Stored| {
-            stored.on(host)
-                && (!stored.secure || super::trusted_origin(url))
-                && on_path(&stored.path)
-        };
-        let stored = self.stored.iter().filter(sent);
-        pairs.extend(stored.map(|stored| format!("{}={}", stored.name, stored.value)));
-        pairs
-    }
-
-    /// The script that sets the localStorage items of the document's origin once per tab, so a
-    /// value the page changes stays; None without any.
-    pub fn script(&self) -> Option<String> {
-        if self.storage.iter().all(|(_, items)| items.is_empty()) {
+    /// The script that sets `origin`'s localStorage items in a document of that origin; None
+    /// without any. The page runs it only in the first document of the origin in a tab, so a
+    /// value the page changes or clears stays as the page left it.
+    pub fn storage(&self, origin: &str) -> Option<String> {
+        let (_, items) = self.storage.iter().find(|(stored, _)| stored == origin)?;
+        if items.is_empty() {
             return None;
         }
-        let items: Map<String, Value> = (self.storage.iter())
-            .map(|(origin, items)| {
-                let items = items
-                    .iter()
-                    .map(|(name, value)| Value::from(vec![name.as_str(), value.as_str()]));
-                (origin.clone(), Value::Array(items.collect()))
-            })
+        let items: Vec<Value> = items
+            .iter()
+            .map(|(name, value)| Value::from(vec![name.as_str(), value.as_str()]))
             .collect();
         Some(format!(
-            "try {{ const items = {}[location.origin]; \
-             if (items && !sessionStorage.getItem('kit:auth')) {{ \
-             for (const [name, value] of items) localStorage.setItem(name, value); \
-             sessionStorage.setItem('kit:auth', '1'); }} }} catch {{}}",
-            Value::Object(items)
+            "if (location.origin === {}) try {{ \
+             for (const [name, value] of {}) localStorage.setItem(name, value); }} catch {{}}",
+            Value::from(origin),
+            Value::Array(items)
         ))
     }
 }
@@ -613,6 +622,17 @@ mod tests {
             format!("a.test\tMAYBE\t/\tFALSE\t0\tsid\t{SECRET}\n"),
             format!("a.test\tFALSE\t/\tFALSE\t0\tsid\t{SECRET}\u{1}\n"),
             format!("[\"{SECRET}\"]"),
+            // A name that may hold a value is never quoted.
+            format!(r#"{{"sid={SECRET}": "v"}}"#),
+            format!(r#"{{"a {SECRET}": 1}}"#),
+            format!(r#"{{"cookies": [{{"name": "sid={SECRET}", "value": "v", "domain": "a"}}]}}"#),
+            format!(
+                r#"{{"cookies": [{{"name": "a {SECRET}", "value": "v", "domain": "a", "sameSite": "None"}}]}}"#
+            ),
+            format!("a.test\tFALSE\t/\tFALSE\t0\tsid={SECRET}\tv\n"),
+            format!(
+                r#"{{"cookies": [{{"name": "__Host-sid", "value": "{SECRET}", "domain": ".a.test", "secure": true}}]}}"#
+            ),
         ];
         for text in files {
             let error = read_text(&dir, &text).err().expect(&text);
@@ -624,6 +644,9 @@ mod tests {
         let error = auth.bind(["file:///tmp/a.html"], &[Engine::Chromium]).err().unwrap();
         assert!(!format!("{error:#}").contains(SECRET));
         assert!(!format!("{:#}", auth.refused(Engine::Webkit)).contains(SECRET));
+        let mut auth = read_text(&dir, &format!(r#"{{"__Secure-a {SECRET}": "v"}}"#)).unwrap();
+        let error = auth.as_mut().unwrap().bind(["http://a.test/"], &[Engine::Chromium]).err();
+        assert!(!format!("{:#}", error.unwrap()).contains(SECRET));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -677,6 +700,10 @@ mod tests {
         assert!(format!("{error:#}").contains("runtime/"), "{error:#}");
         std::fs::write(dir.join(".gitignore"), "session\n").unwrap();
         assert!(read_text(&dir, r#"{"sid": "v"}"#).unwrap().is_some());
+        // A leading `:` would make git read the name as a pathspec, `session` here.
+        let magic = dir.join(":session");
+        std::fs::write(&magic, r#"{"sid": "v"}"#).unwrap();
+        assert!(read(&Flag { auth: Some(magic) }).is_err());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }
