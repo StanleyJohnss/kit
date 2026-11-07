@@ -63,9 +63,9 @@ the affected tests. Fresh numbers come from `kit sessions`.
    - 3: missing environment (browser, ffmpeg, tea).
 5. **Reads and writes are separate subcommands.** Reading commands (`shot` without
    `--save-auth`, `probe`, `img`, `pr show`, `issue show`, `ssh run` without `--write`,
-   `ssh read` in every mode, `--ls`, `--status`, `--disk`, `--ps`, `--grep` included,
+   `ssh read` in every mode, `--ls`, `--status`, `--disk`, `--ps` and `--grep` included,
    `ssh diff`, `ssh get`, `task sync --check`, `sessions grep`, `cmds`, `scripts` and `show`, `slots`,
-   `db query`, `docs`) fall unambiguously under the auto-mode rule "Read-Only Inspection". On a production host
+   `db query`, `docs`) must fall unambiguously under the auto-mode rule "Read-Only Inspection". On a production host the
    box rules still decide which reads need the owner's go-ahead (`ssh read --ps` and `--grep`,
    `db query --host`).
 6. **Results** go to `--out`. The default is:
