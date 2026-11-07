@@ -7,6 +7,7 @@ use std::io::{self, Read, Write};
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::{ChildStdout, Command as Process, ExitStatus, Output, Stdio};
+use std::sync::Mutex;
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
@@ -375,7 +376,7 @@ const FLOOR_CRF: u8 = 16;
 /// Where `web`'s picture comes from.
 enum Source {
     Video(Media),
-    Frames { paths: Vec<PathBuf>, scan: frames::Scan, fps: f64 },
+    Frames { paths: Vec<PathBuf>, size: (u32, u32), fps: f64 },
 }
 
 pub fn web(ctx: &Ctx, args: WebArgs) -> Result<()> {
@@ -392,17 +393,15 @@ pub fn web(ctx: &Ctx, args: WebArgs) -> Result<()> {
     let bg = args.bg.map(|bg| image::Rgba([bg[0], bg[1], bg[2], 255]));
     let (name_of, source) = if is_frames {
         let (paths, label) = frames::resolve(&args.input)?;
-        let scan = frames::scan(&paths, bg, args.looped)?;
+        let size = frames::dimensions(&paths[0])?;
         let fps = args.fps.unwrap_or(30.0);
-        (label, Source::Frames { paths, scan, fps })
+        (label, Source::Frames { paths, size, fps })
     } else {
         (stem(&args.input, None), Source::Video(media(&args.input, None)?))
     };
     let (source_width, source_height, duration) = match &source {
         Source::Video(media) => (media.width, media.height, media.duration),
-        Source::Frames { paths, scan, fps, .. } => {
-            (scan.width, scan.height, paths.len() as f64 / fps)
-        }
+        Source::Frames { paths, size, fps } => (size.0, size.1, paths.len() as f64 / fps),
     };
     let (name, width, height, crf) = match (args.size, args.profile) {
         (Some((width, height)), _) => (format!("{width}x{height}"), width, height, 26),
@@ -466,10 +465,14 @@ pub fn web(ctx: &Ctx, args: WebArgs) -> Result<()> {
     let staged_poster = poster.as_deref().map(stage).transpose()?;
     // Held through the poster too, a frame next to the encode.
     let (threads, _video) = slot::video(Duration::from_secs(args.timeout))?;
-    let list = match &source {
-        Source::Frames { paths, fps, .. } => Some(frames::list(paths, *fps)?),
-        Source::Video(_) => None,
+    // Every frame is decoded here, in the slot, once the arguments passed their cheap checks.
+    let (list, scan) = match &source {
+        Source::Frames { paths, fps, .. } => {
+            (Some(frames::list(paths, *fps)?), Some(frames::scan(paths, bg, args.looped)?))
+        }
+        Source::Video(_) => (None, None),
     };
+    let transparent = scan.as_ref().is_some_and(|scan| scan.transparent);
     let encode = |crf: u8| -> Result<(img::Staged, u64)> {
         let staged = stage(&out)?;
         write_staged(&ffmpeg, &staged, &out, list.clone(), |command| {
@@ -479,12 +482,11 @@ pub fn web(ctx: &Ctx, args: WebArgs) -> Result<()> {
                     command.arg("-i").arg(url(&args.input));
                     command.args(["-vf", &video_scale]);
                 }
-                Source::Frames { scan, fps, .. } => {
+                Source::Frames { size, fps, .. } => {
                     command.args(["-f", "concat", "-safe", "0", "-protocol_whitelist"]);
                     command.args(["file,pipe,fd", "-i", "pipe:0"]);
-                    let flat = bg.filter(|_| scan.transparent);
-                    let (flag, graph) =
-                        frames::graph(flat, (scan.width, scan.height), *fps, &video_scale);
+                    let flat = bg.filter(|_| transparent);
+                    let (flag, graph) = frames::graph(flat, *size, Some(*fps), &video_scale);
                     command.args([flag, &graph]);
                 }
             }
@@ -528,8 +530,8 @@ pub fn web(ctx: &Ctx, args: WebArgs) -> Result<()> {
     if source_width < width {
         warnings.push(format!("upscaled from {source_width}x{source_height}"));
     }
-    if let Source::Frames { paths, scan, .. } = &source
-        && let Some(seam) = &scan.seam
+    if let Source::Frames { paths, .. } = &source
+        && let Some(seam) = scan.as_ref().and_then(|scan| scan.seam.as_ref())
     {
         match seam.verdict(paths.last().expect("a scan has frames")) {
             Ok(text) => warnings.push(text),
@@ -544,11 +546,12 @@ pub fn web(ctx: &Ctx, args: WebArgs) -> Result<()> {
                     command.args(["-ss", &media.seek(t), "-i"]).arg(url(&args.input));
                     command.args(["-vf", &scale]);
                 }
-                Source::Frames { paths, scan, fps, .. } => {
-                    let index = ((t * fps) as usize).min(paths.len() - 1);
+                Source::Frames { paths, size, fps } => {
+                    // A time on a frame boundary picks that frame: 0.7 * 30 is 20.999...
+                    let index = ((t * fps + 1e-6) as usize).min(paths.len() - 1);
                     command.arg("-i").arg(url(&paths[index]));
-                    let flat = bg.filter(|_| scan.transparent);
-                    let (flag, graph) = frames::single(flat, (scan.width, scan.height), &scale);
+                    let flat = bg.filter(|_| transparent);
+                    let (flag, graph) = frames::graph(flat, *size, None, &scale);
                     command.args([flag, &graph]);
                 }
             }
@@ -838,10 +841,18 @@ fn url_fault(log: &str) -> bool {
     gone || last_line(log).contains("Invalid data found")
 }
 
-/// Removes `temp` and exits with 128 plus the signal kit caught.
+/// The temporary files `stage` made, which an interrupt removes: `exit` runs no `Drop`, and
+/// `--max-kb` keeps several encodes at once. A file already committed or dropped is gone and
+/// its removal fails without harm.
+static STAGED: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
+/// Removes `temp` and every staged file, and exits with 128 plus the signal kit caught.
 fn interrupted(temp: Option<&Path>, signal: libc::c_int) -> ! {
     if let Some(temp) = temp {
         let _ = fs::remove_file(temp);
+    }
+    for staged in STAGED.lock().map(|mut staged| std::mem::take(&mut *staged)).unwrap_or_default() {
+        let _ = fs::remove_file(staged);
     }
     // After SIGHUP the terminal may be gone, and eprintln! would panic.
     let _ = writeln!(std::io::stderr(), "kit: interrupted");
@@ -878,7 +889,11 @@ pub(crate) fn write_with(
 /// The new file of kit's own `write_with` writes, so ffmpeg's -y cannot follow a symlink
 /// planted at the name.
 fn stage(out: &Path) -> Result<img::Staged> {
-    img::stage(out, |_| Ok(()))
+    let staged = img::stage(out, |_| Ok(()))?;
+    if let Ok(mut all) = STAGED.lock() {
+        all.push(staged.temp().to_path_buf());
+    }
+    Ok(staged)
 }
 
 /// The ffmpeg half of `write_with`, into a file staged for `out` and left to commit.

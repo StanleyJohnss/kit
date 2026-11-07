@@ -2,15 +2,17 @@
 //! the check that they share a size and carry no transparency kit cannot flatten, and the
 //! loop seam. The agents' loop.py and seam.py did these by hand in acme-mascot.
 
-use std::cmp::Ordering;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::thread;
 
 use anyhow::Result;
-use image::{DynamicImage, ImageDecoder, ImageReader, Rgba};
+use image::codecs::png::PngDecoder;
+use image::{DynamicImage, ImageDecoder, Rgba};
 use regex::Regex;
 
+use super::music::median;
+use crate::gallery::natural;
 use crate::img;
 use crate::output::usage;
 
@@ -20,17 +22,20 @@ const REPEAT: f64 = 0.01;
 /// The seam is a problem above this many times the median step between frames.
 const SEAM_LIMIT: f64 = 2.0;
 
-/// Whether `web`'s input is a sequence of frames: a folder, or a pattern with a `%`.
+/// Whether `web`'s input is a sequence of frames: a folder, or a PNG whose file name has a `%`
+/// (a `%` in a folder name or in an MP4's name is just a character).
 pub fn is_frames(input: &Path) -> bool {
-    input.is_dir() || input.to_string_lossy().contains('%')
+    let file = input.file_name().map(|name| name.to_string_lossy());
+    input.is_dir() || file.is_some_and(|file| is_png(&file) && file.contains('%'))
 }
 
 /// The frame files in playing order and the name the default output takes.
 pub fn resolve(input: &Path) -> Result<(Vec<PathBuf>, String)> {
     if input.is_dir() {
         let mut names = Vec::new();
-        for entry in fs::read_dir(input)? {
-            let entry = entry?;
+        let bad = |e: std::io::Error| usage(format!("{}: {e}", input.display()));
+        for entry in fs::read_dir(input).map_err(bad)? {
+            let entry = entry.map_err(bad)?;
             let name = entry.file_name().to_string_lossy().into_owned();
             if !name.starts_with('.') && is_png(&name) && entry.path().is_file() {
                 names.push(name);
@@ -54,15 +59,15 @@ fn pattern(input: &Path) -> Result<(Vec<PathBuf>, String)> {
     let Some(file) = file.filter(|file| is_png(file)) else {
         return Err(usage(format!("{shown}: a pattern of PNG frames ends in .png")));
     };
-    let spec = Regex::new(r"%0?(\d*)d").expect("static pattern");
-    let found: Vec<_> = spec.find_iter(&file).collect();
-    if found.len() != 1 || file.matches('%').count() != 1 {
+    // Only `%d` and `%0Nd`: a space-padded `%4d` is not a pattern kit counts.
+    let spec = Regex::new(r"%(0(\d*))?d").expect("static pattern");
+    let caps = spec.captures(&file).filter(|_| file.matches('%').count() == 1);
+    let Some(caps) = caps else {
         return Err(usage(format!("{shown}: the file name needs one %d or %04d")));
-    }
-    let spec_at = found[0];
-    let width: usize =
-        spec.captures(&file).and_then(|caps| caps[1].parse().ok()).unwrap_or_default();
-    let zero = spec_at.as_str().starts_with("%0");
+    };
+    let spec_at = caps.get(0).expect("the whole match");
+    let width: usize = caps.get(2).and_then(|n| n.as_str().parse().ok()).unwrap_or_default();
+    let zero = caps.get(1).is_some();
     let (before, after) = (&file[..spec_at.start()], &file[spec_at.end()..]);
     let dir = img::parent(input);
     let name = |number: u64| match zero {
@@ -72,7 +77,8 @@ fn pattern(input: &Path) -> Result<(Vec<PathBuf>, String)> {
     let mut numbers = Vec::new();
     let read = fs::read_dir(&dir).map_err(|e| usage(format!("{}: {e}", dir.display())))?;
     for entry in read {
-        let entry_name = entry?.file_name().to_string_lossy().into_owned();
+        let entry = entry.map_err(|e| usage(format!("{}: {e}", dir.display())))?;
+        let entry_name = entry.file_name().to_string_lossy().into_owned();
         let digits = entry_name.strip_prefix(before).and_then(|rest| rest.strip_suffix(after));
         let number = digits.filter(|d| d.bytes().all(|b| b.is_ascii_digit()) && !d.is_empty());
         // The name printf would give that number: no number is read from a differently padded name.
@@ -115,40 +121,8 @@ fn is_png(name: &str) -> bool {
     Path::new(name).extension().is_some_and(|ext| ext.eq_ignore_ascii_case("png"))
 }
 
-/// Name order with the numbers counted: `frame2.png` before `frame10.png`.
-fn natural(a: &str, b: &str) -> Ordering {
-    let (mut a, mut b) = (a.as_bytes(), b.as_bytes());
-    while let (Some(&x), Some(&y)) = (a.first(), b.first()) {
-        if x.is_ascii_digit() && y.is_ascii_digit() {
-            let run = |s: &[u8]| s.iter().take_while(|c| c.is_ascii_digit()).count();
-            let (ra, rb) = (run(a), run(b));
-            let (da, db) = (&a[..ra], &b[..rb]);
-            let (ta, tb) = (trim_zeros(da), trim_zeros(db));
-            // A shorter number is the smaller; equal lengths compare as text.
-            let order = ta.len().cmp(&tb.len()).then_with(|| ta.cmp(tb));
-            if order != Ordering::Equal {
-                return order;
-            }
-            (a, b) = (&a[ra..], &b[rb..]);
-        } else {
-            if x != y {
-                return x.cmp(&y);
-            }
-            (a, b) = (&a[1..], &b[1..]);
-        }
-    }
-    a.len().cmp(&b.len())
-}
-
-fn trim_zeros(digits: &[u8]) -> &[u8] {
-    let zeros = digits.iter().take_while(|&&c| c == b'0').count();
-    &digits[zeros..]
-}
-
 /// What looking through the frames found.
 pub struct Scan {
-    pub width: u32,
-    pub height: u32,
     /// Some frame has a pixel that is not opaque, so `web` flattens the frames onto `--bg`.
     pub transparent: bool,
     /// The step from the last frame to the first against the median step, with `--loop`.
@@ -216,21 +190,15 @@ pub fn scan(paths: &[PathBuf], bg: Option<Rgba<u8>>, looped: bool) -> Result<Sca
         let mut steps: Vec<(usize, f64)> =
             parts.iter_mut().flat_map(|part| std::mem::take(&mut part.steps)).collect();
         steps.sort_by_key(|&(index, _)| index);
-        let mut steps: Vec<f64> = steps.into_iter().map(|(_, step)| step).collect();
+        let steps: Vec<f64> = steps.into_iter().map(|(_, step)| step).collect();
         let first = parts.first_mut().and_then(|part| part.first.take());
         let last = parts.last_mut().and_then(|part| part.last.take());
         let (first, last) = first.zip(last).expect("a looped scan keeps both ends");
-        steps.sort_by(f64::total_cmp);
-        let middle = steps.len() / 2;
-        let median = match steps.len() % 2 {
-            0 => (steps[middle - 1] + steps[middle]) / 2.0,
-            _ => steps[middle],
-        };
-        Some(Seam { step: difference(&last, &first), median })
+        Some(Seam { step: difference(&last, &first), median: median(&steps) })
     } else {
         None
     };
-    Ok(Scan { width, height, transparent, seam })
+    Ok(Scan { transparent, seam })
 }
 
 fn part(
@@ -271,14 +239,17 @@ struct Frame {
     pixels: Option<Vec<u8>>,
 }
 
-fn dimensions(path: &Path) -> Result<(u32, u32)> {
+/// The size of a frame, from its header.
+pub fn dimensions(path: &Path) -> Result<(u32, u32)> {
     Ok(decoder(path)?.dimensions())
 }
 
-fn decoder(path: &Path) -> Result<impl ImageDecoder + use<>> {
-    let bad = |e: &dyn std::fmt::Display| usage(format!("{}: {e}", path.display()));
-    let reader = ImageReader::open(path).map_err(|e| bad(&e))?;
-    reader.with_guessed_format().map_err(|e| bad(&e))?.into_decoder().map_err(|e| bad(&e))
+/// A frame is a PNG whatever its name says: a JPEG named .png exits 2.
+fn decoder(path: &Path) -> Result<PngDecoder<std::io::BufReader<fs::File>>> {
+    let bad =
+        |e: &dyn std::fmt::Display| usage(format!("{}: not a PNG frame: {e}", path.display()));
+    let file = fs::File::open(path).map_err(|e| usage(format!("{}: {e}", path.display())))?;
+    PngDecoder::new(std::io::BufReader::new(file)).map_err(|e| bad(&e))
 }
 
 /// Reads one frame. A PNG without an alpha channel is opaque and, unless the pixels are wanted,
@@ -325,15 +296,25 @@ fn difference(a: &[u8], b: &[u8]) -> f64 {
 
 /// The concat demuxer's list for ffmpeg's stdin: each frame shown for one step of `fps`. The
 /// `file:` makes a path ffmpeg's own, since a list read from a pipe would otherwise open the
-/// frames as pipes. Single quotes in a name are escaped for the list's quoting. The demuxer
-/// ignores the time of the last entry, so the last frame is listed twice and the encode stops
-/// after the frames there are (`-frames:v`).
+/// frames as pipes. Single quotes in a name are escaped for the list's quoting; a name with a
+/// newline would add directives and exits with 2. Each PNG would keep the image demuxer's
+/// 1/25 s time base, which rounds frame times to 40 ms and makes the fps filter drop and repeat
+/// frames above 25 fps, so `option framerate` gives it the frame rate. The demuxer ignores the
+/// time of the last entry, so the last frame is listed twice and the encode stops after the
+/// frames there are (`-frames:v`).
 pub fn list(paths: &[PathBuf], fps: f64) -> Result<Vec<u8>> {
-    let mut text = String::new();
+    let mut text = String::from("ffconcat version 1.0\n");
     for path in paths.iter().chain(paths.last()) {
         let absolute = fs::canonicalize(path)?;
-        let quoted = absolute.to_string_lossy().replace('\'', "'\\''");
-        text.push_str(&format!("file 'file:{quoted}'\nduration {:.9}\n", 1.0 / fps));
+        let name = absolute.to_string_lossy();
+        if name.contains(['\n', '\r']) {
+            return Err(usage(format!("{}: a newline in a frame's path", path.display())));
+        }
+        let quoted = name.replace('\'', "'\\''");
+        text.push_str(&format!(
+            "file 'file:{quoted}'\noption framerate {fps}\nduration {:.9}\n",
+            1.0 / fps
+        ));
     }
     Ok(text.into_bytes())
 }
@@ -343,43 +324,28 @@ pub fn ffmpeg_color(bg: Rgba<u8>) -> String {
     format!("0x{:02x}{:02x}{:02x}", bg[0], bg[1], bg[2])
 }
 
-/// The graph that puts the frames at the frame rate and, when `bg` is given, over its colour;
-/// `scale` is the end of it. Without `bg` the frames go straight to `scale`.
+/// The graph that puts the frames at the frame rate (`fps`; none for a single frame, such as a
+/// poster) and, when `bg` is given, over its colour; `scale` is the end of it. Without `bg` the
+/// frames go straight to `scale`.
 pub fn graph(
     bg: Option<Rgba<u8>>,
     (width, height): (u32, u32),
-    fps: f64,
+    fps: Option<f64>,
     scale: &str,
 ) -> (&'static str, String) {
+    let rate = fps.map(|fps| format!("fps={fps},")).unwrap_or_default();
     match bg {
-        None => ("-vf", format!("fps={fps},{scale}")),
-        Some(bg) => (
-            "-filter_complex",
-            format!(
-                "color=c={}:s={width}x{height}:r={fps},format=rgb24[bg];\
-                 [0:v]fps={fps},format=rgba[fg];\
-                 [bg][fg]overlay=shortest=1:format=rgb,{scale}",
-                ffmpeg_color(bg)
-            ),
-        ),
-    }
-}
-
-/// The graph for one frame, such as a poster: over `bg` when given, and then `scale`.
-pub fn single(
-    bg: Option<Rgba<u8>>,
-    (width, height): (u32, u32),
-    scale: &str,
-) -> (&'static str, String) {
-    match bg {
-        None => ("-vf", scale.to_owned()),
-        Some(bg) => (
-            "-filter_complex",
-            format!(
-                "color=c={}:s={width}x{height},format=rgb24[bg];[0:v]format=rgba[fg];\
-                 [bg][fg]overlay=shortest=1:format=rgb,{scale}",
-                ffmpeg_color(bg)
-            ),
-        ),
+        None => ("-vf", format!("{rate}{scale}")),
+        Some(bg) => {
+            let source_rate = fps.map(|fps| format!(":r={fps}")).unwrap_or_default();
+            (
+                "-filter_complex",
+                format!(
+                    "color=c={}:s={width}x{height}{source_rate},format=rgb24[bg];\
+                     [0:v]{rate}format=rgba[fg];[bg][fg]overlay=shortest=1:format=rgb,{scale}",
+                    ffmpeg_color(bg)
+                ),
+            )
+        }
     }
 }
