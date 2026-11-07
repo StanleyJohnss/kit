@@ -1,0 +1,729 @@
+//! `kit sessions gaps`: where agents did by hand what kit does, one row per class, against the
+//! window before, and the scratch scripts that fall in no class.
+
+use std::cmp::Reverse;
+use std::collections::HashMap;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use anyhow::Result;
+use regex::{Regex, RegexSet};
+use serde::Serialize;
+use serde_json::json;
+
+use super::{
+    Example, Origin, Remote, Scope, Scratch, Since, agent_name, folded, limit, numbers, place,
+    scratch_of, script_files, seconds, session_of, since, sources, wanted,
+};
+use crate::output::{cut, print_json};
+use crate::transcripts::{self, Role, Source};
+use crate::{Ctx, shell};
+
+#[derive(clap::Args)]
+pub struct Args {
+    /// The window: the last N days (14d) or hours (12h), or since a UTC date (2026-10-20). It is
+    /// compared with the window of the same length before it.
+    #[arg(long, value_name = "WHEN", value_parser = since, default_value = "14d")]
+    pub(super) since: Since,
+    /// How many uncovered script names to print.
+    #[arg(long, default_value_t = 20, value_parser = clap::value_parser!(u64).range(1..))]
+    pub(super) limit: u64,
+    /// Read every project, not only the one around the current directory.
+    #[arg(long)]
+    pub(super) all: bool,
+    #[command(flatten)]
+    pub(super) remote: Remote,
+}
+
+/// What a script does, from its text: the classes it falls in as a bit mask (see `CONTENT`) and
+/// its main import or command.
+#[derive(Clone, Default)]
+pub struct Content {
+    mask: u32,
+    main: String,
+}
+
+/// A class of manual work: the commands it counts, the names and contents of the scripts it
+/// counts, and the kit command that covers it.
+struct Class {
+    name: &'static str,
+    /// The covering kit command, as printed, and the regex of its calls (see `cmds --match`).
+    kit: &'static str,
+    cover: &'static str,
+    /// The regex of the commands it counts (see `cmds --match`).
+    command: Option<&'static str>,
+    /// The words of the script names it counts: `edit-1.py` has `edit`.
+    words: &'static [&'static str],
+    /// The index in `CONTENT` of what its scripts do.
+    content: Option<usize>,
+}
+
+const BROWSER: usize = 0;
+const IMAGE: usize = 1;
+const API: usize = 2;
+const REWRITE: usize = 3;
+const FFMPEG: usize = 4;
+const TRANSCRIPTS: usize = 5;
+
+/// What a script's text must hold to fall in a class by content. `REWRITE` is `rewrites`.
+const CONTENT: [&str; 6] = [
+    r"(?i)playwright|puppeteer|chromium\.launch|webkit\.launch|addCookies|selenium",
+    r"\b(from|import) PIL\b|\bImage\.open\(|\bimport cv2\b|require\(.sharp.\)|from .sharp.",
+    r"/api/v1/|\btea api\b",
+    "$^",
+    r"\b(ffmpeg|ffprobe)\b",
+    r#"\.claude(-2)?(/|["'] */ *["']|["'], *["'])projects|\.codex/sessions|opencode\.db"#,
+];
+
+const READS: [&str; 6] =
+    ["read_text(", ".read()", "readFileSync", "File.read(", "readlines()", "fs.readFile"];
+const REPLACES: [&str; 5] = [".replace(", "re.sub(", "re.subn(", ".gsub(", "str_replace"];
+const WRITES: [&str; 6] =
+    ["write_text(", ".write(", "writeFileSync", "File.write(", "writelines(", "fs.writeFile"];
+
+const VISUAL: &[&str] = &[
+    "shot",
+    "shots",
+    "screenshot",
+    "capture",
+    "probe",
+    "measure",
+    "overflow",
+    "split",
+    "crop",
+    "slice",
+    "zoom",
+    "sheet",
+    "grid",
+    "compare",
+    "diff",
+    "cmp",
+];
+const GITEA: &[&str] =
+    &["pr", "pull", "issue", "issues", "merge", "tea", "gitea", "comment", "body"];
+const EDIT: &[&str] = &["edit", "replace", "patch", "rewrite"];
+
+const fn class(
+    name: &'static str,
+    kit: &'static str,
+    cover: &'static str,
+    command: Option<&'static str>,
+    words: &'static [&'static str],
+    content: Option<usize>,
+) -> Class {
+    Class { name, kit, cover, command, words, content }
+}
+
+const PR_ISSUE: &str = r"(^|/)kit (pr|issue)( |$)";
+const REPLACE: &str = r"(^|/)kit replace( |$)";
+const WAIT: &str = r"(^|/)kit (dev|wait|test)( |$)";
+const FILM: &str = r"(^|/)kit (film|render)( |$)";
+const SHOT: &str = r"(^|/)kit (shot|probe|site)( |$)";
+const IMG: &str = r"(^|/)kit (img|gallery)( |$)";
+
+/// The #234 rows first, in its order, then the added classes. Commands are counted, scripts as
+/// files (and the inline scripts of a call).
+const CLASSES: [Class; 20] = [
+    class("tea api", "kit pr, issue", PR_ISSUE, Some("^tea api"), &[], None),
+    class(
+        "tea pulls|pr|issues|issue|comment",
+        "kit pr, issue",
+        PR_ISSUE,
+        Some("^tea (pulls|pr|issues|issue|comment)"),
+        &[],
+        None,
+    ),
+    class(
+        "git worktree add|remove",
+        "kit task",
+        r"(^|/)kit task( |$)",
+        Some("^git worktree (add|remove)"),
+        &[],
+        None,
+    ),
+    class("sed -i, perl -i", "kit replace", REPLACE, Some("^(sed -i|perl -[a-z]*i)"), &[], None),
+    class("sleep", "kit wait, dev, test", WAIT, Some("^sleep"), &[], None),
+    class("pkill", "kit dev", WAIT, Some("^pkill"), &[], None),
+    class("ssh", "kit ssh, deploy", r"(^|/)kit (ssh|deploy)( |$)", Some("^ssh "), &[], None),
+    class("ffmpeg, ffprobe", "kit film, render", FILM, Some("^(ffmpeg|ffprobe) "), &[], None),
+    class("convert, magick, sips", "kit img", IMG, Some("^(convert|magick|sips) "), &[], None),
+    class("scripts named like screenshots", "kit shot, probe, img", SHOT, None, VISUAL, None),
+    class("scripts named like Gitea calls", "kit pr, issue", PR_ISSUE, None, GITEA, None),
+    class("scripts named like edits", "kit replace", REPLACE, None, EDIT, None),
+    class(
+        "curl or scripts of /api/v1",
+        "kit pr, issue",
+        PR_ISSUE,
+        Some("^curl .*/api/v1/"),
+        &[],
+        Some(API),
+    ),
+    class(
+        "git -C worktrees/ status",
+        "kit task ls",
+        r"(^|/)kit task ls( |$)",
+        Some(r"^git -C \S*worktrees/\S* status"),
+        &[],
+        None,
+    ),
+    class(
+        "sed -n A,Bp on Markdown",
+        "kit docs show",
+        r"(^|/)kit docs( |$)",
+        Some(r"^sed -n [0-9]+(,[0-9$]+)?p \S+\.md( |$)"),
+        &[],
+        None,
+    ),
+    class(
+        "transcript readers",
+        "kit sessions",
+        r"(^|/)kit sessions( |$)",
+        Some(
+            r"^(grep|rg|jq|find|cat|ls|head|tail|wc|awk|sed|zgrep|python3?|node|xargs|du|stat) .*(\.claude(-2)?/projects|\.codex/sessions|opencode\.db)",
+        ),
+        &[],
+        Some(TRANSCRIPTS),
+    ),
+    class("scripts driving a browser", "kit shot, probe, site", SHOT, None, &[], Some(BROWSER)),
+    class("scripts editing images", "kit img", IMG, None, &[], Some(IMAGE)),
+    class(
+        "scripts reading and writing a file back",
+        "kit replace",
+        REPLACE,
+        None,
+        &[],
+        Some(REWRITE),
+    ),
+    class("scripts running ffmpeg", "kit film, render", FILM, None, &[], Some(FFMPEG)),
+];
+
+/// The names and tongues of the interpreters whose inline scripts are read.
+const INTERPRETERS: [&str; 9] =
+    ["python", "python3", "python2", "node", "nodejs", "bun", "deno", "ruby", "perl"];
+
+const PYTHON_STD: [&str; 40] = [
+    "os",
+    "sys",
+    "re",
+    "json",
+    "pathlib",
+    "subprocess",
+    "time",
+    "glob",
+    "shutil",
+    "argparse",
+    "collections",
+    "datetime",
+    "math",
+    "itertools",
+    "functools",
+    "typing",
+    "textwrap",
+    "tempfile",
+    "io",
+    "base64",
+    "hashlib",
+    "random",
+    "urllib",
+    "string",
+    "csv",
+    "struct",
+    "__future__",
+    "dataclasses",
+    "traceback",
+    "signal",
+    "logging",
+    "copy",
+    "pprint",
+    "html",
+    "uuid",
+    "zipfile",
+    "gzip",
+    "statistics",
+    "operator",
+    "unicodedata",
+];
+const NODE_STD: [&str; 24] = [
+    "fs",
+    "path",
+    "os",
+    "child_process",
+    "util",
+    "url",
+    "crypto",
+    "http",
+    "https",
+    "zlib",
+    "assert",
+    "events",
+    "stream",
+    "buffer",
+    "readline",
+    "process",
+    "module",
+    "perf_hooks",
+    "worker_threads",
+    "net",
+    "tty",
+    "timers",
+    "fs/promises",
+    "querystring",
+];
+const SHELL_SKIP: [&str; 17] = [
+    "set", "echo", "export", "cd", "printf", "mkdir", "test", "[", "[[", "source", "exit", "true",
+    "trap", "read", "local", "rm", "cat",
+];
+
+/// The compiled patterns: the commands of the classes and of their kit commands in one set, the
+/// contents, and the imports.
+struct Patterns {
+    set: RegexSet,
+    /// The class of each command pattern; the patterns after them are the kit commands'.
+    owner: Vec<usize>,
+    /// The index in `set` of each class's kit command.
+    cover: Vec<usize>,
+    content: Vec<Regex>,
+    imports: [Regex; 4],
+}
+
+impl Patterns {
+    fn new() -> Patterns {
+        let mut list = Vec::new();
+        let mut owner = Vec::new();
+        for (at, class) in CLASSES.iter().enumerate() {
+            if let Some(pattern) = class.command {
+                list.push(pattern);
+                owner.push(at);
+            }
+        }
+        let cover = CLASSES.iter().map(|class| match list.iter().position(|p| *p == class.cover) {
+            Some(at) if at >= owner.len() => at,
+            _ => {
+                list.push(class.cover);
+                list.len() - 1
+            }
+        });
+        let cover = cover.collect();
+        let compile = |pattern: &str| Regex::new(pattern).expect("a fixed pattern");
+        let import = |pattern: &str| compile(&format!("(?m){pattern}"));
+        Patterns {
+            set: RegexSet::new(&list).expect("fixed patterns"),
+            owner,
+            cover,
+            content: CONTENT.iter().map(|pattern| compile(pattern)).collect(),
+            imports: [
+                import(r"^\+?\s*(?:from|import)\s+([A-Za-z_][A-Za-z0-9_]*)"),
+                import(r#"(?:require\(\s*|\bfrom\s+|^\+?\s*import\s+)['"]([^'"]+)['"]"#),
+                import(r#"^\+?\s*require\s+['"]([^'"]+)['"]"#),
+                import(r"^\+?\s*use\s+([A-Za-z][A-Za-z0-9_:]*)"),
+            ],
+        }
+    }
+
+    /// What a script does and its main import or command; `path` names its language, and is
+    /// empty for an inline script.
+    fn content(&self, text: &str, path: &str) -> Content {
+        let mut mask = 0;
+        for (bit, pattern) in self.content.iter().enumerate() {
+            let found = if bit == REWRITE { rewrites(text) } else { pattern.is_match(text) };
+            mask |= u32::from(found) << bit;
+        }
+        let main = if path.is_empty() { String::new() } else { self.main(text, path) };
+        Content { mask, main }
+    }
+
+    /// The first import that is not the language's own library, else the language.
+    fn main(&self, text: &str, path: &str) -> String {
+        let ext = path.rsplit_once('.').map_or("", |(_, ext)| ext);
+        let first = |at: usize, std: &[&str]| {
+            let names = self.imports[at].captures_iter(text).map(|found| found[1].to_owned());
+            let mut names = names.filter(|name| {
+                let name = name.strip_prefix("node:").unwrap_or(name);
+                !name.starts_with('.') && !std.contains(&name)
+            });
+            names.next()
+        };
+        let (language, found) = match ext {
+            "py" => ("python", first(0, &PYTHON_STD)),
+            "js" | "mjs" | "cjs" | "ts" | "mts" => ("node", first(1, &NODE_STD)),
+            "rb" => ("ruby", first(2, &[])),
+            "pl" => ("perl", first(3, &["strict", "warnings", "utf8"])),
+            _ => {
+                let commands = shell::split(text);
+                let programs = commands.iter().filter_map(|c| shell::program(&c.words));
+                let mut programs = programs.map(|(program, _)| program);
+                let found = programs.find(|program| {
+                    !SHELL_SKIP.contains(&program.as_str()) && !program.starts_with('$')
+                });
+                ("sh", found)
+            }
+        };
+        found.unwrap_or_else(|| language.to_owned())
+    }
+
+    /// Whether a command runs an inline script: a heredoc or `-c`/`-e` for an interpreter.
+    fn inline(&self, command: &shell::Simple) -> bool {
+        let Some((program, _)) = shell::program(&command.words) else { return false };
+        INTERPRETERS.contains(&program.as_str())
+            && (command.heredoc || command.words.iter().any(|w| matches!(w.as_str(), "-c" | "-e")))
+    }
+}
+
+/// Whether a script reads a file, replaces text in it and writes it back.
+fn rewrites(text: &str) -> bool {
+    let has = |list: &[&str]| list.iter().any(|part| text.contains(part));
+    has(&READS) && has(&REPLACES) && has(&WRITES)
+}
+
+/// A shell call's commands that fall in the classes, or its inline scripts' contents, and the
+/// scratch scripts it writes.
+struct Seen<'a> {
+    hit: Option<Hit<'a>>,
+    scratch: Option<Scratch<'a>>,
+}
+
+struct Hit<'a> {
+    key: String,
+    time: String,
+    /// Whether it is in the window asked for, else in the one before.
+    now: bool,
+    project: String,
+    session: String,
+    source: &'a Source,
+    /// The pattern's index in the set, how many commands of the call it found, and the first
+    /// such command cut short (empty for a kit command's pattern).
+    counts: Vec<(usize, u64, String)>,
+    /// The contents of an inline script, as a mask, and the call's start.
+    inline: u32,
+    text: String,
+}
+
+/// The newest call of a row, which the example names.
+struct Newest<'a> {
+    time: String,
+    key: String,
+    project: String,
+    session: String,
+    source: &'a Source,
+    text: String,
+}
+
+#[derive(Default)]
+struct Tally<'a> {
+    calls: u64,
+    previous: u64,
+    runs: u64,
+    projects: HashMap<String, u64>,
+    newest: Option<Newest<'a>>,
+}
+
+impl<'a> Tally<'a> {
+    /// Counts `calls` of a project in the window or the one before; `newest` builds the example
+    /// when this call is the newest so far.
+    fn add(
+        &mut self,
+        now: bool,
+        calls: u64,
+        project: &str,
+        at: (&str, &str),
+        newest: impl FnOnce() -> Newest<'a>,
+    ) {
+        if now {
+            self.calls += calls;
+            *self.projects.entry(project.to_owned()).or_default() += calls;
+        } else {
+            self.previous += calls;
+        }
+        if self.newest.as_ref().is_none_or(|kept| (&*kept.time, &*kept.key) < at) {
+            self.newest = Some(newest());
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct Count {
+    project: String,
+    calls: u64,
+}
+
+#[derive(Serialize)]
+struct Row {
+    class: String,
+    /// The covering kit command, its calls in the window, and the share of the class in the
+    /// calls of both, in percent.
+    kit: Option<&'static str>,
+    calls: u64,
+    kit_calls: Option<u64>,
+    share: Option<f64>,
+    previous: u64,
+    /// The change against the window before, in percent; None when it had none.
+    change: Option<f64>,
+    runs: Option<u64>,
+    projects: Vec<Count>,
+    example: Option<Example>,
+}
+
+pub(super) fn run(ctx: &Ctx, args: Args, scope: &Scope) -> Result<()> {
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
+    let start = args.since.start;
+    let floor = start.saturating_sub(now.saturating_sub(start));
+    let sources = sources(Some(floor))?;
+    let patterns = Patterns::new();
+    let own = patterns.owner.len();
+    let seen = transcripts::scan(&sources, None, scope.only(), |source, mut item| {
+        if item.role != Role::Command || !wanted(&item, scope, Some(floor)) {
+            return None;
+        }
+        let mut counts: Vec<(usize, u64, String)> = Vec::new();
+        let mut inline = 0;
+        if item.shell {
+            let commands = shell::split(&item.text);
+            for command in &commands {
+                if shell::program(&command.words).is_none() {
+                    continue;
+                }
+                let text = command.words.join(" ");
+                for at in patterns.set.matches(&text).iter() {
+                    match counts.iter_mut().find(|found| found.0 == at) {
+                        Some(found) => found.1 += 1,
+                        None => counts.push((
+                            at,
+                            1,
+                            if at < own { cut(&text, 160) } else { String::new() },
+                        )),
+                    }
+                }
+            }
+            if commands.iter().any(|command| patterns.inline(command)) {
+                inline = patterns.content(&item.text, "").mask;
+            }
+        }
+        let hit = (!counts.is_empty() || inline != 0).then(|| Hit {
+            key: item.key.clone(),
+            now: seconds(&item.time).is_some_and(|time| time >= start),
+            time: item.time.clone(),
+            project: item.project.clone(),
+            session: item.session.clone(),
+            source,
+            counts,
+            inline,
+            text: if inline != 0 { folded(&item.text, 160) } else { String::new() },
+        });
+        let scratch = scratch_of(source, &mut item, &|text, path| patterns.content(text, path));
+        (hit.is_some() || scratch.is_some()).then_some(Seen { hit, scratch })
+    });
+    let mut hits: HashMap<String, Hit> = HashMap::new();
+    let mut written = Vec::new();
+    for found in seen {
+        written.extend(found.scratch);
+        // Of a call's copies in several files the newest is kept, then the first by path.
+        if let Some(hit) = found.hit {
+            let newer = |kept: &Hit| {
+                (Reverse(&hit.time), &hit.source.path) < (Reverse(&kept.time), &kept.source.path)
+            };
+            if hits.get(&hit.key).is_none_or(newer) {
+                hits.insert(hit.key.clone(), hit);
+            }
+        }
+    }
+    let scripts = script_files(written);
+
+    let mut classes: Vec<Tally> = CLASSES.iter().map(|_| Tally::default()).collect();
+    let mut covers = vec![0u64; patterns.set.len()];
+    let mut uncovered: HashMap<(String, String), Tally> = HashMap::new();
+    for (key, hit) in &hits {
+        let at = (hit.time.as_str(), key.as_str());
+        let make = |text: &str| Newest {
+            time: hit.time.clone(),
+            key: key.clone(),
+            project: hit.project.clone(),
+            session: hit.session.clone(),
+            source: hit.source,
+            text: text.to_owned(),
+        };
+        for (found, count, text) in &hit.counts {
+            if *found >= own {
+                covers[*found] += if hit.now { *count } else { 0 };
+                continue;
+            }
+            let tally = &mut classes[patterns.owner[*found]];
+            tally.add(hit.now, *count, &hit.project, at, || make(text));
+        }
+        for (class, tally) in CLASSES.iter().zip(&mut classes) {
+            if class.content.is_some_and(|bit| hit.inline >> bit & 1 == 1) {
+                tally.add(hit.now, 1, &hit.project, at, || make(&hit.text));
+                tally.runs += u64::from(hit.now);
+            }
+        }
+    }
+    for script in &scripts {
+        let now = seconds(&script.time).is_some_and(|time| time >= start);
+        let words = script.name.split(['-', '_', '.']).collect::<Vec<_>>();
+        let (project, session, source) = match &script.origin {
+            Some(Origin { project, session, source }) => (project.as_str(), session, *source),
+            None => continue,
+        };
+        let make = || Newest {
+            time: script.time.clone(),
+            key: script.key.clone(),
+            project: project.to_owned(),
+            session: session.clone(),
+            source,
+            text: script.path.clone(),
+        };
+        let at = (script.time.as_str(), script.key.as_str());
+        let mut covered = script.content.mask != 0;
+        for (class, tally) in CLASSES.iter().zip(&mut classes) {
+            let by_name = class.words.iter().any(|word| words.contains(word));
+            let by_content = class.content.is_some_and(|bit| script.content.mask >> bit & 1 == 1);
+            if by_name || by_content {
+                covered = true;
+                tally.add(now, 1, project, at, make);
+                tally.runs += if now { script.runs } else { 0 };
+            }
+        }
+        if !covered {
+            let id = (script.name.clone(), script.content.main.clone());
+            let tally = uncovered.entry(id).or_default();
+            tally.add(now, 1, project, at, make);
+            tally.runs += if now { script.runs } else { 0 };
+        }
+    }
+
+    // The rows, with the examples' entry numbers read once for all of them.
+    let build = |name: String, kit: Option<(&'static str, u64)>, runs: bool, tally: Tally| {
+        let share =
+            kit.map(|(_, kit)| tally.calls as f64 * 100.0 / (tally.calls + kit).max(1) as f64);
+        let change = (tally.previous > 0)
+            .then(|| (tally.calls as f64 - tally.previous as f64) * 100.0 / tally.previous as f64);
+        let mut projects = tally.projects.into_iter().collect::<Vec<_>>();
+        projects.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        let example = tally.newest.map(|n| Example {
+            time: n.time,
+            project: n.project,
+            agent: agent_name(n.source),
+            file: n.source.path.clone(),
+            session: session_of(n.source, n.session),
+            entry: None,
+            command: n.text,
+            key: n.key,
+        });
+        Row {
+            class: name,
+            kit: kit.map(|(kit, _)| kit),
+            calls: tally.calls,
+            kit_calls: kit.map(|(_, kit)| kit),
+            share,
+            previous: tally.previous,
+            change,
+            runs: runs.then_some(tally.runs),
+            projects: projects
+                .into_iter()
+                .map(|(project, calls)| Count { project, calls })
+                .collect(),
+            example,
+        }
+    };
+    let mut rows = Vec::new();
+    for (at, (class, tally)) in CLASSES.iter().zip(classes).enumerate() {
+        let kit = (class.kit, covers[patterns.cover[at]]);
+        let scripted = !class.words.is_empty() || class.content.is_some();
+        rows.push(build(class.name.to_owned(), Some(kit), scripted, tally));
+    }
+    let mut gaps = uncovered
+        .into_iter()
+        .filter(|(_, tally)| tally.calls > 0)
+        .map(|((name, main), tally)| build(format!("{name} ({main})"), None, true, tally))
+        .collect::<Vec<_>>();
+    gaps.sort_by(|a, b| {
+        (b.calls, b.runs).cmp(&(a.calls, a.runs)).then_with(|| a.class.cmp(&b.class))
+    });
+    let total = gaps.iter().map(|row| row.calls).sum::<u64>();
+    let (mut gaps, rest) = limit(gaps, args.limit);
+    let wanted = rows.iter().chain(&gaps).filter_map(|row| row.example.as_ref());
+    let wanted = wanted.map(|example| (&example.file, Role::Command, &example.key));
+    let numbers = numbers(&sources, wanted);
+    for row in rows.iter_mut().chain(&mut gaps) {
+        if let Some(example) = &mut row.example {
+            let id = (example.file.clone(), Role::Command, example.key.clone());
+            example.entry = numbers.get(&id).copied();
+        }
+    }
+    let days = |from: u64, to: u64| {
+        let day =
+            |secs: u64| transcripts::utc(secs as i64 * 1000).get(..10).unwrap_or("").to_owned();
+        format!("{}..{}", day(from), day(to))
+    };
+    let window = format!("{} against {}", days(start, now), days(floor, start));
+    if ctx.json {
+        return print_json(&json!({
+            "classes": rows, "uncovered": gaps, "total": total, "rest": rest, "window": window,
+            "project": scope.name(), "seen": scope.seen(), "read": sources.len()
+        }));
+    }
+    if hits.is_empty() && scripts.is_empty() {
+        println!("{}", scope.none("calls", sources.len()));
+        return Ok(());
+    }
+    println!(
+        "{:>6} {:>6} {:>6} {:>6}  {:<38} {:<22} projects, newest",
+        "calls", "share", "prev", "change", "class", "kit command"
+    );
+    for row in &rows {
+        let kit = row.kit.unwrap_or_default();
+        println!(
+            "{:>6} {} {:>6} {}  {:<38} {kit:<22} {}",
+            row.calls,
+            percent(row.share),
+            row.previous,
+            change(row),
+            row.class,
+            tail(row)
+        );
+    }
+    println!(
+        "{:>6} {:>6} {:>6} {:>6}  uncovered scripts: name (main import or command)",
+        "files", "runs", "prev", "change"
+    );
+    for row in &gaps {
+        println!(
+            "{:>6} {:>6} {:>6} {}  {:<38} {}",
+            row.calls,
+            row.runs.unwrap_or_default(),
+            row.previous,
+            change(row),
+            row.class,
+            tail(row)
+        );
+    }
+    let more = if rest > 0 { format!("; {rest} more names, raise --limit") } else { String::new() };
+    println!("{total} scripts in no class, window {window}, {}{more}", scope.read(sources.len()));
+    Ok(())
+}
+
+/// A share in percent, `-` where there is none.
+fn percent(share: Option<f64>) -> String {
+    share.map_or_else(|| format!("{:>6}", "-"), |share| format!("{share:>5.1}%"))
+}
+
+/// `+25%`, `-40%`, `new` where the window before had none, `-` where neither had.
+fn change(row: &Row) -> String {
+    let text = match row.change {
+        Some(change) => format!("{change:+.0}%"),
+        None if row.calls > 0 => "new".to_owned(),
+        None => "-".to_owned(),
+    };
+    format!("{text:>6}")
+}
+
+/// The top projects and the newest example of a row.
+fn tail(row: &Row) -> String {
+    let projects = row.projects.iter().take(3);
+    let projects = projects.map(|top| format!("{} {}", top.project, top.calls));
+    let mut line = projects.collect::<Vec<_>>().join(", ");
+    if let Some(example) = &row.example {
+        let time = example.time.get(..16).unwrap_or(&example.time).replacen('T', " ", 1);
+        let at = place(&example.session, example.agent.as_deref(), example.entry);
+        line = format!("{line} | {time} {at}");
+    }
+    line
+}

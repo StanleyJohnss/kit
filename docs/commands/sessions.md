@@ -5,7 +5,7 @@ and the sessions in OpenCode's database, each of which counts as a file read.
 About 4,000 commands in ~500 sessions read transcripts, ~1,300 of them inline Python that wrote
 a parser again.
 
-`grep`, `cmds` and `scripts` read the entries of one project: `--project`'s, else the project
+`grep`, `cmds`, `scripts` and `gaps` read the entries of one project: `--project`'s, else the project
 around the current directory. Outside any project (`~/dev`, a Claude job folder) and with
 `--all` they read every project; `--all` with `--project` exits 2. A Codex file of another
 project is left at its `session_meta` line. The last line names the scope and counts the files
@@ -130,7 +130,7 @@ share of repeats, the average output in bytes and the time the calls took:
   `rebase`, `pull`, `reset`, `stash`, `cherry-pick`, `revert`, `apply` or `am`. An agent's
   calls go in time order, then by call id, a Codex `exec`'s patches before its commands; a
   call without a time is left out, unless it changes files: then it goes after the agent's
-  call before it in the file. `repeats` is the share of the row's commands in repeated
+  call before it in the same file. `repeats` is the share of the row's commands in repeated
   calls.
 - The last line gives the commands, the calls, the files read and the scope; `--json` prints
   `commands` (with `count`, `errors`, `repeats`, the total output `bytes`, `time_ms`, and
@@ -197,6 +197,71 @@ agents wrote, the second half of the adoption check:
 - `--json` prints `scripts` (`name`, `files`, `runs`, `example`), `files`, `runs` and `rest`.
 
 ```
+$ kit sessions gaps --all --since 14d --limit 2
+ calls  share   prev change  class                kit command      projects, newest
+  1310  29.1%   2503   -48%  tea api              kit pr, issue    acme-dashboard 690, toolkit 549 | 2026-11-07 14:26 0cd6afc7/agent-a26c0b5a #49
+   ...
+ files   runs   prev change  uncovered scripts: name (main import or command)
+    11     33     19   -42%  gen (python)         vaultly 6, acme-dashboard 5 | 2026-10-28 11:26 c3c129ce/agent-a5f2ea20 #27
+     7     12      1  +600%  keys (python)        acme-dashboard 7 | 2026-11-01 02:27 fc27a39e/agent-a37adc14 #169
+1090 scripts in no class, window 2026-10-24..2026-11-07 against 2026-10-10..2026-10-24, 4653 files read, all projects; 1088 more names, raise --limit
+```
+
+**`sessions gaps [--since 14d] [--project NAME | --all] [--limit 20] [--host ALIAS]`** shows
+where agents did by hand what kit does, the owner's review of gaps and of adoption in one
+command, and the rows of the adoption check (#234):
+
+- `--since` (14d by default) is the window; it is compared with the window of the same length
+  just before it, so kit reads twice the days of files. A call counts in the window by its own
+  time.
+- There is one row per class. `calls` counts the class's shell commands (as `cmds --match`
+  matches them, by the same text) or its scripts; `kit command` names the kit command that
+  covers the class; `share` is `calls` against the calls of that kit command in the window,
+  `calls / (calls + kit calls)` in percent, so a high share is work still done by hand;
+  `prev` and `change` give the window before and the change in percent (`new` where it had
+  none). The last column holds the top three projects with their calls and the newest call as
+  `grep` prints a match (`SESSION/agent-ID #ENTRY`), which `show` opens. A call in several
+  files counts once.
+- The first twelve classes keep #234's rows, so `calls` is the sum of `count` over the days of
+  `cmds --match REGEX --all` with that regular expression: `^tea api`,
+  `^tea (pulls|pr|issues|issue|comment)`, `^git worktree (add|remove)`,
+  `^(sed -i|perl -[a-z]*i)`, `^sleep`, `^pkill`, `^ssh `, `^(ffmpeg|ffprobe) `,
+  `^(convert|magick|sips) `, and three rows of scripts counted as `scripts` counts files: the
+  names with a word (split at `-`, `_` and `.`) of the visual (shot, shots, screenshot,
+  capture, probe, measure, overflow, split, crop, slice, zoom, sheet, grid, compare, diff,
+  cmp), Gitea (pr, pull, issue, issues, merge, tea, gitea, comment, body) or edit (edit,
+  replace, patch, rewrite) group. To leave the toolkit project out as the baseline did, take
+  its rows from `--project toolkit` and subtract: `--json` lists every project of a row.
+- The added classes are `curl` of `/api/v1/` and scripts that call the Gitea API (kit pr and
+  issue); `git -C` on a `worktrees/` path for `status` (kit task ls); `sed -n A,Bp` on a
+  Markdown file (kit docs show); commands and scripts that read the transcripts of Claude
+  Code, Codex or OpenCode (kit sessions); and four classes of scripts told by their content,
+  not their name: a browser driven (`playwright`, `puppeteer`, `chromium.launch`,
+  `addCookies`, `selenium`; kit shot, probe, site), an image edited (PIL, cv2, sharp; kit
+  img), a file read, text replaced and the file written back (Python, Node or Ruby with a
+  read, a `.replace(`, `re.sub(` or `gsub(` and a write; kit replace), and `ffmpeg` or
+  `ffprobe` (kit film, render).
+- A script is counted from its content when it is written into a scratch folder (as `scripts`
+  finds them, once per agent), and also when a call runs it inline: a heredoc, `-c` or `-e` of
+  `python`, `node`, `bun`, `deno`, `ruby` or `perl`. A script that falls in several classes
+  counts in each.
+- Uncovered scripts are the scratch scripts in no class, by name and by main import or
+  command: a Python script's first import outside the standard library (else `python`), a
+  Node script's first `require` or `from` that is not built in or relative (else `node`), a
+  shell script's first program that is not a builtin such as `set` or `echo` (else `sh`), and
+  `ruby` or `perl` likewise. `files` counts the scripts, `runs` the commands that ran them as
+  `scripts` counts them, most files first. They are the candidates for new kit features;
+  `--limit` caps them.
+- `--json` prints `classes` and `uncovered` with the same fields: `class` (an uncovered name
+  is `name (main)`), `kit`, `calls`, `kit_calls`, `share`, `previous`, `change` (percent, `null`
+  without a previous count), `runs` (`null` for a class of commands), `projects` (every project
+  with `calls`) and `example` (`time`, `project`, `session`, `agent`, `entry`, `command`: the
+  command, the first line of an inline script, or the script's path), and `total`, `rest`,
+  `window`. `kit` and `share` are `null` for uncovered scripts.
+
+On box, over all 14 and 14 days (4,653 files), it takes ~2.6 s in a release build (8 s when the files are not in the page cache) and 280 MB of memory, with other builds running; a debug build takes ~16 s.
+
+```
 $ kit sessions show 8d41f0a7 --from 763 --tail 3
 session 8d41f0a7-5e3b-4c26-9a1d-6f20b7c4e913, project toolkit, 774 entries: /Users/me/.claude/projects/-Users-me-dev-toolkit--claude-worktrees-orchestrator/8d41f0a7-5e3b-4c26-9a1d-6f20b7c4e913.jsonl
 #763 2026-10-30 15:42:57 command/Bash
@@ -255,7 +320,7 @@ $ kit sessions grep 'kit task land' --since 3d --host box --limit 1
 1 matches in 1302 files read, project toolkit; --all for every project; 4 more: narrow with --since, --project or --in, or raise --limit
 ```
 
-**`--host ALIAS`**, on each of the four subcommands, runs the same query on another machine's
+**`--host ALIAS`**, on each of the five subcommands, runs the same query on another machine's
 transcripts, as the Mac reads box's (box never needs the Mac):
 
 - ALIAS is a host from `~/.ssh/config`, or `USER@HOST`. kit runs `kit sessions` there over ssh

@@ -26,6 +26,8 @@ use crate::project::{absolute, home};
 use crate::transcripts::{self, Item, Only, Role};
 use crate::{Ctx, output, shell, ssh, tools};
 
+mod gaps;
+
 #[derive(clap::Subcommand)]
 pub enum Command {
     /// Print the transcript entries that hold a text, newest first.
@@ -34,6 +36,8 @@ pub enum Command {
     Cmds(CmdsArgs),
     /// Count the scratch scripts agents wrote, by name without digits, and the commands that ran them.
     Scripts(CountArgs),
+    /// Show where agents did by hand what kit does, per class, against the window before.
+    Gaps(gaps::Args),
     /// Print one session's entries in order, the last 50 by default, or its subagents.
     Show(ShowArgs),
 }
@@ -183,6 +187,7 @@ pub fn run(ctx: &Ctx, command: Command, project: Option<&Path>) -> Result<()> {
         Command::Grep(args) => args.all,
         Command::Cmds(args) => args.count.all,
         Command::Scripts(args) => args.all,
+        Command::Gaps(args) => args.all,
         // One session is named by its id, whatever project it is.
         Command::Show(_) => false,
     };
@@ -204,6 +209,7 @@ pub fn run(ctx: &Ctx, command: Command, project: Option<&Path>) -> Result<()> {
         Command::Grep(args) => &args.remote,
         Command::Cmds(args) => &args.count.remote,
         Command::Scripts(args) => &args.remote,
+        Command::Gaps(args) => &args.remote,
         Command::Show(args) => &args.remote,
     };
     if let Some(host) = &at.host {
@@ -214,6 +220,7 @@ pub fn run(ctx: &Ctx, command: Command, project: Option<&Path>) -> Result<()> {
         Command::Grep(args) => grep(ctx, args, &scope),
         Command::Cmds(args) => cmds(ctx, args, &scope),
         Command::Scripts(args) => scripts(ctx, args, &scope),
+        Command::Gaps(args) => gaps::run(ctx, args, &scope),
         Command::Show(args) => show(ctx, args),
     }
 }
@@ -298,6 +305,12 @@ fn remote_words(json: bool, command: &Command, project: Option<&str>) -> Vec<Str
         Command::Scripts(args) => {
             words.push("scripts".to_owned());
             since(&mut words, &args.since);
+            words.push(format!("--limit={}", args.limit));
+            scope(&mut words);
+        }
+        Command::Gaps(args) => {
+            words.push("gaps".to_owned());
+            words.push(format!("--since={}", args.since.value));
             words.push(format!("--limit={}", args.limit));
             scope(&mut words);
         }
@@ -938,7 +951,7 @@ fn limit<T>(mut rows: Vec<T>, limit: u64) -> (Vec<T>, usize) {
 }
 
 /// A command that wrote scratch scripts, or a shell command that may run them.
-struct Scratch {
+struct Scratch<'a> {
     /// The agent: a subagent's file, else the session.
     scope: String,
     key: String,
@@ -947,6 +960,17 @@ struct Scratch {
     /// The file names of every script it writes or patches, in any folder.
     wrote: Vec<String>,
     text: Option<String>,
+    /// Where it is and what it does, when it writes a script into a scratch folder.
+    origin: Option<Origin<'a>>,
+    content: gaps::Content,
+}
+
+/// Where a call is: its transcript, project and (for a subagent) parent session.
+#[derive(Clone)]
+struct Origin<'a> {
+    source: &'a transcripts::Source,
+    project: String,
+    session: String,
 }
 
 #[derive(Default, Serialize)]
@@ -960,66 +984,96 @@ struct Group {
     time: String,
 }
 
+/// A scratch script one agent wrote, with the number of commands that ran it.
+struct Script<'a> {
+    /// Its group (see `name`).
+    name: String,
+    path: String,
+    runs: u64,
+    /// The writing call's time and key.
+    time: String,
+    key: String,
+    origin: Option<Origin<'a>>,
+    content: gaps::Content,
+}
+
 const SCRIPTS: [&str; 11] =
     [".py", ".js", ".mjs", ".cjs", ".ts", ".mts", ".sh", ".bash", ".zsh", ".rb", ".pl"];
 
-/// Scripts written with Write, a heredoc (`cat > F <<EOF`, `tee F <<EOF`, `cat <<EOF | tee F`)
-/// or apply_patch's
-/// `*** Add File:` into a scratch folder. A file counts once per agent; its runs are the
-/// agent's shell commands that name its file name, one that writes or patches a script of
-/// that name only when it names it twice.
-fn scripts(ctx: &Ctx, args: CountArgs, scope: &Scope) -> Result<()> {
-    let since = start_of(args.since.as_ref());
-    let sources = sources(since)?;
-    let found = transcripts::scan(&sources, None, scope.only(), |source, item| {
-        if !wanted(&item, scope, since) || item.role != Role::Command {
-            return None;
+/// What a call writes or runs of scratch scripts. `classify` tells what the script does from the
+/// call's text and the first script's path; it runs only for a call that writes one. The item's
+/// text and ids are taken.
+fn scratch_of<'a>(
+    source: &'a transcripts::Source,
+    item: &mut Item,
+    classify: &dyn Fn(&str, &str) -> gaps::Content,
+) -> Option<Scratch<'a>> {
+    let mut writes = Vec::new();
+    if matches!(item.tool.as_deref(), Some("Write" | "write")) {
+        writes.extend(item.path.clone());
+    }
+    let commands = if item.shell { shell::split(&item.text) } else { Vec::new() };
+    // Whether a heredoc feeds the command, itself or through a pipe.
+    let mut fed = false;
+    for command in commands {
+        fed = command.heredoc || fed && command.piped;
+        if !fed {
+            continue;
         }
-        let mut writes = Vec::new();
-        if matches!(item.tool.as_deref(), Some("Write" | "write")) {
-            writes.extend(item.path.clone());
+        let tee = command.words.iter().skip_while(|word| *word != "tee").skip(1);
+        writes.extend(tee.filter(|word| !word.starts_with('-')).cloned());
+        if command.heredoc {
+            writes.extend(command.targets);
         }
-        let commands = if item.shell { shell::split(&item.text) } else { Vec::new() };
-        // Whether a heredoc feeds the command, itself or through a pipe.
-        let mut fed = false;
-        for command in commands {
-            fed = command.heredoc || fed && command.piped;
-            if !fed {
-                continue;
-            }
-            let tee = command.words.iter().skip_while(|word| *word != "tee").skip(1);
-            writes.extend(tee.filter(|word| !word.starts_with('-')).cloned());
-            if command.heredoc {
-                writes.extend(command.targets);
-            }
-        }
-        let mut patched = Vec::new();
-        if item.shell || matches!(item.tool.as_deref(), Some("apply_patch" | "patch")) {
-            for line in item.text.lines() {
-                if let Some(path) = line.strip_prefix("*** Add File: ") {
-                    writes.push(path.trim().to_owned());
-                } else if let Some(path) = line.strip_prefix("*** Update File: ") {
-                    patched.push(path.trim().to_owned());
-                }
+    }
+    let mut patched = Vec::new();
+    if item.shell || matches!(item.tool.as_deref(), Some("apply_patch" | "patch")) {
+        for line in item.text.lines() {
+            if let Some(path) = line.strip_prefix("*** Add File: ") {
+                writes.push(path.trim().to_owned());
+            } else if let Some(path) = line.strip_prefix("*** Update File: ") {
+                patched.push(path.trim().to_owned());
             }
         }
-        writes.retain(|path| SCRIPTS.iter().any(|ext| path.ends_with(ext)));
-        patched.retain(|path| SCRIPTS.iter().any(|ext| path.ends_with(ext)));
-        let wrote = writes.iter().chain(&patched).map(|path| file_name(path).to_owned()).collect();
-        writes.retain(|path| scratch(path));
-        let runs = item.shell && SCRIPTS.iter().any(|ext| item.text.contains(ext));
-        // Claude's subagents share their session's id and have a file each, in `subagents/`
-        // or a workflow's folder under it; OpenCode's child sessions carry their top one's.
-        let subagent = own_agent(source);
-        (runs || !writes.is_empty()).then(|| Scratch {
-            scope: if subagent { source.path.to_string_lossy().into() } else { item.session },
-            key: item.key,
-            time: item.time,
-            writes,
-            wrote,
-            text: runs.then_some(item.text),
-        })
-    });
+    }
+    writes.retain(|path| SCRIPTS.iter().any(|ext| path.ends_with(ext)));
+    patched.retain(|path| SCRIPTS.iter().any(|ext| path.ends_with(ext)));
+    let wrote = writes.iter().chain(&patched).map(|path| file_name(path).to_owned()).collect();
+    writes.retain(|path| scratch(path));
+    let runs = item.shell && SCRIPTS.iter().any(|ext| item.text.contains(ext));
+    if !runs && writes.is_empty() {
+        return None;
+    }
+    let (origin, content) = match writes.first() {
+        Some(first) => {
+            let (project, session) = (item.project.clone(), item.session.clone());
+            (Some(Origin { source, project, session }), classify(&item.text, first))
+        }
+        None => (None, gaps::Content::default()),
+    };
+    // Claude's subagents share their session's id and have a file each, in `subagents/` or a
+    // workflow's folder under it; OpenCode's child sessions carry their top one's.
+    let scope = if own_agent(source) {
+        source.path.to_string_lossy().into()
+    } else {
+        std::mem::take(&mut item.session)
+    };
+    Some(Scratch {
+        scope,
+        key: std::mem::take(&mut item.key),
+        time: std::mem::take(&mut item.time),
+        writes,
+        wrote,
+        text: runs.then(|| std::mem::take(&mut item.text)),
+        origin,
+        content,
+    })
+}
+
+/// The scratch scripts of the calls, once each: a file counts once per agent; its runs are the
+/// agent's shell commands that name its file name, one that writes or patches a script of that
+/// name only when it names it twice, and two folders' files of one name share their commands.
+fn script_files(found: Vec<Scratch>) -> Vec<Script> {
     let found = one_scope(found);
     let mut commands: HashMap<&str, Vec<&Scratch>> = HashMap::new();
     let mut files: HashMap<(&str, &str), &Scratch> = HashMap::new();
@@ -1034,27 +1088,63 @@ fn scripts(ctx: &Ctx, args: CountArgs, scope: &Scope) -> Result<()> {
             }
         }
     }
-    let mut groups: HashMap<String, Group> = HashMap::new();
+    let mut files = files.into_iter().collect::<Vec<_>>();
+    files.sort_unstable_by_key(|(id, _)| *id);
     // The commands that ran each file name of an agent, counted once for two folders.
-    let mut runs: HashMap<(&str, &str), HashSet<&str>> = HashMap::new();
-    for ((scope, path), writer) in files {
+    let mut ran: HashMap<(&str, &str), HashSet<&str>> = HashMap::new();
+    for ((scope, path), _) in &files {
         let file = file_name(path);
-        let ran = runs.entry((scope, file)).or_default();
+        let ran = ran.entry((scope, file)).or_default();
         for command in commands.get(scope).into_iter().flatten() {
             let named = mentions(command.text.as_deref().unwrap_or_default(), file);
             if named > usize::from(command.wrote.iter().any(|wrote| wrote == file)) {
                 ran.insert(&command.key);
             }
         }
-        let group = groups.entry(name(file)).or_default();
-        group.files += 1;
-        if (writer.time.as_str(), path) > (group.time.as_str(), group.example.as_str()) {
-            group.time.clone_from(&writer.time);
-            group.example = path.to_owned();
-        }
     }
-    for ((_, file), ran) in runs {
-        groups.entry(name(file)).or_default().runs += ran.len() as u64;
+    let mut credited = HashSet::new();
+    let scripts = files.into_iter().map(|((scope, path), writer)| {
+        let file = file_name(path);
+        let runs =
+            if credited.insert((scope, file)) { ran[&(scope, file)].len() as u64 } else { 0 };
+        Script {
+            name: name(file),
+            path: path.to_owned(),
+            runs,
+            time: writer.time.clone(),
+            key: writer.key.clone(),
+            origin: writer.origin.clone(),
+            content: writer.content.clone(),
+        }
+    });
+    scripts.collect()
+}
+
+/// Scripts written with Write, a heredoc (`cat > F <<EOF`, `tee F <<EOF`, `cat <<EOF | tee F`)
+/// or apply_patch's
+/// `*** Add File:` into a scratch folder. A file counts once per agent; its runs are the
+/// agent's shell commands that name its file name, one that writes or patches a script of
+/// that name only when it names it twice.
+fn scripts(ctx: &Ctx, args: CountArgs, scope: &Scope) -> Result<()> {
+    let since = start_of(args.since.as_ref());
+    let sources = sources(since)?;
+    let found = transcripts::scan(&sources, None, scope.only(), |source, mut item| {
+        if !wanted(&item, scope, since) || item.role != Role::Command {
+            return None;
+        }
+        scratch_of(source, &mut item, &|_, _| gaps::Content::default())
+    });
+    let mut groups: HashMap<String, Group> = HashMap::new();
+    for script in script_files(found) {
+        let group = groups.entry(script.name).or_default();
+        group.files += 1;
+        group.runs += script.runs;
+        if (script.time.as_str(), script.path.as_str())
+            > (group.time.as_str(), group.example.as_str())
+        {
+            group.time = script.time;
+            group.example = script.path;
+        }
     }
     let mut rows =
         groups.into_iter().map(|(name, group)| Group { name, ..group }).collect::<Vec<_>>();
