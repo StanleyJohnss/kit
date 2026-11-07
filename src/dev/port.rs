@@ -18,11 +18,14 @@ use crate::project::repo_top;
 /// How long a stop waits after SIGTERM before SIGKILL, and after SIGKILL before it gives up.
 const TERM: Duration = Duration::from_secs(5);
 const KILL: Duration = Duration::from_secs(2);
+/// How long kit looks at the port after a stop, for a supervisor that starts the server again.
+const AGAIN: Duration = Duration::from_secs(1);
 
 /// The processes that sit between a published port and its container and are no server of
-/// their own: rootless docker's, Docker Desktop's (`com.docker.*` too), podman's, and the
-/// forwarders of Lima and Colima.
-const FORWARDERS: [&str; 12] = [
+/// their own: rootless docker's, Docker Desktop's (`com.docker.*` too), podman's (`podman`
+/// and `conmon` themselves, as rootlessport may be a re-exec of podman), and the forwarders of
+/// Lima and Colima.
+const FORWARDERS: [&str; 14] = [
     "rootlessport",
     "docker-proxy",
     "rootlesskit",
@@ -35,6 +38,8 @@ const FORWARDERS: [&str; 12] = [
     "limactl",
     "lima-hostagent",
     "colima",
+    "podman",
+    "conmon",
 ];
 
 pub struct Request<'a> {
@@ -133,11 +138,12 @@ pub fn run(
     }
 
     // Everything is checked before the first signal.
+    let programs = programs(&all);
     for held in groups.values() {
         let pid = *held.pids.first().expect("a group holds a pid");
         for &member in &held.pids {
-            if let Some(name) = forwarder(member) {
-                bail!("{}", held_by_forwarder(port, member, &name));
+            if let Some(name) = programs.get(&member).and_then(|names| forwarder(names)) {
+                bail!("{}", held_by_forwarder(port, member, name));
             }
         }
         if let Some(pid) = held.pids.iter().find(|pid| lineage.contains(pid)) {
@@ -162,20 +168,9 @@ pub fn run(
     let table = table();
     let mut results = Vec::new();
     let mut failure = None;
-    // Whether a parent outside the stopped processes and kit's lineage, such as nodemon, may
-    // start a server again; the shell that runs kit is no supervisor.
-    let mut supervised = false;
     for (group, held) in groups {
         let key = servers.get(&group);
         let whole = group > 1 && !mine.contains(&group);
-        let parents = table.iter().filter(|entry| held.pids.contains(&entry.pid));
-        supervised |= parents.map(|entry| entry.parent).any(|parent| {
-            parent > 1
-                && !held.pids.contains(&parent)
-                && !lineage.contains(&parent)
-                && !(whole && self::group(parent) == group)
-                && table.iter().any(|entry| entry.pid == parent)
-        });
         let pids = held.pids;
         let mut scope = Scope { group: whole.then_some(group), set: pids.clone() };
         let before = scope.live(&table).len();
@@ -203,9 +198,8 @@ pub fn run(
         results.push(result);
     }
     if failure.is_none() {
-        // A supervisor (nodemon, npm, cargo watch, a service manager) starts the server again.
-        let wait = if supervised { Duration::from_secs(1) } else { Duration::ZERO };
-        failure = listens_again(port, wait, &relist).err();
+        // A supervisor (nodemon, npm, cargo watch, a service manager) may start the server again.
+        failure = listens_again(port, request.here, &relist).err();
     }
     if request.json {
         match &failure {
@@ -223,14 +217,14 @@ struct Failed<'a> {
     error: String,
 }
 
-/// An error naming the listener and its parent when anything listens on `port` again within
-/// `wait`; it does not say whether that is a restart or another process.
+/// An error naming the listener, its folder and its parent when anything listens on `port` again
+/// within `AGAIN`; it does not say whether that is a restart or another process.
 fn listens_again(
     port: u16,
-    wait: Duration,
+    here: Option<&Path>,
     relist: &impl Fn() -> Result<Vec<Listener>>,
 ) -> Result<()> {
-    let until = Instant::now() + wait;
+    let until = Instant::now() + AGAIN;
     loop {
         let again = relist()?.into_iter().find(|listener| listener.port == port);
         if let Some(listener) = again {
@@ -238,13 +232,18 @@ fn listens_again(
                 bail!("port {port} listens again: another user's process");
             };
             let command = listener.command.as_deref().unwrap_or("-");
+            let folder = listener.worktree.as_deref();
+            let in_folder = folder.map_or(String::new(), |folder| {
+                let owner = if another(Some(folder), here) { " (another worktree's)" } else { "" };
+                format!(" in {}{owner}", folder.display())
+            });
             let parent = table().iter().find(|entry| entry.pid == pid).map(|entry| entry.parent);
             let by = parent.map_or(String::new(), |parent| {
                 let shown = listen::described(&[parent]);
                 let shown = shown.get(&parent).and_then(|process| process.command.as_deref());
                 format!(", parent pid {parent} {}", shown.unwrap_or("-"))
             });
-            bail!("port {port} listens again: pid {pid} {command}{by}");
+            bail!("port {port} listens again: pid {pid} {command}{in_folder}{by}");
         }
         if Instant::now() >= until {
             return Ok(());
@@ -296,27 +295,46 @@ fn group(pid: i32) -> i32 {
     unsafe { libc::getpgid(pid) }
 }
 
-/// The file name of the container port forwarder that process `pid` runs, when it is one. Only
-/// the program counts, never an argument: its `/proc/PID/exe` on Linux, the executable path
-/// from `ps -o comm=` on the Mac.
-fn forwarder(pid: i32) -> Option<String> {
-    let program = executable(pid)?;
-    let name = program.rsplit('/').next()?;
-    (FORWARDERS.contains(&name) || name.starts_with("com.docker.")).then(|| name.to_owned())
-}
-
+/// The file names `pids` run under: the executable's and `argv[0]`'s on Linux (`/proc/PID/exe`
+/// and `/proc/PID/cmdline`: podman 3's rootlessport is a re-exec of podman with another
+/// `argv[0]`), `argv[0]`'s on the Mac from the ps listing `listen::described` reads.
 #[cfg(target_os = "linux")]
-fn executable(pid: i32) -> Option<String> {
-    let exe = std::fs::read_link(format!("/proc/{pid}/exe")).ok()?;
-    Some(exe.to_string_lossy().trim_end_matches(" (deleted)").to_owned())
+fn programs(pids: &[i32]) -> BTreeMap<i32, Vec<String>> {
+    let name = |path: &str| path.rsplit('/').next().unwrap_or_default().to_owned();
+    let mut found = BTreeMap::new();
+    for &pid in pids {
+        let mut names = Vec::new();
+        if let Ok(exe) = std::fs::read_link(format!("/proc/{pid}/exe")) {
+            names.push(name(exe.to_string_lossy().trim_end_matches(" (deleted)")));
+        }
+        if let Ok(command) = std::fs::read(format!("/proc/{pid}/cmdline")) {
+            let first = command.split(|&byte| byte == 0).next().unwrap_or_default();
+            names.push(name(&String::from_utf8_lossy(first)));
+        }
+        found.insert(pid, names);
+    }
+    found
 }
 
 /// Unverified on a Mac.
 #[cfg(target_os = "macos")]
-fn executable(pid: i32) -> Option<String> {
-    let output = Command::new("ps").args(["-o", "comm=", "-p", &pid.to_string()]).output().ok()?;
-    let text = String::from_utf8_lossy(&output.stdout);
-    Some(text.trim().to_owned()).filter(|text| !text.is_empty())
+fn programs(pids: &[i32]) -> BTreeMap<i32, Vec<String>> {
+    let listed = process::listing(process::user()).unwrap_or_default();
+    let listed = listed.into_iter().filter(|listed| pids.contains(&listed.pid));
+    let first = |command: Vec<u8>| {
+        let command = String::from_utf8_lossy(&command).into_owned();
+        let first = command.split_whitespace().next().unwrap_or_default();
+        first.rsplit('/').next().unwrap_or_default().to_owned()
+    };
+    listed.map(|listed| (listed.pid, vec![first(listed.command)])).collect()
+}
+
+/// The file name of the container port forwarder that a process is, when either of its `names`
+/// (executable, `argv[0]`) is one; in doubt kit refuses.
+fn forwarder(names: &[String]) -> Option<&str> {
+    let is =
+        |name: &&String| FORWARDERS.contains(&name.as_str()) || name.starts_with("com.docker.");
+    names.iter().find(is).map(String::as_str)
 }
 
 /// The refusal for a port a container forwarder holds, naming the container when docker shows it.
