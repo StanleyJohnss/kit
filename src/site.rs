@@ -86,10 +86,22 @@ const MAX_SITEMAPS: usize = 1000;
 #[derive(clap::Args)]
 pub struct Group {
     /// Print the grammar of a steps file, as `kit skill steps` does.
-    #[arg(long, hide = true, alias = "steps-help", global = true)]
-    pub help_steps: bool,
+    #[arg(long, hide = true, alias = "steps-help")]
+    help_steps: bool,
     #[command(subcommand)]
     command: Option<Command>,
+}
+
+impl Group {
+    /// Whether the call asks for the steps sheet: `kit site --help-steps` or `kit site check
+    /// --help-steps`. `site status` has no steps and takes no such flag.
+    pub fn wants_steps_help(&self) -> bool {
+        match &self.command {
+            Some(Command::Check(args)) => self.help_steps || args.help_steps,
+            Some(Command::Status(_)) => false,
+            None => self.help_steps,
+        }
+    }
 }
 
 #[derive(clap::Subcommand)]
@@ -120,6 +132,9 @@ pub struct Args {
     /// The site, such as localhost:4321 or https://example.com; optional with --live.
     #[arg(required_unless_present_any = ["live", "serve", "help_steps"], conflicts_with = "serve")]
     target: Option<String>,
+    /// Print the grammar of a steps file, as `kit skill steps` does.
+    #[arg(long, hide = true, alias = "steps-help")]
+    help_steps: bool,
     /// Check the project's dev server NAME of [dev.servers], web by default, in place of
     /// TARGET: the one this worktree runs, or one kit dev starts and kit stops after the run.
     #[arg(long, value_name = "NAME", num_args = 0..=1, require_equals = true)]
