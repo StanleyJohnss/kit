@@ -4,6 +4,7 @@ use std::fmt;
 use std::io::Write;
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 use serde::Serialize;
@@ -37,6 +38,45 @@ pub fn missing(message: impl Into<String>) -> anyhow::Error {
     Fail::Missing(message.into()).into()
 }
 
+/// The sheet of the call's top-level command, which its usage errors point to; unset until kit
+/// has found the project, so a broken `kit.toml` or `--project` gets no pointer.
+static SHEET: OnceLock<Option<&'static str>> = OnceLock::new();
+
+/// Sets the sheet usage errors point to: the command's, or None for a call that names no
+/// command kit knows, whose errors point to the core.
+pub fn point_to(sheet: Option<&'static str>) {
+    let _ = SHEET.set(sheet);
+}
+
+/// The line that ends a usage error about the arguments of a call naming `sheet`; kit skill's
+/// lists the sheets.
+fn pointer(sheet: Option<&str>) -> String {
+    match sheet {
+        Some("skill") => {
+            format!("kit: see kit skill NAME, one of: {}", crate::skill::names().join(", "))
+        }
+        Some(sheet) => format!("kit: see kit skill {sheet}"),
+        None => "kit: see kit skill".to_owned(),
+    }
+}
+
+/// Writes the pointer straight to stderr, so it stays out of the journal and of
+/// `kit issue file --last`.
+fn print_pointer(sheet: Option<&str>) {
+    let _ = writeln!(std::io::stderr(), "{}", pointer(sheet));
+}
+
+/// Ends a call whose arguments clap refused: help and version print as clap prints them, and
+/// an error is followed by the pointer to `sheet`, the sheet of the command typed.
+pub fn clap_exit(error: clap::Error, sheet: Option<&str>) -> ExitCode {
+    if !error.use_stderr() {
+        error.exit();
+    }
+    let _ = error.print();
+    print_pointer(sheet);
+    ExitCode::from(u8::try_from(error.exit_code()).unwrap_or(2))
+}
+
 /// The moment `timeout` from now; exits with 2 when the clock cannot hold it, as for a huge
 /// `--timeout`.
 pub fn deadline(timeout: Duration) -> anyhow::Result<Instant> {
@@ -58,7 +98,12 @@ pub fn exit(result: anyhow::Result<()>) -> ExitCode {
         Err(error) => {
             eprintln!("kit: {error:#}");
             match error.downcast_ref::<Fail>() {
-                Some(Fail::Usage(_)) => 2,
+                Some(Fail::Usage(_)) => {
+                    if let Some(sheet) = SHEET.get() {
+                        print_pointer(*sheet);
+                    }
+                    2
+                }
                 Some(Fail::Missing(_)) => 3,
                 None => 1,
             }

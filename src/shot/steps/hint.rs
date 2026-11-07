@@ -25,11 +25,7 @@ pub fn grammar(message: &str) -> String {
 
 /// The steps sheet that `--help-steps` prints.
 pub fn sheet() -> &'static str {
-    // Until the skill has a sheet per command, the steps line of the skill is the sheet.
-    include_str!("../../skill.md")
-        .lines()
-        .find(|line| line.contains("--steps FILE"))
-        .unwrap_or_default()
+    crate::skill::sheet("steps").unwrap_or_default()
 }
 
 /// The error of `kit steps` and `kit shot-steps`, which are not commands.
