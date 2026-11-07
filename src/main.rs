@@ -259,9 +259,14 @@ fn kit_main() -> ExitCode {
     if ctx.is_ok() {
         output::point_to(sheet);
     }
-    // The journal feeds kit issue file --last, so that call stays out of it; the keeper is not
-    // a call of an agent's.
-    if !matches!(cli.command, Command::Issue(issue::Command::File(_)) | Command::BrowserKeeper(_)) {
+    // The journal feeds kit issue file --last, so that call stays out of it; the keepers are not
+    // calls of an agent's.
+    if !matches!(
+        cli.command,
+        Command::Issue(issue::Command::File(_))
+            | Command::BrowserKeeper(_)
+            | Command::Dev(dev::Command::Keep(_))
+    ) {
         journal::start(ctx.as_ref().ok().and_then(|ctx| ctx.project.as_ref()));
     }
     let result = ctx.and_then(|ctx| match cli.command {
@@ -309,9 +314,11 @@ fn steps_help(cli: &Cli) -> Option<anyhow::Result<()>> {
 
 impl Ctx {
     fn new(cli: &Cli) -> anyhow::Result<Ctx> {
-        // The keeper and the skill text need no project, and a broken kit.toml around the
+        // The keepers and the skill text need no project, and a broken kit.toml around the
         // directory, or a --project that names none, must not stop them.
-        if matches!(cli.command, Command::BrowserKeeper(_) | Command::Skill { .. }) {
+        let keeper =
+            matches!(cli.command, Command::BrowserKeeper(_) | Command::Dev(dev::Command::Keep(_)));
+        if keeper || matches!(cli.command, Command::Skill { .. }) {
             return Ok(Ctx { json: cli.json, project: None, start: PathBuf::new() });
         }
         let cwd = std::env::current_dir().context("reading the current directory")?;

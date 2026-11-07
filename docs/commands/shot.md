@@ -48,15 +48,21 @@ sent, and Chromium's console error about the status is the line's warning.
 the server's `pages` in `[dev.servers.NAME]` when it has them, else `[page] pages`; the
 sitemap is read once the server answers, so its pages are checked only then. NAME
 needs the `=`, so `--serve /pricing` still names the target. When the worktree already runs
-the server, kit waits until it answers and leaves it
-running; otherwise it starts it as `kit dev start` does, waits up to 120 seconds for it, and
-stops it when the command ends, after a failure, Ctrl-C, SIGTERM or SIGHUP too; kit then exits
-with 128 + the signal. One line on stderr says which:
+the server, kit checks that it answers and uses it at once; otherwise it starts it as `kit dev
+start` does and waits up to 120 seconds for it. A server it starts stays up after the command,
+so the next `--serve` in the worktree skips the start: it stops once no kit command has used
+it for 10 minutes (`KIT_DEV_IDLE` seconds, 600 by default), on `kit dev stop`, and on `kit task
+land` or `--drop` of the worktree. Commands running at the same time share it. A server that
+no longer accepts connections, or whose `[dev]` command changed in kit.toml, starts again.
+docs/commands/dev.md has the details. One line on stderr says which:
 
 ```
 $ kit shot --pages --serve --out /tmp/pages
-kit: web http://localhost:44451/ ready after 0.2s, kit stops it after the run
+kit: web http://localhost:44451/ ready after 2.2s, stays up 10 min after its last use (kit dev stop)
 /tmp/pages/index-1440.png 1440x900 12 KB
+/tmp/pages/pricing-1440.png 1440x900 13 KB
+$ kit shot --serve /pricing --out /tmp/pages
+kit: web http://localhost:44451/ already up
 /tmp/pages/pricing-1440.png 1440x900 13 KB
 ```
 
@@ -77,7 +83,7 @@ stderr as `kit: warning:` lines), and exits 1 when pages differ. When a capture 
 other side stops after the capture it is taking; kit lists the files both sides wrote, current
 first, and exits with the error, and with the other side's error too when both failed,
 comparing nothing. OUT is `--out`, by default `shot/compare-<REF>/` in the output directory.
-kit then stops the servers it started and removes the worktree (`git worktree remove --force
+kit then stops the server it started there and removes the worktree (`git worktree remove --force
 --force`, which also takes the lock an interrupted add leaves; when git cannot
 remove the folder, kit removes it and has git drop the entry; it also drops the entries of its
 earlier temporary worktrees whose folders are gone and whose kit no longer runs, and other
@@ -109,7 +115,7 @@ other usage errors do, before kit makes the output folders or starts a server.
 
 ```
 $ kit shot --pages --serve --compare main~4
-kit: web http://localhost:34205/ ready after 7.0s, kit stops it after the run
+kit: web http://localhost:34205/ ready after 7.0s, stays up 10 min after its last use (kit dev stop)
 kit: pnpm install --frozen-lockfile
 kit: web at main~4 http://localhost:42939/ ready after 7.6s, kit stops it after the run
 .../compare-main-4/diff/account-sign-in-1440-diff.png 1440x900 19 KB  261317 of 1296000 pixels (20.16%) differ by more than 24, box 0,14 1440x886; 885110 more by 24 or less
@@ -119,10 +125,11 @@ kit: web at main~4 http://localhost:42939/ ready after 7.6s, kit stops it after 
 kit: 10 of 50 pairs differ, 0 files have no pair
 ```
 
-While a command uses a server it started, other starts of that server in the worktree, `kit dev
-start` and another `--serve`, wait for it to end, up to their `--timeout` (120 seconds for
-`--serve`); a server a `kit` killed with SIGKILL left behind is reused by the next `--serve`
-and stopped with `kit dev stop`. A target that is not a path on the server, such as one
+While kit starts a server, other starts of it in the worktree, `kit dev start` and another
+`--serve`, wait for the start, up to their `--timeout` (120 seconds for `--serve`); the server
+of `--compare REF` is stopped after the run, also after a failure, Ctrl-C, SIGTERM or SIGHUP,
+and kit then exits with 128 + the signal. A server a `kit` killed with SIGKILL left before it
+answered is checked by the next `--serve` and kept until `kit dev stop`. A target that is not a path on the server, such as one
 starting with `//` or `/\`, which URL parsing reads as another host, `--serve` with `--base`,
 an unknown NAME and `--serve` outside a project exit with 2, before anything starts. So do the
 other mistakes of the run (the steps file, the pages, `--out`, what `--engine webkit` cannot

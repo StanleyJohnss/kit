@@ -37,6 +37,14 @@ pub struct Record {
     /// Whether the server has answered at its URL, so kit knows it works.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub ready: bool,
+    /// For a warm dev server, the seconds it stays up after the last kit command used it; none
+    /// for one that runs until `kit dev stop`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idle: Option<u64>,
+    /// For a dev server, the `[dev]` command it started from, empty for a guessed one, so a
+    /// changed command starts it again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spec: Option<String>,
 }
 
 /// Starts `command` in `cwd` as the leader of a new process group, with stdin from /dev/null
@@ -115,6 +123,8 @@ pub fn register_at(
         log: log.to_owned(),
         url: url.map(str::to_owned),
         ready: false,
+        idle: None,
+        spec: None,
     };
     if let Err(error) = path.and_then(|path| save_at(&path, &record)) {
         signal_group(pid, libc::SIGKILL);

@@ -43,7 +43,11 @@ web http://localhost:38367/ already running, pid 274530, log /Users/me/.local/st
   out until its lease ends. Each start removes the port lock files nobody holds and no lease
   keeps any more.
 - The server runs through `sh -c` in its own process group, with the project root as its
-  directory. Its pidfile is `<state>/pids/dev-<root hash>-NAME.json` and its log
+  directory. The group's leader is a hidden `kit dev keep`, which runs that command, exits
+  when it does and stops the group of a warm server once it is idle (below), so a stop of the
+  group leaves no process of kit's behind and no daemon runs. On Linux the keeper also reaps
+  the server's orphaned descendants. Its pidfile is `<state>/pids/dev-<root hash>-NAME.json`,
+  which also records the `[dev]` command and the idle time, and its log
   `<state>/logs/dev-<root hash>-NAME.log`, emptied at each start. The root hash is a hash of
   the project root: the worktree root, or in a sub-project its folder, so each sub-project of
   a worktree has servers of its own.
@@ -52,25 +56,45 @@ web http://localhost:38367/ already running, pid 274530, log /Users/me/.local/st
   compiled on its first request can take longer than `kit wait`'s 5 seconds. When the server
   exits first or the time runs out, kit prints the last 20 lines of the log, stops the group and
   exits with 1. A timeout too large for the clock exits with 2 before anything starts.
-- Starts of the same server in the same worktree take turns under a flock, which `--serve` also
-  holds while it uses a server it started. kit prints a line when it has to wait for the flock,
-  waits up to `--timeout` seconds for it and exits with 1 after that; the start's own `--timeout`
-  counts from the moment it gets the flock. A second `start` waits the same way until the running
+- Starts of the same server in the same worktree take turns under a flock, which the keeper
+  also takes to stop an idle server and `--compare` holds while it uses the server of its
+  temporary worktree. kit prints a line when it has to wait for the flock, waits up to
+  `--timeout` seconds for it and exits with 1 after that; the start's own `--timeout` counts
+  from the moment it gets the flock. A second `start` waits the same way until the running
   server answers and prints its URL, so a start that was cut off before it answered is never
   reported as ready. When the server never answered, kit stops it as above. When it answered
   once (the pidfile records `"ready": true`), kit prints the log (except after a signal)
   and exits with 1 but leaves it
   running, since an agent may be using it and a compile error can fail its page for a while.
+- A running server starts again, with a line on stderr that says why, when it answered once
+  and its port no longer accepts connections, or when its `[dev]` command in kit.toml changed
+  since it started (from or to a guessed one too). A pidfile written by a kit older than this
+  records no command and counts as unchanged.
 - `--open` puts the server in front of the owner through box's `show --port PORT`; where `show`
   is missing or fails, kit prints a warning and still exits with 0.
-- `kit shot --serve` and `kit probe --serve` start `web`, and `--serve=NAME` the server NAME,
-  the same way and stop it when they end, unless it was already running.
+- `kit shot --serve`, `kit probe --serve` and `kit site check --serve` start `web`, and
+  `--serve=NAME` the server NAME, the same way, or use the one the worktree runs at once. A
+  server they start stays warm: it stops once no kit command has used it for 10 minutes
+  (`KIT_DEV_IDLE` seconds when it started, 600 by default; a value that is not a number exits
+  with 2), on `kit dev stop`, and on `kit task land` or `--drop` of its worktree. A command
+  uses the server from the moment it finds or starts it until it ends, under a shared flock on
+  `<state>/pids/dev-<root hash>-NAME.used`, so commands running at the same time share it, and
+  the file's modification time is the last use. The keeper reads both every second and stops
+  the group (SIGTERM, SIGKILL after 5 seconds or once the server's processes have ended) only
+  when the idle time has passed and it gets that flock and the start flock alone; it removes
+  the pidfile under both, so a start that waited for the flock starts a new server. A warm
+  server that kit was killed in the middle of starting is kept until a later call has seen it
+  answer. `kit dev start` on a warm server keeps it until `kit dev stop`, as it keeps the
+  servers it starts. The server of `--compare REF` in kit's temporary worktree still stops
+  after the run.
 
-**`kit dev stop [NAME]`** sends SIGTERM to the server's process group, SIGKILL after 5 seconds,
-and removes its pidfile. It never matches processes by name.
+**`kit dev stop [NAME]`** sends SIGTERM to the server's process group, keeper included, SIGKILL
+after 5 seconds, and removes its pidfile. It never matches processes by name.
 
 **`kit dev ls`** (`kit dev list`) lists the servers of every worktree on the machine, one line each: name,
-worktree, URL, pid, uptime and log. It removes the pidfiles of servers that have ended, under
+worktree, URL, pid, uptime, how long a warm server has been idle and when it stops (`idle 2m,
+stops in 8m`, or `in use` while a command uses it), or `until kit dev stop` for one `kit dev
+start` keeps, and log. It removes the pidfiles of servers that have ended, under
 the flock that starts take, and leaves the pidfile of a server a start is busy with; it never
 signals a process. `--all` adds a line for every TCP listener a connection to loopback reaches
 (on 127.0.0.0/8, ::1, 0.0.0.0 or ::; `::ffff:127.0.0.1` shows as 127.0.0.1), by port and
@@ -90,6 +114,8 @@ processes' descriptors; on the Mac it runs `lsof`, which lists only the user's o
 and exits 3 without it (unverified on a Mac). `--json` prints the results of all three
 commands as structured data; for `start` it adds `started` (whether this call started the
 server) and `ready_after` (the seconds it took to answer, null when it was already running),
+each server has `idle_limit` (null when it is kept until `kit dev stop`), `idle` and
+`stops_in` (seconds; null when kept or in use),
 and `ls --all` prints `{servers, listeners}` with `port`, `address`, `pid`, `command`,
 `worktree` and `kit` (null for `not kit`) for each listener, while plain `ls` keeps its array
 of servers.
