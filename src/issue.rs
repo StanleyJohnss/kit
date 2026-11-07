@@ -13,7 +13,7 @@ use serde_json::{Value, json};
 use crate::Ctx;
 use crate::gitea::{
     Body, CloseComment, CommentArgs, Done, Repo, User, comment, comment_command, comments, git,
-    minute, optional_text, print_comments, read_body_file, replace_files, replace_once,
+    minute, optional_text, print_comments, read_body_file, replaced,
 };
 use crate::output::{print_json, usage};
 use crate::shell::word;
@@ -324,12 +324,10 @@ fn show(ctx: &Ctx, repo: &Repo, number: u64, with_comments: bool) -> Result<()> 
 
 fn edit(ctx: &Ctx, repo: &Repo, args: EditArgs) -> Result<()> {
     let issue = read(repo, args.number)?;
-    let (body, action, detail) = if let Some([old, new]) = args.replace.as_deref() {
-        let body = replace_once(&issue.body, old, new, issue.number)?;
-        (body, "replaced", format!("{old:?} with {new:?}"))
-    } else if let (Some(old), Some(new)) = (&args.old_file, &args.new_file) {
-        let (body, old, new) = replace_files(&issue.body, old, new, issue.number)?;
-        (body, "replaced", format!("{old} bytes with {new} bytes"))
+    let files = (args.old_file.as_deref(), args.new_file.as_deref());
+    let replaced = replaced(&issue.body, args.replace.as_deref(), files, issue.number)?;
+    let (body, action, detail) = if let Some((body, detail)) = replaced {
+        (body, "replaced", detail)
     } else if let Some(file) = &args.body_file {
         let body = read_body_file(file)?;
         (body, "rewrote", format!("the body from {}", file.display()))
