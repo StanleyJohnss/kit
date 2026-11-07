@@ -98,7 +98,10 @@ impl Group {
     /// `site status` has no steps and no such flag, and `check` takes it after its name.
     pub fn wants_steps_help(&self) -> anyhow::Result<bool> {
         match &self.command {
-            Some(_) if self.help_steps => Err(crate::output::usage(
+            Some(Command::Status(_)) if self.help_steps => Err(crate::output::usage(
+                "site status takes no --help-steps; the steps sheet is kit site check --help-steps",
+            )),
+            Some(Command::Check(_)) if self.help_steps => Err(crate::output::usage(
                 "put --help-steps after check: kit site check --help-steps",
             )),
             Some(Command::Check(args)) => Ok(args.help_steps),

@@ -1106,8 +1106,6 @@ struct Run<'a> {
     /// The id of the script of the last `clock` step in the tab, which the next one replaces,
     /// and its moment.
     clock: RefCell<Option<(String, page::clock::Clock)>>,
-    /// The numbers of the `route` steps in a stage that a failure ended before its end.
-    unfinished: RefCell<HashSet<usize>>,
 }
 
 /// How many navigations in a row kit follows during one step or wait before it gives up.
@@ -1187,7 +1185,6 @@ pub async fn run(
         false => label(view),
     };
     let mut stopped = false;
-    let mut unfinished = HashSet::new();
     for (index, &view) in plan.views.iter().enumerate() {
         let suffix = format!("{}{}", suffixes[index], engine.suffix());
         let name = label(&view);
@@ -1204,10 +1201,8 @@ pub async fn run(
             acted: Cell::new(false),
             navigated: RefCell::new(None),
             clock: RefCell::new(None),
-            unfinished: RefCell::new(HashSet::new()),
         };
         let errors = run_view(browser, &run, index == 0).await?;
-        unfinished.extend(run.unfinished.take());
         failures.extend(errors.iter().map(|error| format!("{name}, {error:#}")));
         // A failed step is likely to fail again in the views after it, each after the same
         // wait, so they stay unrun unless `--keep-going` asks for them.
@@ -1229,11 +1224,11 @@ pub async fn run(
             break;
         }
     }
-    // A route step that a failed step before it kept from running says nothing, and neither
-    // does one whose stage a failure cut short when the views after it were left unrun.
+    // A route step that a failed step before it kept from running says nothing, and after a
+    // failure stopped the views the failure is the thing to fix first.
     for (number, shown, route) in &steps.routes {
         let tally = route.tally();
-        if tally.ran && tally.hits == 0 && !(stopped && unfinished.contains(number)) {
+        if tally.ran && tally.hits == 0 && !stopped {
             out.borrow_mut().push(Entry::Line(Line {
                 result: "warning",
                 view: None,
@@ -1311,7 +1306,6 @@ async fn run_view(
         run.forget(start);
         failures.borrow_mut().clear();
         notes.borrow_mut().clear();
-        run.unfinished.borrow_mut().clear();
         // The fresh tab has none of the mid-run clock steps' scripts, and none of the routes.
         run.clock.take();
         // What the routes did in the attempt kit dropped does not count.
@@ -1331,7 +1325,7 @@ async fn run_view(
         notes.borrow_mut().extend(warnings);
         // The tab that took the place of one that stopped answering, closed before the end.
         let mut fresh: Option<Page> = None;
-        for (at, stage) in run.steps.stages.iter().enumerate() {
+        for stage in &run.steps.stages {
             let current = fresh.as_ref().unwrap_or(tab);
             if current.broken() {
                 let routes = current.routes();
@@ -1371,7 +1365,6 @@ async fn run_view(
                 setup: setup.clone(),
             };
             let first = run.out.borrow().len();
-            let failed_before = failures.borrow().len();
             // Whether the stage's steps ended, and the failure of the step that ended them.
             let ended = RefCell::new(None);
             let work = async |page: &Page, watch: &Watch| {
@@ -1423,14 +1416,6 @@ async fn run_view(
                     }
                     return Err(Stop::Reloaded(Some(cause.context(stage.label.clone()))));
                 }
-            }
-            // A route in a stage that failed may have missed its requests for that reason.
-            if failures.borrow().len() > failed_before {
-                let cut = run.steps.routes.iter().filter(|(number, _, route)| {
-                    let here = stage.steps.iter().any(|step| step.number == *number);
-                    here || at == 0 && run.steps.leading.iter().any(|lead| Arc::ptr_eq(lead, route))
-                });
-                run.unfinished.borrow_mut().extend(cut.map(|(number, ..)| *number));
             }
         }
         if let Some(page) = fresh {
@@ -1902,11 +1887,10 @@ impl Run<'_> {
                     }
                     let [wide, high, scale] = screen.unwrap_or([wide, high, scale]);
                     // The press may have scrolled the page or frame, so the direction is of the
-                    // source where it is now, not where it was before the press. A source that a drag
-                    // library re-mounts on the press shows up again within a frame or two; one that
-                    // is gone has little to wait for with the button held.
-                    let soon = (Instant::now() + Duration::from_millis(100)).min(deadline);
-                    let source = match find(page, Some(watch), from, MIDDLE, soon, None).await {
+                    // source where it is now, not where it was before the press. It is looked up
+                    // once: a source that is gone has nothing to wait for with the button held.
+                    let once = Instant::now();
+                    let source = match find(page, Some(watch), from, MIDDLE, once, None).await {
                         Ok(source) => source,
                         Err(Stop::Failed(_)) => start,
                         Err(stop) => return Err(stop),
@@ -2517,10 +2501,12 @@ const AHEAD: &str = "const view = visualViewport;
 
 /// Where `point()` aims at an element now, scrolled or not and covered or not, in the CSS pixels
 /// of the visual viewport as `AHEAD` gives a target that would scroll: the middle of the first
-/// box with an area, as `reach()` takes it. Null for an element with no such box.
+/// box with an area, else of the bounding box, as `reach()` takes it. Null for an element with no
+/// box at all.
 const MIDDLE: &str = "const view = visualViewport;
-  const box = [...element.getClientRects()].find((box) => box.width > 0 && box.height > 0);
-  if (!box) return null;
+  const boxes = [...element.getClientRects()].filter((box) => box.width > 0 && box.height > 0);
+  const box = boxes[0] ?? element.getBoundingClientRect();
+  if (box.width === 0 && box.height === 0) return null;
   return [box.x + box.width / 2 - view.offsetLeft, box.y + box.height / 2 - view.offsetTop];";
 
 /// How far the move that starts a drag goes on its longer axis, in CSS pixels and at least in
