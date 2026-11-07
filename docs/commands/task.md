@@ -63,6 +63,36 @@ candidate and prints what it skipped, and without `runtime/NAME/` either it exit
 when no base exists it drops only a branch kit started. An `origin/X` for `--from` or `--onto`
 exits 2. `kit pr` and `kit issue` still exit 2 without an origin.
 
+**`kit task ls [--all]`** (`kit task list`) shows the repository's task worktrees, the folders
+under `[task] worktrees` (`.claude/worktrees` by default), in place of a loop of `git -C
+.claude/worktrees/X log` and `status`. It only reads. `--all` adds the other worktrees of the
+repository, the main checkout first. A line each:
+
+```
+NAME  BRANCH  +AHEAD -BEHIND  clean|N uncommitted  2026-11-07 12:24 SUBJECT  #12 open mergeable
+```
+
+- NAME is the task's name (the part of the path under `[task] worktrees` below the shared
+  folder), else the folder's name; the main checkout carries `(main checkout)`. BRANCH is
+  `(detached)` on a detached HEAD.
+- `+AHEAD -BEHIND` counts the commits of HEAD that origin's default branch lacks, and those it
+  has that HEAD lacks. kit fetches the branch first, as `sync --check` does; when that fails
+  it warns and counts from the last fetch. Without an origin the base is the local one
+  (`[task] base`, `main`, `master`), and with no base the counts are left out.
+- `N uncommitted` is the number of files `git status` lists: modified, staged and untracked.
+- The time is the last commit's, in UTC, then its subject cut to 72 characters.
+- The PR is the branch's open PR, else the most recently updated one, from a single Gitea
+  request for the 50 PRs updated last: `#N open mergeable`, `#N open not mergeable`,
+  `#N merged` or `#N closed`; `no PR` when none of them is the branch's. If Gitea cannot be
+  asked, kit warns on stderr and leaves the PRs out. Without an origin there are none.
+- A worktree git still lists whose folder is gone shows `stale: the folder is gone` and its PR;
+  `git worktree prune` removes it.
+- No worktree to list prints `no task worktrees in DIR` (`[]` in `--json`).
+
+`--json` prints a list of `{name, path, branch, main, stale, ahead, behind, uncommitted,
+committed, subject, pr}`, where `pr` is `{number, state, mergeable}` or null and the counts,
+`committed` and `subject` are null where they could not be read.
+
 **`kit task start NAME [--from REF] [--sparse PATTERN]...`**
 
 - refuses with exit 2 when the worktree lies inside the main checkout and git does not ignore

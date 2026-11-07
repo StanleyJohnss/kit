@@ -18,6 +18,8 @@ use crate::pr::{self, Landing};
 use crate::process;
 use crate::project::{self, root_hash, state_dir};
 
+mod ls;
+
 #[derive(clap::Subcommand)]
 pub enum Command {
     /// Create the task's worktree, .claude/worktrees/NAME unless [task] worktrees says another,
@@ -54,6 +56,14 @@ pub enum Command {
         /// With --check, the ref to merge into instead of the base branch.
         #[arg(long, value_name = "REF", requires = "check")]
         onto: Option<String>,
+    },
+    /// List the task worktrees: branch, commits ahead and behind the base branch, uncommitted
+    /// files, last commit and PR.
+    #[command(alias = "list")]
+    Ls {
+        /// Also list the repository's other worktrees, the main checkout included.
+        #[arg(long)]
+        all: bool,
     },
     /// Merge the base branch (origin's default branch, or without an origin the local base), or
     /// REF, into HEAD in a detached worktree at <state>/candidate/HASH/NAME, without changing a
@@ -166,6 +176,11 @@ pub fn run(ctx: &Ctx, command: Command) -> Result<()> {
             let base = Base::find(project.repo_root(), &project.config.task)?;
             start(ctx, &base, &name, from.as_deref(), &sparse)
         }
+        Command::Ls { all } => {
+            let project = ctx.project.as_ref().filter(|project| project.git);
+            let project = project.ok_or_else(|| usage("not in a git repository"))?;
+            ls::run(ctx, project, all)
+        }
         Command::Candidate { name, onto } => {
             let project = ctx.project.as_ref().filter(|project| project.git);
             let project = project.ok_or_else(|| usage("not in a git repository"))?;
@@ -274,6 +289,25 @@ pub fn run(ctx: &Ctx, command: Command) -> Result<()> {
     }
 }
 
+/// `path` of `[task] worktrees` as the main checkout `main` sees it: absolute, under `~/`, or
+/// relative to `main`.
+fn resolve_in(main: &Path, path: &Path) -> Result<PathBuf> {
+    Ok(lexical(&match path.strip_prefix("~") {
+        Ok(rest) => project::home()?.join(rest),
+        Err(_) => main.join(path),
+    }))
+}
+
+/// The folder all tasks share: the part of `[task] worktrees` `template` up to the first part
+/// with `{name}`.
+fn shared_dir(main: &Path, template: &str) -> Result<PathBuf> {
+    let shared: PathBuf = Path::new(template)
+        .components()
+        .take_while(|part| !part.as_os_str().to_string_lossy().contains("{name}"))
+        .collect();
+    resolve_in(main, &shared)
+}
+
 /// A task: its name and branch, the main checkout, the project's folder in a checkout (empty at
 /// the top, `sub` for a sub-project's kit.toml), the path of its worktree, and the folder of
 /// `[task] worktrees` all tasks share.
@@ -293,22 +327,12 @@ impl Task {
         let branch = branch_name(dir, &config.branch_prefix, name)?;
         let main = worktrees(dir)?.into_iter().next().context("git lists no worktrees")?;
         let template = config.worktrees.as_deref().unwrap_or(".claude/worktrees");
-        let resolve = |path: &Path| -> Result<PathBuf> {
-            Ok(lexical(&match path.strip_prefix("~") {
-                Ok(rest) => project::home()?.join(rest),
-                Err(_) => main.path.join(path),
-            }))
-        };
+        let resolve = |path: &Path| resolve_in(&main.path, path);
         let home = resolve(&match template.contains("{name}") {
             true => PathBuf::from(template.replace("{name}", name)),
             false => Path::new(template).join(name),
         })?;
-        // The folders up to the first part with {name} are shared by all tasks.
-        let shared: PathBuf = Path::new(template)
-            .components()
-            .take_while(|part| !part.as_os_str().to_string_lossy().contains("{name}"))
-            .collect();
-        let shared = resolve(&shared)?;
+        let shared = shared_dir(&main.path, template)?;
         if resolved(&main.path).starts_with(resolved(&home)) {
             let worktrees = format!("[task] worktrees = {template:?}");
             return Err(usage(format!("{worktrees} puts {name} at the main checkout or above")));
