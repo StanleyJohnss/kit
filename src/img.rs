@@ -1431,6 +1431,12 @@ pub fn rename_over(temp: &Path, path: &Path) -> Result<u64> {
 }
 
 impl Staged {
+    /// `temp`, a file `temp_file` created next to `path`, to be renamed over `path` itself: a
+    /// link there is replaced rather than followed.
+    pub fn at(path: &Path, temp: PathBuf) -> Staged {
+        Staged { path: path.to_path_buf(), target: path.to_path_buf(), temp: Some(temp) }
+    }
+
     /// The temporary file.
     pub fn temp(&self) -> &Path {
         self.temp.as_deref().expect("set until commit")
@@ -1482,12 +1488,19 @@ pub(crate) fn link_target(path: &Path) -> Result<PathBuf> {
 /// Creates a file in `dir` that did not exist before, so that no file or symlink someone else put
 /// there in advance receives the image.
 pub fn temp_file(dir: &Path) -> Result<(PathBuf, File)> {
+    temp_file_mode(dir, 0o666)
+}
+
+/// `temp_file` created with `mode` (before the umask), so a file of secrets is never readable
+/// by others, even empty.
+pub fn temp_file_mode(dir: &Path, mode: u32) -> Result<(PathBuf, File)> {
+    use std::os::unix::fs::OpenOptionsExt;
     // A process-wide counter, since `kit replace` stages many files in one folder at once.
     static NEXT: AtomicUsize = AtomicUsize::new(0);
     for _ in 0..100 {
         let attempt = NEXT.fetch_add(1, Ordering::Relaxed);
         let temp = dir.join(format!(".kit-{}-{attempt}.tmp", std::process::id()));
-        match OpenOptions::new().write(true).create_new(true).open(&temp) {
+        match OpenOptions::new().write(true).create_new(true).mode(mode).open(&temp) {
             Ok(file) => return Ok((temp, file)),
             Err(error) if error.kind() == ErrorKind::AlreadyExists => {}
             Err(error) => {
