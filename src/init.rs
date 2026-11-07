@@ -331,7 +331,7 @@ impl Local {
     /// Exits 2 when origin is not the Gitea repository `remote`.
     fn check_origin(&self, repo: &Repo, remote: &Value) -> Result<()> {
         match &self.origin {
-            Some(origin) if !same_repo(origin, &repo.slug, remote) => {
+            Some(origin) if !same_repo(origin, &repo.slug, remote, ssh_target) => {
                 let (shown, slug) = (self.dir.display(), &repo.slug);
                 Err(usage(format!("{shown}: origin {origin} is not Gitea's {slug}")))
             }
@@ -365,17 +365,30 @@ impl Local {
 
 /// `origin` is a URL of Gitea's repository `slug`, which Gitea answered with as `remote`: the
 /// same slug and host, since one repository has many URLs: scp-like or ssh://, with or without
-/// .git, http or https, and an ssh alias of Gitea's host.
-fn same_repo(origin: &str, slug: &str, remote: &Value) -> bool {
-    let same = crate::project::slug(origin).is_some_and(|origin| origin.eq_ignore_ascii_case(slug));
+/// .git, http or https, and an ssh alias of Gitea's host, which `resolve` turns into the
+/// hostname and port ssh's config gives it, called only for a host other than Gitea's.
+fn same_repo(
+    origin: &str,
+    slug: &str,
+    remote: &Value,
+    resolve: impl Fn(&str) -> Option<(String, Option<String>)>,
+) -> bool {
+    if !crate::project::slug(origin).is_some_and(|origin| origin.eq_ignore_ascii_case(slug)) {
+        return false;
+    }
     let hosts: Vec<String> = [&remote["ssh_url"], &remote["clone_url"]]
         .into_iter()
         .filter_map(|url| url_host(url.as_str()?))
         .collect();
-    let on_gitea = url_host(origin).is_some_and(|host| {
-        hosts.contains(&host) || ssh_hostname(&host).is_some_and(|name| hosts.contains(&name))
-    });
-    same && on_gitea
+    let Some(host) = url_host(origin) else { return false };
+    if hosts.contains(&host) {
+        return true;
+    }
+    // An alias reaches Gitea's ssh service: its host and, when Gitea's ssh_url has one, its port.
+    let port = remote["ssh_url"].as_str().and_then(url_port);
+    resolve(&host).is_some_and(|(name, alias_port)| {
+        hosts.contains(&name) && port.is_none_or(|port| alias_port.is_none_or(|a| a == port))
+    })
 }
 
 /// `file` is in HEAD's tree; false on an unborn HEAD.
@@ -398,9 +411,17 @@ fn url_host(url: &str) -> Option<String> {
     (!host.is_empty()).then(|| host.to_ascii_lowercase())
 }
 
-/// The host name ssh's config gives `host` (`ssh -G`, which connects nowhere), such as the
-/// address behind an alias like gitea-ssh.
-fn ssh_hostname(host: &str) -> Option<String> {
+/// The explicit port of a `scheme://user@host:port/path` URL.
+fn url_port(url: &str) -> Option<String> {
+    let authority = url.split_once("://")?.1.split('/').next()?;
+    let host = authority.rsplit_once('@').map_or(authority, |(_, host)| host);
+    let port = host.rsplit_once(':')?.1;
+    (!port.is_empty() && port.bytes().all(|byte| byte.is_ascii_digit())).then(|| port.to_owned())
+}
+
+/// The hostname and port ssh's config gives `host` (`ssh -G`, which connects nowhere), such as
+/// the address behind an alias like gitea-ssh.
+fn ssh_target(host: &str) -> Option<(String, Option<String>)> {
     if !crate::ssh::host_name(host) {
         return None;
     }
@@ -411,8 +432,14 @@ fn ssh_hostname(host: &str) -> Option<String> {
         .output()
         .ok()?;
     let text = String::from_utf8_lossy(&output.stdout);
-    let name = text.lines().find_map(|line| line.strip_prefix("hostname "))?;
-    Some(name.trim().to_ascii_lowercase())
+    let field = |key: &str| text.lines().find_map(|line| line.strip_prefix(key)?.strip_prefix(' '));
+    let name = field("hostname")?.trim().to_ascii_lowercase();
+    Some((name, field("port").map(|port| port.trim().to_owned())))
+}
+
+/// The host name alone.
+fn ssh_hostname(host: &str) -> Option<String> {
+    ssh_target(host).map(|(name, _)| name)
 }
 
 /// The web URL of a repository Gitea answered with.

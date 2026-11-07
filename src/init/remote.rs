@@ -47,6 +47,10 @@ else
   echo kit:other
 fi"#;
 
+/// Prints `kit:target HOSTNAME PORT` from `ssh -G`'s lines.
+const TARGET_AWK: &str =
+    r#"$1=="hostname"{h=$2} $1=="port"{p=$2} END{if(h!="")print "kit:target " h " " p}"#;
+
 /// The clone of `$u` in `$d` unless a repository is there (the check vouched for its origin),
 /// then the trust: `kit:clone created|exists|unborn|failed` and
 /// `kit:trust added|exists|failed|missing`. A repository without commits, such as the one a
@@ -139,7 +143,9 @@ impl OnBox {
             return Ok(());
         };
         let origin = origin.trim();
-        if remote.is_some_and(|remote| same_repo(origin, slug, remote)) {
+        // The clone's origin is read by box's ssh config, so an alias is resolved there.
+        let resolve = |host: &str| target(ssh, host);
+        if remote.is_some_and(|remote| same_repo(origin, slug, remote, resolve)) {
             return Ok(());
         }
         let what = match origin {
@@ -223,6 +229,19 @@ fn call(ssh: &Path, script: &str, limit: Duration) -> Result<Result<Vec<String>,
             Err(format!("{} (ssh exit {code})", said(&lines)))
         }
     })
+}
+
+/// The hostname and port box's ssh config gives `host` (`ssh -G` there), or None when box does
+/// not answer.
+fn target(ssh: &Path, host: &str) -> Option<(String, Option<String>)> {
+    if !ssh::host_name(host) {
+        return None;
+    }
+    let script = format!("ssh -G -- {} 2>/dev/null | awk '{TARGET_AWK}'", quote(host));
+    let lines = call(ssh, &script, CHECK).ok()?.ok()?;
+    let mut words = marker(&lines, "target ")?.split_whitespace();
+    let name = words.next()?.to_ascii_lowercase();
+    Some((name, words.next().map(str::to_owned)))
 }
 
 /// The rest of the first `kit:KEY` line.
