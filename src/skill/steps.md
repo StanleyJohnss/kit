@@ -61,7 +61,9 @@ the stage, and kit exits 1 once the views have run (a failed action stops the vi
 A failed action stops its stage, the steps up to the next `open`; the other stages go on, and
 kit exits 1. The views after a view with a failed action are not run, as the same step would
 fail in each after the same wait, and kit says so in one line; `kit shot --keep-going` runs
-every view. A FAIL check stops no view.
+every view. `--jobs N` above 1 runs up to N views at once, each in its own tab, and every view
+runs, with the output of `--jobs 1 --keep-going`: use it for scenarios that change nothing on
+the server. A FAIL check stops no view.
 
 kit follows every navigation: a step that already acted owns it, a step cut short before it
 acted runs again on the new page, and `on-open` runs there. A dev server's reload shows as a later FAIL that names the navigation, so before a `shot` of a new page wait

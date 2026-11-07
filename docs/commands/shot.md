@@ -344,16 +344,16 @@ Flags, with what agents used in ~480 scratch scripts:
   idle; `--wait-for` and `--wait-js` get at least 5 seconds more.
 - `--jobs N` captures up to N views at once, a view being the target, or a page of `--pages`,
   at one width and scheme, each in a tab under a browser slot of its own (see the browser slots
-  in docs/commands.md). It is 4 by default and 1 when `[page] setup` is set, since a setup page
-  such as `/?studio=reset` changes server state another view would see in the middle of its
-  capture; give `--jobs` to run such views at once anyway. The files, lines, warnings and exit
-  codes are those of `--jobs 1`, which takes the views in order. A failure, a `--sheet` that
-  fails included, starts no more views: the captures under way beside it finish and are
-  listed, in the views' order, and kit exits with the first failure, printing on stderr those
-  beside it whose cause differs. With two engines a page gets its sheet, or its `sheet left
-  out` line, as with `--jobs 1`: a Chromium capture that ran beside a failure counts as not
-  taken.
-  `--steps` still runs its views in order.
+  in docs/commands.md). It is 4 by default, and 1 when `[page] setup` is set or with `--steps`,
+  since a setup page such as `/?studio=reset` or a scenario changes server state another view
+  would see in the middle of its capture; give `--jobs` to run such views at once anyway. With
+  `--steps` a `--jobs` above 1 also runs every view, as `--keep-going` does (see "Steps"). The
+  files, lines, warnings and exit codes are those of `--jobs 1`, which takes the views in
+  order. A failure, a `--sheet` that fails included, starts no more views: the captures under
+  way beside it finish and are listed, in the views' order, and kit exits with the first
+  failure, printing on stderr those beside it whose cause differs. With two engines a page
+  gets its sheet, or its `sheet left out` line, as with `--jobs 1`: a Chromium capture that ran
+  beside a failure counts as not taken.
 - `--out`: a `.png`, `.jpg` or `.jpeg` path is the file of a single capture. Any other `--out`
   is a directory; without `--out` it is `shot/` in the output directory. Several captures to a
   file name, and every capture in a directory, get `-WIDTH` before the extension, then `-dark`

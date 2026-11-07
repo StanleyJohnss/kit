@@ -156,7 +156,7 @@ pub struct Args {
     #[arg(long, requires = "steps")]
     save_auth: bool,
     /// With --steps, run every view after a view's step failed; by default the views after it
-    /// are not run.
+    /// are not run, and --jobs above 1 runs every view too.
     #[arg(long, requires = "steps")]
     keep_going: bool,
     /// Browser engines, comma-separated or repeated: chromium, webkit or both, one after the
@@ -168,7 +168,7 @@ pub struct Args {
     #[arg(long, default_value_t = 30, value_parser = clap::value_parser!(u64).range(1..))]
     timeout: u64,
     /// Views to capture at once, each in a tab under a browser slot of its own; 1 captures them
-    /// in order [default: 4, or 1 with [page] setup].
+    /// in order [default: 4, or 1 with [page] setup or --steps]; --steps runs every view from 2.
     #[arg(long, value_name = "N", value_parser = clap::value_parser!(u64).range(1..))]
     jobs: Option<u64>,
 }
@@ -328,15 +328,21 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
         let (mut entries, mut failures) = (Vec::new(), Vec::new());
         for &(engine, ref found) in &plan.browsers {
             let launch = Launch::new(engine, found, timeout);
-            match page::run(launch, async |browser| steps::run(browser, &plan, steps, engine).await)
-            {
-                Ok(Ok((more, failure))) => {
+            match page::run(launch, async |browser| {
+                steps::run(browser, &plan, steps, engine, &tabs).await
+            }) {
+                Ok((more, Ok(failure))) => {
                     entries.extend(more);
                     failures.extend(failure.map(|failure| vec![failure]));
                 }
-                Err(error) if entries.is_empty() && failures.is_empty() => return Err(error),
                 // An error that stops every view, as a bad selector, stops every engine too.
-                Ok(Err(error)) | Err(error) => {
+                Ok((more, Err(errors))) => {
+                    entries.extend(more);
+                    failures.push(errors);
+                    break;
+                }
+                Err(error) if entries.is_empty() && failures.is_empty() => return Err(error),
+                Err(error) => {
                     failures.push(vec![error]);
                     break;
                 }
@@ -751,7 +757,11 @@ fn plan(ctx: &Ctx, args: Args) -> Result<Plan> {
         timeout: Duration::from_secs(args.timeout),
         setup,
     };
-    let jobs = views::jobs(args.jobs, &load.setup);
+    // Steps may change server state, so they take their views at once only when `--jobs` asks.
+    let (jobs, keep_going) = match &steps {
+        Some(steps) => steps.jobs(args.jobs, args.keep_going),
+        None => (views::jobs(args.jobs, &load.setup), args.keep_going),
+    };
     Ok(Plan {
         browsers,
         load,
@@ -776,7 +786,7 @@ fn plan(ctx: &Ctx, args: Args) -> Result<Plan> {
         pages,
         jobs,
         steps,
-        keep_going: args.keep_going,
+        keep_going,
         server,
         compare,
         other,

@@ -326,9 +326,27 @@ step (a FAIL check is a finding and does not count) are not run: a step that cou
 the same way, after the same wait, in the next width or scheme. kit lists them after that view's
 lines as `390px light, 390px dark: not run after the failure at 1440px light (--keep-going runs
 every view)` (the schemes are named when the run has both; `--json`: one `skipped` line per view
-with its own `view`), and the run
-exits with 1. `--keep-going` runs every view. Two engines run each in turn, and a failure in the
-first does not keep the second from running. Failed stages read: `393px dark, step 8 (click-text "Остановить шаг"): no element with the
+with its own `view`), and the run exits with 1. `--keep-going` runs every view.
+
+`--jobs N` above 1 runs up to N views at once, each in a tab of its own under a browser slot
+(see `--jobs` in shot.md), for scenarios that change nothing on the server: one `--steps` run
+makes the same requests in each view, so a scenario that logs in, posts or resets state would
+see the views' changes in the middle of its steps. Every view runs then, as with `--keep-going`,
+and the lines, files, warnings and exit code are those of `--jobs 1 --keep-going`, in the
+views' order. The views that start together each check the selectors first, so a bad one
+stops them before any writes a capture. An error that stops the run, as a bad selector, ends
+the list before its view, as with `--jobs 1 --keep-going`, but the views that ran beside it may
+have written captures the list leaves out. Without `--jobs` the views take turns, as `--jobs 1`.
+Steps that use the clipboard, which the tabs share, a `clipboard` step, an `expect-clipboard`
+check or a `press` that copies, cuts or pastes (Control or Meta with C, V or X, Shift or Control
+with Insert, Shift with Delete), and steps with a `route`, whose count of answered requests the
+views would share, take their views one at a time and still run every view, with a note on
+stderr. A page's copy button, or a `js` step or page script that uses the clipboard
+(`navigator.clipboard`, `document.execCommand('copy')`), reaches it without such a step: give
+such a scenario `--jobs 1`.
+
+Two engines run each in turn, and a failure in the first does not keep the second from
+running. Failed stages read: `393px dark, step 8 (click-text "Остановить шаг"): no element with the
 text "Остановить шаг" showed up`, or `... is there but stayed hidden` for an element that
 exists; a failed `on-open` names the open it followed, `393px, on-open after step 5 (open
 "/chat")`.
