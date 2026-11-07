@@ -183,19 +183,20 @@ impl Host {
         ssh
     }
 
-    /// Streams a pack of HEAD and the commits since its merge bases with `bases` into a new
-    /// git repository on the host and checks HEAD out there, within `timeout`;
-    /// `project` is the project's folder below the repository root.
+    /// Streams a pack of the commit `head`, which kit read as HEAD, and the commits since its
+    /// merge bases with `bases` into a new git repository on the host and checks `head` out
+    /// there, within `timeout`; `project` is the project's folder below the repository root.
     pub fn upload(
         &self,
         repo: &Path,
         project: &Path,
+        head: &str,
         bases: &[Base],
         timeout: Duration,
     ) -> Result<Upload<'_>> {
         let started = Instant::now();
         let deadline = started + timeout;
-        let head = git(repo, &["rev-parse", "HEAD"])?.trim().to_owned();
+        let head = head.to_owned();
         let copy = Copy::of(repo, &head, bases)?;
         // rev-list reads the whole list before it writes, so the list goes in before the pack.
         let mut list = Command::new("git");

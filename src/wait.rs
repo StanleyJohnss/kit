@@ -17,7 +17,7 @@ use std::sync::{Mutex, MutexGuard};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Result, bail};
 use clap::ArgGroup;
 use memchr::memmem;
 use regex::bytes::Regex;
@@ -738,7 +738,7 @@ impl Until {
     /// Finds the program, which must exist (exit 3), stops the runs a killed kit left and
     /// removes their logs, and makes the log the runs write to.
     fn new(ctx: &Ctx, command: Vec<OsString>) -> Result<Until> {
-        let cwd = std::env::current_dir().context("reading the current directory")?;
+        let cwd = ctx.start.clone();
         let program = command[0].as_os_str();
         let file = run::found(program, &cwd)
             .ok_or_else(|| missing(format!("{}: no such program", program.display())))?;

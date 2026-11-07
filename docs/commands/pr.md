@@ -27,6 +27,8 @@ is no CI, so the evidence of checks goes into the PR body: `--checks` builds it 
 **`kit pr open --body-file F [--base main] [--title T] [--checks] [--template]`** opens the
 current branch's PR:
 
+- a blank `F` exits 2 before anything runs (it would wipe the body of a PR already open), with
+  `--template` too;
 - fetches the base and takes the title from the subject of the branch's first commit after
   `origin/BASE`; a branch with no such commit, a detached HEAD, the base itself and the
   repository's default branch, whatever `--base` names, exit 2;
@@ -69,28 +71,40 @@ or the one `--base` names.
 
 The `## Checks` section lists, from the runs `kit test` recorded on this machine for the
 repository, each stage that passed, failed or was cut short by an error in kit (`error`) on the
-head SHA in a run with a clean tree, its newest result, with the seconds, the UTC time and the
-machine, and each stage the PR needs without such a result, with the status it last had there
+head's code (the head SHA with a clean tree, or a run whose code is the head's tree, below), its
+newest result, with the seconds, the UTC time and the machine, and each stage the PR needs without such a result, with the status it last had there
 (`skipped`, `interrupted` or `not run`, also when no run lists it). The stages a PR needs are
 those `kit test --all` runs, by the kit.toml of those runs, that `kit test --changed` picks
 for the files the PR changes (`git diff --name-only` from the merge base of `origin/BASE` and
 the head, both names of a rename, a sub-project's files taken below its folder): those whose
 `paths` match one, every stage of a project whose kit.toml changed, and the stages these
 need. Stages without `paths` and with `paths = []` are always needed, although `--changed`
-leaves the second kind to `--all`. The others that have no result go on one line,
+leaves the second kind to `--all`. Runs on other commits or with a dirty tree count as runs on
+the head when their code (see `kit test`) is the head's tree: `- unit ok, reused from 3f2a1c9,
+passed 2026-11-07 14:02 UTC on box`. A stage without a result on the head's code takes a pass
+carried from older code: the newest result of the stage in a run on code where the project's
+kit.toml is the head's, when it passed, the stage has `paths` and none of the files changed
+since matches them: `- unit ok, carried from 3f2a1c9, passed 2026-11-07 14:02 UTC on box`; when
+that result failed, the stage the PR needs shows as `- unit FAILED on 3f2a1c9, 2026-11-07 14:02
+UTC`, also when a run on the head's code skipped it or did not run it. A failure on the head's code
+from another commit reads `- unit FAILED 3.2s on 3f2a1c9, 2026-11-07 14:02 UTC on box`. Such
+runs also supply the stages a PR needs. kit compares the head with the 40 newest other codes at
+most. A pass `kit test` itself reused or carried shows the pass it stands on the same way. The
+others that have no result go on one line,
 `Not needed by the diff: fmt, clippy, test.` A `--changed` run that matched no stage records
 the stages it did not need, so a diff that needs none shows that line after
-`` `kit test` on SHA, clean tree: the diff needs no stage. `` A record from before kit wrote
+`` `kit test` on SHA's code: the diff needs no stage. `` A record from before kit wrote
 the paths needs every stage `--all` runs, and so does a PR whose files kit cannot list, after
 the warning `kit: warning: cannot list the PR's files: REASON; every stage counts` (the base
 cannot be fetched, or the head is not in the local repository). The runs know only the
 projects that ran, so kit also reads the projects at the head from its tracked kit.toml files
 (the root only with its own) and gives each file the PR changes to its deepest project: a
-project with `[test.NAME]` stages that a file falls in and that has no clean run on the SHA
-gets the line `- no kit test run in web` (`at the root` for the root). A file in no project,
+project with `[test.NAME]` stages that a file falls in and that has no run on the SHA's code,
+nor one whose passes can carry to it, gets the line `- no kit test run in web` (`at the root` for the root). A file in no project,
 or in one without stages, needs nothing more. A stage of a sub-project is
 named with its folder (`- web: lint ok …`), and a stage name in two sub-projects is two
-stages. Runs on the SHA with a dirty tree are counted in one line and nothing more; without
+stages. Runs on the SHA with uncommitted changes, on code other than the SHA's tree, are
+counted in one line and nothing more; without
 any run the section says so and names the machine (``No `kit test` run on SHA on box.``). The
 records stay on the machine that ran the tests, so the section shows this machine's runs
 only: `--checks` on the Mac replaces the section box wrote. A Checks heading already in the
@@ -105,7 +119,7 @@ else of the body's last line.
 ```
 ## Checks
 
-`kit test` on 81d9636f54c662e699a92c315b4cbb2621fa6984, clean tree:
+`kit test` on 81d9636f54c662e699a92c315b4cbb2621fa6984's code:
 
 - fmt ok 0.4s, 2026-10-29 20:13 UTC on box
 - test ok 31.0s, 2026-10-29 20:14 UTC on box
@@ -113,18 +127,31 @@ else of the body's last line.
 
 Agents assembled this by hand 262 times, 32 of them through JSON.
 
-**`kit pr update N --title T | --body-file F [--template] | --replace OLD NEW | --base B |
---checks | --from-base`** reads the PR first and sends its `content_version`, so a concurrent
-edit fails instead of being overwritten (only 65 of 157 edits by hand passed it). An empty
-`--title` exits 2. `--replace` refuses with exit 2 an `OLD` that is empty, not in the body, or
-in it more than once, and a second `--replace`. `OLD` and `NEW` may start with `-`, as a
-checklist item does (`--replace '- [ ] tests' '- [x] tests'`), so an `OLD` or `NEW` that is
-one of the command's options (`--title`, `--base`, `--body-file`, `--replace`, `--json`, also
-as `--base=B`) exits 2: it means NEW was left out. `--title` and `--base` combine with each
-other and with either of the other two. `--checks` puts the `## Checks` section for the head
+**`kit pr update N --title T | --body-file F [--template] | --replace OLD NEW | --old-file OLD
+--new-file NEW | --base B | --checks | --from-base`** reads the PR first and sends its
+`content_version`, so a concurrent edit fails instead of being overwritten (only 65 of 157 edits
+by hand passed it). An empty `--title` exits 2. The body has three sources, which exclude each
+other (exit 2): `--body-file F` replaces the whole body with the file's text (a blank file exits
+2, `--template` too, so a stray empty file does not wipe the body), `--replace OLD NEW` changes
+one place, and `--old-file OLD --new-file NEW` does the same with the text of two files, for text
+too long or too multi-line for an argument. Each of the two files needs the other (exit 2). Both
+forms refuse with exit 2 an `OLD` that is empty, not in the body, or in it more than once, and a
+second `--replace`; the message quotes only the first non-blank line of `OLD`, cut to 60
+characters, says when `OLD` starts with blank lines, and for a miss on a multi-line `OLD` says on
+which line of the body its first line stands. The body's line ending is CRLF when it holds a
+`\r\n` (one edited in the web editor) and LF otherwise; `OLD` and `NEW` are given that ending, and
+only the matched bytes change. A body with mixed endings may not match a multi-line `OLD`. The files lose all their
+trailing newlines and carriage returns, as `$(cat FILE)` loses them. `OLD` and `NEW` of
+`--replace` may start with `-`, as a checklist item does (`--replace '- [ ] tests' '- [x]
+tests'`), so an `OLD` or `NEW` that is one of the command's options (`--base`, `--body-file`,
+`--template`, `--checks`, `--from-base`, `--title`, `--replace`, `--tick`, `--old-file`,
+`--new-file`, `--json`, `--project`, `--help`, also as `--base=B`) exits 2: it means NEW was left
+out; text read from files is not checked so.
+`--title`, `--base` and `--checks` combine with any of the three sources and with each other;
+`--template` needs `--body-file`. `--checks` puts the `## Checks` section for the head
 Gitea reports, against the base (the one `--base` names, if given, fetched once with
 `--template`; a fetch that fails counts every stage, with the warning above), into the body,
-the new one when `--body-file` or `--replace` gives it, and combines with every option but
+the new one when a body source gives it, and combines with every option but
 `--from-base`. When that fetch fails, `--template` takes the template from the last fetch of
 `origin/BASE` with a warning, and exits 1 only without one. `--json` prints the updated PR's
 fields as `kit pr show --json` does, line counts and `draft` included.
@@ -149,9 +176,10 @@ comment's URL after it. A PR that is merged or closed exits 1, an issue number e
 `--body-file F` is another name for `--comment F`, and `--body TEXT` gives the comment inline.
 Agents sent `PATCH pulls/N` 184 times on the Mac and 310 on box, closes among them.
 
-**`kit pr ls [--state open|closed|all]`** lists the PRs on every page, newest first, one line
-each: the number, head `->` base, the title, the author, the last update in the server's time
-zone and, when it is not open, `merged` or `closed`. Open is the default. With `--json` each PR
+**`kit pr ls [--state open|closed|all] [--limit N]`** lists the PRs on every page, newest first,
+one line each: the number, head `->` base, the title, the author, the last update in the server's
+time zone and, when it is not open, `merged` or `closed`. Open is the default. `--limit N` keeps
+the newest N (N is at least 1) and stops asking for pages once it has them. With `--json` each PR
 is an object with `number`, `title`, `state` (`open`, `closed` or `merged`), `head`, `base`,
 `user`, `updated_at` and `html_url`. Agents ran `tea pulls list` ~476 times and `api
 pulls?state` ~117 times, mostly to find their branch's PR number or see the open PRs.
@@ -227,12 +255,12 @@ poster. It exits 2 too when it cannot read that user (`GET user`, which a token 
   up to `--timeout`; any other refusal fails at once. A head that moves, or a PR merged or
   closed, while kit waits stops it;
 - prints a warning on stderr, before the head check, and merges anyway, unless the runs
-  `kit test` recorded on FULLSHA with a clean tree add up to a pass: the newest result of every
-  stage the PR needs (above, with the files FULLSHA changes against the fetched base) is `ok`,
-  and no stage's newest result is a failure or an `error`, and every project with stages the
-  PR touches has a clean run there. The warning names what is missing, `kit: warning: kit
-  test on FULLSHA with a clean tree has not passed: test not run, fmt FAILED, no kit test run
-  in web`, or says `no kit test run on FULLSHA with a clean tree`, or, when the clean runs
+  `kit test` recorded on FULLSHA's code, with passes carried to it (above), add up to a pass:
+  the newest result of every stage the PR needs (above, with the files FULLSHA changes against
+  the fetched base) is `ok`, and no stage's newest result is a failure or an `error`, and every
+  project with stages the PR touches has a run on its code or one that passes carry from. The warning names what is missing, `kit: warning: kit
+  test on FULLSHA's code has not passed: test not run, fmt FAILED, no kit test run in web`, or
+  says `no kit test run on FULLSHA's code`, or, when the clean runs
   come from a kit that did not record the stages a merge needs, says that and to run
   `kit test` again. A subset run (`--changed`, `--profile`, `--rerun-failed`) counts with the
   others, so a docs PR whose `kit test --changed` passed the docs stage merges without a
@@ -258,11 +286,13 @@ requests on the issue endpoints too, and kit would otherwise close or rewrite th
 #14 ticked http://gitea.example.com:3030/owner/toolkit/issues/14 - [x] run the tests
 ```
 
-- `ls [--state open|closed|all] [--label L] [--query TEXT]` lists the issues on every page,
-  newest first, one line each: the number, the title, the labels in brackets, the last update
-  in the server's time zone and, when it is not open, the state. Pull requests are left out.
-  Open is the default. Gitea ignores a label it does not have and lists every issue, so kit
-  looks the label up first (ignoring case) and exits 2 without it. `--query` keeps the issues
+- `ls [--state open|closed|all] [--label L] [--query TEXT] [--limit N]` lists the issues on every
+  page, newest first, one line each: the number, the title, the labels in brackets, the last
+  update in the server's time zone and, when it is not open, the state. Pull requests are left
+  out. Open is the default. `--limit N` keeps the newest N after the other filters (N is at least
+  1) and, without `--query`, stops asking for pages once it has them. Gitea ignores a label it
+  does not have and lists every issue, so kit looks the label up first (ignoring case) and exits
+  2 without it. `--query` keeps the issues
   whose title, body or comments hold TEXT, together with `--state` and `--label`; an empty
   TEXT exits 2. Gitea's indexer matches several words as one phrase, in that order and next to
   each other, ignoring case and punctuation; it splits a camelCase word, so `ZebraFinch` does
@@ -280,13 +310,22 @@ $ kit issue ls --state all
   each comment under a line with its author, time and URL; `--json` gives each comment's `id`.
 - `comment N --body TEXT | --body-file F [--edit ID]` adds a comment with the text, or with
   `--edit` replaces the text of your comment ID on #N, as `kit pr comment` does. `--file F` still works.
-- `edit N --replace OLD NEW | --tick TEXT` reads the issue first and sends its
-  `content_version`, so a concurrent edit fails with 409 instead of being overwritten.
-  `--replace` refuses with exit 2 an `OLD` that is empty, missing or repeated, as `kit pr
-  update` does, and one that is an option of the command (`--tick`), which means NEW was left
-  out. `--tick` checks the one unticked task list line that contains `TEXT`, marker included: a
-  `[ ]` after a `-`, `*` or `+` bullet or a `1.` or `1)` number, at any indent. It exits 2 when
-  no unticked line or several contain it, and says so when the matching item is already ticked.
+- `edit N --replace OLD NEW | --old-file OLD --new-file NEW | --body-file F | --tick TEXT` reads
+  the issue first and sends its `content_version`, so a concurrent edit fails with 409 instead of
+  being overwritten. `--replace` refuses with exit 2 an `OLD` that is empty, missing or repeated,
+  as `kit pr update` does, and one that is an option of the command (`--tick`), which means NEW
+  was left out. `--old-file OLD --new-file NEW` replaces the one occurrence of the first file's
+  text with the second's under the same refusals (the files lose all their trailing newlines and
+  carriage returns, as `$(cat FILE)` loses them), and each of the two needs the other. Line
+  endings are handled as for `kit pr update`, for `--replace` too, and a refusal quotes only the
+  first non-blank line of OLD, cut to 60 characters, and says when OLD starts with blank lines.
+  `--body-file F` replaces the whole body with the file's text, as `kit pr update --body-file`
+  does, and exits 2 on a blank file; so does a blank `--body-file` or `--comment` file of
+  `kit issue new`, of the comment commands and of `close`.
+  The four changes exclude each other. `--tick` checks the one unticked task list line that
+  contains `TEXT`, marker included: a `[ ]` after a `-`, `*` or `+` bullet or a `1.` or `1)`
+  number, at any indent. It exits 2 when no unticked line or several contain it, and says so
+  when the matching item is already ticked.
 - `close N [--comment F | --body TEXT]` comments first, then closes; an issue that is not open
   exits 1. The close sends no `content_version`: it changes only the state, and Gitea would
   refuse it with 409 after an edit made since the read, with the comment already posted. When
@@ -294,6 +333,11 @@ $ kit issue ls --state all
   the issue may still be open or, after a timeout or an unreadable answer, already closed
   (`kit issue show N` tells). `--body-file F` is another name for `--comment F`.
 - `new --title T --body TEXT | --body-file F` opens an issue.
+
+`kit pr` and `kit issue` also answer to the names agents guess, which `--help` does not list:
+`pr list`, `view`, `create` and `edit` are `ls`, `show`, `open` and `update`, and `issue list`,
+`view` and `create` are `ls`, `show` and `new`. Agents typed them 90 times, 87 in acme-dashboard,
+mostly as `kit pr list 2>/dev/null | grep`, which hid the error.
 
 **`kit issue file --title T --body TEXT | --body-file F [--repo NAME|OWNER/REPO] [--label L] [--to N | --new] [--last ID] [--timeout 100]`**
 files a bug found outside the task: agents wrote about such bugs in ~78 sessions and filed an

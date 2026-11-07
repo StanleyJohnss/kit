@@ -17,6 +17,7 @@ use crate::db::DbConfig;
 use crate::deploy::DeployConfig;
 use crate::dev::DevConfig;
 use crate::docs::DocsConfig;
+use crate::output::usage;
 use crate::page::PageConfig;
 use crate::shot::ShotConfig;
 use crate::site::SiteConfig;
@@ -189,6 +190,86 @@ pub fn absolute(path: &Path) -> PathBuf {
         }
     }
     folded
+}
+
+/// The folders that hold projects besides the current directory's: `--project NAME` finds
+/// `NAME` in each of them, under the home directory.
+const PROJECT_HOMES: [&str; 2] = ["dev", "Documents/Codex"];
+
+/// The folder of the project `--project NAME` names: `~/dev/NAME`, else `~/Documents/Codex/NAME`.
+/// Exits 2 for a name that is no folder there, with the closest names.
+pub fn named_dir(name: &str) -> Result<PathBuf> {
+    let home = home()?;
+    let not_found = |why: &str| usage(format!("--project {name}: {why}"));
+    if name.is_empty() || name.contains('/') || name.starts_with('.') {
+        return Err(not_found("not a directory"));
+    }
+    let roots = PROJECT_HOMES.map(|root| home.join(root));
+    if let Some(dir) = roots.iter().map(|root| root.join(name)).find(|dir| dir.is_dir()) {
+        return Ok(dir);
+    }
+    let mut names: Vec<String> = roots
+        .iter()
+        .filter_map(|root| fs::read_dir(root).ok())
+        .flatten()
+        .filter_map(Result::ok)
+        .filter(|entry| entry.path().is_dir())
+        .filter_map(|entry| entry.file_name().into_string().ok())
+        .filter(|found| !found.starts_with('.'))
+        .collect();
+    names.sort();
+    names.dedup();
+    let close = closest(name, &names);
+    let shown = PROJECT_HOMES.map(|root| format!("~/{root}")).join(" or ");
+    let why = format!("not a directory, and no project of that name in {shown}");
+    Err(not_found(&match close.is_empty() {
+        true => why,
+        false => format!("{why}; closest: {}", close.join(", ")),
+    }))
+}
+
+/// Up to five of `names` near `name`, nearest first: those within a third of its length in
+/// edits (at least two), or that contain it or are part of it.
+fn closest<'a>(name: &str, names: &'a [String]) -> Vec<&'a str> {
+    let name = name.to_lowercase();
+    let reach = (name.chars().count() / 3).max(2);
+    let mut near: Vec<(usize, &str)> = names
+        .iter()
+        .filter_map(|found| {
+            let lower = found.to_lowercase();
+            let apart = edits(&name, &lower);
+            let inside = lower.contains(&name) || name.contains(&lower);
+            (apart <= reach || inside).then_some((if inside { 0 } else { apart }, found.as_str()))
+        })
+        .collect();
+    near.sort();
+    near.into_iter().take(5).map(|(_, found)| found).collect()
+}
+
+/// The Levenshtein distance between two names.
+fn edits(a: &str, b: &str) -> usize {
+    let b: Vec<char> = b.chars().collect();
+    let mut row: Vec<usize> = (0..=b.len()).collect();
+    for (i, x) in a.chars().enumerate() {
+        let mut diagonal = row[0];
+        row[0] = i + 1;
+        for (j, &y) in b.iter().enumerate() {
+            let above = row[j + 1];
+            row[j + 1] = (diagonal + usize::from(x != y)).min(above + 1).min(row[j] + 1);
+            diagonal = above;
+        }
+    }
+    row[b.len()]
+}
+
+/// The first of `path`, `STEM-2.EXT`, `STEM-3.EXT`, ... that names nothing, links included.
+pub fn next_free(path: &Path) -> PathBuf {
+    let stem = path.file_stem().unwrap_or_default().to_string_lossy();
+    let extension = path.extension().map(|e| format!(".{}", e.to_string_lossy()));
+    (2..)
+        .map(|n| path.with_file_name(format!("{stem}-{n}{}", extension.as_deref().unwrap_or(""))))
+        .find(|free| fs::symlink_metadata(free).is_err())
+        .expect("a free number exists")
 }
 
 /// The project's folder `dir` in the checkout at `path`: `path` itself when `dir` is empty,

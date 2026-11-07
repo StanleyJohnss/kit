@@ -5,6 +5,8 @@
 this machine, in a docker container or on a host over ssh, saves its whole output and prints
 its first and last lines, as `kit run` does.
 
+- `--project` picks the `kit.toml` that `[db]` is read from; psql still runs in the
+  current directory, not in the `--project` one.
 - `[db]` in `kit.toml` gives `container`, `host`, `os_user`, `database` and `user`; each flag
   overrides its key, and `--container` or `--host` overrides `container`, `host` and
   `os_user`, which only `--os-user` then gives. With neither a key nor one of `--container`,
