@@ -444,6 +444,8 @@ line.
   action` end with a two-step example.
 
 `kit steps` and `kit shot-steps` are not commands: they exit with 2 and name
-`kit shot URL --steps FILE.toml`. `kit shot --help-steps` and `kit site check --help-steps`
-(hidden, also `--steps-help`, with `--json` as `kit skill steps --json`; `kit site` takes no
-steps file) print the steps sheet of `kit skill`, the grammar in one page.
+`kit shot URL --steps FILE.toml`; `--help` and `-h` on them print the same hint. `kit shot
+--help-steps`, `kit site --help-steps` and `kit site check --help-steps` (hidden, also
+`--steps-help`, with `--json` as `kit skill steps --json`; `kit site` takes no steps file) print
+the steps sheet of `kit skill`, the grammar in one page. The hint and the sheet need no project:
+a broken kit.toml around the directory does not stop them.

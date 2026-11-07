@@ -148,8 +148,7 @@ enum Command {
     Db(db::Command),
     /// Site checks: every page's response, errors, sideways overflow and text; a status sweep
     /// over URLs.
-    #[command(subcommand)]
-    Site(site::Command),
+    Site(site::Group),
     /// Gitea issues: show, comment, edit, close, open and file.
     #[command(subcommand)]
     Issue(issue::Command),
@@ -172,13 +171,13 @@ enum Command {
     #[command(subcommand)]
     Docs(docs::Command),
     /// Not a command: steps files run through `kit shot URL --steps FILE`.
-    #[command(hide = true)]
+    #[command(hide = true, disable_help_flag = true)]
     Steps {
         #[arg(num_args = 0.., allow_hyphen_values = true)]
         rest: Vec<String>,
     },
     /// Not a command: steps files run through `kit shot URL --steps FILE`.
-    #[command(name = "shot-steps", hide = true)]
+    #[command(name = "shot-steps", hide = true, disable_help_flag = true)]
     ShotSteps {
         #[arg(num_args = 0.., allow_hyphen_values = true)]
         rest: Vec<String>,
@@ -248,6 +247,11 @@ fn kit_main() -> ExitCode {
         Ok(cli) => cli,
         Err(error) => return output::clap_exit(error, sheet),
     };
+    // The steps hint and the steps sheet need no project, and a broken kit.toml around the
+    // directory must not stop them; they leave no journal entry either.
+    if let Some(result) = steps_help(&cli) {
+        return output::exit(result);
+    }
     let ctx = Ctx::new(&cli);
     if ctx.is_ok() {
         output::point_to(sheet);
@@ -284,9 +288,20 @@ fn kit_main() -> ExitCode {
         Command::Replace(args) => replace::run(&ctx, args),
         Command::Sessions(command) => sessions::run(&ctx, command, cli.project.as_deref()),
         Command::Docs(command) => docs::run(&ctx, command),
-        Command::Steps { .. } | Command::ShotSteps { .. } => Err(shot::not_a_steps_command()),
+        Command::Steps { .. } | Command::ShotSteps { .. } => unreachable!("answered above"),
     });
     output::exit(result)
+}
+
+/// The answer to `kit steps`, `kit shot-steps` and `--help-steps` on `shot` and `site`, if the
+/// call is one of them.
+fn steps_help(cli: &Cli) -> Option<anyhow::Result<()>> {
+    match &cli.command {
+        Command::Steps { .. } | Command::ShotSteps { .. } => Some(Err(shot::not_a_steps_command())),
+        Command::Shot(args) if args.help_steps => Some(skill::run(cli.json, Some("steps"))),
+        Command::Site(group) if group.help_steps => Some(skill::run(cli.json, Some("steps"))),
+        _ => None,
+    }
 }
 
 impl Ctx {

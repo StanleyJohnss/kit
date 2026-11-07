@@ -30,7 +30,7 @@ pub struct Args {
     target: Option<String>,
     /// Print the grammar of a steps file, as `kit skill steps` does.
     #[arg(long, hide = true, alias = "steps-help")]
-    help_steps: bool,
+    pub(crate) help_steps: bool,
     /// Shoot every page of `[page] pages` in kit.toml (the server's own with --serve=NAME) on
     /// the --base site or the --serve server into one directory.
     #[arg(long, conflicts_with = "target")]
@@ -298,9 +298,6 @@ struct Prepare {
 }
 
 pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
-    if args.help_steps {
-        return crate::skill::run(ctx.json, Some("steps"));
-    }
     let mut plan = plan(ctx, args)?;
     // A comparison draws in two tabs at once when two of the machine's browser slots are free
     // right away; otherwise it waits for one, as other runs do, and shoots the sides in turn.

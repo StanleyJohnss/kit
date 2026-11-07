@@ -82,6 +82,16 @@ pub(crate) const MAX_PAGES: usize = 100;
 /// The most sitemaps of an index kit reads.
 const MAX_SITEMAPS: usize = 1000;
 
+/// The `site` group: a subcommand, or the hidden `--help-steps` that agents type on the group.
+#[derive(clap::Args)]
+pub struct Group {
+    /// Print the grammar of a steps file, as `kit skill steps` does.
+    #[arg(long, hide = true, alias = "steps-help", global = true)]
+    pub help_steps: bool,
+    #[command(subcommand)]
+    command: Option<Command>,
+}
+
 #[derive(clap::Subcommand)]
 pub enum Command {
     /// Check every page of a site: the response, errors, sideways overflow, the text,
@@ -110,9 +120,6 @@ pub struct Args {
     /// The site, such as localhost:4321 or https://example.com; optional with --live.
     #[arg(required_unless_present_any = ["live", "serve", "help_steps"], conflicts_with = "serve")]
     target: Option<String>,
-    /// Print the grammar of a steps file, as `kit skill steps` does.
-    #[arg(long, hide = true, alias = "steps-help")]
-    help_steps: bool,
     /// Check the project's dev server NAME of [dev.servers], web by default, in place of
     /// TARGET: the one this worktree runs, or one kit dev starts and kit stops after the run.
     #[arg(long, value_name = "NAME", num_args = 0..=1, require_equals = true)]
@@ -296,14 +303,13 @@ impl Report {
     }
 }
 
-pub fn run(ctx: &Ctx, command: Command) -> Result<()> {
-    let args = match command {
-        Command::Check(args) => args,
-        Command::Status(args) => return status::run(ctx, args),
+pub fn run(ctx: &Ctx, group: Group) -> Result<()> {
+    let args = match group.command {
+        Some(Command::Check(args)) => args,
+        Some(Command::Status(args)) => return status::run(ctx, args),
+        // `--help-steps` alone ended in main, before the project lookup.
+        None => return Err(usage("kit site needs a subcommand: check or status")),
     };
-    if args.help_steps {
-        return crate::skill::run(ctx.json, Some("steps"));
-    }
     let target = args.target.as_deref().map(site_url).transpose()?;
     let live = args.live.as_deref().map(|live| {
         let url = Url::parse(live).ok().filter(|url| url.scheme() == "https");
