@@ -73,8 +73,12 @@ struct Combined {
     all: usize,
     #[serde(rename = "box")]
     area: Option<[u32; 4]>,
-    /// The box's centre minus the regions' centre; none when the files' regions differ.
+    /// The box's centre minus the regions' centre; none when the box is.
     centre: Option<[f64; 2]>,
+    /// Why there is no box: the files' `sizes differ` or `regions differ`, so their boxes don't
+    /// compare.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reason: Option<&'static str>,
 }
 
 #[derive(Serialize)]
@@ -128,7 +132,7 @@ pub fn stats(ctx: &Ctx, args: StatsArgs) -> Result<()> {
         })
         .collect::<Result<_>>()?;
     let mut all = Vec::new();
-    let mut combined = Combined { all: inputs.len(), area: None, centre: None };
+    let mut combined = Combined { all: inputs.len(), area: None, centre: None, reason: None };
     let mut union: Option<[u32; 4]> = None;
     for (input, region) in inputs.iter().zip(&regions) {
         let stats = measure(input, &args, *region)?;
@@ -142,8 +146,17 @@ pub fn stats(ctx: &Ctx, args: StatsArgs) -> Result<()> {
         }
     }
     if inputs.len() > 1 {
-        combined.area = union;
-        if regions.iter().all(|region| *region == regions[0]) {
+        // Boxes of images of other sizes, or of other regions, are not in the same coordinates.
+        let size = |input: &Input| (input.width, input.height);
+        combined.reason = if inputs.iter().any(|input| size(input) != size(&inputs[0])) {
+            Some("sizes differ")
+        } else if regions.iter().any(|region| *region != regions[0]) {
+            Some("regions differ")
+        } else {
+            None
+        };
+        if combined.reason.is_none() {
+            combined.area = union;
             combined.centre = union.map(|found| offset(found, regions[0]));
         }
         if ctx.json {
@@ -328,9 +341,10 @@ fn shift(centre: Option<&[f64; 2]>) -> String {
     centre.map_or("none".to_owned(), |[x, y]| format!("{:+.1},{:+.1}", x + 0.0, y + 0.0))
 }
 
-fn print_combined(Combined { all, area, centre }: &Combined) {
+fn print_combined(Combined { all, area, centre, reason }: &Combined) {
     let area = area.map_or("none".to_owned(), |[x, y, w, h]| format!("{x},{y},{w},{h}"));
-    println!("all {all} files box {area} centre {}", shift(centre.as_ref()));
+    let reason = reason.map_or(String::new(), |reason| format!(" ({reason})"));
+    println!("all {all} files box {area} centre {}{reason}", shift(centre.as_ref()));
 }
 
 /// A share with one decimal, never rounded to 0 when above it or to 100 when below it: as

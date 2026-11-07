@@ -97,8 +97,8 @@ transcripts hold 957 more inline Pillow snippets.
   box's centre minus the region's, +x right and +y down, in pixels to the half, so a mark that
   sits in the middle gives `+0.0,+0.0`. With several files a last line, `all N files box
   X,Y,W,H centre +x,+y`, gives the box around the content of all and its centre, for a mark that
-  must stay in place; `centre none` when the files' regions differ, as `--frac` gives on images
-  of other sizes. Content is one of three rules, and two flags at once exit with 2: the pixels
+  must stay in place; `box none centre none (sizes differ)` or `(regions differ)` when the files'
+  sizes or regions do, as `--frac` gives on images of other sizes, since their boxes don't compare. Content is one of three rules, and two flags at once exit with 2: the pixels
   with alpha above `--alpha` (0); with `--bg` the pixels that, laid over that opaque colour,
   differ from it by more than 24 in a channel, so `--bg white` gives a dark logo's box on a
   transparent PNG; or with `--brighter` the pixels whose brightest channel, laid over black, is
@@ -112,7 +112,8 @@ transcripts hold 957 more inline Pillow snippets.
   `X,Y #rrggbbaa` under the file's; a point outside any of the images exits with 2 before
   anything is printed, and so does a box outside any of them. `--json` prints an array with the
   same fields for each file (`region`, `box`, `centre` as `[x, y]`, `content_color`,
-  `rest_color`), and for several files a last element `{"all": N, "box": ..., "centre": ...}`.
+  `rest_color`), and for several files a last element `{"all": N, "box": ..., "centre": ...}`, with
+  `"reason": "sizes differ"` or `"regions differ"` when box and centre are null.
 - `level FILE... --mean-luma L --toward COLOR --width W` brings each image to the mean luma L,
   0 to 255, as folio's `normalize.sh` does, so a set of panels sits at one value. The luma is
   measured on the image scaled to 400 px wide, with each pixel weighted by its alpha: on an
