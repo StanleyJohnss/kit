@@ -178,6 +178,8 @@ enum Command {
 pub struct Ctx {
     pub json: bool,
     pub project: Option<Project>,
+    /// The directory the project was looked for from: the current one, or what `--project` named.
+    pub start: PathBuf,
 }
 
 fn main() -> ExitCode {
@@ -266,7 +268,7 @@ fn kit_main() -> ExitCode {
         Command::Db(command) => db::run(&ctx, command),
         Command::Site(command) => site::run(&ctx, command),
         Command::Issue(command) => issue::run(&ctx, command),
-        Command::Run(args) => run::run(&ctx, args, cli.project.as_deref()),
+        Command::Run(args) => run::run(&ctx, args),
         Command::Test(args) => test::run(&ctx, args),
         Command::Deploy(args) => deploy::run(&ctx, args),
         Command::BrowserKeeper(args) => browser::keep(args),
@@ -282,7 +284,7 @@ impl Ctx {
         // The keeper and the skill text need no project, and a broken kit.toml around the
         // directory, or a --project that names none, must not stop them.
         if matches!(cli.command, Command::BrowserKeeper(_) | Command::Skill { .. }) {
-            return Ok(Ctx { json: cli.json, project: None });
+            return Ok(Ctx { json: cli.json, project: None, start: PathBuf::new() });
         }
         let cwd = std::env::current_dir().context("reading the current directory")?;
         let start = match &cli.project {
@@ -303,7 +305,7 @@ impl Ctx {
         };
         // The static server needs no project either, and a broken kit.toml must not stop it.
         if matches!(cli.command, Command::Dev(dev::Command::Serve(_))) {
-            return Ok(Ctx { json: cli.json, project: None });
+            return Ok(Ctx { json: cli.json, project: None, start });
         }
         let project = Project::find(&start);
         // Doctor reports a broken kit.toml itself, and kit sessions does not read it. The other
@@ -330,6 +332,6 @@ impl Ctx {
                 _ => return Err(output::usage(format!("{}: {error}", path.display()))),
             }
         }
-        Ok(Ctx { json: cli.json, project })
+        Ok(Ctx { json: cli.json, project, start })
     }
 }

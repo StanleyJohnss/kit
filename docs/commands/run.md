@@ -8,7 +8,8 @@ the agent to run the build again.
 - PROGRAM runs directly, without a shell, with kit's environment unchanged and stdin from
   `/dev/null`. A name without `/` is looked up on PATH, a path is taken from the directory the
   program runs in, and kit starts the file it found, with PROGRAM as given for its name. The
-  directory is the current one, or DIR with `--project DIR`, for sessions that refuse `cd`,
+  directory is the current one, or DIR with `--project DIR` (a project NAME too: its folder),
+  for sessions that refuse `cd`,
   the same DIR kit finds the project and its `kit.toml` from; a DIR that is gone by the start
   exits 2.
   Pipes, `&&` and redirections need `-- sh -c '...'`. Everything after `--` goes to the

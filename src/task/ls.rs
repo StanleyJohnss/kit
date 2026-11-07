@@ -1,7 +1,9 @@
 //! `kit task ls`: the task worktrees at a glance, so no loop of `git -C` calls is needed.
 
 use super::*;
+use crate::output::deadline;
 use crate::project::Project;
+use std::time::{Duration, Instant};
 
 /// One worktree of `kit task ls`.
 #[derive(Serialize)]
@@ -55,21 +57,35 @@ struct Head {
     name: String,
     #[serde(default)]
     label: Option<String>,
+    /// The repository the branch is in; a fork's differs.
+    repo: Option<HeadRepo>,
 }
 
-pub fn run(ctx: &Ctx, project: &Project, all: bool) -> Result<()> {
+#[derive(Deserialize)]
+struct HeadRepo {
+    full_name: String,
+}
+
+impl Pull {
+    /// Whether the PR is from `branch`.
+    fn is_of(&self, branch: &str) -> bool {
+        self.head.name == branch || self.head.label.as_deref() == Some(branch)
+    }
+}
+
+pub fn run(ctx: &Ctx, project: &Project, all: bool, timeout: u64) -> Result<()> {
     let (root, config) = (project.repo_root(), &project.config.task);
+    let deadline = deadline(Duration::from_secs(timeout))?;
     let base = Base::find(root, config)?;
     let listed = worktrees(root)?;
     let main = listed.first().context("git lists no worktrees")?.path.clone();
     let template = config.worktrees.as_deref().unwrap_or(".claude/worktrees");
     let shared = shared_dir(&main, template)?;
-    let shared_real = resolved(&shared);
     let chosen: Vec<&Worktree> = listed
         .iter()
         .enumerate()
         .filter(|&(at, worktree)| {
-            (all || at > 0) && (all || resolved(&worktree.path).starts_with(&shared_real))
+            all || (at > 0 && task_name(&main, template, &worktree.path).is_some())
         })
         .map(|(_, worktree)| worktree)
         .collect();
@@ -80,17 +96,26 @@ pub fn run(ctx: &Ctx, project: &Project, all: bool) -> Result<()> {
         println!("no task worktrees in {}", shared.display());
         return Ok(());
     }
-    let against = base_ref(root, &base);
+    let against = base_ref(root, &base, config);
+    let branches: Vec<&str> =
+        chosen.iter().filter_map(|worktree| worktree.branch.as_deref()).collect();
     let pulls = match &base {
-        Base::Origin => pulls(ctx),
+        Base::Origin => pulls(ctx, &branches, deadline),
         Base::Local(_) => Vec::new(),
     };
     let rows: Vec<Row> = chosen
         .iter()
-        .map(|worktree| row(worktree, &main, &shared_real, against.as_deref(), &pulls))
+        .map(|worktree| row(worktree, &main, template, against.as_deref(), &pulls))
         .collect();
     if ctx.json {
         return print_json(&rows);
+    }
+    if against.is_none() {
+        let why = match base {
+            Base::Origin => "origin's default branch was never fetched",
+            Base::Local(_) => "no main or master branch",
+        };
+        println!("no base to count commits against ({why}): ahead and behind are left out");
     }
     for row in &rows {
         println!("{}", line(row, matches!(base, Base::Origin)));
@@ -98,48 +123,79 @@ pub fn run(ctx: &Ctx, project: &Project, all: bool) -> Result<()> {
     Ok(())
 }
 
-/// The ref the commits are counted against: origin's default branch, fetched; when that fails
-/// the last fetched one, with a warning. None when the repository has no such ref.
-fn base_ref(root: &Path, base: &Base) -> Option<String> {
-    match base.fetch(root) {
-        Ok((_, reference)) => Some(reference),
-        Err(error) => {
-            eprintln!("kit: warning: {error:#}; commits are counted from the last fetch");
-            let head = git(root, &["symbolic-ref", "-q", "refs/remotes/origin/HEAD"]).ok()?;
-            Some(head)
-        }
+/// The ref the commits are counted against, read without the network: origin's default branch
+/// as the last fetch left it (`origin/HEAD`, else `[task] base`, `main` or `master` of origin),
+/// or the local base branch without an origin. None when the repository has no such ref.
+fn base_ref(root: &Path, base: &Base, config: &TaskConfig) -> Option<String> {
+    let Base::Origin = base else { return base.fetch(root).ok().map(|(_, reference)| reference) };
+    let head = git(root, &["symbolic-ref", "-q", "refs/remotes/origin/HEAD"]).ok();
+    if let Some(head) =
+        head.filter(|head| git(root, &["rev-parse", "--verify", "-q", head]).is_ok())
+    {
+        return Some(head);
     }
+    let named = config.base.iter().map(String::as_str).chain(["main", "master"]);
+    named
+        .map(|branch| format!("refs/remotes/origin/{branch}"))
+        .find(|reference| git(root, &["rev-parse", "--verify", "-q", reference]).is_ok())
 }
 
-/// The most recently updated PRs of the repository, in one request; none, with a warning, when
-/// Gitea cannot be asked.
-fn pulls(ctx: &Ctx) -> Vec<Pull> {
-    let read = || -> Result<Vec<Pull>> {
+/// The PRs of this repository that can be the `branches`': every open one, then, for the
+/// branches without one, the closed and merged ones, the most recently updated first, page by
+/// page until each branch has one or the repository has no more. Reading stops at `deadline`
+/// (checked between requests) with a warning; the same warning when Gitea cannot be asked.
+fn pulls(ctx: &Ctx, branches: &[&str], deadline: Instant) -> Vec<Pull> {
+    let mut found: Vec<Pull> = Vec::new();
+    let mut read = || -> Result<()> {
         let repo = Repo::find(ctx)?;
-        let listed = repo.get("repos/{owner}/{repo}/pulls?state=all&sort=recentupdate&limit=50")?;
-        Ok(serde_json::from_value(listed)?)
+        for state in ["open", "closed"] {
+            for page in 1.. {
+                let has = |branch: &str| found.iter().any(|pull| pull.is_of(branch));
+                if branches.iter().all(|branch| has(branch)) {
+                    return Ok(());
+                }
+                if Instant::now() >= deadline {
+                    bail!("--timeout reached; the older PRs are left out");
+                }
+                let query = format!(
+                    "repos/{{owner}}/{{repo}}/pulls?state={state}&sort=recentupdate&limit=50&page={page}"
+                );
+                let mut list: Vec<Pull> = serde_json::from_value(repo.get(&query)?)
+                    .context("reading the pull requests")?;
+                let last = list.len() < 50;
+                // Only this repository's own branches, as `kit pr` takes them.
+                list.retain(|pull| {
+                    pull.head
+                        .repo
+                        .as_ref()
+                        .is_some_and(|r| r.full_name.eq_ignore_ascii_case(&repo.slug))
+                });
+                found.extend(list);
+                if last {
+                    break;
+                }
+            }
+        }
+        Ok(())
     };
-    read().unwrap_or_else(|error| {
-        eprintln!("kit: warning: PRs not read: {error:#}");
-        Vec::new()
-    })
+    if let Err(error) = read() {
+        eprintln!("kit: warning: PRs not all read: {error:#}");
+    }
+    found
 }
 
 fn row(
     worktree: &Worktree,
     main: &Path,
-    shared: &Path,
+    template: &str,
     against: Option<&str>,
     pulls: &[Pull],
 ) -> Row {
     let path = &worktree.path;
-    let real = resolved(path);
-    let under = real.strip_prefix(shared).ok();
-    let name = under.and_then(|rest| rest.components().next()).map(|part| part.as_os_str());
-    let name = name.or(path.file_name()).unwrap_or_default().to_string_lossy().into_owned();
+    let name = task_name(main, template, path)
+        .unwrap_or_else(|| path.file_name().unwrap_or_default().to_string_lossy().into_owned());
     let pr = worktree.branch.as_deref().and_then(|branch| {
-        let of =
-            |pull: &&Pull| pull.head.name == branch || pull.head.label.as_deref() == Some(branch);
+        let of = |pull: &&Pull| pull.is_of(branch);
         let open = pulls.iter().filter(of).find(|pull| pull.state == "open");
         open.or_else(|| pulls.iter().find(of)).map(|pull| PullRow {
             number: pull.number,

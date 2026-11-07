@@ -63,28 +63,35 @@ candidate and prints what it skipped, and without `runtime/NAME/` either it exit
 when no base exists it drops only a branch kit started. An `origin/X` for `--from` or `--onto`
 exits 2. `kit pr` and `kit issue` still exit 2 without an origin.
 
-**`kit task ls [--all]`** (`kit task list`) shows the repository's task worktrees, the folders
-under `[task] worktrees` (`.claude/worktrees` by default), in place of a loop of `git -C
-.claude/worktrees/X log` and `status`. It only reads. `--all` adds the other worktrees of the
-repository, the main checkout first. A line each:
+**`kit task ls [--all] [--timeout SECONDS]`** (`kit task list`) shows the repository's task
+worktrees, the paths `[task] worktrees` (`.claude/worktrees/NAME` by default) would give a task,
+in place of a loop of `git -C .claude/worktrees/X log` and `status`. It only reads: it runs no
+`git fetch` or `ls-remote`. `--all` adds the other worktrees of the repository, the main
+checkout first. A line each:
 
 ```
 NAME  BRANCH  +AHEAD -BEHIND  clean|N uncommitted  2026-11-07 12:24 SUBJECT  #12 open mergeable
 ```
 
-- NAME is the task's name (the part of the path under `[task] worktrees` below the shared
-  folder), else the folder's name; the main checkout carries `(main checkout)`. BRANCH is
-  `(detached)` on a detached HEAD.
+- NAME is the task's name, taken from the worktree's path by the shape of `[task] worktrees`
+  (`NAME` for `.claude/worktrees/NAME`, `NAME-wt` for `../{name}-wt`, `NAME/app` for
+  `wt/{name}/app`); a worktree whose path does not have that shape is no task's and is listed
+  only with `--all`, under its folder's name. The main checkout carries `(main checkout)`.
+  BRANCH is `(detached)` on a detached HEAD.
 - `+AHEAD -BEHIND` counts the commits of HEAD that origin's default branch lacks, and those it
-  has that HEAD lacks. kit fetches the branch first, as `sync --check` does; when that fails
-  it warns and counts from the last fetch. Without an origin the base is the local one
-  (`[task] base`, `main`, `master`), and with no base the counts are left out.
+  has that HEAD lacks, against the ref the last fetch left: `origin/HEAD`, else origin's
+  `[task] base`, `main` or `master`. Without an origin the base is the local one (`[task] base`,
+  `main`, `master`). With no such ref the line above the worktrees says so and the counts are
+  left out; run `git fetch` (or any `kit task` command that fetches) to get them.
 - `N uncommitted` is the number of files `git status` lists: modified, staged and untracked.
 - The time is the last commit's, in UTC, then its subject cut to 72 characters.
-- The PR is the branch's open PR, else the most recently updated one, from a single Gitea
-  request for the 50 PRs updated last: `#N open mergeable`, `#N open not mergeable`,
-  `#N merged` or `#N closed`; `no PR` when none of them is the branch's. If Gitea cannot be
-  asked, kit warns on stderr and leaves the PRs out. Without an origin there are none.
+- The PR is the branch's PR from this repository (not a fork's): the open one, else the most
+  recently updated: `#N open mergeable`, `#N open not mergeable`, `#N merged` or `#N closed`;
+  `no PR` when it has none. kit reads Gitea's open PRs, then, only while a branch has none, the
+  closed and merged ones, newest first, 50 a request, so an old PR is found and the usual case
+  costs one request. `--timeout` (30 s) is checked between requests, and a request itself ends
+  after 60 s like any Gitea call; if the time runs out or Gitea cannot be asked, kit warns on
+  stderr and shows the PRs it has. Without an origin there are none.
 - A worktree git still lists whose folder is gone shows `stale: the folder is gone` and its PR;
   `git worktree prune` removes it.
 - No worktree to list prints `no task worktrees in DIR` (`[]` in `--json`).
