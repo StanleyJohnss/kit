@@ -1,25 +1,102 @@
 //! `kit skill`: the text of the `kit` skill for agents, built into the binary, so the skill an
-//! agent reads matches the kit it runs.
+//! agent reads matches the kit it runs. The core says what kit is and names each command; a
+//! sheet per command holds its subcommands, flags and the mistakes agents make.
+
+use std::ffi::OsString;
 
 use anyhow::Result;
 use serde::Serialize;
 
-use crate::output::print_json;
+use crate::output::{print_json, usage};
 
 /// What kit is, its output and exit codes, the hatch rule, and one line per command.
-const TEXT: &str = include_str!("skill.md");
+const CORE: &str = include_str!("skill.md");
+
+/// The sheets, by the top-level command's name as typed, and `steps` for the grammar of
+/// `kit shot --steps` files.
+const SHEETS: &[(&str, &str)] = &[
+    ("db", include_str!("skill/db.md")),
+    ("deploy", include_str!("skill/deploy.md")),
+    ("dev", include_str!("skill/dev.md")),
+    ("docs", include_str!("skill/docs.md")),
+    ("doctor", include_str!("skill/doctor.md")),
+    ("film", include_str!("skill/film.md")),
+    ("gallery", include_str!("skill/gallery.md")),
+    ("img", include_str!("skill/img.md")),
+    ("init", include_str!("skill/init.md")),
+    ("issue", include_str!("skill/issue.md")),
+    ("port", include_str!("skill/port.md")),
+    ("pr", include_str!("skill/pr.md")),
+    ("probe", include_str!("skill/probe.md")),
+    ("render", include_str!("skill/render.md")),
+    ("replace", include_str!("skill/replace.md")),
+    ("run", include_str!("skill/run.md")),
+    ("sessions", include_str!("skill/sessions.md")),
+    ("shot", include_str!("skill/shot.md")),
+    ("site", include_str!("skill/site.md")),
+    ("skill", include_str!("skill/skill.md")),
+    ("slots", include_str!("skill/slots.md")),
+    ("ssh", include_str!("skill/ssh.md")),
+    ("steps", include_str!("skill/steps.md")),
+    ("task", include_str!("skill/task.md")),
+    ("test", include_str!("skill/test.md")),
+    ("wait", include_str!("skill/wait.md")),
+];
 
 #[derive(Serialize)]
-struct Skill {
+struct Core {
     text: &'static str,
 }
 
-/// Prints the text; it needs no project, so it runs before kit looks for one.
-pub fn run(json: bool) -> Result<()> {
-    if json {
-        return print_json(&Skill { text: TEXT });
+#[derive(Serialize)]
+struct Sheet<'a> {
+    name: &'a str,
+    text: &'static str,
+}
+
+/// The sheet called `name`: a top-level command, or `steps`.
+pub fn sheet(name: &str) -> Option<&'static str> {
+    SHEETS.iter().find(|(sheet, _)| *sheet == name).map(|(_, text)| *text)
+}
+
+/// The names of the sheets.
+pub fn names() -> Vec<&'static str> {
+    SHEETS.iter().map(|(name, _)| *name).collect()
+}
+
+/// The sheet of the top-level command in kit's arguments, the first word that is neither a
+/// flag nor the value of `--project`; None when that word names no sheet or there is none.
+pub fn command_of(args: impl IntoIterator<Item = OsString>) -> Option<&'static str> {
+    let mut args = args.into_iter().skip(1);
+    while let Some(arg) = args.next() {
+        let arg = arg.to_str()?;
+        if arg == "--project" {
+            args.next();
+        } else if !arg.starts_with('-') {
+            return SHEETS.iter().map(|(name, _)| *name).find(|name| *name == arg);
+        }
     }
-    print!("{TEXT}");
+    None
+}
+
+/// Prints the core, or the sheet `name`; it needs no project, so it runs before kit looks for
+/// one.
+pub fn run(json: bool, name: Option<&str>) -> Result<()> {
+    let Some(name) = name else {
+        if json {
+            return print_json(&Core { text: CORE });
+        }
+        print!("{CORE}");
+        return Ok(());
+    };
+    // The usage error's pointer lists the sheets.
+    let Some(text) = sheet(name) else {
+        return Err(usage(format!("no sheet {name}")));
+    };
+    if json {
+        return print_json(&Sheet { name, text });
+    }
+    print!("{text}");
     Ok(())
 }
 
@@ -29,13 +106,16 @@ mod tests {
 
     use clap::CommandFactory;
 
-    use super::TEXT;
+    use super::{CORE, SHEETS};
 
     /// Flags the text names once for every command.
     const SHARED: [&str; 6] = ["help", "version", "json", "project", "out", "timeout"];
 
-    /// Every session that loads the skill reads all of it.
-    const MOST_BYTES: usize = 16_000;
+    /// Every session that loads the skill reads all of the core, and the sheets of the commands
+    /// it uses.
+    const CORE_BYTES: usize = 9_000;
+    const SHEET_BYTES: usize = 8_000;
+    const STEPS_BYTES: usize = 10_000;
 
     /// Each visible command path, `kit pr merge`, with its long flags but the shared ones; a
     /// group such as `kit pr` only when it runs without a subcommand, as `kit deploy` does, or
@@ -99,14 +179,17 @@ mod tests {
         line
     }
 
-    /// The flags the list items of the text document for each command. A code span that
+    /// The flags the list items of `text` document for each command. A code span that
     /// starts with a command and goes on, such as `kit img slice FILE... --height 2400`,
     /// documents that command. An item without such a span documents the flags of its head for
     /// each command the head names, alone, as in `` `--clock ISO` on `kit shot` and `kit probe`: ``, or as a sibling
     /// after a subcommand, as in `` `kit film render`, `stills` and `sound` take `--param` ``.
-    fn documented(all: &BTreeMap<String, Vec<String>>) -> BTreeMap<&str, BTreeSet<&'static str>> {
+    fn documented<'a, 't>(
+        text: &'t str,
+        all: &'a BTreeMap<String, Vec<String>>,
+    ) -> BTreeMap<&'a str, BTreeSet<&'t str>> {
         let mut found: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
-        for line in TEXT.lines() {
+        for line in text.lines() {
             // Only a list item documents, so a mention in prose, as the header's
             // `kit issue file --repo toolkit …`, does not stand in for the command's own item.
             let Some(item) = line.trim_start().strip_prefix("- ") else { continue };
@@ -143,30 +226,54 @@ mod tests {
     }
 
     #[test]
-    fn the_text_names_every_command_and_flag() {
-        // The spans are read line by line, so none may wrap; a fence, which the text has no use
-        // for, reads as wrapping too.
-        let odd = TEXT.lines().find(|line| line.matches('`').count() % 2 == 1);
-        assert!(odd.is_none(), "a code span wraps, or a fence starts, in: {odd:?}");
-        let mut all = BTreeMap::new();
-        for top in crate::Cli::command().get_subcommands().filter(|top| !top.is_hide_set()) {
-            commands(top, &format!("kit {}", top.get_name()), &mut all);
+    fn the_core_and_sheets_name_every_command_and_flag() {
+        let mut missing = Vec::new();
+        let texts = SHEETS.iter().map(|(name, text)| (format!("src/skill/{name}.md"), *text));
+        for (file, text) in [("src/skill.md".to_owned(), CORE)].into_iter().chain(texts) {
+            // The spans are read line by line, so none may wrap; a fence, which the text has
+            // no use for, reads as wrapping too.
+            let odd = text.lines().find(|line| line.matches('`').count() % 2 == 1);
+            assert!(odd.is_none(), "{file}: a code span wraps, or a fence starts, in: {odd:?}");
+            let most = match file.as_str() {
+                "src/skill.md" => CORE_BYTES,
+                "src/skill/steps.md" => STEPS_BYTES,
+                _ => SHEET_BYTES,
+            };
+            assert!(text.len() < most, "{file} has {} bytes of at most {most}", text.len());
         }
-        let documented = documented(&all);
-        let mut missing: Vec<String> = SHARED
-            .iter()
-            .map(|long| format!("--{long}"))
-            .filter(|flag| !flags(TEXT).any(|word| word == flag.as_str()))
-            .collect();
-        for (path, wanted) in &all {
-            let Some(found) = documented.get(path.as_str()) else {
-                missing.push(path.clone());
+        for long in SHARED {
+            let flag = format!("--{long}");
+            if !flags(CORE).any(|word| word == flag) {
+                missing.push(format!("{flag} in src/skill.md"));
+            }
+        }
+        let cli = crate::Cli::command();
+        let tops: Vec<&clap::Command> =
+            cli.get_subcommands().filter(|top| !top.is_hide_set()).collect();
+        for (name, _) in SHEETS.iter().filter(|(name, _)| *name != "steps") {
+            if !tops.iter().any(|top| top.get_name() == *name) {
+                missing.push(format!("a visible command for src/skill/{name}.md"));
+            }
+        }
+        for top in tops {
+            let name = top.get_name();
+            let Some(sheet) = super::sheet(name) else {
+                missing.push(format!("src/skill/{name}.md"));
                 continue;
             };
-            let lacking = wanted.iter().filter(|flag| !found.contains(flag.as_str()));
-            missing.extend(lacking.map(|flag| format!("{path} {flag}")));
+            let mut all = BTreeMap::new();
+            commands(top, &format!("kit {name}"), &mut all);
+            // The core's line is a summary: the sheet names every subcommand and flag itself.
+            let documented = documented(sheet, &all);
+            for (path, wanted) in &all {
+                let Some(found) = documented.get(path.as_str()) else {
+                    missing.push(format!("{path} in src/skill/{name}.md"));
+                    continue;
+                };
+                let lacking = wanted.iter().filter(|flag| !found.contains(flag.as_str()));
+                missing.extend(lacking.map(|flag| format!("{path} {flag} in src/skill/{name}.md")));
+            }
         }
-        assert!(missing.is_empty(), "src/skill.md lacks:\n{}", missing.join("\n"));
-        assert!(TEXT.len() < MOST_BYTES, "src/skill.md has {} bytes", TEXT.len());
+        assert!(missing.is_empty(), "the skill text lacks:\n{}", missing.join("\n"));
     }
 }
