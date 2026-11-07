@@ -37,6 +37,14 @@ pub struct Record {
     /// Whether the server has answered at its URL, so kit knows it works.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub ready: bool,
+    /// For a warm dev server, the seconds it stays up after the last kit command used it; none
+    /// for one that runs until `kit dev stop`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idle: Option<u64>,
+    /// For a dev server, the `[dev]` command it started from, empty for a guessed one, so a
+    /// changed command starts it again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spec: Option<String>,
 }
 
 /// Starts `command` in `cwd` as the leader of a new process group, with stdin from /dev/null
@@ -115,6 +123,8 @@ pub fn register_at(
         log: log.to_owned(),
         url: url.map(str::to_owned),
         ready: false,
+        idle: None,
+        spec: None,
     };
     if let Err(error) = path.and_then(|path| save_at(&path, &record)) {
         signal_group(pid, libc::SIGKILL);
@@ -153,23 +163,38 @@ pub fn stop(name: &str, grace: Duration) -> Result<Option<Record>> {
             }
         }
     }
-    let path = pidfile(name)?;
-    match fs::remove_file(&path) {
-        Err(error) if error.kind() != ErrorKind::NotFound => {
-            Err(error).with_context(|| format!("removing {}", path.display()))
-        }
-        _ => Ok(Some(record)),
-    }
+    forget_record(name, &record)?;
+    Ok(Some(record))
 }
 
 /// Removes the pidfile under `name` if it still records process `pid`: a process cleaning up
 /// after itself leaves the pidfile of a successor alone.
 pub fn forget(name: &str, pid: i32) -> Result<()> {
     if read(name)?.is_some_and(|record| record.pid == pid) {
-        let path = pidfile(name)?;
-        fs::remove_file(&path).with_context(|| format!("removing {}", path.display()))?;
+        remove_pidfile(name)?;
     }
     Ok(())
+}
+
+/// Removes the pidfile under `name` if it still records the process `record` names, by pid and
+/// start time: a stop leaves alone the pidfile of a process started meanwhile.
+pub fn forget_record(name: &str, record: &Record) -> Result<()> {
+    let same = |now: &Record| now.pid == record.pid && now.started == record.started;
+    // One kit cannot parse, written meanwhile, is not this process's either.
+    if read(name).ok().flatten().is_some_and(|now| same(&now)) {
+        remove_pidfile(name)?;
+    }
+    Ok(())
+}
+
+fn remove_pidfile(name: &str) -> Result<()> {
+    let path = pidfile(name)?;
+    match fs::remove_file(&path) {
+        Err(error) if error.kind() != ErrorKind::NotFound => {
+            Err(error).with_context(|| format!("removing {}", path.display()))
+        }
+        _ => Ok(()),
+    }
 }
 
 /// The names of the pidfiles that start with `prefix`, by name.
@@ -213,7 +238,7 @@ impl Record {
     }
 
     /// Waits up to `limit` for the group to end, reaping the leader if kit is its parent.
-    fn gone_within(&self, limit: Duration) -> bool {
+    pub fn gone_within(&self, limit: Duration) -> bool {
         let deadline = Instant::now() + limit;
         loop {
             // SAFETY: WNOHANG returns at once, with ECHILD when the process is not kit's child.
