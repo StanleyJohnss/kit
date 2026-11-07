@@ -119,9 +119,10 @@ e2e ok 95.4s runtime/kit/test/20261029-200418/e2e.log
   of the project root, as `kit dev` names its files, so a sub-project keeps its own): each
   run records the stages it ran, also when an error or a signal cuts it short, with the stage
   it cut short as failed, and keeps the earlier record of the others. A stage whose newest
-  failure was a run on targets reruns on those targets, through its `targets` command; once a
-  pass on targets covers them, it reruns fully. `--profile P` keeps the
-  stages of profile P; alone it means `--all --profile P`, and a profile no stage has exits 2.
+  failure was a run on targets reruns on those targets, through its `targets` command, unless
+  another stage of the rerun needs it; once a pass on targets covers them, it reruns fully.
+  `--profile P` keeps the stages of profile P; alone it means `--all --profile P`, and a profile
+  no stage has exits 2.
   A run needs one of the four, `--stage`, `--unaffected` or `--plan`, or exits 2.
 - `--plan` runs no stage: it runs only the `plan` commands of the stages a run would run
   (above), which must write nothing. It uploads nothing with `--on`, makes no run folder,

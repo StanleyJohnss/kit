@@ -564,10 +564,7 @@ pub fn run(ctx: &Ctx, mut args: Args) -> Result<()> {
     let listed: Vec<&Stage> = all.iter().filter(|stage| args.stage.contains(&stage.name)).collect();
     let mut named: Vec<Stage> = Vec::new();
     for &stage in &listed {
-        // A stage another named stage needs runs fully, as every stage pulled in by needs does.
-        let others: Vec<&Stage> =
-            listed.iter().copied().filter(|other| other.name != stage.name).collect();
-        if with_needs(all, &others).iter().any(|other| other.name == stage.name) {
+        if needed_by_another(all, &listed, stage) {
             continue;
         }
         if !args.target.is_empty() && stage.targets.is_none() {
@@ -671,8 +668,11 @@ pub fn run(ctx: &Ctx, mut args: Args) -> Result<()> {
             return nothing(format!("nothing to rerun after {}", last.run.display()));
         }
         // A stage whose newest failure was on targets reruns on them, while its `targets`
-        // command still takes them.
+        // command still takes them and no other stage of the rerun needs it.
         for &stage in &stages {
+            if needed_by_another(all, &stages, stage) {
+                continue;
+            }
             let takes = stage.targets.as_deref().and_then(targets_slot).is_some();
             if let Some(on) = last.targets.get(&stage.name).filter(|_| takes) {
                 named.push(Stage { picked: on.clone(), ..stage.clone() });
@@ -1062,6 +1062,14 @@ pub fn run(ctx: &Ctx, mut args: Args) -> Result<()> {
 fn with_needs<'a>(all: &'a [Stage], chosen: &[&'a Stage]) -> Vec<&'a Stage> {
     let picked = |stage: &Stage| chosen.iter().any(|chosen| chosen.name == stage.name);
     with_needs_by(all, picked, |stage, other| stage.needs.contains(&other.name))
+}
+
+/// Whether another of `stages` needs `stage`, so it runs fully, as every stage pulled in by
+/// needs does, and not on targets.
+fn needed_by_another(all: &[Stage], stages: &[&Stage], stage: &Stage) -> bool {
+    let others: Vec<&Stage> =
+        stages.iter().copied().filter(|other| other.name != stage.name).collect();
+    with_needs(all, &others).iter().any(|other| other.name == stage.name)
 }
 
 /// Drops the earlier passes, `earlier[i]` for `stages[i]`, of the stages tied to one that runs:
