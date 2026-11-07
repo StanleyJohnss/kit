@@ -35,6 +35,7 @@ use crate::shot::enclosing;
 use crate::soundtrack::{Mix, MusicArgs, Temp};
 use crate::{doctor, process, slot, soundtrack, tools};
 
+mod frames;
 mod music;
 pub(crate) mod video;
 
