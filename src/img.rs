@@ -367,39 +367,17 @@ fn crop(ctx: &Ctx, args: CropArgs) -> Result<()> {
     let mut crops = Vec::new();
     let mut labels = Vec::new();
     for (job, name) in jobs.into_iter().zip(&names) {
-        // An SVG is drawn at the zoomed size, so the crop is cut from sharp pixels, and its box
-        // is scaled with it.
-        let mut input = job.input.clone();
-        let drawn = input.scaled(zoom);
-        let drawn_larger = input.svg.is_some() && zoom != 1.0;
-        if drawn_larger {
-            check_size(drawn.0, drawn.1, job.format)?;
-            input.draw_at(drawn);
-        }
-        let scale = |side: u32, drawn: u32| f64::from(drawn) / f64::from(side);
-        let (sx, sy) = (scale(input.width, drawn.0), scale(input.height, drawn.1));
         for (number, &spec) in specs.iter().enumerate() {
             let several = args.files.len() > 1;
             let area = region(spec, &job.input, several)?;
-            let (area, to) = if drawn_larger {
-                let edge = |at: u32, factor: f64, max: u32| {
-                    ((f64::from(at) * factor).round() as u32).min(max)
-                };
-                let [x, y, w, h] = area;
-                let (left, top) = (edge(x, sx, drawn.0 - 1), edge(y, sy, drawn.1 - 1));
-                let right = edge(x + w, sx, drawn.0).max(left + 1);
-                let bottom = edge(y + h, sy, drawn.1).max(top + 1);
-                ([left, top, right - left, bottom - top], (right - left, bottom - top))
-            } else {
-                let side = |side: u32| scale_side(f64::from(side), zoom);
-                (area, (side(area[2]), side(area[3])))
-            };
+            let side = |side: u32| scale_side(f64::from(side), zoom);
+            let to = (side(area[2]), side(area[3]));
             check_size(to.0, to.1, job.format)?;
             let path = match specs.len() {
                 1 => job.path.clone(),
                 _ => numbered(&job.path, number + 1, job.format),
             };
-            let mut crop = Job::new(input.clone(), path, job.format);
+            let mut crop = Job::new(job.input.clone(), path, job.format);
             crop.to = to;
             crop.area = Some(area);
             crops.push(crop);
@@ -414,8 +392,10 @@ fn crop(ctx: &Ctx, args: CropArgs) -> Result<()> {
             count => numbered(&job.path, count + 1, job.format),
         };
         if !exact {
-            let warning = stale_after(&next, "crops");
-            crops.last_mut().expect("a file has a box").warnings.extend(warning);
+            // The single `NAME-crop` of an earlier one-box run passes for a result too.
+            let single = (specs.len() > 1).then(|| stale_after(&job.path, "crops")).flatten();
+            let last = crops.last_mut().expect("a file has a box");
+            last.warnings.extend(stale_after(&next, "crops").into_iter().chain(single));
         }
     }
     check_paths(&crops, &[], exact)?;
@@ -433,7 +413,7 @@ fn crop(ctx: &Ctx, args: CropArgs) -> Result<()> {
     let layout = args.sheet.then(|| crop_layout(&crops, specs.len(), &sheet)).flatten();
     let (filter, bg) = (args.filter, args.bg);
     let (mut files, mut failure) = write_all(&crops, None, |job, image| {
-        let [x, y, w, h] = job.area?;
+        let [x, y, w, h] = job.area.expect("crop gives each job its box");
         let cut = image.crop_imm(x, y, w, h);
         Some(remake(job, &cut, filter, bg).unwrap_or(cut))
     });
