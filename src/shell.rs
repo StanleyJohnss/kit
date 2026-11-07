@@ -68,7 +68,8 @@ struct Parser {
     heredocs: Vec<(usize, String)>,
 }
 
-/// The simple commands of a shell line, in order. Heredoc bodies are skipped.
+/// The simple commands of a shell line, in order. A heredoc's body goes to `body` of the command
+/// that reads it, not into the commands.
 pub fn split(line: &str) -> Vec<Simple> {
     let mut parser = Parser {
         chars: line.chars().collect(),

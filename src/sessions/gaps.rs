@@ -79,7 +79,7 @@ const CONTENT: [&str; 6] = [
 const READS: [&str; 5] = ["read_text(", "readFileSync", "File.read(", "readlines()", "fs.readFile"];
 const REPLACES: [&str; 5] = [".replace(", "re.sub(", "re.subn(", ".gsub(", "str_replace"];
 /// A write to a file by path: not `.write(` alone, which `sys.stdout` takes as well.
-const WRITES: &str = r#"write_text\(|write_bytes\(|writeFileSync|fs\.(promises\.)?writeFile|File\.write\(|IO\.write\(|\bopen\([^\n]*?,\s*(mode\s*=\s*)?['"](w|a|x|r\+|>)"#;
+const WRITES: &str = r#"write_text\(|write_bytes\(|writeFileSync|fs\.(promises\.)?writeFile|File\.write\(|IO\.write\(|\bopen\([^\n]*?,\s*(mode\s*=\s*)?['"](w|a|x|r\+|>)|\.open\(\s*(mode\s*=\s*)?['"](w|a|x|r\+)"#;
 
 const VISUAL: &[&str] = &[
     "shot",
@@ -369,34 +369,41 @@ impl Patterns {
     /// Whether a script reads a file, replaces text in it and writes it to a file.
     fn rewrites(&self, text: &str) -> bool {
         let has = |list: &[&str]| list.iter().any(|part| text.contains(part));
-        // `sys.stdin.read()` reads no file.
+        // `sys.stdin.read()`, `sys.stdin.buffer.read()` and `open(0).read()` read no file.
+        let stdin = ["stdin", "stdin.buffer", "open(0)"];
         let reads = has(&READS)
-            || text.match_indices(".read()").any(|(at, _)| !text[..at].ends_with("stdin"));
+            || text
+                .match_indices(".read()")
+                .any(|(at, _)| !stdin.iter().any(|s| text[..at].ends_with(s)));
         reads && has(&REPLACES) && self.writes.is_match(text)
     }
 }
 
 /// The script text an interpreter command runs by itself: the argument of its `-c` or `-e`
-/// (`-p` for node) before any script path, or the heredoc that feeds it when it reads its script
-/// from stdin (no script path, or `-`). `fed` is the body of the heredoc that feeds the command,
-/// itself or through a pipe. A script path or a module (`python3 tool.py -c config.toml`) is not
-/// inline.
+/// (`-p`, `--eval`, `--print` for node and bun; `eval` for deno) before any script path, or the
+/// heredoc that feeds it when it reads its script from stdin (no script path, or `-`). `fed` is
+/// the body of the heredoc that feeds the command, itself or through a pipe. A script path or a
+/// module (`python3 tool.py -c config.toml`, `python3 -m mod`) is not inline.
+///
+/// The option tables are per language and local to this walker; `sessions::in_place` walks
+/// sed's and perl's option clusters on its own tables (a shared walker is a follow-up).
 fn inline(command: &shell::Simple, fed: Option<&str>) -> Option<String> {
     let at = shell::program_at(&command.words)?;
     let (program, _) = shell::program(&command.words)?;
     if !INTERPRETERS.contains(&program.as_str()) {
         return None;
     }
-    // The letters whose value is the script, the letters that take the next word (or the rest of
-    // their cluster), and the letters that take the rest of their cluster.
-    let (code, valued, attached) = match program.trim_end_matches(|c: char| c.is_ascii_digit()) {
+    let language = program.trim_end_matches(|c: char| c.is_ascii_digit());
+    let javascript = matches!(language, "node" | "nodejs" | "bun");
+    // The letters whose value is the script (the rest of their cluster, else the next word), the
+    // letters that take the next word (or the rest of their cluster), and the letters that take
+    // the rest of their cluster.
+    let (code, valued, attached) = match language {
         "python" => ("c", "WX", ""),
         "perl" => ("eE", "I", "iFMmxdDC"),
-        "ruby" => ("e", "rI", "x"),
-        "node" | "nodejs" => ("ep", "r", ""),
+        "ruby" => ("e", "CEIr", "x"),
         _ => ("", "", ""),
     };
-    let node = program.starts_with("node");
     let mut words = command.words[at + 1..].iter();
     while let Some(word) = words.next() {
         if word == "-" {
@@ -404,10 +411,10 @@ fn inline(command: &shell::Simple, fed: Option<&str>) -> Option<String> {
         }
         if let Some(long) = word.strip_prefix("--") {
             match long.split_once('=') {
-                Some(("eval" | "print", text)) if !text.is_empty() && node => {
+                Some(("eval" | "print", text)) if !text.is_empty() && javascript => {
                     return Some(text.to_owned());
                 }
-                None if matches!(long, "eval" | "print") && node => {
+                None if matches!(long, "eval" | "print") && javascript => {
                     return words.next().cloned();
                 }
                 None if matches!(long, "require" | "import" | "loader") => {
@@ -417,10 +424,29 @@ fn inline(command: &shell::Simple, fed: Option<&str>) -> Option<String> {
             }
             continue;
         }
-        let cluster = word.strip_prefix('-')?;
+        let Some(cluster) = word.strip_prefix('-') else {
+            // deno's `eval 'code'`; any other word is a script path or a subcommand.
+            if language == "deno" && word == "eval" {
+                return words.find(|word| !word.starts_with('-')).cloned();
+            }
+            return None;
+        };
+        if javascript {
+            // `-e`, `-p`, `-pe`: the script is the next word; `-r MODULE` takes one too.
+            if !cluster.is_empty() && cluster.chars().all(|c| matches!(c, 'e' | 'p')) {
+                return words.next().cloned();
+            }
+            if cluster == "r" {
+                words.next();
+            }
+            continue;
+        }
         let mut letters = cluster.chars();
         while let Some(letter) = letters.next() {
             let rest = letters.as_str();
+            if language == "python" && letter == 'm' {
+                return None;
+            }
             if code.contains(letter) {
                 return if rest.is_empty() { words.next().cloned() } else { Some(rest.to_owned()) };
             }
@@ -433,7 +459,7 @@ fn inline(command: &shell::Simple, fed: Option<&str>) -> Option<String> {
             if attached.contains(letter) {
                 break;
             }
-            if program == "perl" && matches!(letter, 'l' | '0') {
+            if language == "perl" && matches!(letter, 'l' | '0') {
                 letters = rest.trim_start_matches(|c: char| c.is_ascii_digit()).chars();
             }
         }
