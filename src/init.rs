@@ -331,7 +331,11 @@ impl Local {
     /// Exits 2 when origin is not the Gitea repository `remote`.
     fn check_origin(&self, repo: &Repo, remote: &Value) -> Result<()> {
         match &self.origin {
-            Some(origin) if !same_repo(origin, &repo.slug, remote, ssh_target) => {
+            Some(origin)
+                if !same_repo(origin, &repo.slug, remote, |user, host| {
+                    ssh_target(&ssh_arg(user, host))
+                }) =>
+            {
                 let (shown, slug) = (self.dir.display(), &repo.slug);
                 Err(usage(format!("{shown}: origin {origin} is not Gitea's {slug}")))
             }
@@ -367,20 +371,20 @@ impl Local {
 const SSH_PORT: &str = "22";
 
 /// `origin` is a URL of Gitea's repository `slug`, which Gitea answered with as `remote`: the
-/// same slug, host and port, since one repository has many URLs: scp-like or ssh:// (also
-/// git+ssh:// and ssh+git://), with or without .git, http or https, and an ssh alias of Gitea's
-/// host. Other schemes (git://, file://) match nothing.
+/// same slug and host, since one repository has many URLs: scp-like or ssh:// (also git+ssh://
+/// and ssh+git://), with or without .git, http or https, and an ssh alias of Gitea's host.
+/// Other schemes (git://, file://) match nothing. An http(s) origin compares its host alone,
+/// since a reverse proxy may serve either scheme.
 ///
-/// For an ssh origin `resolve` takes `user@host` or `host` and gives the hostname and port ssh's
-/// config has for it (see `parse_g`). The port is the URL's own, else the config's, and Gitea's
-/// is `ssh_url`'s, else 22. When `resolve` has no answer, the origin's own host must be one of
-/// Gitea's, with no port check. An http(s) origin's port is its own, else 80 or 443, against
-/// `clone_url`'s.
+/// For an ssh origin `resolve` takes the URL's user and host and gives the hostname and port
+/// ssh's config has for them (see `parse_g`). The port, compared as a number, is the URL's own,
+/// else the config's, and Gitea's is `ssh_url`'s, else 22. When `resolve` has no answer, the
+/// origin's own host must be one of Gitea's and its explicit port, if any, Gitea's.
 fn same_repo(
     origin: &str,
     slug: &str,
     remote: &Value,
-    resolve: impl Fn(&str) -> Option<(String, String)>,
+    resolve: impl Fn(Option<&str>, &str) -> Option<(String, String)>,
 ) -> bool {
     if !crate::project::slug(origin).is_some_and(|origin| origin.eq_ignore_ascii_case(slug)) {
         return false;
@@ -391,19 +395,24 @@ fn same_repo(
         .collect();
     let Some(host) = url_host(origin) else { return false };
     let kind = scheme(origin);
-    if is_ssh(&kind) {
-        let gitea = remote["ssh_url"].as_str();
-        let gitea_port = gitea.and_then(url_port_or_default).unwrap_or_else(|| SSH_PORT.into());
-        let target = ssh_arg(url_user(origin).as_deref(), &host);
-        return match resolve(&target) {
-            Some((name, config_port)) => {
-                hosts.contains(&name) && url_port(origin).unwrap_or(config_port) == gitea_port
-            }
-            None => hosts.contains(&host),
-        };
+    if !is_ssh(&kind) {
+        return matches!(kind.as_str(), "http" | "https") && hosts.contains(&host);
     }
-    let web = remote["clone_url"].as_str().and_then(url_port_or_default);
-    default_port(&kind).is_some() && hosts.contains(&host) && url_port_or_default(origin) == web
+    let gitea = remote["ssh_url"].as_str().and_then(url_port);
+    let gitea = port_number(gitea.as_deref().unwrap_or(SSH_PORT));
+    let explicit = url_port(origin);
+    match resolve(url_user(origin).as_deref(), &host) {
+        Some((name, config_port)) => {
+            let port = port_number(explicit.as_deref().unwrap_or(&config_port));
+            hosts.contains(&name) && port.is_some() && port == gitea
+        }
+        None => hosts.contains(&host) && explicit.is_none_or(|port| port_number(&port) == gitea),
+    }
+}
+
+/// A port as a number; None when it is not one.
+fn port_number(port: &str) -> Option<u16> {
+    port.parse().ok()
 }
 
 /// The lowercased scheme of a git URL; an scp-like one is ssh.
@@ -414,21 +423,6 @@ fn scheme(url: &str) -> String {
 /// The schemes git speaks ssh with.
 fn is_ssh(scheme: &str) -> bool {
     matches!(scheme, "ssh" | "git+ssh" | "ssh+git")
-}
-
-/// The port a scheme uses when the URL names none.
-fn default_port(scheme: &str) -> Option<&'static str> {
-    match scheme {
-        "http" => Some("80"),
-        "https" => Some("443"),
-        _ if is_ssh(scheme) => Some(SSH_PORT),
-        _ => None,
-    }
-}
-
-/// The URL's explicit port, else its scheme's default.
-fn url_port_or_default(url: &str) -> Option<String> {
-    url_port(url).or_else(|| default_port(&scheme(url)).map(str::to_owned))
 }
 
 /// What `ssh -G` takes for a URL's user and host, as git's ssh would get it.

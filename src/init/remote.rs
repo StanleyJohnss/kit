@@ -50,7 +50,7 @@ const CHECK_SCRIPT: &str = r#"if [ -e "$d/.git" ]; then
       *) a= ;;
     esac
     h=${a##*@}; h=${h%%:*}
-    case $a in *@*) t=${a%@*}@$h ;; *) t=$h ;; esac
+    t=$h; case $a in *@*) [ -n "${a%@*}" ] && t=${a%@*}@$h ;; esac
     case $t in
       ''|-*|*[[:space:]]*) ;;
       *)
@@ -162,9 +162,10 @@ impl OnBox {
         let config: Vec<&str> = lines.iter().filter_map(|l| l.strip_prefix("kit:g ")).collect();
         let answer = config.iter().find_map(|line| line.strip_prefix("for "));
         let parsed = parse_g(&config.join("\n"));
-        // Box's answer counts only for the target kit asked about.
-        let resolve = |target: &str| {
-            answer.filter(|asked| asked.eq_ignore_ascii_case(target)).and(parsed.clone())
+        // Box's answer counts only for the origin's host, whatever user it was asked with.
+        let resolve = |_: Option<&str>, host: &str| {
+            let asked = answer.map(|target| target.rsplit_once('@').map_or(target, |(_, h)| h));
+            asked.filter(|asked| asked.eq_ignore_ascii_case(host)).and(parsed.clone())
         };
         if remote.is_some_and(|remote| same_repo(origin, slug, remote, resolve)) {
             return Ok(());
