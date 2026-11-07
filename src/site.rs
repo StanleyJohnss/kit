@@ -614,7 +614,7 @@ impl Browsing {
         // A browser that does not start, or no slot, fails the pages too, so it ends the check
         // here, before a server starts.
         match probe()? {
-            Err(error) if matches!(error.downcast_ref(), Some(Fail::Usage(_))) => Err(error),
+            Err(error) if is_usage(&error) => Err(error),
             Err(error) => {
                 let tag = page::engine_tag(&self.browsers, engine);
                 eprintln!("kit: [site] settings not checked on a blank page{tag}: {error:#}");
@@ -666,31 +666,39 @@ fn browse(
             let fold =
                 RefCell::new(Fold { seen: (0..count).map(|_| None).collect(), ..<_>::default() });
             let results = views::run(tabs, count, async |index, waited| {
-                let (at, width) = (index / widths.len(), widths[index % widths.len()]);
-                let seen = if failed[at].get() || fold.borrow().stopped {
-                    Seen::Skipped
-                } else {
+                let (at, nth) = (index / widths.len(), index % widths.len());
+                // A width after the page's error loads nothing, and the fold passes it by.
+                if failed[at].get() {
+                    return Ok(());
+                }
+                let seen = {
+                    let (width, ask) = (widths[nth], fold.borrow().asks(index, &widths));
                     let phone = width < browser::PHONE;
                     let view = View::new(width, 900, None, phone, false);
                     let hatch = hatch.as_deref().map(|body| self::hatch(body, view));
                     let load = load(&urls[at], audit);
-                    // The viewport question's failure in the last run of the checks.
+                    // The viewport question's failure in the last run of the checks, when only the
+                    // fold knows whether one view after the other asks it here.
                     let viewport = RefCell::new(None);
                     let visit = page::visit(browser, &load, view, async |page| {
                         let started = Instant::now();
                         *viewport.borrow_mut() = None;
                         let checked = checked(evaluate(page, script.clone()).await?)?;
                         let overflow = probe::overflow(page).await?;
-                        // Asked at each phone width, as the fold cannot know yet which one is the
-                        // first usable one, whose answer or failure it keeps.
-                        let no_viewport = match phone {
-                            false => false,
-                            true => match evaluate::<bool>(page, NO_VIEWPORT.to_owned()).await {
+                        let question = || evaluate::<bool>(page, NO_VIEWPORT.to_owned());
+                        let no_viewport = match ask {
+                            Ask::No => false,
+                            Ask::Yes => question().await?,
+                            // Held back for the fold; a reload while it runs leaves the answer
+                            // unknown rather than starting a view one after the other might
+                            // not have started again.
+                            Ask::Maybe => match question().await {
+                                Ok(answer) => answer,
                                 Err(Stop::Failed(error)) => {
                                     *viewport.borrow_mut() = Some(error);
                                     false
                                 }
-                                answer => answer?,
+                                Err(Stop::Reloaded(_)) => false,
                             },
                         };
                         // A failed audit, such as the page's own axe-core already running, is one
@@ -719,15 +727,16 @@ fn browse(
                             )
                         }
                         Err(error) => {
-                            if !matches!(error.downcast_ref(), Some(Fail::Usage(_))) {
-                                failed[at].set(true);
-                            }
+                            failed[at].set(failed[at].get() || !is_usage(&error));
                             Seen::Failed(error, viewport.take())
                         }
                     }
                 };
                 let mut fold = fold.borrow_mut();
-                fold.seen[index] = Some(seen);
+                // A view the fold already passed by, after its page's error, is dropped.
+                if index >= fold.next {
+                    fold.seen[index] = Some(seen);
+                }
                 fold.drain(&urls, &widths, &live, &failed)
             })
             .await;
@@ -773,11 +782,9 @@ type Pages = (Vec<Report>, Vec<Found>);
 /// width's HTML page lacks a viewport tag, the axe lines, the hatch's and how long they took.
 type Checks = (Checked, Option<String>, bool, Vec<String>, Vec<String>, Duration);
 
-/// One view, a page at a width, as it ended. A failure of the viewport question rides along,
-/// since only the fold knows whether one view after the other would have asked it there.
+/// One view, a page at a width, as it ended. A failure of the viewport question asked with
+/// `Ask::Maybe` rides along, for the fold to use where one view after the other asked it.
 enum Seen {
-    /// Not loaded: an earlier width of the page failed, or the run stopped.
-    Skipped,
     Loaded(Box<page::Visit<Checks>>, Took, Option<anyhow::Error>),
     /// The view's error, the page's or a mistake of the run.
     Failed(anyhow::Error, Option<anyhow::Error>),
@@ -798,9 +805,37 @@ struct Fold {
     stopped: bool,
 }
 
+/// Whether a view asks about the viewport tag.
+#[derive(Clone, Copy)]
+enum Ask {
+    /// A wide width, or the page's earlier phone widths include a usable one.
+    No,
+    /// The page's earlier phone widths have folded and none was usable, so one view after the
+    /// other asks here, and a failed question fails the view.
+    Yes,
+    /// Not known yet: the answer, or the question's failure, goes to the fold.
+    Maybe,
+}
+
 impl Fold {
-    /// Folds the views that ended, in order, up to the first still under way. A mistake of the
-    /// run that one view after the other would have met ends the run with it.
+    /// Whether the view `index`, at the page's width `widths[index % widths.len()]`, asks about
+    /// the viewport tag, from the page's widths folded so far.
+    fn asks(&self, index: usize, widths: &[u32]) -> Ask {
+        let nth = index % widths.len();
+        let start = index - nth;
+        // The fold is inside the page, so `page` is its own.
+        let asked = self.next > start && self.page.as_ref().is_some_and(|page| page.viewport_asked);
+        let last = widths[..nth].iter().rposition(|&width| width < browser::PHONE);
+        match last {
+            _ if widths[nth] >= browser::PHONE || asked => Ask::No,
+            Some(last) if self.next <= start + last => Ask::Maybe,
+            _ => Ask::Yes,
+        }
+    }
+
+    /// Folds the views that ended, in order, up to the first still under way; the widths after
+    /// a page's error need none. A mistake of the run that one view after the other would have
+    /// met ends the run with it.
     fn drain(
         &mut self,
         urls: &[Url],
@@ -808,18 +843,22 @@ impl Fold {
         live: &[String],
         failed: &[Cell<bool>],
     ) -> Result<()> {
-        while !self.stopped {
-            let Some(seen) = self.seen.get_mut(self.next).and_then(Option::take) else { break };
+        while !self.stopped && self.next < self.seen.len() {
             let (at, nth) = (self.next / widths.len(), self.next % widths.len());
-            self.next += 1;
             let page = self.page.get_or_insert_with(|| Folding::new(&urls[at], live));
-            if let Err(error) = page.add(widths[nth], seen) {
-                self.stopped = true;
-                return Err(error);
+            // What ended of a width after the page's error is dropped.
+            let seen = self.seen[self.next].take();
+            if !page.ended {
+                let Some(seen) = seen else { break };
+                if let Err(error) = page.add(widths[nth], seen) {
+                    self.stopped = true;
+                    return Err(error);
+                }
+                if page.ended {
+                    failed[at].set(true);
+                }
             }
-            if page.ended {
-                failed[at].set(true);
-            }
+            self.next += 1;
             if nth + 1 == widths.len()
                 && let Some(page) = self.page.take()
             {
@@ -830,6 +869,12 @@ impl Fold {
         }
         Ok(())
     }
+}
+
+/// Whether `error` is a mistake of the run, such as a setting an engine refused, rather than a
+/// problem of the page: it ends the check with exit 2.
+fn is_usage(error: &anyhow::Error) -> bool {
+    matches!(error.downcast_ref(), Some(Fail::Usage(_)))
 }
 
 /// One page's widths folded in their order.
@@ -859,17 +904,13 @@ impl Folding {
         }
     }
 
-    /// Adds what the page gave at `width`, the next of its widths; a mistake of the run comes
-    /// back as the error.
+    /// Adds what the page gave at `width`, the next of its widths, before any error of the
+    /// page; a mistake of the run comes back as the error.
     fn add(&mut self, width: u32, seen: Seen) -> Result<()> {
         // One view after the other asks about the viewport tag here, and a failed question
         // fails the view.
         let ask_viewport = width < browser::PHONE && !self.viewport_asked;
         let (visit, took) = match seen {
-            // A width after the page's error, loaded or not, and its mistake of the run, which
-            // one view after the other never met.
-            _ if self.ended => return Ok(()),
-            Seen::Skipped => return Ok(()),
             Seen::Loaded(_, _, Some(error)) if ask_viewport => return self.fail(width, error),
             Seen::Loaded(visit, took, _) => (*visit, took),
             Seen::Failed(error, viewport) => {
@@ -942,7 +983,7 @@ impl Folding {
     /// The page's error at `width`, which ends its widths, or a mistake of the run, such as a
     /// setting an engine refused, which comes back.
     fn fail(&mut self, width: u32, error: anyhow::Error) -> Result<()> {
-        if matches!(error.downcast_ref(), Some(Fail::Usage(_))) {
+        if is_usage(&error) {
             return Err(error);
         }
         self.report.problems.push(format!("{width} {error:#}"));
