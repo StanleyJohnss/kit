@@ -106,6 +106,9 @@ struct Line {
     time: Option<String>,
     head: Option<String>,
     log: Option<PathBuf>,
+    /// The targets of that result when it was a pass on targets; empty for a full run.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    passed_targets: Vec<String>,
     targets: Option<String>,
     /// The first lines of its `plan` command.
     plan: Vec<String>,
@@ -274,6 +277,7 @@ impl Plan<'_, '_> {
             time: None,
             head: None,
             log: None,
+            passed_targets: Vec::new(),
             targets: stage.targets.clone(),
             plan: Vec::new(),
         };
@@ -285,8 +289,9 @@ impl Plan<'_, '_> {
             line.state = "never";
             if let Some(last) = last {
                 let (state, via) = match last.stage.status.as_str() {
-                    // A pass this code stood on keeps the kind of the pass it came from.
-                    "ok" => match last.via() {
+                    // A pass this code stood on keeps the kind of the pass it came from; a
+                    // pass on targets is one on the same targets.
+                    "ok" | "targeted" => match last.via() {
                         via if via.kind == "reused" => ("passed", via),
                         via => ("carried", via),
                     },
@@ -306,6 +311,9 @@ impl Plan<'_, '_> {
                 line.time = Some(via.time);
                 line.head = Some(via.head);
                 line.log = via.log;
+                if line.state != "failed" {
+                    line.passed_targets = via.targets;
+                }
             }
         }
         // A pass stands for it, but the run runs it anyway.
@@ -539,10 +547,14 @@ fn text(line: &Line) -> String {
     let at = line.time.as_deref().map(when).unwrap_or_default();
     let head = line.head.as_deref().map(|head| head.get(..7).unwrap_or(head)).unwrap_or_default();
     let log = line.log.as_ref().map_or(String::new(), |log| format!(" (log {})", log.display()));
+    let on = match line.passed_targets.is_empty() {
+        true => String::new(),
+        false => format!(" {}", crate::test::shown(&line.passed_targets)),
+    };
     parts.push(match line.state {
-        "passed" => format!("passed at {at} on this code{log}"),
+        "passed" => format!("passed{on} at {at} on this code{log}"),
         "carried" => {
-            format!("passed on {head} at {at}; nothing under its paths changed since{log}")
+            format!("passed{on} on {head} at {at}; nothing under its paths changed since{log}")
         }
         "failed" if line.on_this_code => format!("failed at {at} on this code{log}"),
         "failed" => format!("failed on {head} at {at}{log}"),

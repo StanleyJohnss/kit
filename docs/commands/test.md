@@ -147,13 +147,15 @@ e2e ok 95.4s runtime/kit/test/20261029-200418/e2e.log
   duration, the median of its last 10 full passes that ran on this machine (with `--on`, on that
   host), or `no history`; its state on this code from its newest result with its definition
   (as reuse finds it): `passed … on this code`, a pass that carries (`passed on 3f2a1c9 at …;
-  nothing under its paths changed since`), `failed`, on this code or on older code, `never
+  nothing under its paths changed since`), a pass on the same targets with them (`passed
+  tests/a.py at …`), `failed`, on this code or on older code, `never
   ran on this code`, or `code unknown` when git cannot write the code; and its `targets`
   form. Under a stage a run would run come the lines of its `plan` command. With `--json`:
   `base`, `merge_base`, `files` (null without a change list), `folders` (`folder`, `files`),
   and per stage `name`, `action` (`runs`, `reused`, `carried`, `skipped`, `blocked`), `why`, `matched`,
   `matches`, `usual_seconds`, `state` (`passed`, `carried`, `failed`, `never`, `unknown`),
-  `on_this_code`, `time` (UTC), `head` and `log` of that result, `targets` and `plan`.
+  `on_this_code`, `time` (UTC), `head` and `log` of that result, `passed_targets` for a pass on
+  targets, `targets` and `plan`.
 - A stage that passed on the same code does not run: kit prints `unit passed at 14:02 on this
   code (log …)`, with the date when it was not today, and the stage counts as passed, `reused`
   in `--json` and the summary (`3 ok (2 reused), 0 failed`). The same code is the worktree's
