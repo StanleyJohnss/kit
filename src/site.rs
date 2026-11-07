@@ -84,6 +84,7 @@ const MAX_SITEMAPS: usize = 1000;
 
 /// The `site` group: a subcommand, or the hidden `--help-steps` that agents type on the group.
 #[derive(clap::Args)]
+#[command(args_conflicts_with_subcommands = true)]
 pub struct Group {
     /// Print the grammar of a steps file, as `kit skill steps` does.
     #[arg(long, hide = true, alias = "steps-help")]
@@ -94,10 +95,11 @@ pub struct Group {
 
 impl Group {
     /// Whether the call asks for the steps sheet: `kit site --help-steps` or `kit site check
-    /// --help-steps`. `site status` has no steps and takes no such flag.
+    /// --help-steps`. The flag on the group together with a subcommand is a usage error, and
+    /// `site status` has no steps and takes no such flag.
     pub fn wants_steps_help(&self) -> bool {
         match &self.command {
-            Some(Command::Check(args)) => self.help_steps || args.help_steps,
+            Some(Command::Check(args)) => args.help_steps,
             Some(Command::Status(_)) => false,
             None => self.help_steps,
         }

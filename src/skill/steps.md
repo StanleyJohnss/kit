@@ -43,7 +43,7 @@ with `expect-text = "..."`, narrowed with `in = "CSS"`.
 ## Checks
 
 A check waits up to 5 seconds until it holds, then prints `OK` or `FAIL`; a FAIL does not stop
-the stage, and kit exits 1 after every view ran.
+the stage, and kit exits 1 once the views have run (a failed action stops the views after it).
 
 - `expect-visible = "CSS"`: a match is visible.
 - `expect-hidden = "CSS"`: no match is visible, or there is none.

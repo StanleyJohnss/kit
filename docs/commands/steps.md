@@ -270,10 +270,10 @@ next `open`; the other stages go on, and kit lists the captures and exits with 1
 line per failed stage. The views run one after another, and the views after one with a failed
 step (a FAIL check is a finding and does not count) are not run: a step that could not act fails
 the same way, after the same wait, in the next width or scheme. kit lists them after that view's
-lines as `390px light, 390px dark: not run after the failure at 1440px light (--keep-going runs
-every view)` (the schemes are named when the run has both; `--json`: `result` `skipped`, `view`
-the names), and the run exits with 1. `--keep-going` runs every view. Two engines run each in
-turn, and a failure in the first does not keep the second from running. Failed stages read: `393px dark, step 8 (click-text "Остановить шаг"): no element with the
+lines as `390px, 390px dark: not run after the failure at 1440px (--keep-going runs every view)`,
+named as the other lines name their views (`--json`: one `skipped` line per view), and the run
+exits with 1. `--keep-going` runs every view. Two engines run each in turn, and a failure in the
+first does not keep the second from running. Failed stages read: `393px dark, step 8 (click-text "Остановить шаг"): no element with the
 text "Остановить шаг" showed up`, or `... is there but stayed hidden` for an element that
 exists; a failed `on-open` names the open it followed, `393px, on-open after step 5 (open
 "/chat")`.
@@ -408,7 +408,7 @@ expect-focus = "[aria-controls=menu-product]"
 
 The lines come in the order of the run, captures among them; page errors and console errors
 of a view follow its lines once each as `warning 1440px: page error: ...`. The last line counts
-the checks, `4 OK, 1 FAIL`, and any FAIL makes kit exit with 1 after every view ran. `--json`
+the checks, `4 OK, 1 FAIL`, and any FAIL makes kit exit with 1, after every view ran unless a failed step stopped the views after it. `--json`
 prints the captures and a `{result, view, step, action, text}` object per line, with `result`
 `ok`, `fail`, `value`, `warning` or `skipped`, and `view` null for the unused-route warnings, which
 follow every view's lines.
@@ -454,7 +454,7 @@ line.
 `kit steps` and `kit shot-steps` are not commands: they exit with 2 and name
 `kit shot URL --steps FILE.toml`; `--help` and `-h` on them print the same hint. `kit shot
 --help-steps`, `kit site --help-steps` and `kit site check --help-steps` (hidden, also
-`--steps-help`, with `--json` as `kit skill steps --json`; `kit site` takes no steps file, and
-`kit site status` takes no such flag) print
-the steps sheet of `kit skill`, the grammar in one page. The hint and the sheet need no project:
+`--steps-help`, with `--json` as `kit skill steps --json`; `kit site` takes no steps file) print
+the steps sheet of `kit skill`, the grammar in one page. The flag goes right after `site` or
+after `check`: `kit site --help-steps check` and `kit site status --help-steps` exit with 2. The hint and the sheet need no project:
 a broken kit.toml around the directory does not stop them.
