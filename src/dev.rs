@@ -230,7 +230,7 @@ fn up(project: &Project, root: &Path, name: &str, timeout: u64, mut life: Life) 
                 if record.ready {
                     // A server that answered once stays up when it fails now: an agent may be
                     // using it, and a compile error can fail its page for a while.
-                    if let Err(error) = until_ready(&key, &record, &url, deadline, timeout) {
+                    if let Err(error) = until_ready(&key, &record, &url, deadline, timeout, false) {
                         if process::interrupted() == 0 {
                             note(&tail(&record.log));
                         }
@@ -1000,7 +1000,7 @@ fn ready_or_stop(
     deadline: Instant,
     timeout: u64,
 ) -> Result<()> {
-    if let Err(error) = until_ready(key, record, url, deadline, timeout) {
+    if let Err(error) = until_ready(key, record, url, deadline, timeout, true) {
         if process::interrupted() == 0 {
             note(&tail(&record.log));
         }
@@ -1013,13 +1013,16 @@ fn ready_or_stop(
 }
 
 /// Waits until `url` answers 200, while the server runs. A request may take all the time left,
-/// since a page compiled on its first request can take longer than kit wait's 5 seconds.
+/// since a page compiled on its first request can take longer than kit wait's 5 seconds. A
+/// server that is `starting` is checked every `FAST_POLL` in its first `FAST_FOR`; one that
+/// answered before and fails now is not probed that often.
 fn until_ready(
     key: &str,
     record: &Record,
     url: &str,
     deadline: Instant,
     timeout: u64,
+    starting: bool,
 ) -> Result<()> {
     let target = Arc::new(wait::Target::url(url.to_owned(), Some(200), vec![])?);
     let begun = Instant::now();
@@ -1049,7 +1052,8 @@ fn until_ready(
         }
         // A fast server answers within its first second, and a check every `wait::POLL` would
         // add up to 200 ms to its start.
-        let poll = if begun.elapsed() < FAST_FOR { FAST_POLL } else { wait::POLL };
+        let fast = starting && begun.elapsed() < FAST_FOR;
+        let poll = if fast { FAST_POLL } else { wait::POLL };
         thread::sleep(poll.min(deadline.saturating_duration_since(Instant::now())));
     }
 }

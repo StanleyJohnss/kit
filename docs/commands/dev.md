@@ -60,11 +60,11 @@ web http://localhost:38367/ already running, pid 274530, log /Users/me/.local/st
   the project root: the worktree root, or in a sub-project its folder, so each sub-project of
   a worktree has servers of its own.
 - kit waits until `http://localhost:PORT<ready>` answers 200, checking every 25 ms in the
-  first second and every 200 ms after, for `--timeout S` seconds (120 by default). A request
-  may take all the time left, since a page compiled on its first request can take longer than
-  `kit wait`'s 5 seconds. When the server exits first or the time runs out, kit prints the
-  last 20 lines of the log, stops the group and exits with 1. A timeout too large for the
-  clock exits with 2 before anything starts.
+  first second of a start and every 200 ms otherwise, for `--timeout S` seconds (120 by
+  default). A request may take all the time left, since a page compiled on its first request
+  can take longer than `kit wait`'s 5 seconds. When the server exits first or the time runs
+  out, kit prints the last 20 lines of the log, stops the group and exits with 1. A timeout
+  too large for the clock exits with 2 before anything starts.
 - Starts of the same server in the same worktree take turns under a flock, which the keeper
   also takes to stop an idle server and `--compare` holds while it uses the server of its
   temporary worktree. kit prints a line when it has to wait for the flock, waits up to
