@@ -24,15 +24,16 @@ kit checks everything that can refuse before it writes anything; each refusal ex
 - Gitea already has OWNER/NAME with commits that local `main` lacks (the head of its default
   branch is not an ancestor of `main`), and the project is not published: clone it instead;
 - DIR's origin names another OWNER/NAME or another host than Gitea's (the host of `ssh_url` or
-  `clone_url`, or an ssh alias whose `ssh -G` hostname is one and whose port is `ssh_url`'s,
-  so `gitea-ssh:OWNER/NAME.git`, `ssh://` with or without `.git`, http and https all pass), or
-  DIR has an origin and Gitea
-  has no OWNER/NAME;
+  `clone_url`), or DIR has an origin and Gitea has no OWNER/NAME. For an scp-like or `ssh://`
+  origin, kit reads the host and port through `ssh -G`, so an ssh alias passes when its
+  hostname is Gitea's; the port is the URL's own, else the ssh config's, else 22, and must be
+  the port of `ssh_url`, else 22. So `gitea-ssh:OWNER/NAME.git`, `ssh://` with or without
+  `.git`, http and https all pass; an http(s) origin compares its host alone;
 - box's `~/dev/NAME` holds files but no git repository, a repository without commits (as a
   failed handoff leaves), a repository whose origin fails the same test, or any repository while
-  Gitea has no OWNER/NAME. kit asks box over ssh, and an ssh alias in that origin is resolved
-  by `ssh -G` on box, whose config the clone uses, not on the Mac; a box that does not answer
-  refuses nothing.
+  Gitea has no OWNER/NAME. kit asks box over ssh, in one call that also runs `ssh -G` for the
+  origin's host on box, whose ssh config the clone uses, not the Mac's; a box that does not
+  answer refuses nothing.
 
 Without tea kit exits 3; a tea without the selfhost login fails with what tea said. The owner
 is the login of `GET user`.

@@ -364,14 +364,16 @@ impl Local {
 }
 
 /// `origin` is a URL of Gitea's repository `slug`, which Gitea answered with as `remote`: the
-/// same slug and host, since one repository has many URLs: scp-like or ssh://, with or without
-/// .git, http or https, and an ssh alias of Gitea's host, which `resolve` turns into the
-/// hostname and port ssh's config gives it, called only for a host other than Gitea's.
+/// same slug, host and, for ssh, port, since one repository has many URLs: scp-like or ssh://,
+/// with or without .git, http or https, and an ssh alias of Gitea's host. For an scp-like or
+/// ssh:// origin `resolve` gives the hostname and port ssh's config has for its host (see
+/// `parse_g`); the port is the URL's own, else the config's, and Gitea's is `ssh_url`'s, else 22.
+/// An http(s) origin compares its host alone.
 fn same_repo(
     origin: &str,
     slug: &str,
     remote: &Value,
-    resolve: impl Fn(&str) -> Option<(String, Option<String>)>,
+    resolve: impl Fn(&str) -> Option<(String, String)>,
 ) -> bool {
     if !crate::project::slug(origin).is_some_and(|origin| origin.eq_ignore_ascii_case(slug)) {
         return false;
@@ -381,14 +383,19 @@ fn same_repo(
         .filter_map(|url| url_host(url.as_str()?))
         .collect();
     let Some(host) = url_host(origin) else { return false };
-    if hosts.contains(&host) {
-        return true;
+    if !uses_ssh(origin) {
+        return hosts.contains(&host);
     }
-    // An alias reaches Gitea's ssh service: its host and, when Gitea's ssh_url has one, its port.
-    let port = remote["ssh_url"].as_str().and_then(url_port);
-    resolve(&host).is_some_and(|(name, alias_port)| {
-        hosts.contains(&name) && port.is_none_or(|port| alias_port.is_none_or(|a| a == port))
-    })
+    // Without an answer from ssh the host stands for itself, on the default port.
+    let (name, config_port) = resolve(&host).unwrap_or((host, "22".to_owned()));
+    let port = url_port(origin).unwrap_or(config_port);
+    let gitea_port = remote["ssh_url"].as_str().and_then(url_port).unwrap_or_else(|| "22".into());
+    hosts.contains(&name) && port == gitea_port
+}
+
+/// `origin` is scp-like (`user@host:path`) or `ssh://`; any other scheme is http(s).
+fn uses_ssh(origin: &str) -> bool {
+    !origin.contains("://") || origin.to_ascii_lowercase().starts_with("ssh://")
 }
 
 /// `file` is in HEAD's tree; false on an unborn HEAD.
@@ -419,9 +426,17 @@ fn url_port(url: &str) -> Option<String> {
     (!port.is_empty() && port.bytes().all(|byte| byte.is_ascii_digit())).then(|| port.to_owned())
 }
 
-/// The hostname and port ssh's config gives `host` (`ssh -G`, which connects nowhere), such as
-/// the address behind an alias like gitea-ssh.
-fn ssh_target(host: &str) -> Option<(String, Option<String>)> {
+/// The hostname (lowercased) and port from the lines of `ssh -G HOST`, which connects nowhere:
+/// the address behind an alias like gitea-ssh. The port is 22 when no line has one.
+fn parse_g(text: &str) -> Option<(String, String)> {
+    let field = |key: &str| text.lines().find_map(|line| line.strip_prefix(key)?.strip_prefix(' '));
+    let name = field("hostname")?.trim().to_ascii_lowercase();
+    let port = field("port").map_or("22", str::trim);
+    Some((name, port.to_owned()))
+}
+
+/// `parse_g` of `ssh -G HOST` on this machine.
+fn ssh_target(host: &str) -> Option<(String, String)> {
     if !crate::ssh::host_name(host) {
         return None;
     }
@@ -431,15 +446,7 @@ fn ssh_target(host: &str) -> Option<(String, Option<String>)> {
         .stderr(std::process::Stdio::null())
         .output()
         .ok()?;
-    let text = String::from_utf8_lossy(&output.stdout);
-    let field = |key: &str| text.lines().find_map(|line| line.strip_prefix(key)?.strip_prefix(' '));
-    let name = field("hostname")?.trim().to_ascii_lowercase();
-    Some((name, field("port").map(|port| port.trim().to_owned())))
-}
-
-/// The host name alone.
-fn ssh_hostname(host: &str) -> Option<String> {
-    ssh_target(host).map(|(name, _)| name)
+    parse_g(&String::from_utf8_lossy(&output.stdout))
 }
 
 /// The web URL of a repository Gitea answered with.
