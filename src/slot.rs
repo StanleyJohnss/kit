@@ -93,6 +93,11 @@ impl Slot {
         slot
     }
 
+    /// How many slots this holds.
+    pub fn count(&self) -> usize {
+        self.locks.len()
+    }
+
     /// The first locked file, for a process that should hold the slot after kit ends.
     pub fn file(&self) -> &File {
         &self.locks[0]
@@ -168,25 +173,24 @@ pub fn browsers(count: usize, timeout: Duration) -> Result<(usize, Slot)> {
     Ok((count, acquire("browser", capacity, count, timeout)?))
 }
 
-/// `count` of the machine's browser slots when they are free at once, else None: a command that
-/// can also work in one tab takes them only when it keeps no other kit run waiting.
-pub fn browsers_now(count: usize) -> Result<Option<Slot>> {
+/// One more of the machine's browser slots, added to `held`, when one is free now and no other
+/// kit call waits for its turn, so a call that runs views at once never keeps a waiter from
+/// the slots it needs. Gives whether it took one.
+pub fn more_browsers(held: &mut Slot) -> Result<bool> {
     let capacity = capacity("KIT_BROWSER_SLOTS")?;
-    if count > capacity {
-        return Ok(None);
-    }
-    let dir = state_dir()?.join("slots");
+    let dir = dir()?;
     fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
     // Only the holder of the turn takes slots, as in `acquire`.
-    let Some(_turn) = try_lock(&dir.join("browser-turn.lock"))? else { return Ok(None) };
-    let mut locks = Vec::new();
+    let Some(_turn) = try_lock(&dir.join("browser-turn.lock"))? else { return Ok(false) };
+    // A lock file this call holds already refuses a second lock from it, as from anyone.
     for index in 0..capacity {
-        if locks.len() == count {
-            break;
+        if let Some(lock) = try_lock(&dir.join(format!("browser-{index}.lock")))? {
+            let _ = write_record(&lock, &this_kit());
+            held.locks.push(lock);
+            return Ok(true);
         }
-        locks.extend(try_lock(&dir.join(format!("browser-{index}.lock")))?);
     }
-    Ok((locks.len() == count).then(|| Slot::taken(locks)))
+    Ok(false)
 }
 
 /// A free loopback port, locked against other kit calls on this machine while the slot is
