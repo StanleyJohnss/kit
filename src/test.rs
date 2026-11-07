@@ -30,6 +30,7 @@ use crate::journal::local_time;
 use crate::output::{print_json, usage};
 use crate::process::End;
 use crate::project::{OutBase, Project, default_out, out_base, root_hash, stamp, state_dir, words};
+use crate::shell::word;
 use crate::{checks, process, slot};
 
 #[derive(clap::Args)]
@@ -264,16 +265,6 @@ const PORT: &str = "{port}";
 /// Targets as kit shows them: shell words, space-separated.
 pub(crate) fn shown(targets: &[String]) -> String {
     targets.iter().map(|target| word(target)).collect::<Vec<_>>().join(" ")
-}
-
-/// `text` as one shell word: as it is when it holds only characters no shell reads specially,
-/// else quoted.
-fn word(text: &str) -> String {
-    let plain = |c: char| c.is_ascii_alphanumeric() || "_-./:=@%+,".contains(c);
-    match !text.is_empty() && text.chars().all(plain) {
-        true => text.to_owned(),
-        false => crate::shell::quote(text),
-    }
 }
 
 const TARGETS: &str = "{targets";

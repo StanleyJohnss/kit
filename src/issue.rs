@@ -16,7 +16,7 @@ use crate::gitea::{
     minute, optional_text, print_comments, read_body_file, replace_files, replace_once,
 };
 use crate::output::{print_json, usage};
-use crate::shell::quote;
+use crate::shell::word;
 use crate::{journal, slot};
 
 #[derive(clap::Subcommand)]
@@ -680,16 +680,6 @@ fn pinned(ctx: &Ctx, id: &str) -> Result<Last> {
              newest with kit issue file --last; nothing was filed"
         ))
     })
-}
-
-/// `arg` as a shell reads it back, quoted only when it has to be. A word that starts with `=`,
-/// `:` or another character outside `[A-Za-z0-9_./-]` is quoted too: zsh expands a leading
-/// `=` into a program's path.
-fn word(arg: &str) -> String {
-    let plain = |c: char| c.is_ascii_alphanumeric() || "_./:=@%+,-".contains(c);
-    let first = |c: char| c.is_ascii_alphanumeric() || "_./-".contains(c);
-    let bare = arg.starts_with(first) && arg.chars().all(plain);
-    if bare { arg.to_owned() } else { quote(arg) }
 }
 
 /// Where the bug was found: the current project's slug, or its name without an origin, and

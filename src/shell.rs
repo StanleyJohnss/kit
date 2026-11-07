@@ -7,6 +7,16 @@ pub fn quote(text: &str) -> String {
     format!("'{}'", text.replace('\'', r"'\''"))
 }
 
+/// `arg` as a shell reads it back, quoted only when it has to be. A word that starts with `=`,
+/// `:` or another character outside `[A-Za-z0-9_./-]` is quoted too: zsh expands a leading
+/// `=` into a program's path.
+pub fn word(arg: &str) -> String {
+    let plain = |c: char| c.is_ascii_alphanumeric() || "_./:=@%+,-".contains(c);
+    let first = |c: char| c.is_ascii_alphanumeric() || "_./-".contains(c);
+    let bare = arg.starts_with(first) && arg.chars().all(plain);
+    if bare { arg.to_owned() } else { quote(arg) }
+}
+
 /// `quote` for bytes that need not be UTF-8: a word a POSIX shell reads back as `bytes`.
 pub fn quote_bytes(bytes: &[u8]) -> Vec<u8> {
     let mut word = vec![b'\''];
