@@ -10,11 +10,10 @@ use std::time::{Duration, Instant};
 use anyhow::{Result, bail};
 use serde::Serialize;
 
-use crate::listen::Listener;
+use crate::listen::{self, Listener};
 use crate::output::print_json;
 use crate::process;
 use crate::project::repo_top;
-use crate::slots;
 
 /// How long a stop waits after SIGTERM before SIGKILL, and after SIGKILL before it gives up.
 const TERM: Duration = Duration::from_secs(5);
@@ -62,11 +61,20 @@ struct Stopped {
     descendants_only: bool,
 }
 
-/// One process group that holds the port, with what the listener lookup shows of it.
+/// One process group that holds the port, with what the lookup shows of its lowest pid.
 struct Held {
     pids: BTreeSet<i32>,
     command: Option<String>,
     folder: Option<PathBuf>,
+}
+
+/// What the stop leaves for the check of a respawn.
+struct Stop {
+    /// The groups kit signalled whole.
+    groups: BTreeSet<i32>,
+    /// Every process that was in a stopped group, kit's own lineage left out: a process of
+    /// them that survives may be the supervisor that starts the server again.
+    members: BTreeSet<i32>,
 }
 
 /// Who gets the signals.
@@ -109,30 +117,38 @@ pub fn run(
     }
     let lineage = process::lineage();
     let mine: BTreeSet<i32> = lineage.iter().map(|&pid| group(pid)).filter(|&g| g > 1).collect();
-    // The listener's processes by group, in the order of their pids. A listener's command and
-    // folder are those of its lowest pid, which the groups of its other pids share.
+    // The processes that hold the port, by group.
     let mut groups: BTreeMap<i32, Held> = BTreeMap::new();
-    for listener in &listeners {
-        for &pid in &listener.pids {
-            let held = groups.entry(group(pid)).or_insert_with(|| Held {
-                pids: BTreeSet::new(),
-                command: listener.command.clone(),
-                folder: listener.worktree.clone(),
-            });
-            held.pids.insert(pid);
-        }
+    for &pid in listeners.iter().flat_map(|listener| &listener.pids) {
+        let held = groups.entry(group(pid)).or_insert_with(|| Held {
+            pids: BTreeSet::new(),
+            command: None,
+            folder: None,
+        });
+        held.pids.insert(pid);
     }
     // A process that ended meanwhile has no group.
     groups.remove(&-1);
     if groups.is_empty() {
         bail!("nothing listens on port {port} on loopback any more");
     }
+    // Each group is judged by its own processes: its command and folder are its lowest pid's.
+    let all: Vec<i32> = groups.values().flat_map(|held| held.pids.iter().copied()).collect();
+    let described = listen::described(&all);
+    for held in groups.values_mut() {
+        let lowest = described.get(held.pids.first().expect("a group holds a pid"));
+        held.command = lowest.and_then(|process| process.command.clone());
+        held.folder = lowest.and_then(|process| process.cwd.as_deref()).map(listen::worktree);
+    }
 
     // Everything is checked before the first signal.
     for held in groups.values() {
         let pid = *held.pids.first().expect("a group holds a pid");
-        if let Some(name) = forwarder(held.command.as_deref()) {
-            bail!("{}", held_by_forwarder(port, pid, &name));
+        for &member in &held.pids {
+            let command = described.get(&member).and_then(|process| process.command.as_deref());
+            if let Some(name) = forwarder(member, command) {
+                bail!("{}", held_by_forwarder(port, member, &name));
+            }
         }
         if let Some(pid) = held.pids.iter().find(|pid| lineage.contains(pid)) {
             bail!("port {port} is held by pid {pid}, which runs this kit; kit does not stop it");
@@ -156,9 +172,27 @@ pub fn run(
     let table = table();
     let mut results = Vec::new();
     let mut failure = None;
+    let mut stop = Stop { groups: BTreeSet::new(), members: BTreeSet::new() };
+    // Whether a process outside the listeners and kit's lineage, such as nodemon, may start the
+    // server of a group that stays; the shell that runs kit is no supervisor.
+    let mut supervised = false;
     for (group, held) in groups {
         let key = servers.get(&group);
         let whole = group > 1 && !mine.contains(&group);
+        let members = table.iter().filter(|entry| entry.group == group && !entry.zombie);
+        stop.members.extend(members.map(|entry| entry.pid).filter(|pid| !lineage.contains(pid)));
+        if whole {
+            stop.groups.insert(group);
+        } else {
+            let parents = table.iter().filter(|entry| held.pids.contains(&entry.pid));
+            let parents = parents.map(|entry| entry.parent);
+            supervised |= parents.into_iter().any(|parent| {
+                parent > 1
+                    && !held.pids.contains(&parent)
+                    && !lineage.contains(&parent)
+                    && table.iter().any(|entry| entry.pid == parent)
+            });
+        }
         let pids = held.pids;
         let mut scope = Scope { group: whole.then_some(group), set: pids.clone() };
         let before = scope.live(&table).len();
@@ -187,12 +221,8 @@ pub fn run(
     }
     if failure.is_none() {
         // A supervisor in the shell's group (nodemon, npm, cargo watch) starts the server again.
-        let wait = if results.iter().any(|result| result.descendants_only) {
-            Duration::from_secs(1)
-        } else {
-            Duration::ZERO
-        };
-        failure = respawned(port, wait, &relist).err();
+        let wait = if supervised { Duration::from_secs(1) } else { Duration::ZERO };
+        failure = respawned(port, wait, &stop, &relist, request.json).err();
     }
     if request.json {
         match &failure {
@@ -210,32 +240,79 @@ struct Failed<'a> {
     error: String,
 }
 
-/// An error naming the new listener when something listens on `port` again within `wait`.
-fn respawned(port: u16, wait: Duration, relist: &impl Fn() -> Result<Vec<Listener>>) -> Result<()> {
+/// An error naming the new listener when something that relates to the stopped processes
+/// listens on `port` again within `wait`: it is in a group that was stopped whole, or a
+/// process that was in a stopped group and stayed started it. An unrelated process that took
+/// the freed port is only noted, on stderr with `--json`.
+fn respawned(
+    port: u16,
+    wait: Duration,
+    stop: &Stop,
+    relist: &impl Fn() -> Result<Vec<Listener>>,
+    json: bool,
+) -> Result<()> {
     let until = Instant::now() + wait;
     loop {
-        let again = relist()?.into_iter().find(|listener| listener.port == port);
-        if let Some(listener) = again {
-            let Some(pid) = listener.pid else {
-                bail!("port {port} listens again, held by another user's process");
-            };
-            let command = listener.command.as_deref().unwrap_or("-");
-            let parent = table().iter().find(|entry| entry.pid == pid).map(|entry| entry.parent);
-            let by = parent.map_or(String::new(), |parent| {
-                let parent_command = slots::process(parent).command;
-                let parent_command = parent_command.as_deref().unwrap_or("-");
-                format!(", respawned by its parent pid {parent} {parent_command}")
+        let again: Vec<Listener> =
+            relist()?.into_iter().filter(|listener| listener.port == port).collect();
+        if !again.is_empty() {
+            let table = table();
+            let related = again
+                .iter()
+                .find(|listener| listener.pids.iter().any(|&pid| restarted(pid, stop, &table)));
+            if let Some(listener) = related {
+                let pid = listener.pid.expect("a related listener has a pid");
+                let command = listener.command.as_deref().unwrap_or("-");
+                let parent = table.iter().find(|entry| entry.pid == pid).map(|e| e.parent);
+                let by = parent.map_or(String::new(), |parent| {
+                    let parent_command = listen::described(&[parent]);
+                    let parent_command =
+                        parent_command.get(&parent).and_then(|process| process.command.as_deref());
+                    let parent_command = parent_command.unwrap_or("-");
+                    format!(", respawned by its parent pid {parent} {parent_command}")
+                });
+                bail!(
+                    "port {port} listens again: pid {pid} {command}{by}; stop its supervisor too, \
+                     or it keeps starting the server"
+                );
+            }
+            let holder = &again[0];
+            let who = holder.pid.map_or("another user's process".into(), |pid| {
+                format!("pid {pid} {}", holder.command.as_deref().unwrap_or("-"))
             });
-            bail!(
-                "port {port} listens again: pid {pid} {command}{by}; stop its supervisor too, \
-                 or it keeps starting the server"
-            );
+            let note = format!("port {port} now held by {who}, not a restart");
+            if json {
+                eprintln!("{note}");
+            } else {
+                println!("{note}");
+            }
+            return Ok(());
         }
         if Instant::now() >= until {
             return Ok(());
         }
         thread::sleep(Duration::from_millis(100));
     }
+}
+
+/// Whether the new process `pid` is the stopped server again: it is in a group stopped whole,
+/// or one of its ancestors was in a stopped group and still runs.
+fn restarted(pid: i32, stop: &Stop, table: &[Entry]) -> bool {
+    let mut at = pid;
+    for _ in 0..256 {
+        let Some(entry) = table.iter().find(|entry| entry.pid == at) else { return false };
+        if at == pid && stop.groups.contains(&entry.group) {
+            return true;
+        }
+        if at != pid && stop.members.contains(&at) && !entry.zombie {
+            return true;
+        }
+        if entry.parent <= 1 {
+            return false;
+        }
+        at = entry.parent;
+    }
+    false
 }
 
 fn line(result: &Stopped) -> String {
@@ -262,8 +339,8 @@ fn name_of(key: &str) -> &str {
     key.get(super::PREFIX.len() + 17..).unwrap_or(key)
 }
 
-/// Whether `cwd` (the listener's `worktree`) is in a git worktree other than `here`, the current project's repository
-/// root. A directory outside any git tree, or one that was removed, is in none; with no current
+/// Whether `cwd` (the listener's `worktree`) is in a git worktree other than `here`, the
+/// current project's repository root. A directory outside any git tree, or one that was removed, is in none; with no current
 /// project every git tree is another.
 fn another(cwd: Option<&Path>, here: Option<&Path>) -> bool {
     let Some(cwd) = cwd else { return false };
@@ -281,15 +358,26 @@ fn group(pid: i32) -> i32 {
     unsafe { libc::getpgid(pid) }
 }
 
-/// The name of the container port forwarder the command is, when it is one.
-fn forwarder(command: Option<&str>) -> Option<String> {
-    let command = command?;
-    let program = command.split_whitespace().next()?;
-    let name = program.rsplit('/').next()?;
-    // Docker Desktop's processes live under a path with spaces: `Docker.app/.../com.docker.backend`.
-    let desktop = command.contains("/com.docker.");
-    (FORWARDERS.contains(&name) || name.starts_with("com.docker.") || desktop)
-        .then(|| name.to_owned())
+/// The file name of the container port forwarder that process `pid` runs, when it is one. Only
+/// the program counts, never an argument: its executable on Linux, and the program of the
+/// command line (the first word, or the path up to the first space after `.app/`).
+fn forwarder(pid: i32, command: Option<&str>) -> Option<String> {
+    let exe = std::fs::read_link(format!("/proc/{pid}/exe")).ok();
+    let exe = exe.map(|exe| exe.to_string_lossy().trim_end_matches(" (deleted)").to_owned());
+    let command = command.map(|command| match command.find(".app/") {
+        Some(app) => {
+            let from = app + ".app/".len();
+            let end = command[from..].find(' ').map_or(command.len(), |space| from + space);
+            &command[..end]
+        }
+        None => command.split_whitespace().next().unwrap_or(""),
+    });
+    [exe.as_deref(), command]
+        .into_iter()
+        .flatten()
+        .filter_map(|program| program.rsplit('/').next())
+        .find(|name| FORWARDERS.contains(name) || name.starts_with("com.docker."))
+        .map(str::to_owned)
 }
 
 /// The refusal for a port a container forwarder holds, naming the container when docker shows it.

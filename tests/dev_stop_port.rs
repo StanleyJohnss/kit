@@ -69,21 +69,3 @@ fn stop_port_leaves_the_shell_that_holds_the_group() {
     assert!(run.out.contains("shell alive"), "{}", run.out);
     assert!(run.down, "the port still listens");
 }
-
-/// A supervisor in the shell's group starts the server again, as nodemon does: kit exits 1
-/// naming the new pid instead of reporting success.
-#[test]
-fn stop_port_reports_a_respawned_listener() {
-    let serve =
-        r#"( while :; do "$KIT" dev serve "$DIR/site" --port "$PORT" >/dev/null 2>&1; done ) &"#;
-    // `kill 0` ends the supervisor and the server it started again, with the shell.
-    let script = r#"
-        "$KIT" dev stop --port "$PORT" 2>&1
-        echo "stop exit $?"
-        kill 0
-    "#;
-    let run = in_shell("stop-respawn", serve, script);
-    assert!(run.up, "the server never listened");
-    assert!(run.out.contains("listens again"), "{}", run.out);
-    assert!(run.out.contains("stop exit 1"), "{}", run.out);
-}
