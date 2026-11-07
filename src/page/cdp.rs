@@ -34,8 +34,8 @@ use chromiumoxide::cdp::browser_protocol::network::{
 };
 use chromiumoxide::cdp::browser_protocol::page::{
     AddScriptToEvaluateOnNewDocumentParams, CaptureScreenshotFormat, CaptureScreenshotParams,
-    EventLifecycleEvent, FontFamilies, FrameId, GetFrameTreeParams, GetLayoutMetricsParams,
-    GetNavigationHistoryParams, NavigateToHistoryEntryParams, ReloadParams,
+    EventFrameNavigated, EventLifecycleEvent, FontFamilies, FrameId, GetFrameTreeParams,
+    GetLayoutMetricsParams, GetNavigationHistoryParams, NavigateToHistoryEntryParams, ReloadParams,
     RemoveScriptToEvaluateOnNewDocumentParams, ScriptIdentifier, SetFontFamiliesParams, Viewport,
 };
 use chromiumoxide::cdp::browser_protocol::target::GetTargetsParams;
@@ -96,6 +96,9 @@ pub struct Tab {
     frame: Mutex<Option<Frame>>,
     /// The time each call to the page gets, shared with its `page::Page`.
     bound: Arc<Bound>,
+    /// The task that drops `--auth`'s localStorage script of each origin whose top document
+    /// commits, stopped with the tab.
+    seeding: Mutex<Option<Listening>>,
 }
 
 /// A frame's document: its execution context, and the frame elements that hold it from the top
@@ -156,7 +159,7 @@ pub(crate) const HOLDER_BOX: &str = "function (x, y) {
 
 impl Tab {
     pub(crate) fn new(page: Page, context: BrowserContextId, bound: Arc<Bound>) -> Tab {
-        Tab { page, context, frame: Mutex::new(None), bound }
+        Tab { page, context, frame: Mutex::new(None), bound, seeding: Mutex::new(None) }
     }
 
     /// Sends `command` within the time the page's bound gives a call (`execute`).
@@ -380,19 +383,59 @@ impl Tab {
             agent.accept_language = Some(tag.clone());
             self.execute(agent).await?;
         }
+        if let Some(auth) = &setup.auth {
+            self.seed(auth).await?;
+        }
         for script in super::scripts(setup, Engine::Chromium, view) {
             self.execute(AddScriptToEvaluateOnNewDocumentParams::new(script)).await?;
         }
         // The session's cookies once per tab, so one the site renews stays renewed. Chromium's
         // refusal may quote them; a timeout or a lost connection does not.
         if let Some(auth) = &setup.auth {
-            let cookies = cookie_params(&auth.cookies(Engine::Chromium)?)?;
+            let cookies = auth.cookies(Engine::Chromium)?;
+            let cookies = cookie_params(&cookies).map_err(|error| auth.context(error))?;
             match self.execute(SetCookiesParams::new(cookies)).await {
                 Ok(_) => {}
                 Err(CdpError::Chrome(_)) => return Err(auth.refused(Engine::Chromium)),
                 Err(error) => return Err(error.into()),
             }
         }
+        Ok(())
+    }
+
+    /// Adds the localStorage script of each origin `auth` has items for, first, so it runs
+    /// before the page's other scripts, and drops it once a top document of the origin commits.
+    /// A script that could not be dropped seeds the next top document of its origin again, with
+    /// a warning.
+    async fn seed(&self, auth: &super::auth::Auth) -> Result<()> {
+        let mut seeds = std::collections::HashMap::new();
+        for (origin, script) in auth.seeds() {
+            let added = self.execute(AddScriptToEvaluateOnNewDocumentParams::new(script)).await?;
+            seeds.insert(origin, added.result.identifier.clone());
+        }
+        if seeds.is_empty() {
+            return Ok(());
+        }
+        let mut navigated = self.page.event_listener::<EventFrameNavigated>().await?;
+        let page = self.page.clone();
+        let task = tokio::spawn(async move {
+            while let Some(event) = navigated.next().await {
+                let frame = &event.frame;
+                let origin = super::auth::origin(&frame.url).filter(|_| frame.parent_id.is_none());
+                let Some((origin, id)) = origin.and_then(|origin| seeds.remove_entry(&origin))
+                else {
+                    continue;
+                };
+                let removed = page.execute(RemoveScriptToEvaluateOnNewDocumentParams::new(id));
+                if removed.await.is_err() {
+                    super::auth::undropped(&origin);
+                }
+                if seeds.is_empty() {
+                    break;
+                }
+            }
+        });
+        *self.seeding.lock().unwrap() = Some(Listening(task));
         Ok(())
     }
 
@@ -672,7 +715,8 @@ impl Tab {
         if cookies.is_empty() {
             return Ok(());
         }
-        self.execute(SetCookiesParams::new(cookie_params(cookies)?))
+        let cookies = cookie_params(cookies).map_err(|error| anyhow!("[page] cookies: {error}"))?;
+        self.execute(SetCookiesParams::new(cookies))
             .await
             .map_err(|error| anyhow!("[page] cookies: {error}"))?;
         Ok(())
@@ -989,8 +1033,8 @@ fn cookie_params(cookies: &[Cookie]) -> Result<Vec<CookieParam>> {
                 _ => CookieSameSite::Lax,
             });
         }
-        // The builder names a missing field, never a value.
-        set.build().map_err(|error| anyhow!("a cookie: {error}"))
+        // The builder names a missing field, never a name or value.
+        set.build().map_err(|error| anyhow!(error))
     });
     cookies.collect()
 }
@@ -1063,6 +1107,19 @@ pub(crate) fn moves(from: [f64; 2], to: [f64; 2]) -> impl Iterator<Item = [f64; 
     })
 }
 
+/// The failure of a point in a frame that left the page, as `through` reports it, which `downcast_ref`
+/// tells from a point the parents' documents do not show.
+#[derive(Debug)]
+pub(crate) struct FrameGone;
+
+impl std::fmt::Display for FrameGone {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the frame left the page")
+    }
+}
+
+impl std::error::Error for FrameGone {}
+
 /// `at`, a point of the visual viewport of the innermost frame `holders` hold, as a point of the
 /// page's visual viewport in its CSS pixels, which mouse and touch input take at any zoom, and
 /// that viewport's width, height and scale once a frame element was passed. `held` calls
@@ -1081,7 +1138,7 @@ pub(crate) async fn through<H>(
         let value = held(holder, [x, y]).await?;
         let seen = value.and_then(|value| serde_json::from_value::<Seen>(value).ok());
         let Some(seen) = seen else {
-            return Err(Stop::Failed(anyhow!("the frame left the page")));
+            return Err(Stop::Failed(FrameGone.into()));
         };
         let why = match seen.6.as_deref() {
             None => None,

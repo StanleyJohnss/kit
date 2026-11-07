@@ -35,7 +35,7 @@ transcript study AGENTS.md describes.
 - `--project DIR|NAME` finds the project from DIR instead of the current directory. A value
   that is no directory is a project name, a folder of `~/dev` or else of `~/Documents/Codex`:
   `--project toolkit` works from anywhere. A name found in neither exits 2 with the closest
-  names. `kit sessions` also takes the name of a project with no folder: its `grep`, `cmds` and `scripts` read the transcripts of that
+  names. `kit sessions` also takes the name of a project with no folder: its `grep`, `cmds`, `scripts` and `gaps` read the transcripts of that
   project, else of the project around the current directory, and with `--all` (or outside any
   project) of every project. `--json` prints the results as JSON. Both go before or after the
   command, and for `kit run` before its program.
@@ -203,29 +203,45 @@ transcript study AGENTS.md describes.
   - Playwright's storage state: `cookies` as given (domain, path, expires, httpOnly, secure,
     sameSite), set as Playwright's `addCookies` sets them, a domain with a leading dot for
     its subdomains too and one without it for that host alone, and the `localStorage` of
-    `origins`, set before the page's scripts in the first document of each origin a tab
-    opens, so a value the page renews or clears, at a logout, stays as the page left it;
+    `origins` (entries of one origin merge, a later item winning), set before the page's
+    scripts, `[page] init` included, in the first top document of each origin a tab shows,
+    after a redirect or a click to another origin too; a value the page renews or clears
+    later, at a logout, stays as the page left it. A first document that cannot run the
+    script, such as one a CSP sandbox keeps from storage, uses it up all the same;
   - a Netscape cookie file as `curl -c` or Python's `MozillaCookieJar` writes it,
     `#HttpOnly_` lines included; an expiry of 0 or none is a session cookie.
 
-  Each tab gets the file's cookies once, before its first page, so a session the site renews
-  stays renewed in that tab; the next tab starts from the file again, so a session whose
-  refresh token is used once and replaced (rotation) can be signed out by a later tab
-  replaying the old one: take a fresh file for each call there. The cookies win over
-  `[page] cookies` of the same name on the same host. Only the browser tabs get the session:
-  `kit site check`'s link, image, robots and sitemap requests go without it, so a link to
-  `/logout` cannot end it, and `--live` checks production as crawlers see it, signed out;
-  `--auth` without TARGET or `--serve` exits 2. Expired cookies are dropped with one warning
-  that counts them. A malformed file exits 2 naming its line or key, and so does a cookie
-  the browser would refuse: a `__Secure-` or `__Http-` name without Secure, `__Http-` or
-  `__Host-Http-` without HttpOnly, `__Host-` without Secure, the path `/` and a host-only
-  domain. A target that is a file exits 2 too: a session needs an http or https page.
-  Session files hold secrets: kit prints none of their values, or a cookie name that could
-  hold one (with `=`, `;`, whitespace or control characters), in text, `--json`, errors or
-  warnings, and a FILE inside a git repository that git does not ignore, or cannot be asked
-  about, exits 2; keep it in `runtime/` or the job's tmp folder. A `save-auth` step of
-  `kit shot --steps --save-auth` writes the storage state of a sign-in through a form
-  (docs/commands/steps.md).
+  Stored cookies and localStorage go only to the session hosts: the browsed hosts (the
+  target, the servers of `--serve` and `--compare`, every page a steps file opens) and their
+  site family, which for a host of three labels or more that is not an IP address or
+  `localhost` is its parent (the host without its first label) and every host under it, so
+  `app.example.com` takes cookies of `example.com` and `api.example.com`. On a three-label
+  public suffix such as `example.co.uk` the family is the whole suffix. A cookie goes in when
+  its domain, without the leading dot, is in that set, an origin's localStorage when its host
+  is; kit leaves out the others with one warning that counts them. Each
+  tab gets the cookies once, before its first page, so a cookie the site renews stays
+  renewed in that tab. Within one call every new tab starts again from the file, so a site
+  that rotates refresh tokens (each refresh replaces the token and revokes the old one) may
+  sign the session out once the first tab refreshes it, and the later tabs fail; running
+  them one at a time does not help. For such a site take a file whose access token is
+  still valid, so that no tab needs to refresh. The cookies win over `[page] cookies` of the
+  same name on the same host. Only the browser tabs get the session: `kit site check`'s
+  HTTP requests go without it, so a link to `/logout` cannot end it, and `--live` checks
+  production as crawlers see it, signed out; `--auth` without TARGET or `--serve` exits 2.
+  Expired cookies are dropped with one warning that counts them. A malformed file exits 2
+  naming its line (Netscape), an index such as `cookies[3]`, or "one of its keys", and so
+  does a cookie the browser would refuse: a `__Secure-` or `__Http-` name without Secure,
+  `__Http-` or `__Host-Http-` without HttpOnly, `__Host-` without Secure, the path `/` and
+  a host-only domain. A target that is a file exits 2 too: a session needs an http or https
+  page. Session files hold secrets: kit prints none of their values or cookie names, in
+  text, `--json`, errors or warnings. A FILE inside a git repository that git does not
+  ignore exits 2, and so does one kit cannot ask git about (a broken `.git`, dubious
+  ownership, a name that is not UTF-8); without git it exits 3. kit asks git in the file's
+  folder, across filesystems and without the `GIT_DIR`, `GIT_WORK_TREE`, `GIT_INDEX_FILE`
+  and `GIT_CEILING_DIRECTORIES` of its environment, and only git's "not a git repository"
+  lets a file through unasked. Keep it in `runtime/` or the job's tmp folder. A `save-auth`
+  step of `kit shot --steps --save-auth` writes the storage state of a sign-in through a
+  form (docs/commands/steps.md).
 - The browser commands share one Chromium per machine, one per executable, switches (the proxy
   among them) and rendering environment: `TZ`, `LANG`, `LANGUAGE`, `LC_*` and `FONTCONFIG_*`,
   which Chromium takes from the command that starts it, so a command with other values gets a
@@ -272,11 +288,16 @@ transcript study AGENTS.md describes.
   it gets the lock and makes the directory again. A leftover `.removing-` directory whose
   process is gone, or older than 7 days, goes at the next sweep. The sweep runs on a thread
   beside the start and never fails or delays the command.
-- Commands that use the browser take one of the machine's browser slots, a flock on
-  `<state>/slots/browser-N.lock`, which bounds the commands, and so the tabs, in the shared
-  Chromium at once; `kit film render --jobs N` takes one per tab. There are `KIT_BROWSER_SLOTS` slots, by default half the cores and at
-  least 2. A command that waits for a slot says so on stderr and gives up after its
-  `--timeout`, exiting with 1.
+- Commands that use the browser take a browser slot per tab they run at once, a flock on
+  `<state>/slots/browser-N.lock`, which bounds the tabs in the shared Chromium and WebKit at
+  once. A command waits for its first slot, says so on stderr after a second and gives up
+  after its `--timeout`, exiting with 1. `kit shot` and `kit probe` run up to `--jobs N` views
+  at once (4 by default, 1 with `[page] setup`), each a target at one width, scheme and engine
+  in a tab of its own: they take more slots only while they are free and no other command
+  waits for its turn, run on those they got, start the next view as a tab frees up and let go
+  of the slots the remaining views no longer need; `--jobs 1` is the old order. `kit film
+  render --jobs N` waits for one slot per tab. There are `KIT_BROWSER_SLOTS` slots, by default
+  half the cores and at least 2.
 - `kit film render`, `film web` and `film probe` take one of the machine's video slots,
   `<state>/slots/video-N.lock`, for their x264 encode or full decoding pass, and cap ffmpeg's
   decoder, filters (`-filter_threads`) and encoder at `-threads` of the cores divided by the

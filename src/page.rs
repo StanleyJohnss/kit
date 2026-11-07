@@ -1,8 +1,8 @@
 //! Opening a page and waiting until it is ready, the same way for every browser command:
-//! network idle, an element to wait for, fonts and a pause, and a fresh start when the dev
+//! network idle, an element to wait for, fonts and a still layout, and a fresh start when the dev
 //! server reloads the page.
 
-use std::cell::{Cell, RefCell};
+use std::cell::Cell;
 use std::collections::HashSet;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
@@ -30,8 +30,28 @@ pub mod route;
 use net::{Listening, Net};
 use route::{Route, Routing};
 
-/// The pause once fonts have loaded, unless a command is told otherwise.
-pub const SETTLE: Duration = Duration::from_millis(400);
+/// What a page waits for once fonts have loaded, unless a command is told otherwise.
+pub const SETTLE: Settle = Settle::Still;
+
+/// The longest `Settle::Still` waits, and the fixed pause kit used to make.
+pub const PAUSE: Duration = Duration::from_millis(400);
+
+/// The wait once fonts have loaded.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Settle {
+    /// Until the page's finite animations and transitions have ended and its layout has held
+    /// still for two frames, `PAUSE` at most.
+    Still,
+    /// A fixed pause, as `--settle MS` asks.
+    Pause(Duration),
+}
+
+impl Settle {
+    /// `--settle MS`.
+    pub fn ms(ms: u64) -> Settle {
+        Settle::Pause(Duration::from_millis(ms))
+    }
+}
 
 /// How long a step waits for the document request of a page that announced it is leaving: a
 /// `beforeunload` that runs longer, or a leave that never sends one, no longer holds it.
@@ -470,8 +490,8 @@ pub struct Load {
     pub wait_for: Option<String>,
     /// A JavaScript expression to wait for until it is truthy, after `wait_for`.
     pub wait_js: Option<String>,
-    /// The pause once fonts have loaded.
-    pub settle: Duration,
+    /// The wait once fonts have loaded.
+    pub settle: Settle,
     /// The bound on the load and network idle.
     pub timeout: Duration,
     /// Scripts, cookies and emulation the page gets before it loads.
@@ -493,6 +513,18 @@ pub struct Visit<T> {
     pub value: T,
     pub warnings: Vec<String>,
     pub errors: Vec<String>,
+    pub timings: Timings,
+}
+
+/// How long the parts of a visit took before its work.
+#[derive(Clone, Copy, Default)]
+pub struct Timings {
+    /// The tab, `[page] setup` and the navigation, the attempts a reload ended included.
+    pub load: Duration,
+    /// Network idle.
+    pub quiet: Duration,
+    /// The element and expression to wait for, fonts, the pause and `--freeze-scripts`.
+    pub settle: Duration,
 }
 
 /// `path` joined to `base` when it is a path on that site. An absolute URL or `//host` names a
@@ -588,8 +620,7 @@ impl Browser<'_> {
                 Driver::Webkit(browser.page(view, setup, bound.clone()).await?)
             }
         };
-        let (routes, shut, seeded) = (Routing::default(), Cell::new(false), RefCell::default());
-        Ok(Page { driver, routes, bound, shut, seeded })
+        Ok(Page { driver, routes: Routing::default(), bound, shut: Cell::new(false) })
     }
 }
 
@@ -662,8 +693,6 @@ pub struct Page {
     bound: Arc<bound::Bound>,
     /// Whether `shut` closed the page already, which leaves `close` nothing to do.
     shut: Cell<bool>,
-    /// The origins the page has opened a document of, whose `--auth` localStorage is set.
-    seeded: RefCell<HashSet<String>>,
 }
 
 enum Driver {
@@ -1026,24 +1055,6 @@ impl Page {
         }
     }
 
-    /// Opens `url` as `goto` does, the first time the page opens its origin with `--auth`'s
-    /// localStorage items for it set before the page's scripts. The script that sets them goes
-    /// once the navigation is done, so a later document, after a logout that cleared them, does
-    /// not get them back.
-    async fn open_url(&self, setup: &Setup, url: &str, deadline: Instant) -> Result<()> {
-        let origin = url::Url::parse(url).map(|url| url.origin().ascii_serialization());
-        let first =
-            origin.as_ref().is_ok_and(|origin| self.seeded.borrow_mut().insert(origin.clone()));
-        let script = (setup.auth.as_ref().zip(origin.ok()))
-            .filter(|_| first)
-            .and_then(|(auth, origin)| auth.storage(&origin));
-        let Some(script) = script else { return self.goto(url, deadline).await };
-        let id = self.add_script(script).await?;
-        let opened = self.goto(url, deadline).await;
-        self.remove_script(&id).await?;
-        opened
-    }
-
     /// Reports the main frame's documents, the requests and the page's errors to `net` until
     /// the `Listening` is dropped.
     pub async fn listen(&self, net: Arc<Mutex<Net>>) -> Result<Listening, Stop> {
@@ -1098,10 +1109,14 @@ pub async fn visit<'a, T>(
     let work = async |page: &Page, _: &Watch| work(page).await;
     let browser = browser.into();
     let prelude = Prelude::new(&load.url, load.timeout, &load.setup)?;
+    let started = Instant::now();
     retry(browser, view, &load.setup, deadline, async |page| {
         let warnings = prelude.run(page, deadline).await?;
+        // The load takes in each attempt's tab and setup, and the attempts a reload ended.
+        let before = started.elapsed();
         let mut visit = open(page, load, deadline, &work).await?;
         visit.warnings.splice(0..0, warnings);
+        visit.timings.load += before;
         Ok(visit)
     })
     .await
@@ -1159,7 +1174,7 @@ impl Prelude {
                     url: url.into(),
                     wait_for: None,
                     wait_js: None,
-                    settle: Duration::ZERO,
+                    settle: Settle::Pause(Duration::ZERO),
                     timeout,
                     setup: pages.clone(),
                 })),
@@ -1384,6 +1399,7 @@ async fn open_with<T>(
     work: &impl AsyncFn(&Page, &Watch) -> Result<T, Stop>,
     follows: bool,
 ) -> Result<Visit<T>, Stop> {
+    let started = Instant::now();
     page.bound(deadline, load.timeout);
     let net = Arc::new(Mutex::new(Net::default()));
     let _listening = page.listen(net.clone()).await?;
@@ -1416,9 +1432,10 @@ async fn open_with<T>(
     } else {
         // The network-idle wait below decides whether the page came: it fails when no document
         // arrived and goes on with a busy page and a warning.
-        let opened = page.open_url(&load.setup, &load.url, deadline).await;
+        let opened = page.goto(&load.url, deadline).await;
         opened.map_err(|error| anyhow!("opening {}: {error}", load.bare_url()))?;
     }
+    let loaded = Instant::now();
     let watch = Watch {
         load: load.clone(),
         net,
@@ -1431,10 +1448,13 @@ async fn open_with<T>(
         watch.idle(None, seen, deadline, &load.bare_url()).await?
     };
     *watch.document.lock().unwrap() = (document, watch.net.lock().unwrap().requested());
+    let idled = Instant::now();
     let ready = match watch.ready(page, deadline, &load.bare_url()).await {
         Ok(()) => watch.freeze(page, deadline).await,
         Err(stop) => Err(stop),
     };
+    let timings =
+        Timings { load: loaded - started, quiet: idled - loaded, settle: idled.elapsed() };
     // The work after the load gets a --timeout of its own, as a script that waits in the page;
     // a setup page's, which only reads its status, stays within the setup's deadline.
     if !follows {
@@ -1478,7 +1498,7 @@ async fn open_with<T>(
     // The listener task takes the errors the browser already sent before the list is read.
     tokio::task::yield_now().await;
     let errors = watch.net.lock().unwrap().errors().to_vec();
-    Ok(Visit { value, warnings: watch.warnings.into_inner().unwrap(), errors })
+    Ok(Visit { value, warnings: watch.warnings.into_inner().unwrap(), errors, timings })
 }
 
 /// The main frame's documents while a visit's work runs, so that a step that navigates can wait
@@ -1523,7 +1543,7 @@ impl Watch {
     }
 
     /// Waits until the document of the pending navigation is ready as after `open`: network
-    /// idle, the element to wait for, fonts and the pause. Returns false when no navigation is
+    /// idle, the element to wait for, fonts and the settle. Returns false when no navigation is
     /// pending, or when its requests all ended without a document, as a `mailto:` link, a
     /// download or an answer with no content do. One that failed otherwise is an error.
     pub async fn follow(&self, page: &Page, deadline: Instant) -> Result<bool, Stop> {
@@ -1547,7 +1567,7 @@ impl Watch {
     }
 
     /// `--freeze-scripts`, once the page is ready: stops its clock with `clock::pause`, then
-    /// waits again for the network, fonts and the pause, since the timers that ran may have
+    /// waits again for the network, fonts and the settle, since the timers that ran may have
     /// started requests. A page those timers navigated is followed and taken as it is, with its
     /// scripts running and a warning, rather than started over.
     async fn freeze(&self, page: &Page, deadline: Instant) -> Result<(), Stop> {
@@ -1694,8 +1714,8 @@ pub fn trusted_origin(url: &url::Url) -> bool {
         }
 }
 
-/// A cookie, path `/`, for the host of the page at `url` in `engine`, from `from`'s name and
-/// value. Chromium sends Secure cookies to https and loopback origins, WebKit to https alone, as
+/// A cookie, path `/`, for the host of the page at `url` in `engine`, with a name and value
+/// `from` names in messages. Chromium sends Secure cookies to https and loopback origins, WebKit to https alone, as
 /// Playwright sets them; a name with a Secure prefix on another origin exits 2, since the
 /// engine refuses or never sends it there.
 fn host_cookie(
@@ -1715,8 +1735,7 @@ fn host_cookie(
             Engine::Chromium => "https or a loopback host",
             Engine::Webkit => "https under WebKit",
         };
-        let name = auth::named(name).unwrap_or("a name with a Secure prefix");
-        return Err(usage(format!("{from}: {name} needs {needs}, not {origin}")));
+        return Err(usage(format!("{from} needs {needs}, not {origin}")));
     }
     Ok(Cookie {
         url: url.to_string(),
@@ -1742,7 +1761,7 @@ pub fn cookies_for(setup: &Setup, engine: Engine, url: &str) -> Result<Vec<Cooki
         !setup.auth.as_ref().is_some_and(|auth| auth.covers(name, &parsed))
     };
     let cookie = |(name, value): &(String, String)| {
-        host_cookie("[page] cookies", engine, &parsed, (name, value), false)
+        host_cookie(&format!("[page] cookies: {name}"), engine, &parsed, (name, value), false)
     };
     setup.cookies.iter().filter(own).map(cookie).collect()
 }
@@ -1871,7 +1890,7 @@ fn same_document(shown: &str, url: &str) -> bool {
 }
 
 /// The steps once the network is idle: Chromium's error page, the element to wait for, fonts
-/// and the pause. `name` is the page in messages.
+/// and the settle. `name` is the page in messages.
 async fn ready(
     page: &Page,
     load: &Load,
@@ -1900,7 +1919,7 @@ async fn ready(
     settle(page, load, deadline, warnings).await
 }
 
-/// The end of `ready`: fonts, then the pause.
+/// The end of `ready`: fonts, then `load.settle`.
 async fn settle(
     page: &Page,
     load: &Load,
@@ -1916,9 +1935,99 @@ async fn settle(
         }
         Err(_) => warnings.lock().unwrap().push("fonts were still loading".into()),
     }
-    tokio::time::sleep(load.settle).await;
+    match load.settle {
+        Settle::Pause(pause) => tokio::time::sleep(pause).await,
+        Settle::Still => {
+            // The script ends itself at `PAUSE`. A page too busy to answer by `STILL_BOUND` goes
+            // on as after the fixed pause, once kit has told the script to stop; a script that
+            // failed in the page makes the fixed pause kit used to make instead.
+            let start = Instant::now();
+            let script = format!("{STILL}({})", PAUSE.as_millis());
+            let still = evaluate::<Option<bool>>(page, script);
+            match tokio::time::timeout(STILL_BOUND, still).await {
+                Ok(still) => {
+                    if still?.is_none() {
+                        tokio::time::sleep(PAUSE.saturating_sub(start.elapsed())).await;
+                    }
+                }
+                Err(_) => {
+                    let stop = "globalThis[Symbol.for('kit.still.stop')]?.(), true";
+                    let stop = evaluate::<bool>(page, stop.into());
+                    let _ = tokio::time::timeout(Duration::from_millis(100), stop).await;
+                }
+            }
+        }
+    }
     Ok(())
 }
+
+/// How long kit waits for `STILL`, which ends itself at `PAUSE`, before it goes on without it.
+const STILL_BOUND: Duration = PAUSE.saturating_add(Duration::from_millis(200));
+
+/// `Settle::Still`, a function of the most milliseconds it waits: resolves to true once no
+/// finite animation or transition on the document's timeline runs, no element or text changed,
+/// the window did not scroll and every HTML element's layout box stayed where it was, for two
+/// frames in a row, to false when the time ran out first or kit stopped it, and to null when
+/// it failed. An infinite animation, a scroll-driven one, a transform (which leaves the layout
+/// box alone) and SVG geometry do not hold it. Frames, timers and time come from the browser's
+/// own `requestAnimationFrame`, `setTimeout` and `performance`, which kit's clock keeps in
+/// `builtins` when it replaces them. A timer ends the wait at the bound even when no frame
+/// comes, and `globalThis[Symbol.for('kit.still.stop')]()` ends it at once.
+const STILL: &str = "(async (most) => {
+  let observer;
+  let timer;
+  const builtins = globalThis.__pwClock?.builtins ?? globalThis;
+  const key = Symbol.for('kit.still.stop');
+  let stop;
+  try {
+    let over = false;
+    const end = new Promise((resolve) => {
+      timer = builtins.setTimeout(resolve, most);
+      stop = resolve;
+    });
+    globalThis[key] = stop;
+    end.then(() => (over = true));
+    const frame = () =>
+      Promise.race([new Promise((resolve) => builtins.requestAnimationFrame(resolve)), end]);
+    const moving = () =>
+      document.getAnimations().some((animation) => {
+        if (animation.playState !== 'running') return false;
+        if (!(animation.timeline instanceof DocumentTimeline)) return false;
+        return animation.effect?.getComputedTiming().endTime !== Infinity;
+      });
+    const layout = () => {
+      const root = document.documentElement;
+      let hash = 0;
+      const add = (value) => (hash = (Math.imul(hash, 31) + Math.round(value * 4)) | 0);
+      [root?.scrollWidth ?? 0, root?.scrollHeight ?? 0, scrollX, scrollY].forEach(add);
+      for (const node of document.querySelectorAll('*')) {
+        if (!(node instanceof HTMLElement)) continue;
+        [node.offsetLeft, node.offsetTop, node.offsetWidth, node.offsetHeight].forEach(add);
+      }
+      return hash;
+    };
+    let changed = false;
+    observer = new MutationObserver(() => (changed = true));
+    const all = { subtree: true, childList: true, attributes: true, characterData: true };
+    observer.observe(document, all);
+    let last = layout();
+    let still = 0;
+    while (true) {
+      await frame();
+      if (over) return false;
+      const now = layout();
+      still = changed || moving() || now !== last ? 0 : still + 1;
+      [changed, last] = [false, now];
+      if (still === 2) return true;
+    }
+  } catch {
+    return null;
+  } finally {
+    builtins.clearTimeout(timer);
+    observer?.disconnect();
+    if (globalThis[key] === stop) delete globalThis[key];
+  }
+})";
 
 /// `shown(node)`: whether an element is visible, as Playwright's `visible` state: a box that is
 /// not empty and no `visibility: hidden`. An element with `display: contents` has no box, and

@@ -35,8 +35,8 @@ been tried; the Mac's is unverified.
 
 TARGET is a site such as `localhost:4321` or `https://example.com`. `--serve[=NAME]` checks the
 project's dev server NAME of `[dev.servers]` (`web`, the `[dev]` command, by default) in its
-place, as in `kit shot`: the one this worktree runs, or one kit starts and stops after the
-results have printed. `--live` checks a production site over HTTP as well, or alone. The pages
+place, as in `kit shot`: the one this worktree runs, or one kit starts and keeps warm for the
+next call. `--live` checks a production site over HTTP as well, or alone. The pages
 are, in order:
 
 - `--page PATH`, repeated for more pages, on TARGET, the dev server and `--live` alike, each
@@ -168,9 +168,14 @@ kit: problems on 4 of 22 pages
   (where the cookies are Secure), only to https or loopback URLs on it. `[page] setup` is not
   replayed for these requests, so a link that needs the login a setup step makes gets the
   answer a guest gets. `--auth`'s session never goes with them either, so a link to
-  `/logout` cannot end it; under `--auth`, a link on TARGET's host that fails with 401 or
-  403, or after a redirect to another path, and a made-up page that answers 401 or 403,
-  print as notes ending `not checked: needs the session` instead of problems. A GET that
+  `/logout` cannot end it. Under `--auth` kit does not ask the made-up page, and a link on a
+  session host (the browsed host and its site family, as "Common flags and files" of
+  docs/commands.md defines them) is a problem only when it answers 404, 410 or 5xx or fails
+  to load: any other status, such as a 401 or a 403 a guest gets, goes into one note on the
+  first page, with a count and no URLs: `3 links on session hosts asked without the
+  session: only 404, 410, 5xx and failures count`. A site that answers guests 404 for its
+  signed-in pages shows them as broken links. Links to other hosts are asked as before. A
+  GET that
   answers 5xx or 429, or fails to connect or send other than
   by a timeout, is asked a second time, since a busy site fails some of 8 requests at once;
   after a 5xx or 429 kit waits for its `Retry-After` when that is 5 seconds or less, else 1

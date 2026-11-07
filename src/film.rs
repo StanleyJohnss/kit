@@ -393,7 +393,7 @@ impl Scene {
             url: self.url.clone(),
             wait_for: None,
             wait_js: None,
-            settle: Duration::ZERO,
+            settle: page::Settle::Pause(Duration::ZERO),
             timeout: self.timeout,
             setup: Setup { scripts: vec![format!("window.FILM = {film};")], ..Setup::default() },
         };
@@ -685,7 +685,7 @@ fn render(ctx: &Ctx, args: RenderArgs) -> Result<()> {
     // Every tab reports the same broken asset or page error.
     let mut seen = HashSet::new();
     warnings.retain(|warning| seen.insert(warning.clone()));
-    let file = FileResult { path: out, width, height, bytes, warnings };
+    let file = FileResult { path: out, width, height, bytes, warnings, timings: None };
     print_files(ctx.json, &[file])
 }
 
@@ -1018,7 +1018,7 @@ fn stills(ctx: &Ctx, args: StillsArgs) -> Result<()> {
         let reader =
             image::ImageReader::with_format(std::io::Cursor::new(png), image::ImageFormat::Png);
         let (width, height) = reader.into_dimensions().context("reading a frame")?;
-        files.push(FileResult { path, width, height, bytes, warnings: Vec::new() });
+        files.push(FileResult { path, width, height, bytes, warnings: Vec::new(), timings: None });
         labels.push(format!("{stamp}s"));
     }
     if let Some(first) = files.first_mut() {

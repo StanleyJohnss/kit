@@ -2,7 +2,12 @@
 
 `kit shot TARGET [flags]` takes one screenshot per width and color scheme and prints one line
 per file: path, width×height in pixels, size and warnings; `--json` prints an array of `path`,
-`width`, `height`, `bytes` and `warnings`. It replaces `~/dev/appdock/scripts/shot.mjs` (the
+`width`, `height`, `bytes` and `warnings`, and on each capture (not its strips) `timings` in
+milliseconds: `slot`, the wait for the call's first browser slot and then for a tab to free
+up, so with fewer tabs than views it takes in the views before; `load`, the tab, `[page]
+setup` and the navigation, an attempt a dev server's reload ended included; `quiet`, network
+idle; `settle`, the element and expression to wait for, fonts and the pause; `capture`, kit's
+changes to the page and the screenshot; `encode`, writing the file and its strips. It replaces `~/dev/appdock/scripts/shot.mjs` (the
 vaultly copy differs only in the consent key) and starts Chromium with the switches, emulation
 and full-page sizing of Playwright 1.64, so with the same settings its captures match the
 script's. With `--engine webkit` it takes them in Playwright's WebKit build as well or instead.
@@ -48,15 +53,21 @@ sent, and Chromium's console error about the status is the line's warning.
 the server's `pages` in `[dev.servers.NAME]` when it has them, else `[page] pages`; the
 sitemap is read once the server answers, so its pages are checked only then. NAME
 needs the `=`, so `--serve /pricing` still names the target. When the worktree already runs
-the server, kit waits until it answers and leaves it
-running; otherwise it starts it as `kit dev start` does, waits up to 120 seconds for it, and
-stops it when the command ends, after a failure, Ctrl-C, SIGTERM or SIGHUP too; kit then exits
-with 128 + the signal. One line on stderr says which:
+the server, kit checks that it answers and uses it at once; otherwise it starts it as `kit dev
+start` does and waits up to 120 seconds for it. A server it starts stays up after the command,
+so the next `--serve` in the worktree skips the start: it stops once no kit command has used
+it for 10 minutes (`KIT_DEV_IDLE` seconds, 600 by default), on `kit dev stop`, and on `kit task
+land` or `--drop` of the worktree. Commands running at the same time share it. A server that
+no longer accepts connections, or whose `[dev]` command changed in kit.toml, starts again.
+docs/commands/dev.md has the details. One line on stderr says which:
 
 ```
 $ kit shot --pages --serve --out /tmp/pages
-kit: web http://localhost:44451/ ready after 0.2s, kit stops it after the run
+kit: web http://localhost:44451/ ready after 2.2s, stays up 10m after its last use (kit dev stop)
 /tmp/pages/index-1440.png 1440x900 12 KB
+/tmp/pages/pricing-1440.png 1440x900 13 KB
+$ kit shot --serve /pricing --out /tmp/pages
+kit: web http://localhost:44451/ already up
 /tmp/pages/pricing-1440.png 1440x900 13 KB
 ```
 
@@ -67,9 +78,8 @@ the `[task]` sparse patterns and bootstrap commands of `kit.toml` as `kit task s
 starts the same server there, from this worktree's `kit.toml`, on a port of its own. It shoots
 every page with the same flags into `OUT/current/` and `OUT/<REF>/` (REF as a file name:
 `main~3` is `main-3`), after removing the PNG and JPEG files an earlier run left there and in
-`OUT/diff/`. The two sides are shot at once in the one browser, a context per page, when two of
-the machine's browser slots are free right away; otherwise kit waits for one, as other runs do,
-and shoots the sides one after the other. It compares the two folders as
+`OUT/diff/`. The pages of both sides are views of one run, current first, shot at once up to
+`--jobs` in the one browser, a context per page. It compares the two folders as
 `kit img diff DIR_A DIR_B` does, with the pictures and `sheet.png` of the pages that differ in
 `OUT/diff/`. It prints that comparison's lines instead of the captures, after
 the lines of the captures that carry warnings, such as an HTTP 404 (with `--json` those go to
@@ -77,7 +87,7 @@ stderr as `kit: warning:` lines), and exits 1 when pages differ. When a capture 
 other side stops after the capture it is taking; kit lists the files both sides wrote, current
 first, and exits with the error, and with the other side's error too when both failed,
 comparing nothing. OUT is `--out`, by default `shot/compare-<REF>/` in the output directory.
-kit then stops the servers it started and removes the worktree (`git worktree remove --force
+kit then stops the server it started there and removes the worktree (`git worktree remove --force
 --force`, which also takes the lock an interrupted add leaves; when git cannot
 remove the folder, kit removes it and has git drop the entry; it also drops the entries of its
 earlier temporary worktrees whose folders are gone and whose kit no longer runs, and other
@@ -100,7 +110,8 @@ a run in another PID namespace keeps its own): it stops the bootstrap group the 
 `worktrees/HASH-PID.group`, in case its leader is gone too, as kit ends it (SIGINT, SIGTERM at
 3 s, SIGKILL at 5 s; a group kit may not signal, as with a sudo child, is left with a warning,
 and one still there 2 s after SIGKILL keeps its record and its worktree for a later sweep),
-stops the servers that run there, removes their logs and locks, and removes the worktree from the
+stops the servers that run there (one that may still run keeps the folder, with a warning, for a
+later sweep), removes their logs and locks, and removes the worktree from the
 repository its `.git` file names, or the folder when git cannot; a folder without a `.git` file
 goes, with this repository's entry for it. `--compare` without `--pages` and `--serve`, with
 `--sheet`, `--look` or `--slice`, whose images would be compared as pages, outside git, with a
@@ -109,7 +120,7 @@ other usage errors do, before kit makes the output folders or starts a server.
 
 ```
 $ kit shot --pages --serve --compare main~4
-kit: web http://localhost:34205/ ready after 7.0s, kit stops it after the run
+kit: web http://localhost:34205/ ready after 7.0s, stays up 10m after its last use (kit dev stop)
 kit: pnpm install --frozen-lockfile
 kit: web at main~4 http://localhost:42939/ ready after 7.6s, kit stops it after the run
 .../compare-main-4/diff/account-sign-in-1440-diff.png 1440x900 19 KB  261317 of 1296000 pixels (20.16%) differ by more than 24, box 0,14 1440x886; 885110 more by 24 or less
@@ -119,10 +130,11 @@ kit: web at main~4 http://localhost:42939/ ready after 7.6s, kit stops it after 
 kit: 10 of 50 pairs differ, 0 files have no pair
 ```
 
-While a command uses a server it started, other starts of that server in the worktree, `kit dev
-start` and another `--serve`, wait for it to end, up to their `--timeout` (120 seconds for
-`--serve`); a server a `kit` killed with SIGKILL left behind is reused by the next `--serve`
-and stopped with `kit dev stop`. A target that is not a path on the server, such as one
+While kit starts a server, other starts of it in the worktree, `kit dev start` and another
+`--serve`, wait for the start, up to their `--timeout` (120 seconds for `--serve`); the server
+of `--compare REF` is stopped after the run, also after a failure, Ctrl-C, SIGTERM or SIGHUP,
+and kit then exits with 128 + the signal. A server a `kit` killed with SIGKILL left before it
+answered is checked by the next `--serve` and kept until `kit dev stop`. A target that is not a path on the server, such as one
 starting with `//` or `/\`, which URL parsing reads as another host, `--serve` with `--base`,
 an unknown NAME and `--serve` outside a project exit with 2, before anything starts. So do the
 other mistakes of the run (the steps file, the pages, `--out`, what `--engine webkit` cannot
@@ -140,9 +152,10 @@ Flags, with what agents used in ~480 scratch scripts:
   A width or scheme listed twice exits with 2, from the flags or from `kit.toml`.
 - `--engine chromium,webkit`, comma-separated or repeated: the browser engines, Chromium by
   default, in every mode (`--pages`, `--serve`, `--compare`, which compares each engine's
-  captures with the same engine's, and `--steps`). Both run one after the other under one
-  browser slot, Chromium first: kit closes its contexts in the shared Chromium, which stays
-  running under its keeper until it idles, and then starts WebKit. A failed capture or step in
+  captures with the same engine's, and `--steps`). Both run one after the other, Chromium
+  first, each with its views at once up to `--jobs`: kit closes its contexts in the shared
+  Chromium, which stays running under its keeper until it idles, and then starts WebKit, which
+  holds several pages at once as Chromium does. A failed capture or step in
   Chromium does not keep WebKit from running; kit lists both engines' files and lines and exits
   with the first error that has an exit code of its own, else the first, after printing the
   other on stderr. A WebKit that fails to start ends the run after Chromium's results.
@@ -252,8 +265,9 @@ Flags, with what agents used in ~480 scratch scripts:
   Playwright's `clock.pauseAt` does: each timer, interval and animation frame due by then runs
   once, at that moment, and none runs after. An exception one of them throws is a
   `page error:` warning. Since those timers may start requests, kit then waits up to 3 s more
-  for network idle (a page with a long poll never gets there, and has a warning), then for
-  fonts and `--settle`, before it hides, unsticks or scrolls anything. A frame drawn from the
+  for no request to be in flight for 500 ms counted from when the clock moved (a page with a
+  long poll never gets there, and has a warning), then for fonts and `--settle`, before it
+  hides, unsticks or scrolls anything. A frame drawn from the
   `requestAnimationFrame` timestamp or `performance.now()`, which read 10000, is then the same
   in every run, and with `--clock` so is one drawn from `Date`. A frame that counts its
   callbacks still depends on how long the page took to load. A page or same-origin frame
@@ -279,8 +293,11 @@ Flags, with what agents used in ~480 scratch scripts:
   on its GPU, so a WebGL capture can differ between the machines.
   `Math.random` has no seed in kit: a page that draws from it differs between runs unless it
   takes a seed of its own, such as from the URL.
-- `--settle MS` is the pause after the fonts load, 400 by default (by hand, agents waited 300
-  and 1500 ms most often).
+- `--settle MS` is a fixed pause after the fonts load, and `--settle 0` none. Without it, kit
+  waits until the page holds still, 400 ms at most (the fixed pause kit made before; by hand,
+  agents waited 300 and 1500 ms most often), as step 3 of "Each capture" below describes, with
+  the pages that need `--settle MS` or `--wait-js`. `settle` in `[shot]` or a preset is a
+  fixed pause too. `kit render` keeps the fixed 400 ms pause before `window.ready`.
 - `--format png|jpeg[:Q]`: PNG, or JPEG at quality Q, 80 by default. A `.jpg` or `.jpeg`
   `--out` means JPEG. polyshop shoots its screens in JPEG q66–70
   (`~/dev/polyshop/design/qa/*.mjs`). WebP comes from `kit img convert`.
@@ -320,10 +337,23 @@ Flags, with what agents used in ~480 scratch scripts:
   ```
 - `--preset NAME` takes defaults from `[shot.preset.NAME]` in `kit.toml`.
 - `--steps FILE` runs a scenario of opens, clicks, typing and checks, prints the checks and
-  saves the captures it names; see "Steps" below. `--save-auth` lets its `save-auth` steps
-  write the session files they name.
+  saves the captures it names; see "Steps" below. A view with a failed step keeps the views
+  after it from running, unless `--keep-going` runs every view.
+  `--save-auth` lets its `save-auth` steps write the session files they name.
 - `--timeout S`, 30 by default, bounds the wait for a browser slot, the page load and network
   idle; `--wait-for` and `--wait-js` get at least 5 seconds more.
+- `--jobs N` captures up to N views at once, a view being the target, or a page of `--pages`,
+  at one width and scheme, each in a tab under a browser slot of its own (see the browser slots
+  in docs/commands.md). It is 4 by default and 1 when `[page] setup` is set, since a setup page
+  such as `/?studio=reset` changes server state another view would see in the middle of its
+  capture; give `--jobs` to run such views at once anyway. The files, lines, warnings and exit
+  codes are those of `--jobs 1`, which takes the views in order. A failure, a `--sheet` that
+  fails included, starts no more views: the captures under way beside it finish and are
+  listed, in the views' order, and kit exits with the first failure, printing on stderr those
+  beside it whose cause differs. With two engines a page gets its sheet, or its `sheet left
+  out` line, as with `--jobs 1`: a Chromium capture that ran beside a failure counts as not
+  taken.
+  `--steps` still runs its views in order.
 - `--out`: a `.png`, `.jpg` or `.jpeg` path is the file of a single capture. Any other `--out`
   is a directory; without `--out` it is `shot/` in the output directory. Several captures to a
   file name, and every capture in a directory, get `-WIDTH` before the extension, then `-dark`
@@ -356,16 +386,30 @@ Each capture:
    reduced motion, the time zone, the locale, after the pages and requests of `setup`;
 2. waits for network idle, which kit counts by Playwright's rule: the document now shown has
    fired its load event, or failed to load, and no request of the page's frames or their
-   CORS preflights has been in flight for 500 ms since it came. Favicons, event streams,
+   CORS preflights has been in flight for 500 ms since it came, counted from the end of the
+   last request even when that came before kit began to wait. Favicons, event streams,
    WebSockets and the requests of workers do not count, the requests of the documents it
    replaced end when it comes, and in Chromium a `fetch` or XHR ends once as many body bytes
    as its Content-Length came, since Chromium reports its end only when the page reads its
    body; an unread compressed or chunked response, which has no such length, keeps the
    network busy;
-3. waits for `--wait-for`, `--wait-js`, `document.fonts.ready` and `--settle`, stops the
-   page's scripts with `--freeze-scripts` and waits for network idle, fonts and `--settle`
-   again, hides the text caret and the `--hide` elements, unsticks with `--unstick`, then for
-   each screenshot scrolls to the match with `--selector`, freezes the animations with `--freeze` and takes it;
+3. waits for `--wait-for`, `--wait-js`, `document.fonts.ready` and a still page (or the
+   `--settle` pause), stops the page's scripts with `--freeze-scripts` and waits for network
+   idle, fonts and a still page again, hides the text caret and the `--hide` elements,
+   unsticks with `--unstick`, then for
+   each screenshot scrolls to the match with `--selector`, freezes the animations with `--freeze` and takes it.
+   A still page is one where, for two frames in a row, no finite animation or transition on
+   the document's timeline runs, no element or text of the document changes, the window does
+   not scroll and no HTML element's offset box moves or resizes, nor the document's scroll
+   size. An infinite animation, a scroll-driven one and a transform do not hold the wait by
+   themselves, but an infinite one that moves layout boxes, such as one of `width` or `top`,
+   holds it to the 400 ms bound. A wait that fails in the page gets the fixed 400 ms pause
+   instead. The wait sees none of these, so a page with them needs `--settle MS` or a
+   `--wait-js` expression that is true once it is drawn: content a timer, an idle callback or
+   a worker adds after the page held still; what draws without moving an HTML box (a canvas,
+   WebGL, video, SVG geometry and SMIL animations, style sheet rules a script changes); the
+   scrolling of an element inside the page; and
+   changes inside shadow roots or iframes, of which only the host's or frame's box counts;
 4. starts over, up to three times, when the dev server reloads the page in between.
 
 The warnings on a file's line are page errors, console errors, horizontal overflow, a network

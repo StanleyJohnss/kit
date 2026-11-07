@@ -148,7 +148,9 @@ The actions:
   wants on one axis for a link, which it counts on the screen, so at a zoom below 1 the move
   is 48 screen pixels (120 CSS pixels for a phone page zoomed out to 0.4). When the edge of
   the screen is closer, the move goes toward the middle of the screen, then straight down,
-  up, right or left. That starts the drag, and only then the second element scrolls into view
+  up, right or left; the direction is from the first element's middle measured after the
+  press, which a scroll on the press may have moved. A `frame` that left the page after the
+  press fails the step at once. That starts the drag, and only then the second element scrolls into view
   and the ten moves go to it. The press point is placed on the screen once, before the button
   goes down, and every later move and the release go from there, inside a `frame` too, so a
   step that fails after the press lets go where the mouse got to. A `draggable` element's HTML
@@ -311,8 +313,15 @@ step runs: `menu.toml: step 3: div!: not a valid CSS selector`. A file with no `
 no images and needs no `--out`. Names that
 differ only in case write one file on the Mac, and with `--slice` and one view the capture
 `a-part1` and the first strip of `a` do. A step that fails stops its stage, the steps up to the
-next `open`; the other stages and views go on, and kit lists the captures and exits with 1, one
-line per failed stage: `393px dark, step 8 (click-text "Остановить шаг"): no element with the
+next `open`; the other stages go on, and kit lists the captures and exits with 1, one
+line per failed stage. The views run one after another, and the views after one with a failed
+step (a FAIL check is a finding and does not count) are not run: a step that could not act fails
+the same way, after the same wait, in the next width or scheme. kit lists them after that view's
+lines as `390px light, 390px dark: not run after the failure at 1440px light (--keep-going runs
+every view)` (the schemes are named when the run has both; `--json`: one `skipped` line per view
+with its own `view`), and the run
+exits with 1. `--keep-going` runs every view. Two engines run each in turn, and a failure in the
+first does not keep the second from running. Failed stages read: `393px dark, step 8 (click-text "Остановить шаг"): no element with the
 text "Остановить шаг" showed up`, or `... is there but stayed hidden` for an element that
 exists; a failed `on-open` names the open it followed, `393px, on-open after step 5 (open
 "/chat")`.
@@ -447,9 +456,9 @@ expect-focus = "[aria-controls=menu-product]"
 
 The lines come in the order of the run, captures among them; page errors and console errors
 of a view follow its lines once each as `warning 1440px: page error: ...`. The last line counts
-the checks, `4 OK, 1 FAIL`, and any FAIL makes kit exit with 1 after every view ran. `--json`
+the checks, `4 OK, 1 FAIL`, and any FAIL makes kit exit with 1, after every view ran unless a failed step stopped the views after it. `--json`
 prints the captures and a `{result, view, step, action, text}` object per line, with `result`
-`ok`, `fail`, `value`, `warning` or `saved` (a `save-auth` line), and `view` null for the unused-route warnings, which
+`ok`, `fail`, `value`, `warning`, `skipped` or `saved` (a `save-auth` line), and `view` null for the unused-route warnings, which
 follow every view's lines.
 
 ## Errors that name the form that works
@@ -494,5 +503,7 @@ line.
 `kit shot URL --steps FILE.toml`; `--help` and `-h` on them print the same hint. `kit shot
 --help-steps`, `kit site --help-steps` and `kit site check --help-steps` (hidden, also
 `--steps-help`, with `--json` as `kit skill steps --json`; `kit site` takes no steps file) print
-the steps sheet of `kit skill`, the grammar in one page. The hint and the sheet need no project:
-a broken kit.toml around the directory does not stop them.
+the steps sheet of `kit skill`, the grammar in one page. The flag goes right after `site` or
+after `check`: `kit site --help-steps check URL` and `kit site status --help-steps` exit with 2.
+The hint and the sheet need no project: a broken kit.toml around the directory does not stop
+them.

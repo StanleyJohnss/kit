@@ -338,7 +338,14 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
             Some(bytes) => {
                 img::write_file(&path, |mut file| Ok(file.write_all(bytes)?)).map(|bytes| {
                     let (width, height) = (drawn.image.width(), drawn.image.height());
-                    FileResult { path: path.clone(), width, height, bytes, warnings: Vec::new() }
+                    FileResult {
+                        path: path.clone(),
+                        width,
+                        height,
+                        bytes,
+                        warnings: Vec::new(),
+                        timings: None,
+                    }
                 })
             }
             None => img::save(&drawn.image, &path, format),
@@ -738,7 +745,7 @@ fn template_load(
         url: url.into(),
         wait_for: None,
         wait_js: None,
-        settle: page::SETTLE,
+        settle: page::Settle::Pause(page::PAUSE),
         timeout,
         setup,
     })

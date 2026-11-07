@@ -14,8 +14,7 @@ Flags:
   `--reduced-motion`, `--clock`, `--timezone`, `--locale` and `--auth FILE` work as in
   `kit shot`.
 - `--engine chromium,webkit`, comma-separated or repeated: the browser engines, as in `kit shot`.
-  Chromium is the default; both run one after the other under one browser slot, Chromium
-  first, each at every width. With both, each line names its engine after the width
+  Chromium is the default; both run one after the other, Chromium first, each at every width. With both, each line names its engine after the width
   (`390 webkit wraps: …`), and a page warning both engines raised at a width prints once
   without one.
   `differs:` lines follow all of them, up to 20 per width and then `differs: 390 N more`. A
@@ -97,7 +96,9 @@ Flags:
   device.
 - `--serve` (or `--serve=NAME`) measures a path on the project's dev server, as in `kit shot`:
   `kit probe --serve /pricing`.
-- `--wait-for`, `--wait-js`, `--settle` and `--timeout` work as in `kit shot`. A `--select`,
+- `--wait-for`, `--wait-js`, `--settle`, `--timeout` and `--jobs N` work as in `kit shot`:
+  up to N widths are measured at once, 4 by default and 1 with `[page] setup`, and the lines are
+  those of `--jobs 1`, but for the widths a failure finds under way, which are listed too. A `--select`,
   `--contrast` or `--ax-root` selector the browser cannot parse and an unknown `--style` property
   exit 2.
 - `--crops` saves a PNG of each finding line after the measurements, so that an agent sees the
@@ -228,5 +229,6 @@ the width's `differs:` lines after the width, `overflow`,
 levels were left out, or the `--ax-root` selector that matches nothing as `ax_unmatched`, with
 `--cls` the `cls` object (`score` and `shifts`, each with `value`, `at` in ms since the
 navigation began, `phase`, `load`, `scroll` or `back`, `scroll`, the page's scroll in px or
-`null` at load, and `sources`, the moved elements largest first), and `warnings`. With
+`null` at load, and `sources`, the moved elements largest first), `warnings`, and `timings` in
+milliseconds as in `kit shot`, where `capture` is the measuring and `encode` is 0. With
 `--crops` the findings the text shows have a `crop` field with the path.

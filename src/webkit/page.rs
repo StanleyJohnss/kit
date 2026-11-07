@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Result, anyhow, bail};
 use base64::Engine as _;
-use futures::future::{Either, select, try_join_all};
+use futures::future::{Either, select};
 use serde_json::{Value, json};
 use tokio::sync::oneshot;
 
@@ -169,21 +169,7 @@ impl Tab {
     /// scripts added now, answered by `deadline`. WebKit keeps one such script per target, so
     /// each change sends it whole; a target that is gone needs none.
     async fn bootstrap(&self, deadline: Instant) -> Result<()> {
-        let proxy = self.proxy()?;
-        let (source, targets) = {
-            let inner = self.state.lock();
-            (self.state.source(&inner), inner.targets.iter().cloned().collect::<Vec<_>>())
-        };
-        let send = async |target: String| {
-            let params = json!({ "source": source });
-            let method = "Page.setBootstrapScript";
-            match self.pipe.call_target(proxy, &target, method, params, deadline).await {
-                Err(error) if !format!("{error:#}").contains(MISSING) => Err(error),
-                _ => Ok(()),
-            }
-        };
-        try_join_all(targets.into_iter().map(send)).await?;
-        Ok(())
+        super::target::bootstrap(&self.pipe, &self.state, deadline).await
     }
 
     /// The URL the current target's main frame shows, as kit last heard of it.

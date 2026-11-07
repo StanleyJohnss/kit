@@ -86,10 +86,29 @@ const MAX_SITEMAPS: usize = 1000;
 #[derive(clap::Args)]
 pub struct Group {
     /// Print the grammar of a steps file, as `kit skill steps` does.
-    #[arg(long, hide = true, alias = "steps-help", global = true)]
-    pub help_steps: bool,
+    #[arg(long, hide = true, alias = "steps-help")]
+    help_steps: bool,
     #[command(subcommand)]
     command: Option<Command>,
+}
+
+impl Group {
+    /// Whether the call asks for the steps sheet: `kit site --help-steps` or `kit site check
+    /// --help-steps`. The flag on the group in front of a subcommand is a usage error, since
+    /// `site status` has no steps and no such flag, and `check` takes it after its name.
+    pub fn wants_steps_help(&self) -> anyhow::Result<bool> {
+        match &self.command {
+            Some(Command::Status(_)) if self.help_steps => Err(crate::output::usage(
+                "site status takes no --help-steps; the steps sheet is kit site check --help-steps",
+            )),
+            Some(Command::Check(_)) if self.help_steps => Err(crate::output::usage(
+                "put --help-steps after check: kit site check --help-steps",
+            )),
+            Some(Command::Check(args)) => Ok(args.help_steps),
+            Some(Command::Status(_)) => Ok(false),
+            None => Ok(self.help_steps),
+        }
+    }
 }
 
 #[derive(clap::Subcommand)]
@@ -120,6 +139,9 @@ pub struct Args {
     /// The site, such as localhost:4321 or https://example.com; optional with --live.
     #[arg(required_unless_present_any = ["live", "serve", "help_steps"], conflicts_with = "serve")]
     target: Option<String>,
+    /// Print the grammar of a steps file, as `kit skill steps` does.
+    #[arg(long, hide = true, alias = "steps-help")]
+    help_steps: bool,
     /// Check the project's dev server NAME of [dev.servers], web by default, in place of
     /// TARGET: the one this worktree runs, or one kit dev starts and kit stops after the run.
     #[arg(long, value_name = "NAME", num_args = 0..=1, require_equals = true)]
@@ -368,8 +390,11 @@ pub fn run(ctx: &Ctx, group: Group) -> Result<()> {
     let most = |default| args.max_pages.map_or(default, |most| most as usize);
     let mut browsing = browsed.then(|| Browsing::new(ctx, &args, timeout)).transpose()?;
     // A visit's error becomes a page's problem, so a cookie an engine refuses on the browsed
-    // pages exits 2 here, before a server starts or a sitemap is fetched. A sitemap's pages
-    // are moved onto the base; a served site is on localhost, as the stand-in is.
+    // pages, and a session file kit refuses, exit 2 here, before a browser or server starts
+    // or a sitemap is fetched. A sitemap's pages are moved onto the base; a served site is on
+    // localhost, as the stand-in is. The session goes to the browsed site's host, the
+    // server's once it starts; never to --live's, which is checked as crawlers see it.
+    let mut auth = page::auth::read(&args.auth)?;
     if let Some(browsing) = &browsing {
         let browsed: Vec<String> = match &args.serve {
             Some(_) => vec![dev::stand_in("/")?],
@@ -380,20 +405,12 @@ pub fn run(ctx: &Ctx, group: Group) -> Result<()> {
         for &(engine, _) in &browsing.browsers {
             page::check_cookies(&browsing.setup, engine, browsed.iter().map(String::as_str))?;
         }
+        if let Some(auth) = &mut auth {
+            let engines: Vec<Engine> =
+                browsing.browsers.iter().map(|(engine, _)| *engine).collect();
+            auth.bind(browsed.first().map(String::as_str), &engines)?;
+        }
         browsing.check_settings()?;
-    }
-    // A session goes to the browsed site's origin, the server's once it starts; never to
-    // --live's, which is checked as crawlers see it.
-    let engines: Vec<Engine> = browsing
-        .iter()
-        .flat_map(|browsing| &browsing.browsers)
-        .map(|(engine, _)| *engine)
-        .collect();
-    let mut auth = page::auth::read(&args.auth)?;
-    let stand_in = args.serve.as_ref().map(|_| dev::stand_in("/")).transpose()?;
-    let first = stand_in.or_else(|| target.as_ref().map(Url::to_string));
-    if let Some(auth) = &mut auth {
-        auth.bind(first.iter().map(String::as_str), &engines)?;
     }
     // Kept until the browser checks end, when a server kit started stops.
     let served = args.serve.as_deref().map(|name| dev::serve(ctx, name, "/")).transpose()?;
@@ -405,11 +422,12 @@ pub fn run(ctx: &Ctx, group: Group) -> Result<()> {
         }
         None => target.zip(target_pages),
     };
-    if let Some(auth) = &mut auth {
+    if let Some(browsing) = &mut browsing
+        && let Some(mut auth) = auth
+    {
+        let engines: Vec<Engine> = browsing.browsers.iter().map(|(engine, _)| *engine).collect();
         auth.bind(base.iter().map(|(base, _)| base.as_str()), &engines)?;
-    }
-    if let Some(browsing) = &mut browsing {
-        browsing.setup.auth = auth.map(std::sync::Arc::new);
+        browsing.setup.auth = Some(auth.ready());
     }
     let (mut groups, mut failure) = (Vec::new(), None);
     if let Some(((base, listed), browsing)) = base.zip(browsing) {
@@ -882,9 +900,9 @@ enum Fetch {
 /// --live), or on any origin when the page names none, moves onto the origin the page has, as
 /// a sitemap's URLs do. `base`'s user name and password go to its origin and to the same host
 /// and port upgraded from http to https; the `[page]` cookies go where the browser sends them,
-/// and `--auth`'s session never goes. Under `--auth`, a link on the session's host that fails
-/// with 401 or 403, or after a redirect to another path, and a made-up page that answers 401
-/// or 403, are notes: they need the session.
+/// and `--auth`'s session never goes. Under `--auth` the made-up page is not asked, and a link
+/// on a session host (`Auth::bound`), asked as a guest, is a problem only for 404, 410, 5xx
+/// or a failure; the first report gets a note that counts the ones with another status.
 fn fetched(
     base: &Url,
     reports: &mut Vec<Report>,
@@ -951,7 +969,7 @@ fn fetched(
             add(url.clone(), Fetch::Image);
         }
     }
-    if !skip.contains(&Smoke::NotFound) {
+    if !skip.contains(&Smoke::NotFound) && setup.auth.is_none() {
         let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
         let random = nanos.unwrap_or_default().subsec_nanos() ^ std::process::id();
         add(base.join(&format!("{NO_SUCH_PAGE}{random:08x}"))?, Fetch::Missing);
@@ -974,22 +992,27 @@ fn fetched(
         true => url[url::Position::BeforePath..].to_owned(),
         false => bare(url).to_string(),
     };
+    // Under --auth a session host's pages answer kit's guest requests as a guest: only a page
+    // that is gone or failing counts.
+    let session = |url: &Url| {
+        let auth = setup.auth.as_ref();
+        auth.is_some_and(|auth| url.host_str().is_some_and(|host| auth.bound(host)))
+    };
+    let counted = |status: Option<u16>| {
+        status.is_none_or(|status| matches!(status, 404 | 410) || status >= 500)
+    };
+    let mut guest = HashSet::new();
     for ((report, found), image) in reports.iter_mut().zip(&found).zip(&images) {
         for (href, link) in &found.links {
             let Some(url) = on_site(href).filter(|_| !loaded.contains(href.as_str())) else {
                 continue;
             };
-            let Some((status, Some(problem), moved)) = answer(&url, Fetch::Link) else {
+            let Some((status, Some(problem))) = answer(&url, Fetch::Link) else { continue };
+            if session(&url) && !counted(status) {
+                guest.insert(url);
                 continue;
-            };
-            let line = format!("link: {link} -> {}: {problem}", shown(&url));
-            // The browser's tabs have the session and kit's requests do not, so a page of the
-            // session's host that refuses them or sends them elsewhere was not checked.
-            let session = setup.auth.is_some() && url.host() == base.host();
-            match session && (matches!(status, Some(401 | 403)) || moved) {
-                true => report.notes.push(format!("{line}, not checked: needs the session")),
-                false => report.problems.push(line),
             }
+            report.problems.push(format!("link: {link} -> {}: {problem}", shown(&url)));
         }
         match image {
             None if found.og.as_deref() == Some("") => {
@@ -998,37 +1021,38 @@ fn fetched(
             None => {}
             Some(Err(problem)) => report.problems.push(problem.clone()),
             Some(Ok(url)) => {
-                if let Some((_, Some(problem), _)) = answer(url, Fetch::Image) {
+                if let Some((_, Some(problem))) = answer(url, Fetch::Image) {
                     report.problems.push(format!("og:image {}: {problem}", shown(url)));
                 }
             }
         }
     }
+    if let (false, Some(first)) = (guest.is_empty(), reports.first_mut()) {
+        let (count, s) = (guest.len(), if guest.len() == 1 { "" } else { "s" });
+        let why = "only 404, 410, 5xx and failures count";
+        first
+            .notes
+            .push(format!("{count} link{s} on session hosts asked without the session: {why}"));
+    }
     if let Some((url, _)) = jobs.iter().find(|(_, fetch)| *fetch == Fetch::Missing) {
         let mut report = Report::new(bare(url).as_str());
-        if let Some((status, problem, _)) = answer(url, Fetch::Missing) {
+        if let Some((status, problem)) = answer(url, Fetch::Missing) {
             report.status = status;
-            match setup.auth.is_some() && matches!(status, Some(401 | 403)) {
-                true => report.notes.extend(
-                    problem.map(|problem| format!("{problem}, not checked: needs the session")),
-                ),
-                false => report.problems.extend(problem),
-            }
+            report.problems.extend(problem);
         }
         reports.push(report);
     }
     Ok(())
 }
 
-/// The status of a request after redirects, when it answered, what is wrong with it, and
-/// whether a redirect took it to another path. `cookies` is the Cookie header for `url`, when
-/// the browser would send one.
+/// The status of a request after redirects, when it answered, and what is wrong with it.
+/// `cookies` is the Cookie header for `url`, when the browser would send one.
 fn ask(
     client: &reqwest::blocking::Client,
     url: &Url,
     fetch: Fetch,
     cookies: Option<&HeaderValue>,
-) -> (Option<u16>, Option<String>, bool) {
+) -> (Option<u16>, Option<String>) {
     let send = |method| {
         let mut request = client.request(method, url.clone());
         if let Some(cookies) = cookies {
@@ -1068,7 +1092,7 @@ fn ask(
     };
     let response = match response {
         Ok(response) => response,
-        Err(error) => return (None, Some(format!("did not load: {:#}", anyhow!(error))), false),
+        Err(error) => return (None, Some(format!("did not load: {:#}", anyhow!(error)))),
     };
     let status = response.status().as_u16();
     let problem = match fetch {
@@ -1076,7 +1100,7 @@ fn ask(
         Fetch::Image => image_problem(&response),
         Fetch::Link => (!response.status().is_success()).then(|| format!("status {status}")),
     };
-    (Some(status), problem, response.url().path() != url.path())
+    (Some(status), problem)
 }
 
 /// What is wrong with the answer for an Open Graph image, if anything: it should load with an

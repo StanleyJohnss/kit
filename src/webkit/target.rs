@@ -130,7 +130,11 @@ impl Browser {
             reduced_motion: setup.reduced_motion,
             timezone: setup.timezone.clone(),
             bootstrap: joined(&bootstrap),
-            inner: Mutex::new(Inner { ready: Some(ready), ..Inner::default() }),
+            inner: Mutex::new(Inner {
+                ready: Some(ready),
+                seeds: setup.auth.as_ref().map(|auth| auth.seeds()).unwrap_or_default(),
+                ..Inner::default()
+            }),
         });
         lock(&self.tabs).open.push(state.clone());
         let (pipe, tabs) = (self.pipe.clone(), self.tabs.clone());
@@ -274,6 +278,11 @@ pub(super) struct Inner {
     pub waiting: Vec<(String, oneshot::Sender<()>)>,
     /// The scripts `add_script` added, with their ids, in order, and the last id it gave.
     pub scripts: Vec<(String, String)>,
+    /// `--auth`'s localStorage script of each origin no top document of the tab has shown yet.
+    seeds: Vec<(String, String)>,
+    /// Each target's turn to be sent the bootstrap script: whoever holds it reads the source
+    /// and sends it, so an older source never overtakes a newer one.
+    sending: HashMap<String, Arc<tokio::sync::Mutex<()>>>,
     pub added: u64,
     /// Whether the tab has routes, so every target pauses its requests.
     pub intercepting: bool,
@@ -366,14 +375,24 @@ impl State {
         *lock(&self.view) = view;
     }
 
-    /// The bootstrap script every target gets: Playwright's prelude, the page scripts, then
-    /// the scripts added since.
+    /// The lock that orders the bootstrap scripts sent to `target`.
+    fn sending(&self, target: &str) -> Arc<tokio::sync::Mutex<()>> {
+        self.lock().sending.entry(target.to_owned()).or_default().clone()
+    }
+
+    /// The bootstrap script every target gets: `--auth`'s localStorage seeds still due,
+    /// Playwright's prelude, the page scripts, then the scripts added since.
     pub(super) fn source(&self, inner: &Inner) -> String {
         let added: Vec<String> = inner.scripts.iter().map(|(_, script)| script.clone()).collect();
-        if added.is_empty() {
-            return self.bootstrap.clone();
+        let seeds: Vec<String> = inner.seeds.iter().map(|(_, script)| script.clone()).collect();
+        let mut source = self.bootstrap.clone();
+        if !seeds.is_empty() {
+            source = format!("{}\n;\n{source}", joined(&seeds));
         }
-        format!("{}\n;\n{}", self.bootstrap, joined(&added))
+        if !added.is_empty() {
+            source = format!("{source}\n;\n{}", joined(&added));
+        }
+        source
     }
 
     /// Follows the tab's targets and documents, then hands the event to the listeners.
@@ -411,6 +430,7 @@ impl State {
             "Target.targetDestroyed" => {
                 if let Some(target) = params["targetId"].as_str() {
                     inner.targets.remove(target);
+                    inner.sending.remove(target);
                     inner.prepared.remove(target);
                     inner.documents.remove(target);
                     let inside = format!("{target} ");
@@ -419,6 +439,19 @@ impl State {
                 }
             }
             "Page.frameNavigated" if params["frame"].get("parentId").is_none() => {
+                // The origin's localStorage script goes once its first top document is here.
+                let origin = params["frame"]["url"].as_str().and_then(page::auth::origin);
+                let before = inner.seeds.len();
+                inner.seeds.retain(|(seeded, _)| Some(seeded) != origin.as_ref());
+                if let Some(origin) = origin.filter(|_| inner.seeds.len() < before) {
+                    let (pipe, state) = (pipe.clone(), self.clone());
+                    let deadline = Instant::now() + Duration::from_secs(5);
+                    tokio::spawn(async move {
+                        if bootstrap(&pipe, &state, deadline).await.is_err() {
+                            page::auth::undropped(&origin);
+                        }
+                    });
+                }
                 if let (Some(target), Some(document)) =
                     (&event.target, Document::of(&params["frame"]))
                 {
@@ -478,6 +511,8 @@ impl State {
         deadline: Instant,
     ) -> Result<Document> {
         let View { width, height, dpr, mobile, dark } = self.view();
+        let turn = self.sending(target);
+        let _turn = turn.lock().await;
         // The main frame comes in getResourceTree's answer, sent right after Page.enable.
         const TREE: usize = 1;
         let mut calls = vec![
@@ -665,4 +700,22 @@ pub(super) fn text(value: &Value, key: &str) -> Result<String> {
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// `Tab::bootstrap` for the tab of `state`.
+pub(super) async fn bootstrap(pipe: &Pipe, state: &State, deadline: Instant) -> Result<()> {
+    let proxy = state.proxy.get().context("WebKit has not created the page")?;
+    let targets = state.lock().targets.iter().cloned().collect::<Vec<_>>();
+    let send = async |target: String| {
+        let turn = state.sending(&target);
+        let _turn = turn.lock().await;
+        let params = json!({ "source": state.source(&state.lock()) });
+        let method = "Page.setBootstrapScript";
+        match pipe.call_target(proxy, &target, method, params, deadline).await {
+            Err(error) if !format!("{error:#}").contains(MISSING) => Err(error),
+            _ => Ok(()),
+        }
+    };
+    try_join_all(targets.into_iter().map(send)).await?;
+    Ok(())
 }

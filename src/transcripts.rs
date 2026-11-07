@@ -599,7 +599,7 @@ fn message(
 }
 
 /// A Unix time in milliseconds as a UTC timestamp, `2026-10-28T21:57:45.864Z`.
-fn utc(millis: i64) -> String {
+pub fn utc(millis: i64) -> String {
     let (days, rest) = (millis.div_euclid(86_400_000), millis.rem_euclid(86_400_000));
     // The civil date of a day since 1970-01-01, after Howard Hinnant's civil_from_days.
     let days = days + 719_468;

@@ -333,14 +333,29 @@ fn sub_project(top: &Path, prefix: &Path) -> PathBuf {
     found.map(Path::to_path_buf).unwrap_or_default()
 }
 
+/// git run in `dir`, in English, about the repository `dir` is in: without the GIT_DIR,
+/// GIT_WORK_TREE, GIT_INDEX_FILE and GIT_CEILING_DIRECTORIES of kit's environment, and across
+/// filesystems, so a folder outside every repository on another mount says so plainly.
+pub(crate) fn git_here(dir: &Path) -> Command {
+    let mut git = Command::new("git");
+    git.current_dir(dir).env("LC_ALL", "C").env("GIT_DISCOVERY_ACROSS_FILESYSTEM", "1");
+    for name in ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_CEILING_DIRECTORIES"] {
+        git.env_remove(name);
+    }
+    // The tests' repositories see no global or system ignore files.
+    #[cfg(test)]
+    git.env("GIT_CONFIG_GLOBAL", "/dev/null").env("GIT_CONFIG_NOSYSTEM", "1");
+    git
+}
+
 /// The ones of `paths`, relative to `dir`, that git ignores there, from one
 /// `git check-ignore --stdin` call; None when git fails.
 pub(crate) fn ignored(dir: &Path, paths: &[PathBuf]) -> Option<Vec<PathBuf>> {
     if paths.is_empty() {
         return Some(Vec::new());
     }
-    let mut git = Command::new("git");
-    git.arg("-C").arg(dir).args(["check-ignore", "--stdin", "-z"]);
+    let mut git = git_here(dir);
+    git.args(["check-ignore", "--stdin", "-z"]);
     git.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
     let mut child = git.spawn().ok()?;
     // A few short paths fit in the pipes, so they are written in full before the answer is read.
