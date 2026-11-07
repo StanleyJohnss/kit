@@ -101,8 +101,11 @@ enum Command {
     /// directory.
     Doctor,
     /// Print the kit skill for agents: what kit is, its output and exit codes, and one line per
-    /// command with its flags.
-    Skill,
+    /// command; with NAME, that command's sheet of subcommands and flags.
+    Skill {
+        /// A command's name, such as shot or pr, or steps for the grammar of steps files.
+        name: Option<String>,
+    },
     /// Screenshot a URL or a local HTML file at one or more widths and color schemes.
     Shot(shot::Args),
     /// Measure a page's layout at several widths: overflow, clipped text, wrapping buttons.
@@ -226,8 +229,17 @@ fn quiet_broken_pipe() {
 }
 
 fn kit_main() -> ExitCode {
-    let cli = Cli::parse();
+    // A usage error about the arguments, clap's or a command's, ends with a pointer to the
+    // command's sheet; one about the project or kit.toml does not.
+    let sheet = skill::command_of(std::env::args_os());
+    let cli = match Cli::try_parse() {
+        Ok(cli) => cli,
+        Err(error) => return output::clap_exit(error, sheet),
+    };
     let ctx = Ctx::new(&cli);
+    if ctx.is_ok() {
+        output::point_to(sheet);
+    }
     // The journal feeds kit issue file --last, so that call stays out of it; the keeper is not
     // a call of an agent's.
     if !matches!(cli.command, Command::Issue(issue::Command::File(_)) | Command::BrowserKeeper(_)) {
@@ -235,7 +247,7 @@ fn kit_main() -> ExitCode {
     }
     let result = ctx.and_then(|ctx| match cli.command {
         Command::Doctor => doctor::run(&ctx),
-        Command::Skill => skill::run(ctx.json),
+        Command::Skill { name } => skill::run(ctx.json, name.as_deref()),
         Command::Shot(args) => shot::run(&ctx, args),
         Command::Probe(args) => probe::run(&ctx, args),
         Command::Img(command) => img::run(&ctx, command),
@@ -268,7 +280,7 @@ impl Ctx {
     fn new(cli: &Cli) -> anyhow::Result<Ctx> {
         // The keeper and the skill text need no project, and a broken kit.toml around the
         // directory, or a --project that names none, must not stop them.
-        if matches!(cli.command, Command::BrowserKeeper(_) | Command::Skill) {
+        if matches!(cli.command, Command::BrowserKeeper(_) | Command::Skill { .. }) {
             return Ok(Ctx { json: cli.json, project: None });
         }
         let cwd = std::env::current_dir().context("reading the current directory")?;

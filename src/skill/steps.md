@@ -1,0 +1,64 @@
+# kit skill steps: the steps file of `kit shot --steps`
+
+`kit shot URL --steps FILE.toml` runs a scenario in one tab per width, scheme and engine. The
+file is TOML: an optional `on-open = "JS"`, run on every page kit opens or follows, and a list
+of `[[steps]]` (or `[[step]]`, not both), one action or check per step with the keys it takes.
+A mistake in the file exits 2 before the browser starts and names the step.
+
+Selectors are CSS only, and they reach into open shadow roots (`x-form button`). There is no
+text selector (`text=`, `:has-text()`): click by text with `click-text = "..."`, and check text
+with `expect-text = "..."`, narrowed with `in = "CSS"`.
+
+## Keys on any step
+
+- `frame = "CSS"`, or `frame = ["#app", "#editor"]` one selector per level: the step runs in an iframe's document.
+- `timeout = MS`: the own limit of a step that waits for an element, a `wait-response` or a check; others wait up to `--timeout`, checks 5 seconds.
+
+## Actions
+
+- `open = "URL"`: a URL relative to the target, ready as in a plain capture; a URL that differs only by its `#fragment` stays in the document. Steps before the first `open` run on the target.
+- `wait = MS` pauses; `wait = "CSS"` waits until an element is visible.
+- `wait-response = "GLOB"`, with `status = N` if it matters: waits for a response whose URL matches, since the step before started.
+- `js = "..."`: the body of an async function in the page, with `kit.scheme`, `kit.width`, `kit.height` and `kit.mobile`; a value other than `undefined` prints as JSON.
+- `click = "CSS"`: clicks the middle of the first match once it is visible, enabled and not covered.
+- `click-text = "..."`: clicks the innermost visible element whose text contains the string, ignoring case and runs of spaces.
+- `hover = "CSS"`: moves the mouse there.
+- `fill = "CSS"` with `text = "..."`: selects what the field holds and types the text over it; an empty text clears it.
+- `press = "KEY"`, with `on = "CSS"` to focus first: a key or a combo (`Enter`, `Control+A`, `Shift+Tab`, `Meta+K`) in the focused element.
+- `select = "CSS"` with `option = "..."`: picks the option whose value or label is the text.
+- `check = "CSS"`, `uncheck = "CSS"`: clicks a checkbox or radio when its state differs.
+- `dispatch = "EVENT"` with `on = "CSS"`: sends a bubbling event to the element.
+- `swipe = "CSS"` with `to = "left"`, `"right"`, `"up"` or `"down"`, and `distance = PX`: a touch swipe; needs `--mobile`.
+- `drag = "CSS"` with `to = "CSS"`: presses on the first element, moves to the second and lets go, HTML drag and drop included.
+- `pinch = "CSS"` with `scale = F`: zooms the page by F (2 in, 0.5 out); Chromium only.
+- `upload = "CSS"` with `files = ["PATH", ...]`: sets a file input's files, relative to the steps file.
+- `clipboard = "..."`: writes the clipboard, which `press = "Control+V"` (`Meta+V` on the Mac) pastes.
+- `scroll = "top"` or `"bottom"`: scrolls the page and every scroller; `scroll = "CSS"` brings an element to the middle.
+- `reload = true`, `back = true`, `forward = true`: reloads or moves in the history; `on-open` runs.
+- `viewport = "390x844"`: resizes the view for the rest of the run.
+- `clock = "ISO"`: fixes the page's `Date` from this step on; `clock` steps at the start of the file act as `--clock` for the run.
+- `shot = "NAME"`, with `selector = "CSS"` for one element: a capture saved as `NAME.png` in `--out`, with `-WIDTH` and `-light` or `-dark` added when there are several.
+- `route = "GLOB"`: answers the matching requests from this step on with a response (`status = N`, `body = "..."` or `body-file = "PATH"`, `content-type = "..."`, `headers = { NAME = "VALUE" }`), or `abort = true`, or `delay = MS` alone to slow them or before the answer.
+
+## Checks
+
+A check waits up to 5 seconds until it holds, then prints `OK` or `FAIL`; a FAIL does not stop
+the stage, and kit exits 1 after every view ran.
+
+- `expect-visible = "CSS"`: a match is visible.
+- `expect-hidden = "CSS"`: no match is visible, or there is none.
+- `expect-text = "..."`, with `in = "CSS"` and `exact = true`: the visible text of the page, or of the first match of `in`, contains the string ignoring case and runs of spaces, or with `exact` equals it.
+- `expect-url = "GLOB"`: the whole URL matches; `*` within a path segment, `**` across `/`, `{a,b}` either; a relative GLOB (`#/settings`, `/search?q=x`) is resolved against the target.
+- `expect-count = "CSS"` with `count = N`: the number of matches, hidden ones included.
+- `expect-focus = "CSS"`: the focused element matches.
+- `expect-attr = "CSS"` with `attr = "NAME"` and `value = "..."`: the first match's attribute equals the value; without `value` it exists.
+- `expect-value = "CSS"` with `value = "..."`: the current value of the first match.
+- `expect-clipboard = "..."`, with `exact = true`: the clipboard's text contains or equals the string.
+
+## Runs
+
+A failed action stops its stage, the steps up to the next `open`; the other stages and views
+go on, and kit exits 1. kit follows every navigation: a step that already acted owns it, a step
+cut short before it acted runs again on the new page, and `on-open` runs there. A dev server's
+reload shows as a later FAIL that names the navigation, so before a `shot` of a new page wait
+with `wait = "CSS"` or `expect-url`. A file without `shot` steps writes no images.
