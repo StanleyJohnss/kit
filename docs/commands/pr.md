@@ -268,10 +268,16 @@ poster. It exits 2 too when it cannot read that user (`GET user`, which a token 
 - waits for `mergeable` up to `--timeout` seconds with `--wait` or `--update` (Gitea reports
   not mergeable while it checks); without them a PR that is not mergeable is refused at once.
   Right after a push Gitea still reports the old head's `mergeable` for a moment and answers
-  the merge with 405 "Please try again later" while it checks the new head, so with `--wait`
-  or `--update` kit reads the PR again and retries the merge on that answer, every 2 seconds
-  up to `--timeout`; any other refusal fails at once. A head that moves, or a PR merged or
-  closed, while kit waits stops it;
+  the merge with 405 "Please try again later" while it checks the new head, so kit reads the
+  PR again and retries the merge on that answer, every 2 seconds; any other refusal fails at
+  once. No retry goes out after `--timeout`. While Gitea reports not mergeable, kit fetches
+  the base and the PR's branch once and predicts the merge with `git merge-tree`, as `kit pr
+  show` does, again whenever either moves. A real conflict exits 1 at once, naming the files
+  and the way out: `kit task sync NAME` in the task's worktree, resolve, push, check, merge
+  again. Only "no conflict here" keeps waiting, and so does a prediction kit cannot make
+  (git older than 2.38, a commit it cannot fetch), after one warning. A head that moves, or a
+  PR closed, while kit waits stops it. A PR someone else merged at FULLSHA meanwhile counts as
+  merged: kit says so on stderr and goes on to the read-back below;
 - refuses with exit 1, before the head check and any update, unless what `kit test` recorded
   on FULLSHA's code, with passes and decisions carried to it (above), checks every stage the
   PR needs (above, with the files FULLSHA changes against the fetched base): its newest result
@@ -300,8 +306,8 @@ poster. It exits 2 too when it cannot read that user (`GET user`, which a token 
   check and the section still cover FULLSHA, the commit the agent tested: the
   merge commit Gitea's update makes was never tested, and kit accepts it only as a merge of
   FULLSHA and the base's head;
-- merges in the repository's default merge style with `head_commit_id`, so Gitea refuses a
-  head that changed in between;
+- merges in the repository's default merge style (read once per call) with `head_commit_id`,
+  so Gitea refuses a head that changed in between;
 - reads `merged` and `merge_commit_sha` back, fetches the base into `origin/BASE` and checks
   the commit is in it, then prints `#N merged SHA into BASE`.
 

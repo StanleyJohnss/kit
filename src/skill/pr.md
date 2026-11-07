@@ -10,6 +10,7 @@ Gitea commands go through tea, with the repository from origin and no `--login` 
 - `kit pr comment N --body TEXT | --body-file F [--edit ID]`: a PR comment, or your comment ID rewritten.
 - `kit pr close N [--body TEXT | --comment F]`: closes a PR unmerged.
 - `kit pr merge N --head FULLSHA [--wait] [--update]`: FULLSHA is the 40-character head your own checks ran on, never one read back from the server; it refuses (exit 1) unless each `--all` stage the diff needs has, on its code, a pass, a targeted pass with `--enough`, or `--unaffected`, and names the `kit test` command that settles each one missing; it only warns in a repository without stages. A pass on the head's code from another commit or a dirty tree counts (`- unit ok, reused from 3f2a1c9, …`), and so does a pass carried from older code with the same kit.toml where nothing under the stage's paths changed (`- unit ok, carried from 3f2a1c9, …`), so a docs fix on a tested commit needs no new run for stages whose paths it misses; `kit pr open --checks` lists them the same way.
+- `kit pr merge --wait` or `--update` on a PR with a real conflict exits 1 at once, naming the files: run `kit task sync NAME` in the task's worktree, resolve, push, check, merge again. A PR someone else merged at FULLSHA while it waited counts as merged (exit 0).
 
 Mistakes:
 
