@@ -886,7 +886,6 @@ mod tests {
                 ready: false,
                 idle: None,
                 spec: None,
-                exited: None,
             }))
         };
         assert!(remove_stale(&kept, live).is_none());

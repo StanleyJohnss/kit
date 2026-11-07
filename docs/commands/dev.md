@@ -51,8 +51,9 @@ web http://localhost:38367/ already running, pid 274530, log /Users/me/.local/st
   keeper is the subreaper of the server's orphaned descendants, and its stop also reaches the
   group of a child that left the server's group. A SIGTERM to the keeper, as `kit dev stop`
   sends, makes it stop the server the same way. When the command exits with a code other than 0
-  while processes it started still run, the keeper records the code in the pidfile, and a start
-  waiting for the server fails at once as for a server that exited. Its pidfile is
+  while processes it started still run, the keeper writes the code to
+  `<state>/pids/dev-<root hash>-NAME.exited`, and a start waiting for a server that has not
+  answered yet fails at once as for a server that exited; a start removes the file first. Its pidfile is
   `<state>/pids/dev-<root hash>-NAME.json`, which also records the `[dev]` command and the idle
   time, and its log
   `<state>/logs/dev-<root hash>-NAME.log`, emptied at each start. The root hash is a hash of

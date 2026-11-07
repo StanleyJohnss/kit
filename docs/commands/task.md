@@ -266,9 +266,11 @@ recently updated one in any state, and
   changes or untracked files, which `git worktree remove` would refuse), the dev servers that
   run in it or a folder of it (`kit dev start` or `--serve`, warm or kept), as `kit dev stop`
   does, and removes their logs and locks, with a line `stopped dev server NAME pid PID` each.
-  First it takes the start flock of each server of the worktree's project that has a lock file,
-  waiting up to 120 seconds for a start in progress, then of each server it finds by pidfile,
-  and holds them until the worktree has gone, so no `--serve` starts one meanwhile. When
+  First it takes the start flock of each server whose lock file names a project root in the
+  worktree (a start writes its root there), waiting up to 120 seconds for a start in progress,
+  then of each server it finds by pidfile, and holds them until the worktree has gone, so no
+  `--serve` starts one meanwhile; a server whose flock it could not take is not waited for
+  again, and the logs and locks of a server that may still run stay. When
   `git worktree remove` still fails after that, the worktree stays with its servers stopped. A server kit could not stop, or one whose
   pidfile it cannot read (named by its pidfile, `dev-HASH-NAME`, when HASH is that of the
   worktree's project root), gets a `kept` line saying how to stop it, and keeps the worktree;

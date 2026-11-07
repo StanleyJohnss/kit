@@ -45,10 +45,6 @@ pub struct Record {
     /// changed command starts it again.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub spec: Option<String>,
-    /// For a dev server, the non-zero code its command exited with while the keeper waits for
-    /// what it left running, so a start sees the command fail.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub exited: Option<i32>,
 }
 
 /// Starts `command` in `cwd` as the leader of a new process group, with stdin from /dev/null
@@ -129,7 +125,6 @@ pub fn register_at(
         ready: false,
         idle: None,
         spec: None,
-        exited: None,
     };
     if let Err(error) = path.and_then(|path| save_at(&path, &record)) {
         signal_group(pid, libc::SIGKILL);
