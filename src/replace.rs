@@ -215,15 +215,23 @@ struct Change {
     /// The new text of a file kit writes; None for a file without matches or an unchanged one.
     #[serde(skip)]
     text: Option<Vec<u8>>,
-    /// Why each pair found nothing in this file, kept for a named file or the first one, as
-    /// the failure message needs it: the anchor or text that is missing and its closest line.
+    /// The text kit read, kept for a named file or the first one, so a failure can say which
+    /// anchor or text is missing and where its closest line is.
     #[serde(skip)]
-    why: Vec<Option<String>>,
+    source: Option<Vec<u8>>,
     #[serde(skip)]
     stamp: Stamp,
     /// The hash of the text kit read, for a write that left the stamp as it was.
     #[serde(skip)]
     hash: u64,
+}
+
+impl Change {
+    /// Why `pair` found nothing in this file, as the file was when kit read it, so the line
+    /// numbers fit the file on disk; None when kit kept no text or has no more to say.
+    fn why(&self, pair: &Pair) -> Option<String> {
+        pair.edit.why(self.source.as_deref()?)
+    }
 }
 
 /// A path for `--json`; bytes of a name that are not UTF-8 show as U+FFFD.
@@ -339,13 +347,10 @@ fn replace(
         }
         let hash = hash(&data);
         let mut counts = Vec::with_capacity(pairs.len());
-        let mut why = Vec::with_capacity(pairs.len());
         let mut text: Option<Vec<u8>> = None;
         for pair in pairs {
             let now = text.as_deref().unwrap_or(&data);
             let (count, edited) = pair.edit.apply(now);
-            let wanted = count == 0 && (target.named || changes.is_empty());
-            why.push(wanted.then(|| pair.edit.why(now)).flatten());
             counts.push(count);
             text = edited.or(text);
         }
@@ -357,7 +362,8 @@ fn replace(
         let path = target.path.clone();
         let named = target.named;
         let pairs = counts;
-        changes.push(Change { path, named, count, pairs, same_text, text, why, stamp, hash });
+        let source = (named || changes.is_empty()).then_some(data);
+        changes.push(Change { path, named, count, pairs, same_text, text, source, stamp, hash });
     }
     let problems: Vec<String> = pairs
         .iter()
@@ -439,14 +445,14 @@ fn mismatch(changes: &[Change], index: usize, pairs: &[Pair]) -> Option<String> 
             .collect();
         return Some(match (changes, files.is_empty()) {
             ([only], true) => {
-                let why = only.why[index].as_ref().map_or(String::new(), |why| format!("; {why}"));
+                let why = only.why(pair).map_or(String::new(), |why| format!("; {why}"));
                 format!("{}: {problem}{why}", only.path.display())
             }
             ([only], false) => format!("{}: {problem}", only.path.display()),
             (_, true) => {
                 let first = &changes[0];
-                let why = first.why[index]
-                    .as_ref()
+                let why = first
+                    .why(pair)
                     .map_or(String::new(), |why| format!("; {}: {why}", first.path.display()));
                 format!("{problem}{why}")
             }
@@ -467,7 +473,7 @@ fn mismatch(changes: &[Change], index: usize, pairs: &[Pair]) -> Option<String> 
     }
     if let Some(change) = changes.iter().find(|change| change.named && found(change) == 0) {
         let path = change.path.display();
-        let why = change.why[index].clone();
+        let why = change.why(pair);
         return Some(match (why, &pair.edit) {
             (Some(why), Edit::Text { .. }) => format!("{path}: no match; {why}"),
             (Some(why), _) => format!("{path}: {why}"),

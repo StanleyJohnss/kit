@@ -79,13 +79,15 @@ pub fn closest_line(what: &str, wanted: &str, data: &[u8], skip: usize) -> Strin
     for (at, &(_, ask)) in missing.iter().enumerate() {
         let ask = Asked::new(ask);
         let mut best = (-1.0, 0);
+        // The distance in length from the wanted line, to prefer the nearer of equal scores.
+        let apart = |index: usize| squashed[index].len().abs_diff(ask.flat.len());
         for index in 0..lines.len() {
             let score = if squashed[index] == ask.flat {
                 1.0
             } else {
                 score(&ask, &squashed[index], &sorted[index], best.0)
             };
-            if score > best.0 {
+            if score > best.0 || (score == best.0 && apart(index) < apart(best.1)) {
                 best = (score, index);
             }
         }

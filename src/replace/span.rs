@@ -80,17 +80,19 @@ impl Span {
             return format!("--from {} not found{near}", quote(&self.from_source));
         };
         let line_of = |at: usize| data[..at].iter().filter(|&&byte| byte == b'\n').count() + 1;
-        let line = line_of(start.start);
+        // The line where the --from match ends: the anchor is searched for after it.
+        let line = line_of(start.end.saturating_sub(1).max(start.start));
         let until = quote(&self.until_source);
-        // An anchor that is in the file, but ahead of where the span could end.
+        let near = self.until.near(&format!("{flag} anchor"), &self.until_source, data, line - 1);
+        // An anchor that is in the file, but ahead of where the span could end; the closest
+        // line after the match is still given, as the real anchor below may hold a typo.
         if let Some(before) = self.until.find(data, 0) {
             let seen = line_of(before.start);
             return format!(
                 "{flag} {until} is found only at line {seen}, before the end of the --from match \
-                 (line {line})"
+                 (line {line}){near}"
             );
         }
-        let near = self.until.near(&format!("{flag} anchor"), &self.until_source, data, line - 1);
         format!("{flag} {until} not found after --from at line {line}{near}")
     }
 }
