@@ -31,6 +31,8 @@ use crate::run::Program;
 use crate::shell::quote;
 use crate::{ssh, tools};
 
+pub mod scratch;
+
 /// The pidfiles of queries: `db-<kit pid>-<pid>`.
 const PREFIX: &str = "db-";
 
@@ -66,6 +68,9 @@ pub enum Command {
     /// Run read-only SQL with psql, locally, in a docker container or on a host over ssh, and
     /// save its output.
     Query(QueryArgs),
+    /// Throwaway PostgreSQL bases in docker for this worktree: start, sql, ls and stop.
+    #[command(subcommand)]
+    Scratch(scratch::Command),
 }
 
 #[derive(clap::Args)]
@@ -80,6 +85,9 @@ pub struct QueryArgs {
     /// Run psql in this docker container [default: `container` in [db]].
     #[arg(long, value_name = "NAME", conflicts_with = "host")]
     container: Option<String>,
+    /// Read the scratch base NAME of this worktree (`kit db scratch start`), in place of [db].
+    #[arg(long, value_name = "NAME", conflicts_with_all = ["container", "host", "os_user"])]
+    scratch: Option<String>,
     /// Run psql on this host over ssh: an alias from ~/.ssh/config, or USER@HOST [default:
     /// `host` in [db]].
     #[arg(long, value_name = "HOST")]
@@ -115,6 +123,8 @@ pub struct DbConfig {
     pub os_user: Option<String>,
     pub database: Option<String>,
     pub user: Option<String>,
+    /// The image of `kit db scratch start`.
+    pub scratch_image: Option<String>,
 }
 
 /// Where psql runs: on a host, as `os_user` when there is one.
@@ -155,11 +165,20 @@ struct Outcome {
 pub fn run(ctx: &Ctx, command: Command) -> Result<()> {
     match command {
         Command::Query(args) => query(ctx, args),
+        Command::Scratch(command) => scratch::run(ctx, command),
     }
 }
 
-fn query(ctx: &Ctx, args: QueryArgs) -> Result<()> {
+fn query(ctx: &Ctx, mut args: QueryArgs) -> Result<()> {
+    // A scratch base is a container with its own role and database, and [db] names another.
+    let scratch = args.scratch.as_deref().map(|name| scratch::find(ctx, name)).transpose()?;
+    if let Some(base) = scratch {
+        args.container = Some(base.container);
+        args.database = args.database.or(Some(base.database));
+        args.user = args.user.or(Some(base.user));
+    }
     let config = ctx.project.as_ref().map(|project| &project.config.db);
+    let config = config.filter(|_| args.scratch.is_none());
     if let Some(db) = config {
         if db.container.is_some() && db.host.is_some() {
             return Err(usage("kit.toml: [db] has both host and container: keep one"));

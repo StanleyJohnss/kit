@@ -7,8 +7,8 @@ its first and last lines, as `kit run` does.
 
 - `--project` picks the `kit.toml` that `[db]` is read from; psql still runs in the
   current directory, not in the `--project` one.
-- `[db]` in `kit.toml` gives `container`, `host`, `os_user`, `database` and `user`; each flag
-  overrides its key, and `--container` or `--host` overrides `container`, `host` and
+- `[db]` in `kit.toml` gives `container`, `host`, `os_user`, `database` and `user`, and
+  `scratch_image` for `kit db scratch` (below); each flag overrides its key, and `--container` or `--host` overrides `container`, `host` and
   `os_user`, which only `--os-user` then gives. With neither a key nor one of `--container`,
   `--host`, `--database` and `--user` kit exits 2, and so does an empty value, a container or
   system user name that starts with `-`, a host ssh would not take as one, `--os-user` without
@@ -180,3 +180,76 @@ kit: kit runs only reads: role could change the role or how the SQL is read; kit
   psql's exit), prints `stopped after 60s` in the summary and exits 1. `--json` prints
   `database`, `user`, `container`, `host`, `os_user`, `role` (`pg_read_all_data` or null),
   `exit`, `timed_out`, `seconds`, `output`, `lines`, `bytes` and the `shown` lines.
+
+# kit db scratch — throwaway PostgreSQL
+
+**`db scratch start [NAME] [--image IMAGE] [--user ROLE] [--database D] [--keep 4h] [--fresh]
+[--timeout 60]`** starts an empty PostgreSQL in docker for the current worktree and prints its
+URL once the server takes connections:
+
+```
+$ kit db scratch start
+scratch db: postgresql://postgres@127.0.0.1:36557/postgres ready after 1.2s, goes at 16:40 (kit db scratch stop db)
+$ kit db scratch start mig --image postgres:18.6-alpine --user acme --database acme --keep 30m
+scratch db: postgresql://acme@127.0.0.1:40575/acme ready after 1.5s, goes at 14:39 (kit db scratch stop mig)
+```
+
+- NAME, `db` by default, is a letter or digit, then letters, digits, `_`, `.` or `-`, 32 at
+  most, and belongs to the worktree (the repository root, else the current directory, links
+  resolved), so agents in different worktrees never share or collide; the container is
+  `kit-scratch-HASH-NAME`, HASH that of the worktree's path. Starting a running base again
+  keeps it and its data, renews its lifetime from now and prints `running, renewed`; an
+  `--image`, `--user` or `--database` it does not run with exits 2 asking for `--fresh`, which
+  replaces the base with an empty one. A base whose container no longer runs is replaced.
+- The image is `--image`, else `scratch_image` in `[db]`, else `postgres:18-alpine`. A missing
+  image is pulled (`docker pull`); a failed pull exits 1 with docker's message.
+- The port is a free loopback port taken under kit's port lock, as `kit dev` takes one, and
+  published on 127.0.0.1 only. The server trusts every connection
+  (`POSTGRES_HOST_AUTH_METHOD=trust`), so the URL carries no password. `--user` and
+  `--database` (`postgres` and `postgres` by default; letters, digits and `_`, not starting with
+  a digit) are the superuser role and the database the image creates. The image's data volumes
+  (`/var/lib/postgresql` from PostgreSQL 18 on, `/var/lib/postgresql/data` before; else its
+  `PGDATA`) are tmpfs, so nothing of the data reaches the disk.
+- Ready means a session over TCP on the published port reaches ReadyForQuery: the image's
+  first-start server, which creates the role and the database, listens only on its unix
+  socket, so it never counts. kit tries every 0.1 s and checks every second that the container
+  still runs; `--timeout` bounds the whole start, a pull included. A container that exits, or a
+  server that takes no connection in time, exits 1 after the container's last 20 log lines on
+  stderr, and the container is removed.
+- A base goes `--keep` after its last start (`30m`, `4h`, `1d`, `1h30m`; 1m to 7d). Every
+  `kit db scratch` command, and `kit db query --scratch`, first removes the machine's bases whose
+  time is up, with a line `kit: removed expired scratch db NAME of WORKTREE` each on stderr;
+  `kit task land` and `--drop` remove the bases of the worktree they remove.
+
+**`db scratch sql [NAME] (--sql SQL | --file F) [--out F] [--timeout 60] [--lines 80]`** runs SQL
+in the base as its superuser, through `docker exec -i ... psql -X -w -v ON_ERROR_STOP=1`, the
+SQL on psql's stdin: psql's commands (`\d t`) work, each statement commits on its own, and the
+first error stops the run (psql exits 3). The output, in psql's aligned format with its command
+tags, goes to `--out F`, else `db/scratch-NAME-TIME.log` in kit's output directory, and kit
+prints its first and last lines and `scratch db NAME exit 0 after 0.1s: 25 lines, 832 B in
+PATH`. `timeout` in the container stops psql at `--timeout` with SIGINT, which cancels the
+statement, and kit stops docker 4 s later. A psql that fails exits 1 with
+`kit: NAME: psql exited with 3`. Only a running base kit started as scratch in this worktree is
+taken; any other NAME exits 2 (`no scratch db NAME in WORKTREE: start one with kit db scratch
+start NAME`), so this write path never reaches another database.
+
+**`db query --scratch NAME`** reads the base through `db query`'s read-only path, as
+`--container` with the base's role and database (`--database` and `--user` still override
+them); `[db]` is not read, and `--container`, `--host` and `--os-user` conflict with it.
+
+**`db scratch ls`** lists the machine's bases, `NAME WORKTREE URL age 12m, goes at 16:40`, with
+`(not running)` after one whose container stopped, or `no scratch dbs`. **`db scratch stop
+[NAME]`** removes the worktree's base, its container and its data, `removed scratch db NAME`; a
+NAME with no base prints `no scratch db NAME in WORKTREE` and exits 0.
+
+- kit marks each container with the labels `kit.scratch=NAME`, `kit.worktree=PATH`,
+  `kit.expires`, `kit.created` (seconds since the epoch), `kit.port`, `kit.user` and
+  `kit.database`, finds bases by them and removes a container by its id (`docker rm -f -v`),
+  never one by its name: a container named like a base that kit did not mark stays, and a start
+  that collides with its name exits 1 with docker's `Conflict` message. Labels are fixed when a
+  container is created, so a renewed end goes to `scratch/ID` in kit's state directory, which
+  wins over `kit.expires`. `--json` prints `name`, `container`, `worktree`, `url`, `host`,
+  `port`, `user`, `database`, `image`, `ready_after` (seconds from `docker run`, or the check
+  of a running base; null in `ls`), `reused`, `running`, `created` and `expires`.
+- docker missing exits 3; a daemon that does not answer exits 1 with docker's message, after
+  30 s for a listing or a removal.

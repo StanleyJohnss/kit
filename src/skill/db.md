@@ -6,10 +6,16 @@
 - On a host kit logs in with ssh BatchMode and runs psql as the login, or as `--os-user U` through `sudo -n -u U` (peer authentication); the host's sudoers must let the login run `timeout` as U without a password.
 - The output is unaligned rows with tabs between fields and no row count. It is saved to `--out FILE`, else `db/HOST-TIME.log`, `db/CONTAINER-TIME.log` or `db/local-TIME.log` in kit's output directory; `--lines N` prints the first and last half (80 by default); `--timeout S` (60) bounds the run and each statement.
 - kit refuses with exit 2 anything that could leave the read-only transaction or the role: `\` commands, `BEGIN`, `COMMIT`, `SET ROLE`, `DO`, `CALL`, `VACUUM`, `COPY` to anything but `STDOUT`, `READ WRITE`, and the words `role`, `reset`, `discard` anywhere, so a column named `role` is refused too.
+- `kit db query --scratch NAME --sql SQL`: the same read of a scratch base of this worktree, with its role and database.
+- `kit db scratch start [NAME] [--image IMAGE] [--user ROLE] [--database D] [--keep 4h] [--fresh] [--timeout 60]`: an empty PostgreSQL in docker for this worktree (NAME `db` by default), on a free 127.0.0.1 port, trust auth, data on tmpfs; prints `scratch db: postgresql://postgres@127.0.0.1:PORT/postgres ready after 1.2s, goes at 16:40`. Ready means the final server took a session over TCP, so no `pg_isready` loop or `sleep`. Starting it again keeps its data and renews `--keep`; `--fresh` replaces it with an empty one.
+- `kit db scratch sql [NAME] --sql SQL | --file F [--out F] [--lines N] [--timeout S]`: SQL with full rights, as `psql -v ON_ERROR_STOP=1` (psql's `\d` works, the first error stops it), output saved, head and tail printed. Only a base kit started in this worktree; anything else exits 2.
+- `kit db scratch ls`: the machine's bases with worktree, URL, age and end.
+- `kit db scratch stop [NAME]`: removes the base and its data.
+- Expired bases go at the next `kit db scratch` call; `kit task land` removes the worktree's bases. kit removes only containers it labelled `kit.scratch`, by id.
 
 kit.toml:
 
-- `[db]`: `container`, `host`, `os_user`, `database` and `user`; each flag overrides its key. `container` with `host`, or `os_user` without `host`, exits 2.
+- `[db]`: `container`, `host`, `os_user`, `database` and `user`; each flag overrides its key. `scratch_image`: the image of `kit db scratch start` (`postgres:18-alpine` without it; acme-dashboard pins `postgres:18.6-alpine`). `container` with `host`, or `os_user` without `host`, exits 2.
 
 Invocations:
 
@@ -17,6 +23,8 @@ Invocations:
 - `kit db query --container app-pg --user postgres --database app --sql "SELECT id, status FROM orders ORDER BY id DESC LIMIT 20"`
 - `kit db query --host prod-db --os-user postgres --database app --file runtime/q.sql --lines 40`: a production read, only after the owner agrees to this call.
 - `\d users` is refused, a `\` command being psql's own; ask the catalog: `kit db query --sql "SELECT column_name, data_type FROM information_schema.columns WHERE table_name = 'users'"`.
+- `kit db scratch start --user acme --database acme`, then `PGHOST=127.0.0.1 PGPORT=PORT PGUSER=acme PGDATABASE=acme uv run alembic upgrade head`: migrations against a scratch base.
+- `kit db scratch sql --file schema.sql`, then `kit db query --scratch db --sql "SELECT conname, convalidated FROM pg_constraint"`.
 
 Mistakes:
 
@@ -24,3 +32,4 @@ Mistakes:
 - A pooler such as PgBouncer drops the role and settings kit sets at connection; kit exits 1 saying no statement ran. Connect to PostgreSQL itself.
 - A write to fix data: kit is read only; use `kit ssh run --write` with the owner's go-ahead.
 - Hundreds of statements in one call exceed the argument limit (exit 2); run fewer.
+- `docker run -d postgres` with `pg_isready` and `sleep` loops for a throwaway base, and `docker rm -f` by name: use `kit db scratch start` and `stop`.

@@ -28,7 +28,7 @@ transcript study AGENTS.md describes.
 | `kit docs`: sections of a project's docs | [docs.md](commands/docs.md) |
 | `kit ssh run`, `read`, `put`, `diff`: servers | [ssh.md](commands/ssh.md) |
 | `kit deploy`: releases on a host | [deploy.md](commands/deploy.md) |
-| `kit db query`: read-only SQL | [db.md](commands/db.md) |
+| `kit db query`, `kit db scratch`: read-only SQL, throwaway PostgreSQL | [db.md](commands/db.md) |
 
 ## Common flags and files
 
@@ -176,7 +176,8 @@ transcript study AGENTS.md describes.
   - `[dev]`: the dev server of `kit dev`, its `command` and `ready` path, and
     `[dev.servers.NAME]`, more servers of the same shape with their own `pages`;
   - `[deploy]`: the host, directory and checks of `kit deploy`;
-  - `[db]`: the `container`, `host`, `os_user`, `database` and `user` of `kit db query`;
+  - `[db]`: the `container`, `host`, `os_user`, `database` and `user` of `kit db query`, and
+    `scratch_image`, the image of `kit db scratch start`;
   - `[site]`: the settings of `kit site check`: `forbidden`, the words it reports in visible
     text, `allow`, the phrases they may stand in, `exclude`, the selectors whose text it skips,
     `dashes`, whether it reports dashes, `widths`, the widths it checks, `indexable`,
