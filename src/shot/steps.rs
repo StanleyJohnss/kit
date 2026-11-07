@@ -516,6 +516,12 @@ pub fn read(path: &Path, flag: &str, target: &str, slice: bool, mobile: bool) ->
                     .map_err(|error| fail(format!("{key} {glob:?}: {error}")))?;
                 stages.last_mut().unwrap().steps.push(step(Action::Check(Check::Url(pattern))));
             }
+            Action::SaveAuth(path, shown) => {
+                let path = auth::save_target(&path, &shown).map_err(|why| {
+                    why.fail(format!("{file_name}: step {number}: save-auth {shown}: {why}"))
+                })?;
+                stages.last_mut().unwrap().steps.push(step(Action::SaveAuth(path, shown)));
+            }
             action => stages.last_mut().unwrap().steps.push(step(action)),
         }
     }
@@ -528,11 +534,11 @@ pub fn read(path: &Path, flag: &str, target: &str, slice: bool, mobile: bool) ->
     let on_open = file.on_open;
     let saves_auth = (stages.iter().flat_map(|stage| &stage.steps))
         .any(|step| matches!(step.action, Action::SaveAuth(..)));
-    // The fills of a sign-in may hold a password, which a commit would publish.
     if saves_auth {
         auth::ignored(path).map_err(|why| {
-            usage(format!(
-                "{flag} {file_name}: a steps file with save-auth signs in, and it is {why}"
+            why.fail(format!(
+                "{flag} {file_name}: a steps file with save-auth holds the password, so it must \
+                 sit where git ignores it, like the session file: {why}"
             ))
         })?;
     }
@@ -764,10 +770,9 @@ fn parse(
         actions.push(("clipboard", quoted(&text), Action::Clipboard(text)));
     }
     if let Some(file) = save_auth {
+        // `read` checks the place, since git's absence exits 3.
         let shown = file.display().to_string();
-        let path = auth::save_target(&dir.join(&file), &shown)
-            .map_err(|error| format!("save-auth {shown}: {error}"))?;
-        actions.push(("save-auth", quoted(&shown), Action::SaveAuth(path, shown)));
+        actions.push(("save-auth", quoted(&shown), Action::SaveAuth(dir.join(&file), shown)));
     }
     for (key, given, offset) in [("reload", reload, 0), ("back", back, -1), ("forward", forward, 1)]
     {
@@ -1126,9 +1131,11 @@ struct Run<'a> {
     acted: Cell<bool>,
     /// Whether `save-auth` steps write their file: in the first view of the first engine only.
     saves: bool,
-    /// The sessions `save-auth` steps gathered, with their file and where their line is in
-    /// `out`, written once the view ends without a failure.
-    saved: RefCell<Vec<(usize, PathBuf, auth::Saved)>>,
+    /// The sessions `save-auth` steps gathered, with where their line is in `out`, their
+    /// step's label and their file, written once the view ends without a failure.
+    saved: RefCell<Vec<Pending>>,
+    /// Whether a fresh tab, without the session, took the place of one that stopped answering.
+    swapped: Cell<bool>,
     /// The last navigation kit followed in the stage, `the page navigated to URL during step N
     /// (...)`, which the failures after it name.
     navigated: RefCell<Option<String>>,
@@ -1230,6 +1237,7 @@ pub async fn run(
             acted: Cell::new(false),
             saves: index == 0 && plan.browsers.first().is_some_and(|(first, _)| *first == engine),
             saved: RefCell::new(Vec::new()),
+            swapped: Cell::new(false),
             navigated: RefCell::new(None),
             clock: RefCell::new(None),
         };
@@ -1337,6 +1345,7 @@ async fn run_view(
         run.forget(start);
         failures.borrow_mut().clear();
         notes.borrow_mut().clear();
+        run.swapped.set(false);
         // The fresh tab has none of the mid-run clock steps' scripts, and none of the routes.
         run.clock.take();
         // What the routes did in the attempt kit dropped does not count.
@@ -1385,6 +1394,7 @@ async fn run_view(
                     stage.label
                 );
                 notes.borrow_mut().extend(std::iter::once(note).chain(warnings));
+                run.swapped.set(true);
             }
             let tab = fresh.as_ref().unwrap_or(tab);
             let load = Load {
@@ -1491,41 +1501,24 @@ impl Run<'_> {
             }
             keep
         });
-        self.saved.borrow_mut().retain(|(at, ..)| *at < from);
+        self.saved.borrow_mut().retain(|pending| pending.at < from);
     }
 
-    /// Writes the sessions the view's `save-auth` steps gathered when it ended without a failed
-    /// step or check, so an attempt kit dropped or a view that failed never replaces the file;
-    /// otherwise their lines, or one of the view, say that nothing was written.
+    /// Writes the sessions the view's `save-auth` steps gathered when all its steps and checks
+    /// passed in one tab, so an attempt kit dropped, a view that failed or a fresh tab without
+    /// the session never replaces the file; otherwise their lines, or one of the view, say that
+    /// nothing was written.
     fn write_saved(&self, start: usize, failures: &mut Vec<anyhow::Error>) {
         if !self.saves || !self.steps.saves_auth {
             return;
         }
-        let failed = !failures.is_empty()
-            || self.out.borrow()[start..]
-                .iter()
-                .any(|entry| matches!(entry, Entry::Line(line) if line.result == "fail"));
+        let failed = self.swapped.get() || view_failed(&self.out.borrow()[start..], failures);
         let saved = self.saved.take();
         if failed && saved.is_empty() {
             let text = "save-auth wrote nothing, since the view failed".into();
             self.line("warning", None, text);
         }
-        for (at, path, session) in saved {
-            let mut out = self.out.borrow_mut();
-            let Some(Entry::Line(line)) = out.get_mut(at) else { continue };
-            // A warning line names no step, so the text does.
-            let step = format!("step {} ({})", line.step.unwrap_or_default(), {
-                line.action.as_deref().unwrap_or_default()
-            });
-            if failed {
-                line.result = "warning";
-                line.text = format!("{step} wrote nothing, since the view failed");
-            } else if let Err(error) = auth::write(&path, &session) {
-                line.result = "warning";
-                line.text = format!("{step} wrote nothing");
-                failures.push(anyhow!("{step}: {error:#}"));
-            }
-        }
+        finish_saves(saved, failed, &mut self.out.borrow_mut(), failures);
     }
 
     /// Adds a line of the view, for a step or of the whole view.
@@ -2006,10 +1999,11 @@ impl Run<'_> {
                 let _: bool = page::evaluate_as_user(page, script).await?;
             }
             Action::SaveAuth(path, shown) if self.saves => {
-                let saved = save_auth(page).await?;
+                let saved = save_auth(page, self.steps).await?;
                 let at = self.out.borrow().len();
                 self.line("saved", Some(step), format!("saved session to {shown}: {}", saved.line));
-                self.saved.borrow_mut().push((at, path.clone(), saved));
+                let label = step.label.clone();
+                self.saved.borrow_mut().push(Pending { at, label, path: path.clone(), saved });
             }
             Action::SaveAuth(..) => {}
             Action::Navigate(offset) => navigate(page, watch, *offset, deadline).await?,
@@ -2241,37 +2235,83 @@ async fn tick(
     }
 }
 
-/// Gathers the cookies the tab sends to the top document and that document's localStorage for
-/// `--auth`, to be written once the view ends well; no value reaches a message.
-async fn save_auth(page: &Page) -> Result<auth::Saved, Stop> {
+/// A session a `save-auth` step gathered: where its line is in `out`, the step's label, the
+/// file and what goes in it.
+struct Pending {
+    at: usize,
+    label: String,
+    path: PathBuf,
+    saved: auth::Saved,
+}
+
+/// Whether a view whose lines are `out` and whose failures are `failures` failed: a step or a
+/// check did.
+fn view_failed(out: &[Entry], failures: &[anyhow::Error]) -> bool {
+    let failed = |entry: &Entry| matches!(entry, Entry::Line(line) if line.result == "fail");
+    !failures.is_empty() || out.iter().any(failed)
+}
+
+/// Writes each pending session unless the view `failed`, in which case its line says it wrote
+/// nothing and the file stays as it was; a write that fails is a failure of the view.
+fn finish_saves(
+    saved: Vec<Pending>,
+    failed: bool,
+    out: &mut [Entry],
+    failures: &mut Vec<anyhow::Error>,
+) {
+    for Pending { at, label, path, saved } in saved {
+        let Some(Entry::Line(line)) = out.get_mut(at) else { continue };
+        // A warning line names no step, so the text does.
+        if failed {
+            line.result = "warning";
+            line.text = format!("{label} wrote nothing, since the view failed");
+        } else if let Err(error) = auth::write(&path, &saved) {
+            line.result = "warning";
+            line.text = format!("{label} wrote nothing");
+            failures.push(anyhow!("{label}: {error:#}"));
+        }
+    }
+}
+
+/// Gathers, for `--auth`, the cookies of the run's session hosts (the pages `steps` opens and
+/// the tab's current one) and their site family, and the current document's localStorage, to
+/// be written once the view ends well. The page's URL comes from the browser, and no name or
+/// value reaches a message.
+async fn save_auth(page: &Page, steps: &Steps) -> Result<auth::Saved, Stop> {
+    let at = page.url().await.and_then(|url| url::Url::parse(&url).ok());
+    let at = at.filter(|url| matches!(url.scheme(), "http" | "https"));
+    let Some(at) = at else {
+        return Err(Stop::Failed(anyhow!("the page is not an http or https page")));
+    };
     // The page's own scripts may have replaced JSON or localStorage, so the answer is a string
     // kit parses, and a failure names no value.
-    let script = "(() => { try { const { origin, hostname } = location; \
-                  if (!/^https?:/.test(origin)) return JSON.stringify({ origin, hostname }); \
-                  const items = []; \
+    let script = "(() => { try { const items = []; \
                   for (let i = 0; i < localStorage.length; i++) { const name = localStorage.key(i); \
                   items.push([name, localStorage.getItem(name)]); } \
-                  return JSON.stringify({ origin, hostname, items }); } catch { return ''; } })()";
+                  return JSON.stringify(items); } catch { return ''; } })()";
     let unread = || Stop::Failed(anyhow!("the page's localStorage could not be read"));
     let read: String = evaluate(page, script.into()).await.map_err(|stop| match stop {
         Stop::Failed(_) => unread(),
         stop => stop,
     })?;
-    let read: serde_json::Value = serde_json::from_str(&read).map_err(|_| unread())?;
-    let (Some(origin), Some(host)) = (read["origin"].as_str(), read["hostname"].as_str()) else {
-        return Err(unread());
-    };
-    if !origin.starts_with("http") {
-        return Err(Stop::Failed(anyhow!("the page is {origin}, not an http or https page")));
+    // The items must be the document's that kit named: a navigation while kit read them fails.
+    if page.url().await.as_deref() != Some(at.as_str()) {
+        return Err(Stop::Failed(anyhow!("the page navigated while kit read its session")));
     }
-    let items = read["items"]
+    let read: serde_json::Value = serde_json::from_str(&read).map_err(|_| unread())?;
+    let items = read
         .as_array()
         .ok_or_else(unread)?
         .iter()
         .map(|item| Some((item[0].as_str()?.to_owned(), item[1].as_str()?.to_owned())));
     let items = items.collect::<Option<Vec<_>>>().ok_or_else(unread)?;
-    let local = auth::Local { origin: origin.to_owned(), items };
-    let (cookies, left) = page.context_cookies(host).await.map_err(Stop::Failed)?;
+    let local = auth::Local { origin: at.origin().ascii_serialization(), items };
+    let opened = steps.urls().filter_map(|url| url::Url::parse(url).ok());
+    let mut hosts: Vec<String> =
+        opened.chain([at.clone()]).filter_map(|url| url.host_str().map(str::to_owned)).collect();
+    hosts.sort();
+    hosts.dedup();
+    let (cookies, left) = page.context_cookies(&hosts).await.map_err(Stop::Failed)?;
     auth::gather(&cookies, left, Some(&local)).map_err(Stop::Failed)
 }
 
@@ -2794,6 +2834,31 @@ const SCROLL: &str = "(() => {
 mod tests {
     use super::*;
     use crate::output::Fail;
+
+    #[test]
+    fn a_failed_view_leaves_the_saved_session_file_as_it_was() {
+        let dir = std::env::temp_dir().join(format!("kit-save-view-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("session.json");
+        std::fs::write(&path, "old").unwrap();
+        let local =
+            auth::Local { origin: "https://a.test".into(), items: vec![("k".into(), "v".into())] };
+        let saved = auth::gather(&[], 0, Some(&local)).unwrap();
+        let line =
+            |result| Line { result, view: None, step: Some(1), action: None, text: String::new() };
+        let mut out = vec![Entry::Line(line("saved")), Entry::Line(line("fail"))];
+        let failed = view_failed(&out, &[]);
+        let label = "step 1".to_owned();
+        finish_saves(
+            vec![Pending { at: 0, label, path: path.clone(), saved }],
+            failed,
+            &mut out,
+            &mut Vec::new(),
+        );
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "old");
+        assert!(matches!(&out[0], Entry::Line(line) if line.result == "warning"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn a_timeout_too_long_for_the_stages_is_a_usage_error() {

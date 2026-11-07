@@ -239,9 +239,11 @@ transcript study AGENTS.md describes.
   ownership, a name that is not UTF-8); without git it exits 3. kit asks git in the file's
   folder, across filesystems and without the `GIT_DIR`, `GIT_WORK_TREE`, `GIT_INDEX_FILE`
   and `GIT_CEILING_DIRECTORIES` of its environment, and only git's "not a git repository"
-  lets a file through unasked. Keep it in `runtime/` or the job's tmp folder. A `save-auth`
-  step of `kit shot --steps --save-auth` writes the storage state of a sign-in through a
-  form (docs/commands/steps.md).
+  lets a file through unasked. Keep it in `runtime/` or the job's tmp folder. A loopback
+  origin's localStorage that no target opens goes to the one loopback target of the same
+  host at another port, as a `--serve` run takes a free port; with several, kit leaves it
+  out with a warning. A `save-auth` step of `kit shot --steps --save-auth` writes the
+  storage state of a sign-in through a form (docs/commands/steps.md).
 - The browser commands share one Chromium per machine, one per executable, switches (the proxy
   among them) and rendering environment: `TZ`, `LANG`, `LANGUAGE`, `LC_*` and `FONTCONFIG_*`,
   which Chromium takes from the command that starts it, so a command with other values gets a

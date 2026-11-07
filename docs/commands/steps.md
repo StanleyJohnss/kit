@@ -172,27 +172,33 @@ The actions:
   use it in the handler of a click.
 - `save-auth = "FILE"`, relative to the steps file, saves the tab's session for `--auth` on
   later calls, and runs only when the command line has `--save-auth`, so a call that writes a
-  session says so; a steps file with the step exits 2 without it. kit saves the cookies the
-  browser sends to the current page, HttpOnly ones included, and the localStorage of the page's
-  origin, as Playwright's storage state. Cookies of other hosts, such as a sign-in popup's or a
-  third-party frame's, and partitioned cookies but those the page's own site keeps for itself,
-  saved as plain cookies, are left out and counted. kit keeps the session in memory until the
-  view ends without a failed step or check, then writes a file of mode 0600 beside FILE and
-  renames it over FILE, so a failed or restarted view leaves the old FILE as it was, and no
-  run leaves a half-written or readable file; a failed view prints that save-auth wrote
-  nothing. A saved session prints `1440px step 5 (save-auth "session.json"): saved session to
-  session.json: 4 cookies for panel.example.com, localStorage of https://panel.example.com`,
-  with no name or value. As with `--auth`, kit exits 2 inside a git repository that does not
-  ignore FILE, kit's temporary file beside it (`.kit-PID-N.tmp`, so keep FILE in an ignored
-  folder such as `runtime/`) or the steps file, whose fills may type a password, and on a FILE
-  that names a folder or no file. With several views or engines only the first view of the
-  first engine writes, and the others skip the step without a line; still, run a sign-in at
-  one width in one engine, since each view signs in again and a site that ends earlier
-  sessions at a new sign-in would end the saved one. A tab with no cookie or localStorage item
-  fails the step, and so does a page whose localStorage cannot be read: wait for the
-  signed-in page before it. localStorage belongs to an origin, port included: `--auth` gives a
-  loopback origin's items, as a dev server's, to that host at any port, as it does its cookies,
-  so a later `--serve` run on another port gets them. A sign-in through a form, then a capture
+  session says so; a steps file with the step exits 2 without it. kit saves, as Playwright's
+  storage state, the cookies of the session hosts, HttpOnly ones included, and the
+  localStorage of the current page's origin, which it takes from the browser's URL of the
+  tab. The session hosts are those `--auth` uses: the target, the pages the steps file opens
+  and the current page, with their site family (docs/commands.md), so the cookies of
+  `api.example.com` come along from `app.example.com`. Other sites' cookies, as a third-party
+  frame's, and partitioned cookies but those kept under a session site, saved as plain
+  cookies unless the same cookie is there unpartitioned too, are left out and counted. kit
+  keeps the session in memory until the view ends with every step and check passed in one
+  tab, then writes a file of mode 0600 from its creation beside FILE and renames it over
+  FILE, so a failed or restarted view, or one where a fresh tab without the session took the
+  place of a tab that stopped answering, leaves the old FILE as it was, and no run leaves a
+  half-written or readable file; such a view prints that save-auth wrote nothing. A saved
+  session prints `1440px step 5 (save-auth "session.json"): saved session to session.json: 4
+  cookies for panel.example.com, localStorage of https://panel.example.com`, with no name or
+  value. As with `--auth`, kit exits 2 (3 without git) inside a git repository that does not
+  ignore FILE or kit's temporary file beside it (`.kit-PID-N.tmp`, so keep FILE in an ignored
+  folder such as `runtime/`), and on a FILE that names a folder or no file. A steps file with
+  save-auth holds the password, so it must sit where git ignores it, like the session file.
+  With several views or engines only the first view of the first engine writes, and the
+  others skip the step without a line; still, run a sign-in at one width in one engine, since
+  each view signs in again and a site that ends earlier sessions at a new sign-in would end
+  the saved one. A tab with no cookie or localStorage item fails the step, and so does a page
+  whose localStorage cannot be read or that navigates while kit reads it: wait for the
+  signed-in page before it. localStorage belongs to an origin, port included: `--auth` gives
+  a loopback origin's items, as a dev server's, to the one loopback target of that host at
+  another port, so a later `--serve` run gets them. A sign-in through a form, then a capture
   behind it:
 
   ```toml

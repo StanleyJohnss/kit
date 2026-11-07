@@ -722,14 +722,14 @@ impl Tab {
         Ok(())
     }
 
-    /// The cookies of the tab's browser context, HttpOnly ones included, that go to the page at
-    /// `host`, and how many others it holds. The answer is read as plain JSON, so a field a
-    /// later Chromium adds fails nothing.
-    pub async fn context_cookies(&self, host: &str) -> Result<(Vec<Cookie>, usize)> {
+    /// The cookies of the tab's browser context, HttpOnly ones included, of the session `hosts` and
+    /// their site family (`auth::listed`), and how many others it holds. The answer is read as
+    /// plain JSON, so a field a later Chromium adds fails nothing.
+    pub async fn context_cookies(&self, hosts: &[String]) -> Result<(Vec<Cookie>, usize)> {
         let params = ContextCookies {};
         let answer = self.execute(params).await;
         let answer = answer.map_err(|error| anyhow!("reading the tab's cookies: {error}"))?;
-        super::auth::listed(&answer.result["cookies"], Engine::Chromium, host)
+        super::auth::listed(&answer.result["cookies"], Engine::Chromium, hosts)
     }
 
     /// Adds a script that runs before the page's own in every later document of the tab, and
