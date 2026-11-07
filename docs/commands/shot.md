@@ -321,7 +321,8 @@ Flags, with what agents used in ~480 scratch scripts:
   ```
 - `--preset NAME` takes defaults from `[shot.preset.NAME]` in `kit.toml`.
 - `--steps FILE` runs a scenario of opens, clicks, typing and checks, prints the checks and
-  saves the captures it names; see "Steps" below.
+  saves the captures it names; see "Steps" below. A view with a failed step keeps the views
+  after it from running, unless `--keep-going` runs every view.
 - `--timeout S`, 30 by default, bounds the wait for a browser slot, the page load and network
   idle; `--wait-for` and `--wait-js` get at least 5 seconds more.
 - `--jobs N` captures up to N views at once, a view being the target, or a page of `--pages`,

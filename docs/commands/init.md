@@ -23,13 +23,20 @@ kit checks everything that can refuse before it writes anything; each refusal ex
 - DIR is an unpublished repository whose HEAD is not `main`;
 - Gitea already has OWNER/NAME with commits that local `main` lacks (the head of its default
   branch is not an ancestor of `main`), and the project is not published: clone it instead;
-- DIR's origin names another OWNER/NAME or another host than Gitea's (the host of `ssh_url` or
-  `clone_url`, or an ssh alias whose `ssh -G` hostname is one, so `gitea-ssh:OWNER/NAME.git`,
-  `ssh://` with or without `.git`, http and https all pass), or DIR has an origin and Gitea
-  has no OWNER/NAME;
+- DIR's origin names another OWNER/NAME or another host than Gitea's, or DIR has an origin and
+  Gitea has no OWNER/NAME. Hosts are those of `ssh_url` and `clone_url`. An origin that speaks
+  ssh (scp-like, `ssh://`, `git+ssh://` or `ssh+git://`, in any case) is read through `ssh -G`
+  with its user, so an ssh alias passes when its hostname is Gitea's. Its port, compared as a
+  number, is the URL's own, else the ssh config's, and must be that of `ssh_url`, else 22. When
+  `ssh -G` gives no answer, the origin's own host must be Gitea's, and its explicit port, if it
+  has one, `ssh_url`'s. An http(s) origin compares its host alone, since a reverse proxy may
+  serve either scheme; other schemes (`git://`, `file://`) never match. So
+  `gitea-ssh:OWNER/NAME.git`, `ssh://` with or without `.git`, http and https pass;
 - box's `~/dev/NAME` holds files but no git repository, a repository without commits (as a
   failed handoff leaves), a repository whose origin fails the same test, or any repository while
-  Gitea has no OWNER/NAME. kit asks box over ssh; a box that does not answer refuses nothing.
+  Gitea has no OWNER/NAME. kit asks box over ssh, in one call that also runs `ssh -G` for the
+  origin's user and host on box, whose ssh config the clone uses, not the Mac's; a box that does not
+  answer refuses nothing.
 
 Without tea kit exits 3; a tea without the selfhost login fails with what tea said. The owner
 is the login of `GET user`.
