@@ -633,7 +633,8 @@ pub fn ran_fully(
     stage: &Stage,
     heads: &HashSet<String>,
 ) -> Option<String> {
-    stage.targets.as_ref()?;
+    // A run on targets needs no hint to pass them.
+    stage.targets.as_ref().filter(|_| stage.picked.is_empty())?;
     let def = stage.def();
     let full = |run: &&checks::Run| {
         run.project == folder
