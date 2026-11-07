@@ -434,18 +434,17 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
     }
     // The commit, tree and code the stages start on, for the repository's record of runs. On
     // another host the stages run on HEAD's tree exactly, so the record says clean and the
-    // local changes need no hashing.
+    // local changes need no hashing; kit uploads the commit it reads here, so its code, the
+    // passes it reuses and the record all name the commit the stages run on.
     let mut dirty_here = false;
     let mut before = None;
     if project.git && host.is_none() {
         before = checks::state(project.repo_root(), true).ok();
     } else if project.git {
-        let (head, tree) =
-            (git(root, &["rev-parse", "HEAD"]), git(root, &["rev-parse", "HEAD^{tree}"]));
-        if let (Ok(head), Ok(tree)) = (head, tree) {
-            let (tree, code) = (checks::CLEAN.to_owned(), Some(tree.trim().to_owned()));
-            before = Some(checks::State { head: head.trim().to_owned(), tree, code });
-        }
+        let head = git(root, &["rev-parse", "HEAD"])?.trim().to_owned();
+        let tree = git(root, &["rev-parse", &format!("{head}^{{tree}}")]);
+        let code = tree.ok().map(|tree| tree.trim().to_owned());
+        before = Some(checks::State { head, tree: checks::CLEAN.to_owned(), code });
         let status = git(root, &["status", "--porcelain", "--untracked-files=normal"]);
         dirty_here = status.is_ok_and(|status| !status.trim().is_empty());
     }
@@ -541,6 +540,8 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
     process::catch_signals();
     let upload = match &host {
         Some(host) if !idle => {
+            // Read above with `?`: --on needs a git checkout.
+            let head = before.as_ref().map(|state| state.head.as_str()).context("no HEAD")?;
             let timeout = Duration::from_secs(args.timeout.unwrap_or(TIMEOUT));
             // The copy holds `--base` and origin's default branch, whichever resolve, also
             // without `--changed`: a stage may diff against either itself.
@@ -549,12 +550,12 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
                 if bases.iter().any(|base| base.name == name) {
                     continue;
                 }
-                if let Ok(merge_base) = git(root, &["merge-base", "HEAD", &name]) {
+                if let Ok(merge_base) = git(root, &["merge-base", head, &name]) {
                     bases.push(remote::Base { name, merge_base: merge_base.trim().to_owned() });
                 }
             }
             let (repo, folder) = (project.repo_root(), &project.dir);
-            let upload = host.upload(repo, folder, &bases, timeout)?;
+            let upload = host.upload(repo, folder, head, &bases, timeout)?;
             if !ctx.json {
                 println!(
                     "uploaded HEAD {} to {}:{}",
@@ -566,13 +567,6 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
             if dirty_here {
                 let _ = writeln!(io::stderr(), "kit: warning: uncommitted changes stay here");
             }
-            // The record names the commit uploaded, whose tree the stages run on: HEAD may
-            // have moved since kit read it.
-            let tree = git(root, &["rev-parse", &format!("{}^{{tree}}", upload.head)]);
-            let tree = tree.ok().map(|tree| tree.trim().to_owned());
-            let code = tree.or_else(|| before.take().and_then(|state| state.code));
-            let (head, tree) = (upload.head.clone(), checks::CLEAN.to_owned());
-            before = Some(checks::State { head, tree, code });
             Some(upload)
         }
         _ => None,
