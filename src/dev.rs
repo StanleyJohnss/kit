@@ -1150,7 +1150,8 @@ fn stop_port(ctx: &Ctx, port: u16, force: bool) -> Result<()> {
     let here = ctx.project.as_ref().map(Project::repo_root);
     let request = port::Request { port, force, here, json: ctx.json };
     let listeners = listen::listeners(&names)?;
-    port::run(&request, listeners, &keys, |key| stop_server(key).map(drop))
+    let relist = || listen::listeners(&names);
+    port::run(&request, listeners, &keys, |key| stop_server(key).map(drop), relist)
 }
 
 /// Lists the servers of every worktree and removes the pidfiles of those that ended; with

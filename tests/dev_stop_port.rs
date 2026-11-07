@@ -13,21 +13,23 @@ fn listening(port: u16) -> bool {
     TcpStream::connect_timeout(&address, Duration::from_millis(200)).is_ok()
 }
 
-#[test]
-fn stop_port_leaves_the_shell_that_holds_the_group() {
-    let dir = std::env::temp_dir().join(format!("kit-stop-port-{}", std::process::id()));
+/// What a shell of its own process group printed after it started `kit dev serve` in the
+/// background, saw the port listen and ran `script`; and whether the port was up before and is
+/// down after.
+struct Run {
+    out: String,
+    up: bool,
+    down: bool,
+}
+
+fn in_shell(name: &str, serve: &str, script: &str) -> Run {
+    let dir = std::env::temp_dir().join(format!("kit-{name}-{}", std::process::id()));
     std::fs::create_dir_all(dir.join("site")).unwrap();
     let port = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap().local_addr().unwrap().port();
     // The shell is the leader of a group of its own, and the server joins it.
-    let script = r#"
-        "$KIT" dev serve "$DIR/site" --port "$PORT" >/dev/null 2>&1 &
-        read go
-        "$KIT" dev stop --port "$PORT"
-        echo "stop exit $?"
-        echo shell alive
-    "#;
+    let script = format!("{serve}\nread go\n{script}");
     let mut shell = Command::new("sh")
-        .args(["-c", script])
+        .args(["-c", &script])
         .env("KIT", env!("CARGO_BIN_EXE_kit"))
         .env("DIR", &dir)
         .env("PORT", port.to_string())
@@ -46,12 +48,42 @@ fn stop_port_leaves_the_shell_that_holds_the_group() {
     shell.stdin.take().unwrap().write_all(b"go\n").unwrap();
     let mut out = String::new();
     shell.stdout.take().unwrap().read_to_string(&mut out).unwrap();
-    let status = shell.wait().unwrap();
+    shell.wait().unwrap();
     let down = !listening(port);
     std::fs::remove_dir_all(&dir).unwrap();
-    assert!(up, "the server never listened");
-    assert!(out.contains("stop exit 0"), "{out}");
-    assert!(out.contains("shell alive"), "{out}");
-    assert!(status.success(), "{status}");
-    assert!(down, "the port still listens");
+    Run { out, up, down }
+}
+
+const SERVE: &str = r#""$KIT" dev serve "$DIR/site" --port "$PORT" >/dev/null 2>&1 &"#;
+
+#[test]
+fn stop_port_leaves_the_shell_that_holds_the_group() {
+    let script = r#"
+        "$KIT" dev stop --port "$PORT"
+        echo "stop exit $?"
+        echo shell alive
+    "#;
+    let run = in_shell("stop-port", SERVE, script);
+    assert!(run.up, "the server never listened");
+    assert!(run.out.contains("stop exit 0"), "{}", run.out);
+    assert!(run.out.contains("shell alive"), "{}", run.out);
+    assert!(run.down, "the port still listens");
+}
+
+/// A supervisor in the shell's group starts the server again, as nodemon does: kit exits 1
+/// naming the new pid instead of reporting success.
+#[test]
+fn stop_port_reports_a_respawned_listener() {
+    let serve =
+        r#"( while :; do "$KIT" dev serve "$DIR/site" --port "$PORT" >/dev/null 2>&1; done ) &"#;
+    // `kill 0` ends the supervisor and the server it started again, with the shell.
+    let script = r#"
+        "$KIT" dev stop --port "$PORT" 2>&1
+        echo "stop exit $?"
+        kill 0
+    "#;
+    let run = in_shell("stop-respawn", serve, script);
+    assert!(run.up, "the server never listened");
+    assert!(run.out.contains("listens again"), "{}", run.out);
+    assert!(run.out.contains("stop exit 1"), "{}", run.out);
 }
