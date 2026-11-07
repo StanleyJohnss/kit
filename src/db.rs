@@ -230,7 +230,7 @@ fn query(ctx: &Ctx, args: QueryArgs) -> Result<()> {
     };
     let file = tools::on_path(program)
         .ok_or_else(|| missing(format!("{program} is not on PATH: {}", install_hint(program))))?;
-    let cwd = ctx.start.clone();
+    let cwd = std::env::current_dir().context("reading the current directory")?;
     // Caught from before the first psql, so Ctrl-C stops each one kit starts, and from before
     // open_out, so one until psql starts leaves no empty --out.
     let signals = process::Signals::catch();

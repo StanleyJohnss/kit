@@ -27,6 +27,8 @@ struct Row {
     committed: Option<String>,
     subject: Option<String>,
     pr: Option<PullRow>,
+    /// Gitea was not asked, or not all of its PRs were read, so `pr: null` may be wrong.
+    pr_unknown: bool,
 }
 
 /// The branch's PR: the open one, else the most recently updated.
@@ -97,15 +99,31 @@ pub fn run(ctx: &Ctx, project: &Project, all: bool, timeout: u64) -> Result<()> 
         return Ok(());
     }
     let against = base_ref(root, &base, config);
-    let branches: Vec<&str> =
-        chosen.iter().filter_map(|worktree| worktree.branch.as_deref()).collect();
-    let pulls = match &base {
+    // The base branch and the main checkout's branch are no task's: they have no PR to look for,
+    // and a branch with none makes kit read every page of the closed ones.
+    let skip: Vec<&str> = against
+        .as_deref()
+        .and_then(|reference| reference.strip_prefix("refs/remotes/origin/"))
+        .into_iter()
+        .chain(listed[0].branch.as_deref())
+        .collect();
+    let branches: Vec<&str> = chosen
+        .iter()
+        .filter_map(|worktree| worktree.branch.as_deref())
+        .filter(|branch| !skip.contains(branch))
+        .collect();
+    let (pulls, complete) = match &base {
         Base::Origin => pulls(ctx, &branches, deadline),
-        Base::Local(_) => Vec::new(),
+        Base::Local(_) => (Vec::new(), true),
     };
     let rows: Vec<Row> = chosen
         .iter()
-        .map(|worktree| row(worktree, &main, template, against.as_deref(), &pulls))
+        .map(|worktree| {
+            let mut row = row(worktree, &main, template, against.as_deref(), &pulls);
+            let asked = worktree.branch.as_deref().is_some_and(|branch| branches.contains(&branch));
+            row.pr_unknown = !complete && asked && row.pr.is_none();
+            row
+        })
         .collect();
     if ctx.json {
         return print_json(&rows);
@@ -140,16 +158,20 @@ fn base_ref(root: &Path, base: &Base, config: &TaskConfig) -> Option<String> {
         .find(|reference| git(root, &["rev-parse", "--verify", "-q", reference]).is_ok())
 }
 
+/// The closed pages kit reads when a branch still has no PR: 200 PRs, the most recently updated.
+const CLOSED_PAGES: u32 = 4;
+
 /// The PRs of this repository that can be the `branches`': every open one, then, for the
 /// branches without one, the closed and merged ones, the most recently updated first, page by
-/// page until each branch has one or the repository has no more. Reading stops at `deadline`
-/// (checked between requests) with a warning; the same warning when Gitea cannot be asked.
-fn pulls(ctx: &Ctx, branches: &[&str], deadline: Instant) -> Vec<Pull> {
+/// page until each branch has one, the repository has no more or [`CLOSED_PAGES`] are read.
+/// The flag is false when a branch without a PR may still have one: reading stopped at
+/// `deadline` (checked between requests), at the page cap or on an error, each with a warning.
+fn pulls(ctx: &Ctx, branches: &[&str], deadline: Instant) -> (Vec<Pull>, bool) {
     let mut found: Vec<Pull> = Vec::new();
     let mut read = || -> Result<()> {
         let repo = Repo::find(ctx)?;
-        for state in ["open", "closed"] {
-            for page in 1.. {
+        for (state, pages) in [("open", u32::MAX), ("closed", CLOSED_PAGES)] {
+            for page in 1..=pages {
                 let has = |branch: &str| found.iter().any(|pull| pull.is_of(branch));
                 if branches.iter().all(|branch| has(branch)) {
                     return Ok(());
@@ -162,7 +184,10 @@ fn pulls(ctx: &Ctx, branches: &[&str], deadline: Instant) -> Vec<Pull> {
                 );
                 let mut list: Vec<Pull> = serde_json::from_value(repo.get(&query)?)
                     .context("reading the pull requests")?;
-                let last = list.len() < 50;
+                // An empty page ends the list: the server may cap a page below 50.
+                if list.is_empty() {
+                    break;
+                }
                 // Only this repository's own branches, as `kit pr` takes them.
                 list.retain(|pull| {
                     pull.head
@@ -171,17 +196,21 @@ fn pulls(ctx: &Ctx, branches: &[&str], deadline: Instant) -> Vec<Pull> {
                         .is_some_and(|r| r.full_name.eq_ignore_ascii_case(&repo.slug))
                 });
                 found.extend(list);
-                if last {
-                    break;
+                if page == pages && !branches.iter().all(|b| found.iter().any(|p| p.is_of(b))) {
+                    bail!("only the {pages} newest closed pages of PRs were read");
                 }
             }
         }
         Ok(())
     };
-    if let Err(error) = read() {
-        eprintln!("kit: warning: PRs not all read: {error:#}");
-    }
-    found
+    let complete = match read() {
+        Ok(()) => true,
+        Err(error) => {
+            eprintln!("kit: warning: PRs not all read: {error:#}");
+            false
+        }
+    };
+    (found, complete)
 }
 
 fn row(
@@ -219,6 +248,7 @@ fn row(
         committed: None,
         subject: None,
         pr,
+        pr_unknown: false,
     };
     if row.stale {
         return row;
@@ -263,6 +293,7 @@ fn line(row: &Row, origin: bool) -> String {
         }
     }
     match (&row.pr, origin && row.branch.is_some()) {
+        (None, true) if row.pr_unknown => parts.push("PR unknown".to_owned()),
         (Some(pr), _) => {
             let detail = match (pr.state, pr.mergeable) {
                 ("open", true) => " mergeable",

@@ -175,7 +175,7 @@ seconds (30 by default):
   still runs: sleep 30`; then `no process matches /sleep 30/`;
 - `--until -- PROGRAM [ARGS]`: the hatch for any other condition, in place of an `until …;
   do sleep 1; done` loop. kit runs the program, without a shell (`sh -c '…'` gives one), in
-  the current directory, at most once a second, until it exits with 0. Each run starts in a
+  the `--project` directory (the current one by default), at most once a second, until it exits with 0. Each run starts in a
   process group of its own with a pidfile, `wait-<kit pid>-<pid>`, in kit's state directory,
   its stdout and stderr go to a log, `wait/until-<kit pid>-…` in the output directory, which
   kit removes at the end, and it may take the time left; the first run always starts, a later
