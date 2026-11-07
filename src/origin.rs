@@ -17,7 +17,7 @@ use std::sync::Arc;
 use anyhow::Result;
 use hyper_util::client::proxy::matcher::Matcher;
 use reqwest::blocking::ClientBuilder;
-use reqwest::header::{COOKIE, HeaderMap, HeaderName, HeaderValue};
+use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 use rustls::crypto::CryptoProvider;
 use rustls::pki_types::CertificateDer;
 use rustls::pki_types::pem::PemObject;
@@ -89,21 +89,6 @@ impl Origin {
         }
         let provider = Arc::new(rustls::crypto::ring::default_provider());
         Ok(Origin { host, ip, roots, provider, headers: map })
-    }
-
-    /// Adds `cookies`, a Cookie header's value, to what goes to the origin's host, after the
-    /// cookies of a `--header 'Cookie: …'`. Nothing is added for an empty value.
-    pub fn add_cookies(&mut self, cookies: &str) -> Result<()> {
-        if cookies.is_empty() {
-            return Ok(());
-        }
-        let given = self.headers.get(COOKIE).and_then(|value| value.to_str().ok());
-        let joined = given.map_or(cookies.to_owned(), |given| format!("{given}; {cookies}"));
-        // The error names no value: the cookies are a session's.
-        let value = HeaderValue::from_str(&joined)
-            .map_err(|_| usage("--auth: a cookie that cannot go in a Cookie header"))?;
-        self.headers.insert(COOKIE, value);
-        Ok(())
     }
 
     /// The pinned IP, if any.

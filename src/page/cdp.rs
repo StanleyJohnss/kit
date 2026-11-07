@@ -383,11 +383,15 @@ impl Tab {
         for script in super::scripts(setup, Engine::Chromium, view) {
             self.execute(AddScriptToEvaluateOnNewDocumentParams::new(script)).await?;
         }
-        // The session's cookies once per tab, so one the site renews stays renewed.
+        // The session's cookies once per tab, so one the site renews stays renewed. Chromium's
+        // refusal may quote them; a timeout or a lost connection does not.
         if let Some(auth) = &setup.auth {
-            let cookies = auth.cookies(Engine::Chromium)?;
-            let set = self.set_cookies(&cookies).await;
-            set.map_err(|_| auth.refused(Engine::Chromium))?;
+            let cookies = cookie_params(&auth.cookies(Engine::Chromium)?)?;
+            match self.execute(SetCookiesParams::new(cookies)).await {
+                Ok(_) => {}
+                Err(CdpError::Chrome(_)) => return Err(auth.refused(Engine::Chromium)),
+                Err(error) => return Err(error.into()),
+            }
         }
         Ok(())
     }
@@ -668,27 +672,7 @@ impl Tab {
         if cookies.is_empty() {
             return Ok(());
         }
-        let cookies = cookies.iter().map(|cookie| {
-            let set = CookieParam::builder().name(&cookie.name).value(&cookie.value);
-            let set = match &cookie.domain {
-                Some(domain) => set.domain(domain),
-                None => set.url(&cookie.url),
-            };
-            let mut set = set.path(&cookie.path).secure(cookie.secure).http_only(cookie.http_only);
-            if let Some(expires) = cookie.expires {
-                set = set.expires(TimeSinceEpoch::new(expires));
-            }
-            if let Some(same_site) = cookie.same_site {
-                set = set.same_site(match same_site {
-                    "Strict" => CookieSameSite::Strict,
-                    "None" => CookieSameSite::None,
-                    _ => CookieSameSite::Lax,
-                });
-            }
-            set.build().map_err(|error| anyhow!("[page] cookies: {}: {error}", cookie.name))
-        });
-        let cookies = cookies.collect::<Result<Vec<_>>>()?;
-        self.execute(SetCookiesParams::new(cookies))
+        self.execute(SetCookiesParams::new(cookie_params(cookies)?))
             .await
             .map_err(|error| anyhow!("[page] cookies: {error}"))?;
         Ok(())
@@ -973,6 +957,32 @@ impl Answers {
         }
         Ok(())
     }
+}
+
+/// `Network.setCookies`'s cookies: one with a domain set as Playwright sets it, one without
+/// for its URL's host.
+fn cookie_params(cookies: &[Cookie]) -> Result<Vec<CookieParam>> {
+    let cookies = cookies.iter().map(|cookie| {
+        let set = CookieParam::builder().name(&cookie.name).value(&cookie.value);
+        let set = match &cookie.domain {
+            Some(domain) => set.domain(domain),
+            None => set.url(&cookie.url),
+        };
+        let mut set = set.path(&cookie.path).secure(cookie.secure).http_only(cookie.http_only);
+        if let Some(expires) = cookie.expires {
+            set = set.expires(TimeSinceEpoch::new(expires));
+        }
+        if let Some(same_site) = cookie.same_site {
+            set = set.same_site(match same_site {
+                "Strict" => CookieSameSite::Strict,
+                "None" => CookieSameSite::None,
+                _ => CookieSameSite::Lax,
+            });
+        }
+        // The builder names a missing field, never a value.
+        set.build().map_err(|error| anyhow!("a cookie: {error}"))
+    });
+    cookies.collect()
 }
 
 /// Sends `command` to `page` within the time `bound` gives a call (`Bound::run`); a call it cuts

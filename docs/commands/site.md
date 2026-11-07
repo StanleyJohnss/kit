@@ -66,8 +66,8 @@ are, in order:
 Each page opens as in `kit probe` (a fresh browser context, the `[page]` setup with
 `--reduced-motion`, `--clock`, `--timezone`, `--locale` and `--auth`, network idle, fonts, a
 fresh start when the dev server reloads the page). `--auth FILE`'s session, described in
-"Common flags and files" of docs/commands.md, also goes with the link and image requests and
-with `--live`'s requests to its host over https. The problems, one line each, after the page's path:
+"Common flags and files" of docs/commands.md, goes to the browser's tabs alone, never to
+kit's HTTP requests or to `--live`. The problems, one line each, after the page's path:
 
 ```
 / dash: span "…tickets during April–September 2025 than…"
@@ -167,7 +167,11 @@ kit: problems on 4 of 22 pages
   to TARGET's host at any scheme and port, and, when TARGET is https or a loopback host
   (where the cookies are Secure), only to https or loopback URLs on it. `[page] setup` is not
   replayed for these requests, so a link that needs the login a setup step makes gets the
-  answer a guest gets. A GET that answers 5xx or 429, or fails to connect or send other than
+  answer a guest gets. `--auth`'s session never goes with them either, so a link to
+  `/logout` cannot end it; under `--auth`, a link on TARGET's host that fails with 401 or
+  403, or after a redirect to another path, and a made-up page that answers 401 or 403,
+  print as notes ending `not checked: needs the session` instead of problems. A GET that
+  answers 5xx or 429, or fails to connect or send other than
   by a timeout, is asked a second time, since a busy site fails some of 8 requests at once;
   after a 5xx or 429 kit waits for its `Retry-After` when that is 5 seconds or less, else 1
   second;
