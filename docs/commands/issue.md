@@ -33,8 +33,35 @@ $ kit issue ls --state all
 #30 kit issue file test, safe to ignore  2026-10-29 15:54 closed
 ```
 
-- `show N [--comments]` prints the state, title and URL, then the body, and with `--comments`
-  each comment under a line with its author, time and URL; `--json` gives each comment's `id`.
+- `show N [--comments] [--section HEADING]... [--max-bytes N]` prints the state, title and URL,
+  then the body, and with `--comments` each comment under a line with its author, time and
+  URL; `--json` gives each comment's `id`. Agents cut long issues by hand ~60 times
+  (`| head -80`, `head -c 30000`, an `awk '/^## Tasks/,/^## Not code/'`), and the subagents of
+  one session read a 14 KB issue 37 times, the whole of it or its first 80 lines.
+  - `--section HEADING`, repeatable, prints only those sections of the body: the heading line
+    through the next heading of the same or a higher level, subsections included, in the order
+    given, each once (a section inside another one given prints as part of it). HEADING is
+    matched as `kit docs show` matches a heading: `'## Tasks'` at that level, `Tasks` at any
+    level, in any case and with or without its marks, or `#tasks`, an anchor. When several
+    headings match, the first is meant (`#tasks-1` names the second). A heading the body lacks
+    exits 2 and lists the body's headings with their sizes. Headings inside code fences and
+    HTML comments are not headings.
+  - `--max-bytes N` (16384 by default, as in `kit docs`) stops the printed text, body or
+    sections and comments together, at a line end, with one line of text at least; `0` prints
+    everything. The first line (state, title, URL) does not count.
+  - Nothing is cut silently. When the limit cut the text, or `--section` printed a part of
+    the body, the last line says so: `[cut at the 16.0 KB limit, 3.8 KB left; not shown: ###
+    Wave 2 4.4 KB, partly shown, ## Not code 156 B: kit issue show 938 --section '### Wave 2'
+    --section '## Not code']`, or `[sections only, 1.4 KB of the 19.8 KB body; not shown: …]`.
+    It names the headings whose text is not all printed, outermost first, with their full
+    sizes (a heading inside a hidden section is not named separately), and the command that
+    prints them: `--section` for each, with `--comments`, `--project` and a changed
+    `--max-bytes` as the call had them. Comments that did not fit are counted (`2 of 2
+    comments not shown`). When no heading is left to name (the cut fell in the text before the
+    first heading, or in the comments) the command prints everything: `--max-bytes 0`; so it
+    does after a cut of picked sections, with the sections repeated.
+  - `--json` is never cut: `body` stays whole and `--section` adds `sections`, each with
+    `heading`, `level` and `text`.
 - `comment N --body TEXT | --body-file F [--edit ID]` adds a comment with the text, or with
   `--edit` replaces the text of your comment ID on #N, as `kit pr comment` does. `--file F` still works.
 - `edit N --replace OLD NEW | --old-file OLD --new-file NEW | --body-file F | --tick TEXT` reads

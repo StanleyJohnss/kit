@@ -208,7 +208,7 @@ $ kit pr ls --state all
 #62 kit40-deploy-features -> main kit deploy: lock the host, build before the upload, share files between releases, stop after on the host  unknown 2026-10-29 19:52
 ```
 
-**`kit pr show [N] [--body] [--comments]`** prints one line: the state (`open mergeable`,
+**`kit pr show [N] [--body] [--comments] [--section HEADING]... [--max-bytes N]`** prints one line: the state (`open mergeable`,
 `open not mergeable`, `merged SHA`, `merged` when Gitea gives no merge commit, `closed`), the
 head branch and SHA, the base branch and SHA, the line counts as `+A -D in N files` (`in 1
 file`), the URL.
@@ -233,6 +233,12 @@ stderr and the plain state.
 does, and `--json` adds it as `body`. `--comments` prints each comment under a line with its
 author, time and URL, after the body, as `kit issue show --comments` does; `--json` adds them
 as `comments`.
+
+`--section HEADING`, repeatable, prints only those sections of the description and implies
+`--body`; `--max-bytes N` (16384 by default, `0` for all) stops the printed text after the
+first line at a line end, and the last line says what the limit or the sections left out and
+which command prints it. Both work as in `kit issue show` (see [issue.md](issue.md)); `--json`
+is never cut, and `--section` adds `sections`.
 
 ```
 $ kit pr show 128

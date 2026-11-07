@@ -11,10 +11,12 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::Ctx;
+use crate::body::{self, Select};
 use crate::gitea::{
-    Body, CloseComment, CommentArgs, Done, Repo, User, comment, comment_command, comments, git,
-    minute, optional_text, print_comments, read_body_file, replaced,
+    Body, CloseComment, Comment, CommentArgs, Done, Repo, User, comment, comment_command, comments,
+    git, minute, optional_text, read_body_file, replaced,
 };
+use crate::markdown;
 use crate::output::{print_json, usage};
 use crate::shell::word;
 use crate::{journal, slot};
@@ -36,12 +38,16 @@ pub enum Command {
         #[arg(long, value_name = "N", value_parser = clap::value_parser!(u64).range(1..))]
         limit: Option<u64>,
     },
-    /// Print an issue's state, title, URL and body, and with --comments its comments.
+    /// Print an issue's state, title, URL and body, and with --comments its comments; with
+    /// --section only the sections of the body under those headings, and the text stops at
+    /// --max-bytes.
     #[command(alias = "view")]
     Show {
         number: u64,
         #[arg(long)]
         comments: bool,
+        #[command(flatten)]
+        select: Select,
     },
     /// Add a comment with --body or --body-file's text, or with --edit replace a comment's text.
     Comment(CommentArgs),
@@ -198,7 +204,7 @@ pub fn run(ctx: &Ctx, command: Command) -> Result<()> {
             list(ctx, &repo, state, label.as_deref(), query.as_deref(), limit)
         }
         Command::File(args) => file(ctx, &repo, args),
-        Command::Show { number, comments } => show(ctx, &repo, number, comments),
+        Command::Show { number, comments, select } => show(ctx, &repo, number, comments, &select),
         Command::Comment(args) => {
             comment_command(&repo, args, |repo, number| read(repo, number).map(drop))?
                 .print(ctx.json)
@@ -304,21 +310,45 @@ fn list(
     Ok(())
 }
 
-fn show(ctx: &Ctx, repo: &Repo, number: u64, with_comments: bool) -> Result<()> {
+fn show(ctx: &Ctx, repo: &Repo, number: u64, with_comments: bool, select: &Select) -> Result<()> {
     let issue = read(repo, number)?;
     let comments = if with_comments { comments(repo, number)? } else { Vec::new() };
+    let body = issue.body.trim_end();
+    let headings = markdown::outline(body);
+    let picks = match select.section.is_empty() {
+        true => None,
+        false => Some(body::pick(&headings, &select.section, &format!("#{number}"))?),
+    };
     if ctx.json {
         let mut value = serde_json::to_value(&issue)?;
         if with_comments {
             value["comments"] = serde_json::to_value(&comments)?;
         }
+        if let Some(picks) = &picks {
+            value["sections"] = body::json_sections(body, &headings, picks);
+        }
         return print_json(&value);
     }
-    println!("#{} {} {}  {}", issue.number, issue.state, issue.title, issue.html_url);
-    if !issue.body.trim().is_empty() {
-        println!("\n{}", issue.body.trim_end());
+    let first = format!("#{} {} {}  {}", issue.number, issue.state, issue.title, issue.html_url);
+    let mut command = format!("kit issue show {number}");
+    if with_comments {
+        command.push_str(" --comments");
     }
-    print_comments(&comments);
+    if let Some(flag) = body::project_flag(ctx) {
+        command.push(' ');
+        command.push_str(&flag);
+    }
+    let rendered: Vec<String> = comments.iter().map(Comment::rendered).collect();
+    let input = body::Input {
+        body: Some(body),
+        headings: &headings,
+        picks: picks.as_deref(),
+        comments: &rendered,
+        select,
+        command: &command,
+        whole: "",
+    };
+    body::print(&first, &input);
     Ok(())
 }
 
