@@ -69,7 +69,7 @@ web http://localhost:38367/ already running, pid 274530, log /Users/me/.local/st
 **`kit dev stop [NAME]`** sends SIGTERM to the server's process group, SIGKILL after 5 seconds,
 and removes its pidfile. It never matches processes by name.
 
-**`kit dev ls`** lists the servers of every worktree on the machine, one line each: name,
+**`kit dev ls`** (`kit dev list`) lists the servers of every worktree on the machine, one line each: name,
 worktree, URL, pid, uptime and log. It removes the pidfiles of servers that have ended, under
 the flock that starts take, and leaves the pidfile of a server a start is busy with; it never
 signals a process. `--all` adds a line for every TCP listener a connection to loopback reaches
@@ -175,11 +175,11 @@ seconds (30 by default):
   still runs: sleep 30`; then `no process matches /sleep 30/`;
 - `--until -- PROGRAM [ARGS]`: the hatch for any other condition, in place of an `until …;
   do sleep 1; done` loop. kit runs the program, without a shell (`sh -c '…'` gives one), in
-  the current directory, at most once a second, until it exits with 0. Each run starts in a
-  process group of its own with a pidfile, `wait-<kit pid>-<pid>`, in kit's state directory,
-  its stdout and stderr go to a log, `wait/until-<kit pid>-…` in the output directory, which
-  kit removes at the end, and it may take the time left; the first run always starts, a later
-  one not with less than 100 ms left. At `--timeout`, on Ctrl-C, SIGTERM or SIGHUP (kit then exits with 128 + the signal)
+  the `--project` directory (the current one by default), at most once a second, until it
+  exits with 0. Each run starts in a process group of its own with a pidfile,
+  `wait-<kit pid>-<pid>`, in kit's state directory, its stdout and stderr go to a log,
+  `wait/until-<kit pid>-…` in the output directory, which kit removes at the end, and it may
+  take the time left; the first run always starts, a later one not with less than 100 ms left. At `--timeout`, on Ctrl-C, SIGTERM or SIGHUP (kit then exits with 128 + the signal)
   and right after the program exits, kit kills its group with SIGKILL, so nothing it started
   outlives the run. The next `--until` stops what a kit killed with SIGKILL left and removes
   its log. The line names the run and its last output line (`exit 0 on run 3, last line: call

@@ -8,7 +8,8 @@ the agent to run the build again.
 - PROGRAM runs directly, without a shell, with kit's environment unchanged and stdin from
   `/dev/null`. A name without `/` is looked up on PATH, a path is taken from the directory the
   program runs in, and kit starts the file it found, with PROGRAM as given for its name. The
-  directory is the current one, or DIR with `--project DIR`, for sessions that refuse `cd`,
+  directory is the current one, or DIR with `--project DIR` (a project NAME too: its folder),
+  for sessions that refuse `cd`,
   the same DIR kit finds the project and its `kit.toml` from; a DIR that is gone by the start
   exits 2.
   Pipes, `&&` and redirections need `-- sh -c '...'`. Everything after `--` goes to the
@@ -17,7 +18,8 @@ the agent to run the build again.
   file, else `run/PROGRAM-YYYYMMDD-HHMMSS[-N].log` in kit's output directory, named the way
   `ssh run` names its logs (`./target/debug/kit` gives `kit-…`). kit replaces no file: an
   `--out` that exists, also as a directory or a symbolic link, exits 2 with
-  `--out F: exists; kit writes only a new file` before the program starts, and so does one
+  `--out F: exists; kit writes only a new file, try F-2` (the next free name, `home-2.png` for
+  `home.png`) before the program starts, and so does one
   that ends in `/` or has a file where a directory of its path would be. When the program
   fails to start, kit removes the file it created, so the same `--out` works again. kit prints all
   the lines when there are at most `--lines`, else the first half and the last half around a

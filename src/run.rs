@@ -18,7 +18,7 @@ use crate::Ctx;
 use crate::capture::{ERRORS, ErrorLine, ended, open_out, read_capped, settle, signalled};
 use crate::output::{deadline, missing, print_json, size, usage};
 use crate::process::{self, End, Stop};
-use crate::project::{absolute, stamp, words};
+use crate::project::{stamp, words};
 use crate::tools;
 
 /// The pidfiles of runs: `run-<kit pid>-<program pid>`.
@@ -66,14 +66,10 @@ struct Outcome {
     more_errors: u64,
 }
 
-/// Runs the program in `dir`, the `--project` value as given, or in the current directory.
-pub fn run(ctx: &Ctx, args: Args, dir: Option<&Path>) -> Result<()> {
-    let current = std::env::current_dir().context("reading the current directory")?;
-    // The directory Ctx found the project from, so the program, kit.toml and the log agree.
-    let cwd = match dir {
-        Some(dir) => absolute(&current.join(dir)),
-        None => current,
-    };
+/// Runs the program in the directory Ctx found the project from, so the program, kit.toml and
+/// the log agree.
+pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
+    let cwd = ctx.start.clone();
     let gone = |cwd: &Path| usage(format!("{}: not a directory any more", cwd.display()));
     let timeout = Duration::from_secs(args.timeout);
     deadline(timeout)?;
