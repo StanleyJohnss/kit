@@ -181,6 +181,10 @@ Flags, with what agents used in ~480 scratch scripts:
   `--clock=false` and `--timezone=false` turn the keys off. Agents shot pages at a fixed date ~114 times
   with scratch scripts (`clockshot.mjs`): acme's member Studio at `2026-09-14T12:00Z` shows
   «14 сент.» where today's date shows «Сегодня».
+- `--auth FILE` opens the pages signed in, in every mode, from a session file of cookies and
+  localStorage, as "Common flags and files" in docs/commands.md describes. Agents loaded
+  acme's panel session into six Playwright scripts with `context.addCookies` before it
+  (#286).
 - `--locale TAG` sets the page's locale, such as `de-DE` or `ar`, as `locale` of `[page]`
   does, in every mode: `navigator.language`, `Intl` and `Accept-Language` follow it, for
   pages that pick their language from the browser, such as verifio's Arabic redirect.

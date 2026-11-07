@@ -192,6 +192,54 @@ transcript study AGENTS.md describes.
   - `[slots]`: `locks`, the lock files of the project's own scripts that `kit slots` lists,
     relative to the project root; a glob such as `runtime/locks/*.lock` matches files, and
     skips `.git`, `node_modules` and `target` directories its wildcards would enter.
+- `--auth FILE` (also `--cookies` and `--storage-state`) on `kit shot`, `kit probe` and
+  `kit site check` opens the pages signed in, in every mode (`--steps`, `--serve`, `--pages`,
+  both sides of `--compare`), in both engines and in every browser tab of a call. kit tells
+  three formats apart by content:
+  - a JSON object of cookie names and values, as acme's `login_helper.py` writes it: host cookies
+    of the target's host (the server's with `--serve`), sent to it at every port, path `/`,
+    HttpOnly, and Secure on https and loopback (https alone under WebKit); kit never sets
+    them on another host, even when a scenario opens one;
+  - Playwright's storage state: `cookies` as given (domain, path, expires, httpOnly, secure,
+    sameSite), set as Playwright's `addCookies` sets them, a domain with a leading dot for
+    its subdomains too and one without it for that host alone, and the `localStorage` of
+    `origins` (entries of one origin merge, a later item winning), set before the page's
+    scripts, `[page] init` included, in the first top document of each origin a tab shows,
+    after a redirect or a click to another origin too; a value the page renews or clears
+    later, at a logout, stays as the page left it. A first document that cannot run the
+    script, such as one a CSP sandbox keeps from storage, uses it up all the same;
+  - a Netscape cookie file as `curl -c` or Python's `MozillaCookieJar` writes it,
+    `#HttpOnly_` lines included; an expiry of 0 or none is a session cookie.
+
+  Stored cookies and localStorage go only to the session hosts: the browsed hosts (the
+  target, the servers of `--serve` and `--compare`, every page a steps file opens) and their
+  site family, which for a host of three labels or more that is not an IP address or
+  `localhost` is its parent (the host without its first label) and every host under it, so
+  `app.example.com` takes cookies of `example.com` and `api.example.com`. On a three-label
+  public suffix such as `example.co.uk` the family is the whole suffix. A cookie goes in when
+  its domain, without the leading dot, is in that set, an origin's localStorage when its host
+  is; kit leaves out the others with one warning that counts them. Each
+  tab gets the cookies once, before its first page, so a cookie the site renews stays
+  renewed in that tab. Within one call every new tab starts again from the file, so a site
+  that rotates refresh tokens (each refresh replaces the token and revokes the old one) may
+  sign the session out once the first tab refreshes it, and the later tabs fail; running
+  them one at a time does not help. For such a site take a file whose access token is
+  still valid, so that no tab needs to refresh. The cookies win over `[page] cookies` of the
+  same name on the same host. Only the browser tabs get the session: `kit site check`'s
+  HTTP requests go without it, so a link to `/logout` cannot end it, and `--live` checks
+  production as crawlers see it, signed out; `--auth` without TARGET or `--serve` exits 2.
+  Expired cookies are dropped with one warning that counts them. A malformed file exits 2
+  naming its line (Netscape), an index such as `cookies[3]`, or "one of its keys", and so
+  does a cookie the browser would refuse: a `__Secure-` or `__Http-` name without Secure,
+  `__Http-` or `__Host-Http-` without HttpOnly, `__Host-` without Secure, the path `/` and
+  a host-only domain. A target that is a file exits 2 too: a session needs an http or https
+  page. Session files hold secrets: kit prints none of their values or cookie names, in
+  text, `--json`, errors or warnings. A FILE inside a git repository that git does not
+  ignore exits 2, and so does one kit cannot ask git about (a broken `.git`, dubious
+  ownership, a name that is not UTF-8); without git it exits 3. kit asks git in the file's
+  folder, across filesystems and without the `GIT_DIR`, `GIT_WORK_TREE`, `GIT_INDEX_FILE`
+  and `GIT_CEILING_DIRECTORIES` of its environment, and only git's "not a git repository"
+  lets a file through unasked. Keep it in `runtime/` or the job's tmp folder.
 - The browser commands share one Chromium per machine, one per executable, switches (the proxy
   among them) and rendering environment: `TZ`, `LANG`, `LANGUAGE`, `LC_*` and `FONTCONFIG_*`,
   which Chromium takes from the command that starts it, so a command with other values gets a
