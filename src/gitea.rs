@@ -295,17 +295,22 @@ fn comments_path(number: u64) -> String {
     format!("repos/{{owner}}/{{repo}}/issues/{number}/comments")
 }
 
+impl Comment {
+    /// The comment as it prints: a line with its author, time and URL, then its text.
+    pub fn rendered(&self) -> String {
+        format!(
+            "--- {} {}  {}\n{}",
+            self.user.login,
+            self.created_at,
+            self.html_url,
+            self.body.trim_end()
+        )
+    }
+}
+
 /// All comments on issue or pull request `number`, oldest first; Gitea does not page them.
 pub fn comments(repo: &Repo, number: u64) -> Result<Vec<Comment>> {
     serde_json::from_value(repo.get(&comments_path(number))?).context("reading the comments")
-}
-
-/// Each comment under a line with its author, time and URL.
-pub fn print_comments(comments: &[Comment]) {
-    for comment in comments {
-        println!("\n--- {} {}  {}", comment.user.login, comment.created_at, comment.html_url);
-        println!("{}", comment.body.trim_end());
-    }
 }
 
 /// Adds a comment to issue or pull request `number`.
