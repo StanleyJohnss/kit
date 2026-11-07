@@ -16,7 +16,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use serde::Serialize;
 
 use super::remote::Host;
-use super::{Args, PORT, Stage, StageResult, default_branch, git, touches, when};
+use super::{Args, PORT, Stage, StageResult, default_branch, git, shown, touches, when};
 use crate::checks;
 use crate::output::{cut, print_json};
 use crate::process::{self, End};
@@ -232,6 +232,8 @@ impl Plan<'_, '_> {
 
     fn line(&self, stage: &Stage, files: Option<&[String]>) -> Line {
         let at = self.stages.iter().position(|picked| picked.name == stage.name);
+        // As the run would run it, with its targets.
+        let stage = at.map_or(stage, |at| self.stages[at]);
         let found = at.and_then(|at| self.earlier[at].as_ref());
         // A stage the host refuses makes a run exit 2 before any stage starts.
         let refused = self
@@ -278,7 +280,8 @@ impl Plan<'_, '_> {
         if let Some(code) = self.code {
             let paths = stage.paths.0.as_ref().map(|(patterns, _)| &patterns[..]);
             let name = (self.folder, stage.name.as_str());
-            let last = checks::last(self.runs, code, self.machine, name, (&stage.def(), paths));
+            let def = (&*stage.def(), paths);
+            let last = checks::last(self.runs, code, self.machine, name, def, &stage.picked);
             line.state = "never";
             if let Some(last) = last {
                 let (state, via) = match last.stage.status.as_str() {
@@ -294,6 +297,7 @@ impl Plan<'_, '_> {
                             time: last.run.time.clone(),
                             head: last.run.head.clone(),
                             log: last.stage.log.clone(),
+                            targets: last.stage.targets.clone(),
                         },
                     ),
                 };
@@ -322,6 +326,7 @@ impl Plan<'_, '_> {
         let paths = stage.paths.0.as_ref().map(|(patterns, _)| patterns);
         if chosen {
             return match () {
+                _ if !stage.picked.is_empty() => Some(format!("on {}", shown(&stage.picked))),
                 _ if args.changed && paths.is_none() => Some("any change picks it".to_owned()),
                 _ if args.rerun_failed => Some("failed or skipped earlier".to_owned()),
                 _ => None,
@@ -334,6 +339,7 @@ impl Plan<'_, '_> {
         let listed = |profile: &String| stage.profiles.contains(profile);
         Some(match &args.profile {
             Some(profile) if !listed(profile) => format!("not in profile {profile}"),
+            _ if !args.stage.is_empty() => "not named by --stage".to_owned(),
             None if stage.manual => "manual: only a --profile that lists it runs it".to_owned(),
             _ if args.changed && paths.is_some_and(Vec::is_empty) => {
                 "paths = []: only --all runs it".to_owned()
@@ -566,8 +572,8 @@ fn folders(files: &[String]) -> Vec<Folder> {
     counts
 }
 
-/// The median seconds of the stage's last `RECENT` passes that ran on `machine`, in the
-/// project's folder `folder`; None without one.
+/// The median seconds of the stage's last `RECENT` full passes that ran on `machine`, in the
+/// project's folder `folder`; None without one. A pass on targets is `targeted`, not `ok`.
 pub fn usual(runs: &[checks::Run], machine: &str, folder: &str, name: &str) -> Option<f64> {
     let mut seconds: Vec<f64> = runs
         .iter()
@@ -619,15 +625,15 @@ pub fn branch(root: &Path, base: Option<&str>) -> Option<HashSet<String>> {
 }
 
 /// For a stage that takes targets and ran fully, with its current definition, on the commits
-/// `heads` of this branch, in the project's folder `folder`: how often since when, and its
-/// targets form to check a fix with.
+/// `heads` of this branch, in the project's folder `folder`: how often since when, and the
+/// command that checks a fix on its targets. Runs on targets do not count.
 pub fn ran_fully(
     runs: &[checks::Run],
     folder: &str,
     stage: &Stage,
     heads: &HashSet<String>,
 ) -> Option<String> {
-    let targets = stage.targets.as_deref()?;
+    stage.targets.as_ref()?;
     let def = stage.def();
     let full = |run: &&checks::Run| {
         run.project == folder
@@ -635,6 +641,7 @@ pub fn ran_fully(
             && run.stages.iter().any(|ran| {
                 ran.name == stage.name
                     && ran.via.is_none()
+                    && ran.targets.is_empty()
                     && ran.def.as_deref() == Some(def.as_str())
                     && ["ok", "failed", "error"].contains(&ran.status.as_str())
             })
@@ -646,5 +653,7 @@ pub fn ran_fully(
         count => format!("{count} times on this branch since {first}"),
     };
     let name = &stage.name;
-    Some(format!("{name} ran fully {times}; to check a fix, pass its targets: {targets}"))
+    Some(format!(
+        "{name} ran fully {times}; to check a fix, pass its targets: kit test --stage {name} --target T"
+    ))
 }

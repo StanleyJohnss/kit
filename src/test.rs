@@ -29,14 +29,15 @@ use crate::capture::{self, ErrorLine};
 use crate::journal::local_time;
 use crate::output::{print_json, usage};
 use crate::process::End;
-use crate::project::{OutBase, default_out, out_base, root_hash, stamp, state_dir, words};
+use crate::project::{OutBase, Project, default_out, out_base, root_hash, stamp, state_dir, words};
 use crate::{checks, process, slot};
 
 #[derive(clap::Args)]
-#[command(group = clap::ArgGroup::new("pick").args(["changed", "all", "rerun_failed"]))]
+#[command(group = clap::ArgGroup::new("pick")
+    .args(["changed", "all", "rerun_failed", "stage", "unaffected"]))]
 // One of the picks, or `--profile` alone, which means `--all --profile`.
 #[command(group = clap::ArgGroup::new("select").required(true).multiple(true)
-    .args(["changed", "all", "rerun_failed", "profile", "plan"]))]
+    .args(["changed", "all", "rerun_failed", "profile", "plan", "stage", "unaffected"]))]
 pub struct Args {
     /// Run no stage, only the stages' `plan` commands: print the files changed and, per stage,
     /// what a run would do, its usual duration and its state on this code. Alone it means
@@ -54,8 +55,27 @@ pub struct Args {
     #[arg(long)]
     rerun_failed: bool,
     /// Only the stages of this profile; alone, every stage of it.
-    #[arg(long)]
+    #[arg(long, conflicts_with_all = ["stage", "unaffected"])]
     profile: Option<String>,
+    /// Run this stage, manual or not, with the stages it needs; repeat for more.
+    #[arg(long = "stage", value_name = "NAME")]
+    stage: Vec<String>,
+    /// Run the named stages on this target only, through their `targets` command: a test file,
+    /// a test's id; repeat for more.
+    #[arg(long = "target", value_name = "T", requires = "stage")]
+    target: Vec<String>,
+    /// Once the targets pass, the stage counts as checked on this code for `kit pr merge`, for
+    /// this reason.
+    #[arg(long, value_name = "REASON", requires = "target")]
+    enough: Option<String>,
+    /// Run nothing, and record that this stage needs no run on this code, which `kit pr merge`
+    /// takes as checked; repeat for more.
+    #[arg(long, value_name = "NAME", requires = "reason",
+        conflicts_with_all = ["plan", "force", "keep_going", "jobs", "out", "timeout", "on", "base"])]
+    unaffected: Vec<String>,
+    /// Why the stages of `--unaffected` need no run.
+    #[arg(long, value_name = "REASON", requires = "unaffected")]
+    reason: Option<String>,
     /// Compare with REF instead of origin's default branch.
     #[arg(long, value_name = "REF")]
     base: Option<String>,
@@ -91,6 +111,8 @@ impl Args {
         match (self.changed, self.rerun_failed) {
             (true, _) => "changed",
             (_, true) => "rerun-failed",
+            _ if !self.unaffected.is_empty() => "unaffected",
+            _ if !self.stage.is_empty() => "stage",
             _ => "all",
         }
     }
@@ -107,7 +129,7 @@ pub struct TestConfig {
     stages: Vec<Stage>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Stage {
     #[serde(skip)]
@@ -135,24 +157,26 @@ struct Stage {
     /// Left out unless a `--profile` lists it or a picked stage needs it.
     #[serde(default)]
     manual: bool,
-    /// That the stage takes targets, and the command a targeted run will use: one `{targets}`,
-    /// or `{targets FLAG}` for a runner that takes a flag before each target. kit checks its
-    /// form and shows it; nothing substitutes targets yet.
+    /// How the stage runs part of itself: a command with one `{targets}`, which takes the
+    /// targets as a list, or `{targets FLAG}` for a runner that takes a flag before each.
     targets: Option<String>,
     /// A command that says what the stage would run without writing anything, as a runner's
     /// own dry run, which `kit test --plan` runs locally and shows the first lines of.
     plan: Option<String>,
+    /// The targets this run gives the stage, through `targets`; empty for a full run.
+    #[serde(skip)]
+    picked: Vec<String>,
 }
 
 /// `home = "temp"`: HOME is a new directory, removed after the stage.
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "lowercase")]
 enum Home {
     Temp,
 }
 
 /// `lock = "project"`: one such stage at a time across the repository's worktrees.
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "lowercase")]
 enum Lock {
     Project,
@@ -172,9 +196,28 @@ impl Stage {
         format!("{:016x}", crate::dev::fnv1a(what.to_string().as_bytes()))
     }
 
-    /// Whether the stage takes a port: `{port}` in its command or an env value.
+    /// The command this run runs: the stage's, or with targets its `targets` command with them
+    /// in place of `{targets}`, each a shell word, or each after FLAG for `{targets FLAG}`.
+    fn command(&self) -> String {
+        let slot =
+            self.targets.as_deref().and_then(|targets| Some((targets, targets_slot(targets)?)));
+        let Some((targets, (at, flag))) = slot.filter(|_| !self.picked.is_empty()) else {
+            return self.command.clone();
+        };
+        let words: Vec<String> = self
+            .picked
+            .iter()
+            .map(|target| match flag {
+                Some(flag) => format!("{flag} {}", word(target)),
+                None => word(target),
+            })
+            .collect();
+        format!("{}{}{}", &targets[..at.start], words.join(" "), &targets[at.end..])
+    }
+
+    /// Whether the stage takes a port: `{port}` in the command it runs or an env value.
     fn uses_port(&self) -> bool {
-        self.command.contains(PORT) || self.env.values().any(|value| value.contains(PORT))
+        self.command().contains(PORT) || self.env.values().any(|value| value.contains(PORT))
     }
 
     /// A reason the stage's own settings are wrong.
@@ -204,6 +247,21 @@ impl Stage {
 }
 
 const PORT: &str = "{port}";
+
+/// Targets as kit shows them: shell words, space-separated.
+pub(crate) fn shown(targets: &[String]) -> String {
+    targets.iter().map(|target| word(target)).collect::<Vec<_>>().join(" ")
+}
+
+/// `text` as one shell word: as it is when it holds only characters no shell reads specially,
+/// else quoted.
+fn word(text: &str) -> String {
+    let plain = |c: char| c.is_ascii_alphanumeric() || "_-./:=@%+,".contains(c);
+    match !text.is_empty() && text.chars().all(plain) {
+        true => text.to_owned(),
+        false => crate::shell::quote(text),
+    }
+}
 
 const TARGETS: &str = "{targets";
 
@@ -298,7 +356,7 @@ impl<'de> Deserialize<'de> for TestConfig {
 
 /// A stage's path globs, relative to the project root, with the patterns they came from; None
 /// when the stage sets none.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 struct Globs(Option<(Vec<String>, GlobSet)>);
 
 impl<'de> Deserialize<'de> for Globs {
@@ -381,6 +439,9 @@ struct StageResult {
     /// The stage ran out of its timeout.
     #[serde(skip)]
     timed_out: bool,
+    /// The targets it ran on, through its `targets` command; empty for a full run.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    targets: Vec<String>,
 }
 
 /// Whether a stage's status counts as a pass: it ran and passed, or a pass on this code or
@@ -420,6 +481,10 @@ fn record(
         .iter()
         .map(|stage| &stage.name)
         .filter(|&name| match results.iter().find(|result| result.name == *name) {
+            // A pass on targets says nothing of the rest of the stage.
+            Some(result) if passed(result.status) && !result.targets.is_empty() => {
+                earlier.contains(name)
+            }
             Some(result) => !passed(result.status),
             None => earlier.contains(name),
         })
@@ -436,7 +501,11 @@ pub fn run(ctx: &Ctx, mut args: Args) -> Result<()> {
         usage("kit test needs a project: a git checkout or a directory with kit.toml")
     })?;
     // `--plan` alone plans a `--changed` run.
-    args.changed |= args.plan && !args.all && !args.rerun_failed && args.profile.is_none();
+    args.changed |= args.plan
+        && !args.all
+        && !args.rerun_failed
+        && args.profile.is_none()
+        && args.stage.is_empty();
     if args.base.is_some() && !args.changed {
         return Err(usage("--base goes with --changed"));
     }
@@ -458,6 +527,36 @@ pub fn run(ctx: &Ctx, mut args: Args) -> Result<()> {
         && stages.is_empty()
     {
         return Err(usage(format!("no stage has the profile {profile}")));
+    }
+    // The stages --stage names, manual ones too, each with the targets of --target.
+    let mut named: Vec<Stage> = Vec::new();
+    for name in args.stage.iter().chain(&args.unaffected) {
+        let Some(stage) = all.iter().find(|stage| stage.name == *name) else {
+            let names: Vec<&str> = all.iter().map(|stage| stage.name.as_str()).collect();
+            return Err(usage(format!("no stage {name}; the stages: {}", names.join(", "))));
+        };
+        if !args.target.is_empty() && stage.targets.is_none() {
+            let what = "no `targets` command in kit.toml to put --target in";
+            return Err(usage(format!("stage {name}: {what}")));
+        }
+        if args.stage.contains(name) && !named.iter().any(|known| known.name == *name) {
+            named.push(Stage { picked: args.target.clone(), ..stage.clone() });
+        }
+    }
+    let blank = |text: &String| text.trim().is_empty();
+    for (flag, text) in [("--enough", &args.enough), ("--reason", &args.reason)] {
+        if text.as_ref().is_some_and(blank) {
+            return Err(usage(format!("{flag} needs a reason")));
+        }
+    }
+    if args.target.iter().any(blank) {
+        return Err(usage("--target needs a target"));
+    }
+    if !args.unaffected.is_empty() {
+        return unaffected(ctx, project, &args, all);
+    }
+    if !named.is_empty() {
+        stages = all.iter().filter(|stage| args.stage.contains(&stage.name)).collect();
     }
     let too_long = |secs| Instant::now().checked_add(Duration::from_secs(secs)).is_none();
     if let Some(secs) = args.timeout.filter(|&secs| too_long(secs)) {
@@ -550,7 +649,11 @@ pub fn run(ctx: &Ctx, mut args: Args) -> Result<()> {
         changes = changed(root, None).ok();
     }
     let chosen = stages.clone();
-    let stages = with_needs(all, &stages);
+    // The stages --stage names run with their targets.
+    let stages: Vec<&Stage> = with_needs(all, &stages)
+        .into_iter()
+        .map(|stage| named.iter().find(|named| named.name == stage.name).unwrap_or(stage))
+        .collect();
     // The plan names each stage the host refuses instead.
     if let Some(host) = host.as_ref().filter(|_| !args.plan) {
         host.check(&stages)?;
@@ -583,7 +686,7 @@ pub fn run(ctx: &Ctx, mut args: Args) -> Result<()> {
         for (index, stage) in stages.iter().enumerate() {
             let paths = stage.paths.0.as_ref().map(|(patterns, _)| &patterns[..]);
             let (name, def) = ((folder.as_str(), stage.name.as_str()), (&*stage.def(), paths));
-            let found = checks::earlier(&runs, code, &machine, name, def);
+            let found = checks::earlier(&runs, code, &machine, name, def, &stage.picked);
             earlier[index] = found.map(|via| stood_on(stage, via));
         }
         tie_to_needs(&stages, &mut earlier);
@@ -614,7 +717,7 @@ pub fn run(ctx: &Ctx, mut args: Args) -> Result<()> {
     let branch = stages
         .iter()
         .zip(&earlier)
-        .any(|(stage, found)| stage.targets.is_some() && found.is_none())
+        .any(|(stage, found)| stage.targets.is_some() && stage.picked.is_empty() && found.is_none())
         .then(|| plan::branch(root, diffed.as_deref()))
         .flatten();
     let notes: Vec<Option<String>> = stages
@@ -690,7 +793,7 @@ pub fn run(ctx: &Ctx, mut args: Args) -> Result<()> {
     // After SIGHUP the terminal may be gone, and println! would panic.
     let show = |result: &StageResult| {
         if !ctx.json && process::interrupted() == 0 {
-            print_stage(result);
+            print_stage(result, args.enough.as_deref());
         }
     };
     // Each stage's result, in run order; None for a stage not started yet.
@@ -756,7 +859,10 @@ pub fn run(ctx: &Ctx, mut args: Args) -> Result<()> {
                 let send = send.clone();
                 let (lock_key, vars, upload) = (lock_key.as_deref(), &vars, upload.as_ref());
                 let turn = turns.as_ref().map(|(dir, key)| {
-                    let key = format!("{key}\0{}\0{}", stage.name, stage.def());
+                    let mut key = format!("{key}\0{}\0{}", stage.name, stage.def());
+                    for target in &stage.picked {
+                        key.push_str(&format!("\0{target}"));
+                    }
                     dir.join(format!("{:016x}", crate::dev::fnv1a(key.as_bytes())))
                 });
                 let head = head.as_str();
@@ -839,6 +945,7 @@ pub fn run(ctx: &Ctx, mut args: Args) -> Result<()> {
                         errors,
                         via,
                         timed_out,
+                        targets: stages[index].picked.clone(),
                     };
                     done[index] = Some(failed);
                     continue;
@@ -976,6 +1083,63 @@ fn own_dir(base: PathBuf, shared: bool, root: &Path, name: &str) -> PathBuf {
     base.join(format!("{}-{}", words(name), &root_hash(root)[..8]))
 }
 
+/// `--unaffected`: runs nothing, and records for `kit pr merge` that the stages it names need
+/// no run on this code, for the reason of `--reason`. A failure of one of them on this code, or
+/// one that carries to it, still stands over the decision there, as kit warns.
+fn unaffected(ctx: &Ctx, project: &Project, args: &Args, all: &[Stage]) -> Result<()> {
+    if !project.git {
+        return Err(usage("--unaffected needs a git checkout: the decision is kept per code"));
+    }
+    let repo = project.repo_root();
+    let before = checks::state(repo, false)?;
+    let Some(code) = before.code.clone() else {
+        bail!(
+            "git cannot write this worktree's files as a tree (git add -A fails), so no decision can name its code"
+        );
+    };
+    let picked: Vec<&Stage> =
+        all.iter().filter(|stage| args.unaffected.contains(&stage.name)).collect();
+    let reason = args.reason.as_deref().unwrap_or_default();
+    let (folder, machine) = (project.dir.to_string_lossy(), checks::machine());
+    let runs = checks::load(repo).unwrap_or_default();
+    let code_of = checks::Code::of(repo, &code);
+    let mut results = Vec::new();
+    for stage in &picked {
+        let paths = stage.paths.0.as_ref().map(|(patterns, _)| &patterns[..]);
+        let (name, def) = ((&*folder, stage.name.as_str()), (&*stage.def(), paths));
+        if let Some(last) = checks::last(&runs, &code_of, &machine, name, def, &[])
+            && last.stage.status != "ok"
+        {
+            let at = when(&last.run.time);
+            let _ = writeln!(
+                io::stderr(),
+                "kit: warning: {} failed at {at} on this code or on code that carries to it; kit pr merge counts that failure over this decision",
+                stage.name
+            );
+        }
+        results.push(StageResult {
+            name: stage.name.clone(),
+            status: "unaffected",
+            seconds: 0.0,
+            log: None,
+            note: Some(reason.to_owned()),
+            recorded: None,
+            errors: Vec::new(),
+            via: None,
+            timed_out: false,
+            targets: Vec::new(),
+        });
+    }
+    remember(repo, &folder, None, before, args, all, &picked, &results);
+    if ctx.json {
+        return print_json(&Report { run: None, stages: results });
+    }
+    for result in &results {
+        println!("{} unaffected on this code: {reason}", result.name);
+    }
+    Ok(())
+}
+
 /// Adds the run to the repository's record that `kit pr` reads, under the project's folder
 /// `project`; a failure is a warning. A tree that changed while the stages ran is not the one
 /// they saw, so it counts as dirty. The picked stages that did not start are `not run`,
@@ -1006,7 +1170,9 @@ fn remember(
         profile: args.profile.clone(),
         base: args.base.clone(),
     };
-    let (stages, required) = (stage_runs(picked, results), required(all, args.profile.as_deref()));
+    let reason = args.enough.as_deref().or(args.reason.as_deref());
+    let (stages, required) =
+        (stage_runs(picked, results, reason), required(all, args.profile.as_deref()));
     let rules = all
         .iter()
         .filter(|stage| required.contains(&stage.name))
@@ -1035,15 +1201,23 @@ fn remember(
 }
 
 /// The record of the picked stages: how each ended, or `not run` when it did not start, with
-/// its definition and log; a reused or carried pass is an `ok` with the pass it stands on.
-fn stage_runs(picked: &[&Stage], results: &[StageResult]) -> Vec<checks::StageRun> {
+/// its definition, log and targets; a reused or carried pass is an `ok` with the pass it
+/// stands on, and a pass on targets is `targeted`, with `reason`, the reason of `--enough`. A
+/// stage `--unaffected` names is `unaffected`, with its reason.
+fn stage_runs(
+    picked: &[&Stage],
+    results: &[StageResult],
+    reason: Option<&str>,
+) -> Vec<checks::StageRun> {
     let run = |stage: &&Stage| {
         let result = results.iter().find(|result| result.name == stage.name);
         let status = |result: &StageResult| match passed(result.status) {
+            true if !result.targets.is_empty() => "targeted",
             true => "ok",
             false => result.status,
         };
         let status = result.map_or("not run", |result| result.recorded.unwrap_or(status(result)));
+        let decided = matches!(status, "targeted" | "unaffected");
         checks::StageRun {
             name: stage.name.clone(),
             status: status.to_owned(),
@@ -1051,6 +1225,8 @@ fn stage_runs(picked: &[&Stage], results: &[StageResult]) -> Vec<checks::StageRu
             def: Some(stage.def()),
             log: result.and_then(|result| result.log.clone()),
             via: result.and_then(|result| result.via.clone()),
+            targets: result.map_or_else(Vec::new, |result| result.targets.clone()),
+            reason: reason.filter(|_| decided).map(str::to_owned),
         }
     };
     picked.iter().map(run).collect()
@@ -1069,7 +1245,9 @@ fn required(all: &[Stage], profile: Option<&str>) -> Vec<String> {
     with_needs(all, &every).iter().map(|stage| stage.name.clone()).collect()
 }
 
-fn print_stage(result: &StageResult) {
+/// A stage's line as it ends, with its targets, its note and, for a pass on targets, the reason
+/// of `--enough`.
+fn print_stage(result: &StageResult, enough: Option<&str>) {
     let mut line = match (&result.log, &result.via) {
         // A pass that stands for the stage: its note says which, then its log.
         (log, Some(_)) => {
@@ -1085,9 +1263,14 @@ fn print_stage(result: &StageResult) {
         }
         (None, None) => format!("{} skipped", result.name),
     };
-    if let Some(note) = &result.note {
+    let targets = (!result.targets.is_empty()).then(|| format!("on {}", shown(&result.targets)));
+    let enough = enough.filter(|_| result.status == "ok" && targets.is_some());
+    let enough = enough.map(|reason| format!("enough: {reason}"));
+    let notes: Vec<&str> =
+        [&targets, &result.note, &enough].into_iter().flatten().map(String::as_str).collect();
+    if !notes.is_empty() {
         line.push_str("  ");
-        line.push_str(note);
+        line.push_str(&notes.join("; "));
     }
     println!("{line}");
     for error in &result.errors {
@@ -1096,16 +1279,22 @@ fn print_stage(result: &StageResult) {
     let _ = io::stdout().flush();
 }
 
-/// The result of a stage that a pass on this code, or one carried to it, stands for.
+/// The result of a stage that a pass on this code, or one carried to it, stands for: a full
+/// pass, or one on the same targets.
 fn stood_on(stage: &Stage, via: checks::Via) -> StageResult {
+    let passed = match via.targets.is_empty() {
+        true => "passed".to_owned(),
+        false => format!("{} passed", shown(&via.targets)),
+    };
     let (status, note) = match via.kind.as_str() {
-        "reused" => ("reused", format!("passed at {} on this code", when(&via.time))),
+        "reused" => ("reused", format!("{passed} at {} on this code", when(&via.time))),
         _ => {
             let head = via.head.get(..7).unwrap_or(&via.head);
             let since = "nothing under its paths changed since";
-            ("carried", format!("passed on {head} at {}; {since}", when(&via.time)))
+            ("carried", format!("{passed} on {head} at {}; {since}", when(&via.time)))
         }
     };
+    let targets = via.targets.clone();
     StageResult {
         name: stage.name.clone(),
         status,
@@ -1116,6 +1305,7 @@ fn stood_on(stage: &Stage, via: checks::Via) -> StageResult {
         errors: Vec::new(),
         via: Some(via),
         timed_out: false,
+        targets,
     }
 }
 
@@ -1254,6 +1444,7 @@ fn not_run(stage: &Stage, log: &Path, seconds: f64, note: String) -> StageResult
         errors: Vec::new(),
         via: None,
         timed_out: false,
+        targets: stage.picked.clone(),
     }
 }
 
@@ -1266,7 +1457,8 @@ fn told(left: &Left) -> bool {
 fn theirs(stage: &Stage, left: Left) -> StageResult {
     if left.status == "ok" {
         let (time, head, log) = (left.time, left.head, left.log);
-        return stood_on(stage, checks::Via { kind: "reused".to_owned(), time, head, log });
+        let (kind, targets) = ("reused".to_owned(), stage.picked.clone());
+        return stood_on(stage, checks::Via { kind, time, head, log, targets });
     }
     let errors = left.log.as_deref().and_then(|log| capture::error_lines(log, 10).ok());
     StageResult {
@@ -1279,6 +1471,7 @@ fn theirs(stage: &Stage, left: Left) -> StageResult {
         errors: errors.unwrap_or_default(),
         via: None,
         timed_out: false,
+        targets: stage.picked.clone(),
     }
 }
 
@@ -1302,7 +1495,19 @@ fn skipped(stage: &Stage, note: Option<String>) -> StageResult {
     let (name, seconds, recorded) = (stage.name.clone(), 0.0, None);
     let (log, errors, via) = (None, Vec::new(), None);
     let timed_out = false;
-    StageResult { name, status: "skipped", seconds, log, note, recorded, errors, via, timed_out }
+    let targets = stage.picked.clone();
+    StageResult {
+        name,
+        status: "skipped",
+        seconds,
+        log,
+        note,
+        recorded,
+        errors,
+        via,
+        timed_out,
+        targets,
+    }
 }
 
 /// How many run directories `prune` keeps: `KIT_TEST_KEEP`, by default 20.
@@ -1527,6 +1732,7 @@ fn run_stage(
         errors: Vec::new(),
         via: None,
         timed_out: false,
+        targets: stage.picked.clone(),
     };
     let file = File::create(log).with_context(|| format!("creating {}", log.display()))?;
     let waited = Instant::now();
@@ -1594,7 +1800,7 @@ fn run_stage(
         env.extend(fresh.into_iter().chain(kept).map(|(name, path)| (name, Some(path.into()))));
     }
     let started = Instant::now();
-    let command = ["sh".to_owned(), "-c".to_owned(), fill(&stage.command)];
+    let command = ["sh".to_owned(), "-c".to_owned(), fill(&stage.command())];
     let mut sh = Command::new(&command[0]);
     for (name, value) in env {
         match value {
@@ -1657,6 +1863,7 @@ fn outcome(
         errors: Vec::new(),
         via: None,
         timed_out: false,
+        targets: stage.picked.clone(),
     };
     let what = match (&end, status.code(), status.signal()) {
         (End::Interrupted, ..) => "interrupted".to_owned(),
@@ -1842,8 +2049,9 @@ mod tests {
             errors: Vec::new(),
             via: None,
             timed_out: false,
+            targets: Vec::new(),
         };
-        let runs = stage_runs(&picked, &[cut("unit", "interrupted"), cut("lint", "error")]);
+        let runs = stage_runs(&picked, &[cut("unit", "interrupted"), cut("lint", "error")], None);
         let statuses: Vec<&str> = runs.iter().map(|run| run.status.as_str()).collect();
         assert_eq!(statuses, ["interrupted", "error", "not run"]);
     }

@@ -920,7 +920,11 @@ fn merge(ctx: &Ctx, repo: &Repo, args: MergeArgs) -> Result<()> {
         Ok(Err(why)) => eprintln!("kit: warning: {why}"),
         Ok(Ok(lacking)) if !lacking.is_empty() => eprintln!(
             "kit: warning: kit test on {typed}'s code has not passed: {}",
-            lacking.join(", ")
+            lacking
+                .iter()
+                .map(|lack| format!("{lack} ({})", lack.settle()))
+                .collect::<Vec<_>>()
+                .join(", ")
         ),
         Ok(Ok(_)) => {}
     }

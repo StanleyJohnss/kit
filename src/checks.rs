@@ -65,7 +65,9 @@ pub struct Selection {
 pub struct StageRun {
     pub name: String,
     /// ok, failed or skipped; `interrupted` when a signal cut it short, `error` when an error
-    /// in kit did, `not run` when its slots stayed busy or the run ended before it started.
+    /// in kit did, `not run` when its slots stayed busy or the run ended before it started;
+    /// `targeted` for a run on targets that passed, and `unaffected` for the agent's decision
+    /// that the stage needs no run on this code, both of which only `kit pr merge` weighs.
     pub status: String,
     pub seconds: f64,
     /// A hash of the stage's definition in kit.toml (`test::Stage::def`).
@@ -76,6 +78,13 @@ pub struct StageRun {
     /// Where an `ok` that did not run comes from: a pass kit reused or carried.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub via: Option<Via>,
+    /// The targets a run on targets gave the stage; empty for a full run.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub targets: Vec<String>,
+    /// The agent's reason: why a `targeted` pass is enough (`--enough`), or why the stage is
+    /// `unaffected`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
 }
 
 /// The pass a stage that did not run stands on.
@@ -89,6 +98,9 @@ pub struct Via {
     pub head: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub log: Option<PathBuf>,
+    /// The pass's targets; empty for a full pass.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub targets: Vec<String>,
 }
 
 pub const CLEAN: &str = "clean";
@@ -240,23 +252,26 @@ impl<'a> Code<'a> {
 }
 
 /// The pass `kit test` stands on instead of running the stage `name` with the definition `def`
-/// and `paths` of the project `project` on `machine`: the newest result there with that
-/// definition, on this code or on older code it carries to, when it passed. A failure, or no
-/// such result, runs the stage.
+/// and `paths` of the project `project` on `machine`, on `targets` (none for a full run): the
+/// newest result there with that definition, on this code or on older code it carries to, when
+/// it passed. A failure, or no such result, runs the stage.
 pub fn earlier(
     runs: &[Run],
     code: &Code,
     machine: &str,
     stage: (&str, &str),
     def: (&str, Option<&[String]>),
+    targets: &[String],
 ) -> Option<Via> {
-    let last = last(runs, code, machine, stage, def)?;
-    (last.stage.status == "ok").then(|| last.via())
+    let last = last(runs, code, machine, stage, def, targets)?;
+    ["ok", "targeted"].contains(&last.stage.status.as_str()).then(|| last.via())
 }
 
-/// The newest result, `ok`, `failed` or `error`, of the stage `name` with the definition `def`
-/// and `paths` of the project `project` on `machine`, on this code or on older code it carries
-/// to: what `earlier` stands on when it passed, and what `kit test --plan` shows.
+/// The newest result of the stage `name` with the definition `def` and `paths` of the project
+/// `project` on `machine`, on this code or on older code it carries to, that says something of
+/// a run on `targets`: a full run's `ok`, `failed` or `error`, a failure on any targets, and,
+/// for a run on targets, a pass on the same ones. What `earlier` stands on when it passed, and
+/// what `kit test --plan` shows.
 pub struct Last<'a> {
     /// On this code; else on older code it carries to.
     pub same: bool,
@@ -278,14 +293,20 @@ pub fn last<'a>(
     machine: &str,
     (project, name): (&str, &str),
     (def, paths): (&str, Option<&[String]>),
+    targets: &[String],
 ) -> Option<Last<'a>> {
+    let tells = |stage: &StageRun| match stage.status.as_str() {
+        "ok" => stage.targets.is_empty(),
+        "failed" | "error" => true,
+        "targeted" => !targets.is_empty() && stage.targets == targets,
+        _ => false,
+    };
     for run in runs.iter().rev().filter(|run| run.machine == machine && run.project == project) {
         let Some(from) = &run.code else { continue };
-        let found = run.stages.iter().rev().find(|stage| {
-            stage.name == name
-                && stage.def.as_deref() == Some(def)
-                && ["ok", "failed", "error"].contains(&stage.status.as_str())
-        });
+        let found =
+            run.stages.iter().rev().find(|stage| {
+                stage.name == name && stage.def.as_deref() == Some(def) && tells(stage)
+            });
         let Some(stage) = found else { continue };
         let same = code.holds(run);
         if !same && !code.carries(from, project, paths, false) {
@@ -364,8 +385,9 @@ pub fn load(root: &Path) -> Result<Vec<Run>> {
     Ok(text.lines().filter_map(|line| serde_json::from_str(line).ok()).collect())
 }
 
-/// What the runs on `sha` with a clean tree say: the newest ok, failed or error result of each
-/// stage (an error in kit leaves the stage unproven, so it undoes an earlier ok), in the order
+/// What the runs on `sha` with a clean tree say: the newest result `weighs` takes of each stage
+/// (an error in kit leaves the stage unproven, so it undoes an earlier ok; a decision does not
+/// stand over a failure), in the order
 /// the stages first ran, and each stage they require and the PR's files need without one, with
 /// the status it last had there (`not run` when they never list it). A stage is its project's:
 /// the same name in two sub-projects is two stages, and the stages required are those of every
@@ -430,6 +452,7 @@ fn via(kind: &str, stage: &StageRun, run: &Run) -> Via {
             time: run.time.clone(),
             head: run.head.clone(),
             log: stage.log.clone(),
+            targets: stage.targets.clone(),
         },
     }
 }
@@ -481,7 +504,7 @@ fn newest<'a>(runs: &'a [Run], sha: &str, code: &Code, diff: Option<&'a Diff>) -
         }
         for stage in &run.stages {
             last.insert(key(run, &stage.name), stage.status.clone());
-            if !["ok", "failed", "error"].contains(&&*stage.status) {
+            if !weighs(stage) {
                 continue;
             }
             let other = run.head != sha || run.tree != CLEAN;
@@ -492,36 +515,62 @@ fn newest<'a>(runs: &'a [Run], sha: &str, code: &Code, diff: Option<&'a Diff>) -
             );
             let same = |seen: &&mut Found| key(seen.1, &seen.0.name) == key(run, &stage.name);
             match results.iter_mut().find(same) {
+                // A decision does not stand over a failure on the same code.
+                Some(entry) if decision(stage) && failure(entry.0) => {}
                 Some(entry) => *entry = found,
                 None => results.push(found),
             }
         }
     }
+    // The newest result of a run of the stage `want` on older code that carries to this code,
+    // a decision left out: a failure there stands over a decision on this code.
+    let ran = |want: (&str, &str), decisions: bool| {
+        let paths = rules.get(&want).and_then(|rule| rule.paths.as_deref());
+        sources.iter().filter(|run| run.project == want.0).find_map(|&run| {
+            let stage = run.stages.iter().rev().find(|stage| {
+                stage.name == want.1 && weighs(stage) && (decisions || !decision(stage))
+            })?;
+            let from = run.code.as_deref()?;
+            code.carries(from, want.0, paths, true).then_some((stage, run))
+        })
+    };
+    let failed_on = |stage: &StageRun, run: &Run| {
+        let head = run.head.get(..7).unwrap_or(&run.head);
+        format!("{} on {head}, {}", status(stage), time(&run.time))
+    };
+    results.retain(|(stage, run, _)| {
+        let want = key(run, &stage.name);
+        match ran(want, false) {
+            Some((older, older_run)) if decision(stage) && failure(older) => {
+                last.insert(want, failed_on(older, older_run));
+                false
+            }
+            _ => true,
+        }
+    });
     // A stage without a result on this code takes the newest result on older code that carries
     // to it, when that passed.
     for &want in &required {
         if results.iter().any(|(stage, run, _)| key(run, &stage.name) == want) {
             continue;
         }
-        let paths = rules.get(&want).and_then(|rule| rule.paths.as_deref());
-        let carried = sources.iter().filter(|run| run.project == want.0).find_map(|&run| {
-            let stage = run.stages.iter().rev().find(|stage| {
-                stage.name == want.1 && ["ok", "failed", "error"].contains(&&*stage.status)
-            })?;
-            let from = run.code.as_deref()?;
-            code.carries(from, want.0, paths, true).then_some((stage, run))
-        });
+        // A decision carries as a pass does, unless a failure under it carries too.
+        let carried = match ran(want, true) {
+            Some((stage, _)) if decision(stage) => match ran(want, false) {
+                Some(older) if failure(older.0) => Some(older),
+                _ => ran(want, true),
+            },
+            carried => carried,
+        };
         match carried {
-            Some((stage, run)) if stage.status == "ok" => {
+            Some((stage, run)) if !failure(stage) => {
                 results.push((stage, run, Some(via("carried", stage, run))));
             }
             // Still failing as far as its paths tell: the merge names the failure and where it
             // came from. A status the head's code has here says nothing of the code (skipped,
             // not run, interrupted), as its results are above, so it does not hide the failure.
             Some((stage, run)) => {
-                let head = run.head.get(..7).unwrap_or(&run.head);
-                let failed = format!("{} on {head}, {}", status(stage), time(&run.time));
-                last.insert(want, failed);
+                last.insert(want, failed_on(stage, run));
             }
             None => {}
         }
@@ -535,7 +584,14 @@ fn newest<'a>(runs: &'a [Run], sha: &str, code: &Code, diff: Option<&'a Diff>) -
     let missing = needed
         .into_iter()
         .filter(|&want| !results.iter().any(|(stage, run, _)| key(run, &stage.name) == want))
-        .map(|want| (want.0, want.1, last.remove(&want).unwrap_or_else(|| "not run".to_owned())))
+        .map(|want| {
+            let last = last.remove(&want).unwrap_or_else(|| "not run".to_owned());
+            let last = match last.as_str() {
+                "targeted" => "passed only its targets, with no --enough".to_owned(),
+                _ => last,
+            };
+            (want.0, want.1, last)
+        })
         .collect();
     let ran = |run: &Run| on_head(run) || sources.iter().any(|source| std::ptr::eq(*source, run));
     let unrun = diff.map_or_else(Vec::new, |diff| unrun(runs, ran, diff));
@@ -588,21 +644,92 @@ fn stage_name(project: &str, name: &str) -> String {
     }
 }
 
+/// Whether `kit pr merge` weighs a stage's record: a pass or failure of a full run, a failure
+/// on targets, an `error`, and the decisions, a `targeted` pass with `--enough` and
+/// `unaffected`.
+fn weighs(stage: &StageRun) -> bool {
+    match stage.status.as_str() {
+        "ok" | "failed" | "error" | "unaffected" => true,
+        "targeted" => stage.reason.is_some(),
+        _ => false,
+    }
+}
+
+/// Whether the record is the agent's decision rather than a run of the whole stage.
+fn decision(stage: &StageRun) -> bool {
+    matches!(stage.status.as_str(), "targeted" | "unaffected")
+}
+
+/// Whether the record is a failure, which no decision stands over.
+fn failure(stage: &StageRun) -> bool {
+    matches!(stage.status.as_str(), "failed" | "error")
+}
+
+/// What `kit pr merge` still needs: a stage without a pass or a decision, as its project, name
+/// and status, or a project with stages without a run (`stage` None).
+#[derive(Debug)]
+pub struct Lack {
+    pub project: String,
+    pub stage: Option<String>,
+    pub status: String,
+}
+
+impl std::fmt::Display for Lack {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        match &self.stage {
+            Some(name) => write!(f, "{} {}", stage_name(&self.project, name), self.status),
+            None => f.write_str(&no_run_in(&self.project)),
+        }
+    }
+}
+
+#[cfg(test)]
+impl PartialEq<&str> for Lack {
+    fn eq(&self, text: &&str) -> bool {
+        format!("{self}") == *text
+    }
+}
+
+impl Lack {
+    /// The command, run at the repository root, that would settle it.
+    pub fn settle(&self) -> String {
+        let at = match self.project.as_str() {
+            "" => String::new(),
+            project => format!(" --project {project}"),
+        };
+        match &self.stage {
+            None => format!("kit test{at} --changed"),
+            Some(name) if self.status.starts_with("FAILED") || self.status.starts_with("error") => {
+                format!("fix it, then kit test{at} --stage {name}")
+            }
+            Some(name) => format!("kit test{at} --stage {name}"),
+        }
+    }
+}
+
 /// What keeps the runs on `sha` with a clean tree from being the proof `kit pr merge` takes:
-/// each stage the PR's `diff` needs (all required ones when None) without an `ok` as its
-/// newest result, and any other stage whose newest result is a failure or an `error`, as
-/// `name status`, then each project the diff touches without such a run; empty for a pass.
-/// When no such run requires a stage, why: there is none, or an older kit wrote them. The
-/// stages may pass in several runs, and passes on the same code or carried to it from older
-/// code count (`newest`).
+/// each stage the PR's `diff` needs (all required ones when None) without a pass or a decision
+/// as its newest result, and any other stage whose newest result is a failure or an `error`,
+/// then each project the diff touches without such a run; empty for a pass. When no run
+/// requires a stage and the diff touches no project with stages that lacks a run, why: there is
+/// none, or an older kit wrote them. The stages may pass in several runs, and passes and
+/// decisions on the same code or carried to it from older code count (`newest`).
 pub fn lacking(
     runs: &[Run],
     sha: &str,
     code: &Code,
     diff: Option<&Diff>,
-) -> Result<Vec<String>, String> {
+) -> Result<Vec<Lack>, String> {
     let newest = newest(runs, sha, code, diff);
+    let unrun = newest.unrun.iter().map(|&folder| Lack {
+        project: folder.to_owned(),
+        stage: None,
+        status: String::new(),
+    });
     if !newest.required {
+        if !newest.unrun.is_empty() {
+            return Ok(unrun.collect());
+        }
         if runs.iter().any(|run| run.head == sha && run.tree == CLEAN) {
             return Err(format!(
                 "the kit test runs on {sha} are from a kit that did not record the stages a \
@@ -611,22 +738,33 @@ pub fn lacking(
         }
         return Err(format!("no kit test run on {sha}'s code"));
     }
-    let failed = newest.results.iter().filter(|(stage, ..)| stage.status != "ok");
+    let failed = newest.results.iter().filter(|(stage, ..)| failure(stage));
     let failed = failed
         .map(|(stage, run, _)| (run.project.as_str(), stage.name.as_str(), status(stage).into()));
-    let missing = newest.missing.into_iter();
-    let stages = failed
-        .chain(missing)
-        .map(|(project, name, status)| format!("{} {status}", stage_name(project, name)));
-    Ok(stages.chain(newest.unrun.into_iter().map(no_run_in)).collect())
+    let stages = failed.chain(newest.missing).map(|(project, name, status)| Lack {
+        project: project.to_owned(),
+        stage: Some(name.to_owned()),
+        status,
+    });
+    Ok(stages.chain(unrun).collect())
 }
 
-/// How the Checks section and the merge warning name a stage's result.
+/// How the Checks section and the merge name a stage's result.
 fn status(stage: &StageRun) -> &'static str {
     match stage.status.as_str() {
-        "ok" => "ok",
+        "ok" | "targeted" => "ok",
+        "unaffected" => "unaffected",
         "error" => "error",
         _ => "FAILED",
+    }
+}
+
+/// How the Checks section says a stage was checked: its status, with the targets of a run on
+/// targets (`ok on tests/a.py`).
+fn how(stage: &StageRun) -> String {
+    match stage.targets.is_empty() {
+        true => status(stage).to_owned(),
+        false => format!("{} on {}", status(stage), crate::test::shown(&stage.targets)),
     }
 }
 
@@ -651,19 +789,30 @@ pub fn section(runs: &[Run], sha: &str, code: &Code, diff: Option<&Diff>) -> Str
     } else {
         text.push_str(&format!("`kit test` on {sha}'s code:\n\n"));
         for (stage, run, via) in &results {
-            let (name, seconds) = (stage_name(&run.project, &stage.name), stage.seconds);
+            let (name, seconds, how) =
+                (stage_name(&run.project, &stage.name), stage.seconds, how(stage));
+            let unaffected = stage.status == "unaffected";
             let line = match via {
-                None => format!("{} {seconds:.1}s, {}", status(stage), time(&run.time)),
+                None if unaffected => format!("{how}, {}", time(&run.time)),
+                None => format!("{how} {seconds:.1}s, {}", time(&run.time)),
                 Some(via) => {
                     let head = via.head.get(..7).unwrap_or(&via.head);
                     let (kind, at) = (&via.kind, time(&via.time));
                     match stage.status.as_str() {
-                        "ok" => format!("ok, {kind} from {head}, passed {at}"),
-                        _ => format!("{} {seconds:.1}s on {head}, {at}", status(stage)),
+                        "unaffected" => format!("{how}, {kind} from {head}, decided {at}"),
+                        "ok" | "targeted" => format!("{how}, {kind} from {head}, passed {at}"),
+                        _ => format!("{how} {seconds:.1}s on {head}, {at}"),
                     }
                 }
             };
-            text.push_str(&format!("- {name} {line} on {}\n", run.machine));
+            let reason = match (stage.status.as_str(), &stage.reason) {
+                ("targeted", Some(reason)) => format!("; enough: {reason}"),
+                ("unaffected", Some(reason)) => format!(": {reason}"),
+                _ => String::new(),
+            };
+            let log = via.as_ref().and_then(|via| via.log.as_ref()).or(stage.log.as_ref());
+            let log = log.map_or(String::new(), |log| format!(" (log {})", log.display()));
+            text.push_str(&format!("- {name} {line} on {}{reason}{log}\n", run.machine));
         }
         for (project, name, status) in missing {
             text.push_str(&format!("- {} {status}\n", stage_name(project, name)));
@@ -939,6 +1088,78 @@ mod tests {
         // A head status that says nothing of the code does not hide it.
         let skipped = run(A, CLEAN, &[("unit", "skipped")]);
         assert_eq!(lacking(&[failed, skipped], A, &readme, None).unwrap(), [failure]);
+    }
+
+    #[test]
+    fn a_decision_counts_on_the_heads_code_until_a_file_under_its_paths_changes() {
+        let rule = |path: &str| Rule { paths: Some(vec![path.into()]), needs: vec![] };
+        let decided = |head: &str, status: &str, reason: Option<&str>| {
+            let mut run = run(head, CLEAN, &[("docs", status)]);
+            run.required = vec!["unit".into(), "docs".into()];
+            run.rules =
+                BTreeMap::from([("unit".into(), rule("src/**")), ("docs".into(), rule("docs/**"))]);
+            run.stages[0].reason = reason.map(str::to_owned);
+            run
+        };
+        let unit = Run {
+            required: vec!["unit".into(), "docs".into()],
+            ..run(A, CLEAN, &[("unit", "ok")])
+        };
+        // A stage the PR touches with neither a pass nor a decision stops the merge.
+        assert_eq!(lacking(&[unit], A, &none_code(), None).unwrap(), ["docs not run"]);
+        let unit = || Run {
+            required: vec!["unit".into(), "docs".into()],
+            ..run(A, CLEAN, &[("unit", "ok")])
+        };
+        // `--unaffected` on the head's code settles it, and the section says why.
+        let unaffected = decided(A, "unaffected", Some("Rust comments only"));
+        let runs = [unit(), unaffected];
+        assert!(lacking(&runs, A, &none_code(), None).unwrap().is_empty());
+        let want = "- docs unaffected, 2026-10-29 20:13 UTC on box: Rust comments only\n";
+        assert!(section(&runs, A, &none_code(), None).contains(want));
+        // A pass on targets settles it only with --enough.
+        let mut targeted = decided(A, "targeted", Some("only the export changed"));
+        targeted.stages[0].targets = vec!["docs/export.md".into()];
+        let runs = [unit(), targeted];
+        assert!(lacking(&runs, A, &none_code(), None).unwrap().is_empty());
+        let want = "- docs ok on docs/export.md 1.0s, 2026-10-29 20:13 UTC on box; enough: only";
+        assert!(section(&runs, A, &none_code(), None).contains(want));
+        let [unit_run, mut bare] = runs;
+        bare.stages[0].reason = None;
+        let lacks = lacking(&[unit_run, bare], A, &none_code(), None).unwrap();
+        assert_eq!(lacks, ["docs passed only its targets, with no --enough"]);
+        // A decision does not stand over a failure on the same code.
+        let failed = decided(A, "failed", None);
+        let runs = [unit(), failed, decided(A, "unaffected", Some("comments"))];
+        assert_eq!(lacking(&runs, A, &none_code(), None).unwrap(), ["docs FAILED"]);
+        // On older code, a decision carries while nothing under its stage's paths changes.
+        let mut older = decided(B, "unaffected", Some("comments"));
+        older.stages.insert(
+            0,
+            StageRun { name: "unit".into(), status: "ok".into(), ..StageRun::default() },
+        );
+        older.code = Some("old-tree".into());
+        let runs = [older];
+        let head = |files: &'static [&'static str]| {
+            let changed = move |from: &str| {
+                (from == "old-tree").then(|| files.iter().map(|file| (*file).into()).collect())
+            };
+            Code::new(Some("head-tree".into()), changed)
+        };
+        assert!(lacking(&runs, A, &head(&["README.md"]), None).unwrap().is_empty());
+        let want = "- docs unaffected, carried from 89abcde, decided 2026-10-29 20:13 UTC";
+        assert!(section(&runs, A, &head(&["README.md"]), None).contains(want));
+        assert_eq!(lacking(&runs, A, &head(&["docs/a.md"]), None).unwrap(), ["docs not run"]);
+        // A failure that carries to the head stands over a decision on the head's code.
+        let mut broke = decided(B, "failed", None);
+        broke.code = Some("old-tree".into());
+        let runs = [broke, decided(A, "unaffected", Some("comments"))];
+        let lacks = lacking(&runs, A, &head(&["README.md"]), None).unwrap();
+        assert_eq!(
+            lacks.iter().map(ToString::to_string).collect::<Vec<_>>(),
+            ["unit not run", "docs FAILED on 89abcde, 2026-10-29 20:13 UTC"]
+        );
+        assert_eq!(lacks[0].settle(), "kit test --stage unit");
     }
 
     #[test]
