@@ -275,6 +275,10 @@ recently updated one in any state, and
   pidfile it cannot read (named by its pidfile, `dev-HASH-NAME`, when HASH is that of the
   worktree's project root), gets a `kept` line saying how to stop it, and keeps the worktree;
   a worktree that stays for any reason keeps its servers;
+- removes, once those servers stopped, the worktree's scratch dbs (`kit db scratch`), found by
+  the labels kit marked them with, with a line `stopped scratch db NAME` each; one docker
+  cannot remove gets a `kept` line and does not keep the worktree, its `--keep` ends it later,
+  and without docker or an answering daemon there are none;
 - keeps any other worktree with the branch checked out, at whatever path, with a `kept` line
   naming it, and then keeps the local branch and `runtime/NAME/` too;
 - deletes the local branch only after `git merge-base --is-ancestor` finds it in
@@ -292,6 +296,7 @@ recently updated one in any state, and
 ```
 skipped origin/kit-pr: not on origin
 stopped dev server web pid 274530
+stopped scratch db db
 deleted /home/me/dev/toolkit/.claude/worktrees/kit-pr
 deleted branch kit-pr
 deleted runtime/kit-pr/
@@ -316,8 +321,8 @@ and what stays; a worktree whose folder is gone holds nothing to lose. It
 - removes the task's worktree with `git worktree remove`, without `--force`; a detached HEAD
   goes only when it is in the local branch or the remote tip it deletes (fetched first when it
   is not here), and the line names its SHA; any other detached HEAD keeps the worktree, and with it `runtime/NAME/`, since it
-  may hold a later task with the same name; the worktree's dev servers stop first, as in
-  `land`;
+  may hold a later task with the same name; the worktree's dev servers stop and its scratch
+  dbs go first, as in `land`;
 - deletes the local branch with `git branch -D`;
 - keeps another worktree with the branch checked out, and then the local branch and
   `runtime/NAME/`, and treats `runtime/NAME/` by `land`'s rules otherwise;

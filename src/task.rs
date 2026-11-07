@@ -1233,7 +1233,8 @@ fn remove_worktree(
 /// locked worktree or one with changes or untracked files, which `git worktree remove` refuses,
 /// stays with its servers running. A server that may still run, or whose pidfile kit cannot
 /// read, gets a `kept` step and keeps the worktree, and the error says so. No server starts
-/// there until the worktree has gone.
+/// there until the worktree has gone. Once the servers stopped, the worktree's scratch dbs go
+/// (`kit db scratch`), a step each; one docker cannot remove does not keep the worktree.
 fn remove_stopped(
     root: &Path,
     worktree: &Worktree,
@@ -1262,6 +1263,13 @@ fn remove_stopped(
                 step("kept", what, Some(error.clone()))
             }
         });
+    }
+    // A scratch db that docker could not remove leaves the worktree; its time ends it later.
+    if running.is_empty() {
+        for (name, removed) in crate::db::scratch::remove_under(path) {
+            let what = format!("scratch db {name}");
+            steps.push(step(if removed.is_ok() { "stopped" } else { "kept" }, what, removed.err()));
+        }
     }
     let removed = if running.is_empty() {
         let path = path.to_string_lossy();
@@ -2267,6 +2275,26 @@ mod tests {
         let removed = at("deleted", &fixture.worktree.display().to_string()).unwrap();
         assert!(stopped < removed);
         assert!(!server.running() && process::read(&key).unwrap().is_none());
+    }
+
+    /// land removes the scratch dbs kit marked as the worktree's and leaves a container named as
+    /// kit names one that kit did not mark.
+    #[test]
+    fn land_removes_the_worktrees_scratch_dbs_only() {
+        use crate::db::scratch::tests::{created, exists, marked};
+        let fixture = fixture("scratch", true);
+        let root = fs::canonicalize(&fixture.worktree).unwrap();
+        let Some((docker, image, id)) = marked(&root, "db", crate::slot::now() + 3_600) else {
+            return;
+        };
+        let name = format!("kit-scratch-{}-other", &crate::project::root_hash(&root)[..8]);
+        let foreign = created(&docker, &image, &name, &[]);
+        let steps = fixture.land(true).unwrap();
+        let gone = !exists(&docker, &id);
+        let stayed = exists(&docker, &foreign);
+        let _ = Process::new(&docker).args(["rm", "-f", "-v", &id, &foreign]).output();
+        assert!(steps.iter().any(|step| step.action == "stopped" && step.what == "scratch db db"));
+        assert!(gone && stayed && !fixture.worktree.exists());
     }
 
     #[test]
