@@ -120,7 +120,8 @@ e2e ok 95.4s runtime/kit/test/20261029-200418/e2e.log
   run records the stages it ran, also when an error or a signal cuts it short, with the stage
   it cut short as failed, and keeps the earlier record of the others. A stage whose newest
   failure was a run on targets reruns on those targets, through its `targets` command, unless
-  another stage of the rerun needs it; once a pass on targets covers them, it reruns fully.
+  another stage of the rerun needs it, which makes it run fully as under `--stage`; once a pass
+  on targets covers them, it reruns fully.
   `--profile P` keeps the stages of profile P; alone it means `--all --profile P`, and a profile
   no stage has exits 2.
   A run needs one of the four, `--stage`, `--unaffected` or `--plan`, or exits 2.

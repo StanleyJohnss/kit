@@ -556,18 +556,9 @@ pub fn run(ctx: &Ctx, mut args: Args) -> Result<()> {
             return Err(usage(format!("no stage {name}; the stages: {}", names.join(", "))));
         }
     }
-    let listed: Vec<&Stage> = all.iter().filter(|stage| args.stage.contains(&stage.name)).collect();
-    let mut named: Vec<Stage> = Vec::new();
-    for &stage in &listed {
-        if needed_by_another(all, &listed, stage) {
-            continue;
-        }
-        if !args.target.is_empty() && stage.targets.is_none() {
-            let what = "no `targets` command in kit.toml to put --target in";
-            return Err(usage(format!("stage {}: {what}", stage.name)));
-        }
-        named.push(Stage { picked: args.target.clone(), ..stage.clone() });
-    }
+    let listed = all.iter().filter(|stage| args.stage.contains(&stage.name));
+    let mut named: Vec<Stage> =
+        listed.map(|stage| Stage { picked: args.target.clone(), ..stage.clone() }).collect();
     let blank = |text: &String| text.trim().is_empty();
     for (flag, text) in [("--enough", &args.enough), ("--reason", &args.reason)] {
         if text.as_ref().is_some_and(blank) {
@@ -580,7 +571,7 @@ pub fn run(ctx: &Ctx, mut args: Args) -> Result<()> {
     if !args.unaffected.is_empty() {
         return unaffected(ctx, project, &args, all);
     }
-    if !named.is_empty() {
+    if !args.stage.is_empty() {
         stages = all.iter().filter(|stage| args.stage.contains(&stage.name)).collect();
     }
     let too_long = |secs| Instant::now().checked_add(Duration::from_secs(secs)).is_none();
@@ -663,11 +654,8 @@ pub fn run(ctx: &Ctx, mut args: Args) -> Result<()> {
             return nothing(format!("nothing to rerun after {}", last.run.display()));
         }
         // A stage whose newest failure was on targets reruns on them, while its `targets`
-        // command still takes them and no other stage of the rerun needs it.
+        // command still takes them.
         for &stage in &stages {
-            if needed_by_another(all, &stages, stage) {
-                continue;
-            }
             let takes = stage.targets.as_deref().and_then(targets_slot).is_some();
             if let Some(on) = last.targets.get(&stage.name).filter(|_| takes) {
                 named.push(Stage { picked: on.clone(), ..stage.clone() });
@@ -685,11 +673,22 @@ pub fn run(ctx: &Ctx, mut args: Args) -> Result<()> {
         changes = changed(root, None).ok();
     }
     let chosen = stages.clone();
-    // The stages --stage names run with their targets.
-    let stages: Vec<&Stage> = with_needs(all, &stages)
-        .into_iter()
-        .map(|stage| named.iter().find(|named| named.name == stage.name).unwrap_or(stage))
-        .collect();
+    // The stages --stage or --rerun-failed name run on their targets, except a stage another
+    // chosen stage needs: it makes what that one uses, so it runs fully, as every stage pulled
+    // in by needs does, and the targets of --target need no `targets` command in it.
+    let mut run_stages: Vec<&Stage> = Vec::new();
+    for stage in with_needs(all, &chosen) {
+        let on = named.iter().find(|named| named.name == stage.name && !named.picked.is_empty());
+        match on.filter(|_| !needed_by_another(all, &chosen, stage)) {
+            Some(named) if named.targets.is_none() => {
+                let what = "no `targets` command in kit.toml to put --target in";
+                return Err(usage(format!("stage {}: {what}", stage.name)));
+            }
+            Some(named) => run_stages.push(named),
+            None => run_stages.push(stage),
+        }
+    }
+    let stages = run_stages;
     // The plan names each stage the host refuses instead.
     if let Some(host) = host.as_ref().filter(|_| !args.plan) {
         host.check(&stages)?;
