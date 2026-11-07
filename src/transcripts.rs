@@ -28,6 +28,7 @@ pub enum Kind {
     Codex,
 }
 
+#[derive(Clone)]
 pub struct Source {
     pub path: PathBuf,
     pub kind: Kind,
@@ -126,6 +127,15 @@ pub fn under(dir: &Path) -> Vec<Source> {
 
 /// Every item of one transcript in file order; an error when the file cannot be read.
 pub fn each(source: &Source, emit: &mut impl FnMut(Item)) -> io::Result<()> {
+    until(source, &mut |item| {
+        emit(item);
+        true
+    })
+}
+
+/// The items of one transcript in file order until `emit` returns false; the rest of the file
+/// is not read.
+pub fn until(source: &Source, emit: &mut impl FnMut(Item) -> bool) -> io::Result<()> {
     let home = home().map(|home| home.to_string_lossy().into_owned()).unwrap_or_default();
     read(source, &[], &home, None, emit)
 }
@@ -218,7 +228,10 @@ pub fn scan<'a, T: Send>(
             scope.spawn(|| {
                 let mut kept = Vec::new();
                 while let Some(source) = sources.get(next.fetch_add(1, Ordering::Relaxed)) {
-                    let mut keep = |item| kept.extend(pick(source, item));
+                    let mut keep = |item| {
+                        kept.extend(pick(source, item));
+                        true
+                    };
                     if let Err(error) = read(source, &finders, &home, only, &mut keep) {
                         eprintln!("kit: {}: {error}", source.path.display());
                     }
@@ -248,7 +261,7 @@ fn read(
     finders: &[Finder],
     home: &str,
     only: Option<&Only>,
-    emit: &mut impl FnMut(Item),
+    emit: &mut impl FnMut(Item) -> bool,
 ) -> io::Result<()> {
     let file = File::open(&source.path)?;
     let mut reader: Box<dyn BufRead> = if source.path.extension().is_some_and(|ext| ext == "zst") {
@@ -284,12 +297,20 @@ fn read(
             continue;
         }
         let Ok(value) = serde_json::from_slice::<Value>(&line) else { continue };
+        let mut go = true;
+        let mut keep = |item| go = go && emit(item);
         if !is_codex {
-            claude(&value, home, emit);
+            claude(&value, home, &mut keep);
+            if !go {
+                return Ok(());
+            }
             continue;
         }
         let first = meta.session.is_empty() && value["type"] == "session_meta";
-        codex(&value, &mut meta, home, emit);
+        codex(&value, &mut meta, home, &mut keep);
+        if !go {
+            return Ok(());
+        }
         // A Codex session keeps its working directory; one without is no project's.
         if let Some(only) = only.filter(|_| first) {
             if only.project != meta.project {
