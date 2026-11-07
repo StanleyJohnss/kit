@@ -3,14 +3,17 @@
 
 use std::collections::HashSet;
 use std::ffi::OsString;
-use std::fs::{self, File};
+use std::io::{self, ErrorKind, PipeReader, Read};
+use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::thread;
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use serde::Serialize;
 
+use super::remote::Host;
 use super::{Args, PORT, Stage, StageResult, default_branch, git, touches, when};
 use crate::checks;
 use crate::output::{cut, print_json};
@@ -29,6 +32,9 @@ const FOLDERS: usize = 6;
 /// The lines of a stage's `plan` command the plan shows, each cut to `LINE_CHARS`.
 const PLAN_LINES: usize = 10;
 const LINE_CHARS: usize = 200;
+
+/// The bytes of a line kit keeps until its end; the rest of a longer line is dropped.
+const LINE_BYTES: usize = 4 * LINE_CHARS;
 
 /// How long a `plan` command may take without `--timeout`.
 const PLAN_TIMEOUT: u64 = 60;
@@ -50,6 +56,8 @@ pub struct Plan<'a, 'c> {
     /// The base's name, the merge base and the files changed since, relative to the project.
     pub changes: Option<&'a (String, String, Vec<String>)>,
     pub vars: &'a [(&'a str, Option<OsString>)],
+    /// The host of `--on`, which may refuse a stage.
+    pub host: Option<&'a Host>,
     pub args: &'a Args,
 }
 
@@ -72,7 +80,7 @@ struct Folder {
 #[derive(Serialize)]
 struct Line {
     name: String,
-    /// `runs`, `reused`, `carried` or `skipped`.
+    /// `runs`, `reused`, `carried`, `skipped`, or `blocked` when the host of `--on` refuses it.
     action: &'static str,
     /// Why the stage runs or is skipped, where its matches do not say it.
     why: Option<String>,
@@ -100,9 +108,30 @@ impl Plan<'_, '_> {
         if self.stages.iter().any(|stage| stage.plan.is_some()) {
             process::catch_signals();
         }
-        let mut lines = Vec::new();
-        for stage in self.all {
-            lines.push(self.line(stage, files)?);
+        let mut lines: Vec<Line> = self.all.iter().map(|stage| self.line(stage, files)).collect();
+        // The plan commands of the stages a run would run, side by side, each spawned on the
+        // thread that waits for it so that it dies with kit.
+        let timeout = Duration::from_secs(self.args.timeout.unwrap_or(PLAN_TIMEOUT));
+        let (root, vars) = (self.root, self.vars);
+        let planned: Vec<(usize, Result<Vec<String>>)> = thread::scope(|scope| {
+            let threads: Vec<_> = (self.all.iter().zip(&lines).enumerate())
+                .filter_map(|(index, (stage, line))| {
+                    let command = stage.plan.as_deref().filter(|_| line.action == "runs")?;
+                    let run = move || dry_run(root, vars, timeout, stage, command);
+                    Some((index, scope.spawn(run)))
+                })
+                .collect();
+            let joined = threads.into_iter().map(|(index, thread)| {
+                let name = &self.all[index].name;
+                (
+                    index,
+                    thread.join().unwrap_or_else(|_| Err(anyhow!("the plan of {name} panicked"))),
+                )
+            });
+            joined.collect()
+        });
+        for (index, plan) in planned {
+            lines[index].plan = plan?;
         }
         let report = Report {
             base: self.changes.map(|(base, _, _)| base.as_str()),
@@ -148,10 +177,16 @@ impl Plan<'_, '_> {
         Ok(())
     }
 
-    fn line(&self, stage: &Stage, files: Option<&[String]>) -> Result<Line> {
+    fn line(&self, stage: &Stage, files: Option<&[String]>) -> Line {
         let at = self.stages.iter().position(|picked| picked.name == stage.name);
         let found = at.and_then(|at| self.earlier[at].as_ref());
+        // A stage the host refuses makes a run exit 2 before any stage starts.
+        let refused = self
+            .host
+            .filter(|_| at.is_some())
+            .and_then(|host| host.check(std::slice::from_ref(&stage)).err());
         let action = match (at, found) {
+            _ if refused.is_some() => "blocked",
             (None, _) => "skipped",
             (Some(_), None) => "runs",
             (Some(_), Some(result)) => result.status,
@@ -163,10 +198,19 @@ impl Plan<'_, '_> {
             }
             _ => Vec::new(),
         };
+        let why = match refused {
+            Some(error) => {
+                let error = error.to_string();
+                let prefix = format!("stage {}: ", stage.name);
+                let error = error.strip_prefix(&prefix).unwrap_or(&error);
+                Some(format!("{error}, so a run exits 2"))
+            }
+            None => self.why(stage, at.is_some()),
+        };
         let mut line = Line {
             name: stage.name.clone(),
             action,
-            why: self.why(stage, at.is_some()),
+            why,
             matched: matched.iter().take(NAMED).map(|file| (*file).clone()).collect(),
             matches: matched.len(),
             usual_seconds: usual(self.runs, self.machine, self.folder, &stage.name),
@@ -215,12 +259,7 @@ impl Plan<'_, '_> {
             };
             line.why = Some(line.why.map_or(why.to_owned(), |first| format!("{first}, {why}")));
         }
-        if action == "runs"
-            && let Some(command) = &stage.plan
-        {
-            line.plan = self.dry_run(stage, command)?;
-        }
-        Ok(line)
+        line
     }
 
     /// Why the stage runs or is skipped, where the files it matches do not say it.
@@ -246,63 +285,127 @@ impl Plan<'_, '_> {
             _ if args.changed && paths.is_some_and(Vec::is_empty) => {
                 "paths = []: only --all runs it".to_owned()
             }
+            _ if args.changed && paths.is_none() => "no file changed".to_owned(),
             _ if args.changed => "no file under its paths changed".to_owned(),
             _ => "did not fail in the last runs".to_owned(),
         })
     }
+}
 
-    /// The first lines the stage's `plan` command prints, at the project root with the
-    /// variables the stage would get, and its env without `{port}`.
-    fn dry_run(&self, stage: &Stage, command: &str) -> Result<Vec<String>> {
-        let name = format!("kit-plan-{}-{}.log", std::process::id(), stage.name);
-        let out = std::env::temp_dir().join(name);
-        let file = File::create(&out).with_context(|| format!("creating {}", out.display()))?;
-        let mut sh = Command::new("sh");
-        for (name, value) in self.vars {
-            match value {
-                Some(value) => sh.env(name, value),
-                None => sh.env_remove(name),
-            };
-        }
-        for (name, value) in stage.env.iter().filter(|(_, value)| !value.contains(PORT)) {
-            sh.env(name, value);
-        }
-        sh.args(["-c", command]).current_dir(self.root).stdin(Stdio::null());
-        sh.stdout(file.try_clone()?).stderr(file);
-        process::own_group(&mut sh);
-        let timeout = Duration::from_secs(self.args.timeout.unwrap_or(PLAN_TIMEOUT));
-        let started = Instant::now();
-        let finished = match sh.spawn() {
-            Ok(mut child) => {
-                process::finish(&mut child, started, started + timeout, process::Stop::Grace)
-            }
-            Err(error) => Err(error).context("starting sh"),
+/// The first lines the stage's `plan` command prints, at the project root with the variables
+/// the stage would get and its env without `{port}`, read from a pipe: kit keeps the first
+/// `PLAN_LINES` and drops the rest, but reads to the end, so the command's exit shows.
+fn dry_run(
+    root: &Path,
+    vars: &[(&str, Option<OsString>)],
+    timeout: Duration,
+    stage: &Stage,
+    command: &str,
+) -> Result<Vec<String>> {
+    let mut sh = Command::new("sh");
+    for (name, value) in vars {
+        match value {
+            Some(value) => sh.env(name, value),
+            None => sh.env_remove(name),
         };
-        let text = fs::read(&out).unwrap_or_default();
-        let _ = fs::remove_file(&out);
-        let (end, status, _) = finished?;
-        let text = String::from_utf8_lossy(&text);
-        let mut lines: Vec<String> = text
-            .lines()
-            .filter(|line| !line.trim().is_empty())
-            .take(PLAN_LINES)
-            .map(|line| cut(line, LINE_CHARS))
-            .collect();
-        match end {
-            End::Interrupted => bail!("interrupted"),
-            End::TimedOut => {
-                lines.push(format!("kit: plan timed out after {}s", timeout.as_secs()))
-            }
-            End::Exited if !status.success() => {
-                let how = match status.code() {
-                    Some(code) => format!("exit {code}"),
-                    None => format!("{status}"),
-                };
-                lines.push(format!("kit: plan ended with {how}"));
-            }
-            End::Exited => {}
+    }
+    for (name, value) in stage.env.iter().filter(|(_, value)| !value.contains(PORT)) {
+        sh.env(name, value);
+    }
+    let (mut reader, writer) = io::pipe().context("making a pipe")?;
+    sh.args(["-c", command]).current_dir(root).stdin(Stdio::null());
+    sh.stdout(writer.try_clone()?).stderr(writer);
+    process::own_group(&mut sh);
+    let started = Instant::now();
+    let deadline = started + timeout;
+    let spawned = sh.spawn();
+    // Its copies of the pipe's writing end, so the read sees the output end.
+    drop(sh);
+    let mut child = spawned.context("starting sh")?;
+    let mut lines = Lines::default();
+    let read = lines.read(&mut reader, deadline);
+    // At the end of the output the command gets until the deadline to exit; else it ends now.
+    let until = match read {
+        Ok(true) => deadline,
+        _ => Instant::now(),
+    };
+    let (end, status, _) = process::finish(&mut child, started, until, process::Stop::Sweep)?;
+    read?;
+    let mut lines = lines.lines;
+    match end {
+        End::Interrupted => bail!("interrupted"),
+        End::TimedOut => lines.push(format!("kit: plan timed out after {}s", timeout.as_secs())),
+        End::Exited if !status.success() => {
+            let how = match status.code() {
+                Some(code) => format!("exit {code}"),
+                None => format!("{status}"),
+            };
+            lines.push(format!("kit: plan ended with {how}"));
         }
-        Ok(lines)
+        End::Exited => {}
+    }
+    Ok(lines)
+}
+
+/// The first `PLAN_LINES` lines that are not blank, each cut to `LINE_CHARS`.
+#[derive(Default)]
+struct Lines {
+    lines: Vec<String>,
+    /// The line read so far, up to `LINE_BYTES`.
+    partial: Vec<u8>,
+}
+
+impl Lines {
+    /// Reads `reader` until its end, true, or until `deadline` passes or kit gets a signal,
+    /// false.
+    fn read(&mut self, reader: &mut PipeReader, deadline: Instant) -> Result<bool> {
+        let mut buffer = [0; 8192];
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() || process::interrupted() != 0 {
+                return Ok(false);
+            }
+            let wait = left.min(Duration::from_millis(100)).as_millis() as libc::c_int;
+            let mut poll =
+                libc::pollfd { fd: reader.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+            // SAFETY: poll writes only into `poll`, which outlives the call.
+            if unsafe { libc::poll(&mut poll, 1, wait) } <= 0 {
+                continue;
+            }
+            match reader.read(&mut buffer) {
+                Ok(0) => {
+                    self.end_line();
+                    return Ok(true);
+                }
+                Ok(read) => self.add(&buffer[..read]),
+                Err(error) if error.kind() == ErrorKind::Interrupted => {}
+                Err(error) => return Err(error).context("reading the plan's output"),
+            }
+        }
+    }
+
+    fn add(&mut self, mut bytes: &[u8]) {
+        while self.lines.len() < PLAN_LINES && !bytes.is_empty() {
+            let (part, rest, ended) = match bytes.iter().position(|&byte| byte == b'\n') {
+                Some(at) => (&bytes[..at], &bytes[at + 1..], true),
+                None => (bytes, &[][..], false),
+            };
+            let room = LINE_BYTES.saturating_sub(self.partial.len());
+            self.partial.extend_from_slice(&part[..part.len().min(room)]);
+            if ended {
+                self.end_line();
+            }
+            bytes = rest;
+        }
+    }
+
+    fn end_line(&mut self) {
+        let text = String::from_utf8_lossy(&self.partial);
+        let text = text.trim_end_matches('\r');
+        if self.lines.len() < PLAN_LINES && !text.trim().is_empty() {
+            self.lines.push(cut(text, LINE_CHARS));
+        }
+        self.partial.clear();
     }
 }
 
@@ -389,10 +492,11 @@ pub fn usual(runs: &[checks::Run], machine: &str, folder: &str, name: &str) -> O
 pub fn duration(secs: f64) -> String {
     let secs = secs.round() as u64;
     let mins = (secs + 30) / 60;
-    match secs {
-        0 => "under 1 s".to_owned(),
-        1..60 => format!("{secs} s"),
-        60..3600 => format!("{mins} min"),
+    match (secs, mins) {
+        (0, _) => "under 1 s".to_owned(),
+        (1..60, _) => format!("{secs} s"),
+        // On the rounded minutes, so 59 min 40 s is `1 h 0 min`.
+        (_, ..60) => format!("{mins} min"),
         _ => format!("{} h {} min", mins / 60, mins % 60),
     }
 }
@@ -413,8 +517,9 @@ pub fn branch(root: &Path, base: Option<&str>) -> Option<HashSet<String>> {
     (!heads.is_empty()).then_some(heads)
 }
 
-/// For a stage that takes targets and ran fully on the commits `heads` of this branch, in the
-/// project's folder `folder`: how often since when, and the targets command to check a fix.
+/// For a stage that takes targets and ran fully, with its current definition, on the commits
+/// `heads` of this branch, in the project's folder `folder`: how often since when, and its
+/// targets form to check a fix with.
 pub fn ran_fully(
     runs: &[checks::Run],
     folder: &str,
@@ -422,12 +527,14 @@ pub fn ran_fully(
     heads: &HashSet<String>,
 ) -> Option<String> {
     let targets = stage.targets.as_deref()?;
+    let def = stage.def();
     let full = |run: &&checks::Run| {
         run.project == folder
             && heads.contains(&run.head)
             && run.stages.iter().any(|ran| {
                 ran.name == stage.name
                     && ran.via.is_none()
+                    && ran.def.as_deref() == Some(def.as_str())
                     && ["ok", "failed", "error"].contains(&ran.status.as_str())
             })
     };
@@ -438,7 +545,5 @@ pub fn ran_fully(
         count => format!("{count} times on this branch since {first}"),
     };
     let name = &stage.name;
-    Some(format!(
-        "{name} ran fully {times}; to check a fix, run only its failed targets: {targets}"
-    ))
+    Some(format!("{name} ran fully {times}; to check a fix, pass its targets: {targets}"))
 }

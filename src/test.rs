@@ -38,8 +38,9 @@ use crate::{checks, process, slot};
 #[command(group = clap::ArgGroup::new("select").required(true).multiple(true)
     .args(["changed", "all", "rerun_failed", "profile", "plan"]))]
 pub struct Args {
-    /// Run nothing: print the files changed and, per stage, what a run would do, its usual
-    /// duration and its state on this code. Alone it means --changed.
+    /// Run no stage, only the stages' `plan` commands: print the files changed and, per stage,
+    /// what a run would do, its usual duration and its state on this code. Alone it means
+    /// --changed.
     #[arg(long)]
     plan: bool,
     /// Run the stages whose paths match the files changed since the merge base with origin's
@@ -133,11 +134,12 @@ struct Stage {
     /// Left out unless a `--profile` lists it or a picked stage needs it.
     #[serde(default)]
     manual: bool,
-    /// How to run part of the stage: a command with `{targets}`, or `{targets FLAG}` for a
-    /// runner that takes a flag before each target.
+    /// That the stage takes targets, and the command a targeted run will use: one `{targets}`,
+    /// or `{targets FLAG}` for a runner that takes a flag before each target. kit checks its
+    /// form and shows it; nothing substitutes targets yet.
     targets: Option<String>,
-    /// A command that says what the stage would run, as a runner's own dry run, whose first
-    /// lines `kit test --plan` shows.
+    /// A command that says what the stage would run without writing anything, as a runner's
+    /// own dry run, which `kit test --plan` runs locally and shows the first lines of.
     plan: Option<String>,
 }
 
@@ -548,6 +550,7 @@ pub fn run(ctx: &Ctx, mut args: Args) -> Result<()> {
     }
     let chosen = stages.clone();
     let stages = with_needs(all, &stages);
+    // The plan names each stage the host refuses instead.
     if let Some(host) = host.as_ref().filter(|_| !args.plan) {
         host.check(&stages)?;
     }
@@ -563,7 +566,11 @@ pub fn run(ctx: &Ctx, mut args: Args) -> Result<()> {
     let repo = project.repo_root();
     let runs = match project.git {
         true => checks::load(repo).unwrap_or_else(|error| {
-            let _ = writeln!(io::stderr(), "kit: warning: {error:#}; every stage runs");
+            let lost = match args.plan {
+                true => "the plan shows no earlier results, usual durations or branch history",
+                false => "no earlier pass is reused, and no usual durations or branch history show",
+            };
+            let _ = writeln!(io::stderr(), "kit: warning: {error:#}; {lost}");
             Vec::new()
         }),
         false => Vec::new(),
@@ -594,6 +601,7 @@ pub fn run(ctx: &Ctx, mut args: Args) -> Result<()> {
             folder: &folder,
             changes: changes.as_ref(),
             vars: &vars,
+            host: host.as_ref(),
             args: &args,
         };
         return plan.show();

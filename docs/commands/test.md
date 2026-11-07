@@ -4,17 +4,17 @@
 [--on ALIAS]` runs the project's test stages from `kit.toml` and prints one line per stage as it
 ends: name, `ok` or `FAILED`, seconds and the log, then a summary. A stage that already passed
 on the same code does not run again (below). It exits 1 when a stage failed. `kit test --plan`
-runs nothing and says what a run would do (below). The models are
-`~/dev/acme-dashboard/scripts/verify.py` (2,225 lines, 38 stages) and box's `suite.sh` wrappers
-(flock, a log, an exit marker).
+runs no stage, only the stages' `plan` commands, and says what a run would do (below). The
+models are `~/dev/acme-dashboard/scripts/verify.py` (2,225 lines, 38 stages) and box's
+`suite.sh` wrappers (flock, a log, an exit marker).
 
 ```toml
 [test.unit]
-command = "cargo test"
-paths = ["src/**", "Cargo.*"]
+command = "pytest -x tests/unit"
+paths = ["api/**", "tests/unit/**"]
 profiles = ["quick"]
-targets = "cargo test {targets}"
-plan = "cargo test -- --list --format terse | tail -1"
+targets = "pytest -x {targets}"
+plan = "pytest --collect-only -qq tests/unit"
 
 [test.build]
 command = "pnpm build"
@@ -81,18 +81,22 @@ e2e ok 95.4s runtime/kit/test/20261029-200418/e2e.log
   `--changed` and `--rerun-failed`: it runs only through a `--profile` that lists it, or as
   the need of a picked stage. When every stage is manual, a run without `--profile` says so
   and runs nothing.
-- `targets = "CMD"` says how to run part of the stage: a shell line with `{targets}` once, where
-  the targets go, each quoted, separated by spaces (`pytest -x {targets}`), or `{targets FLAG}`
-  for a runner that takes a flag before each target (`scripts/verify.py {targets
-  --pytest-target}` puts `--pytest-target` before each). Any other `{targets…}`, or a second
-  one, exits 2. It is part of the stage's definition when set. `kit test --plan` shows it, and
-  so does the note below on a full run that repeats on a branch.
-- `plan = "CMD"` is a hatch for a runner's own dry run: `kit test --plan` runs it, for each
-  stage a run would run, at the project root with the variables a stage gets and the stage's
-  `env` but values with `{port}`, and shows its first 10 lines that are not blank, each cut to
-  200 characters, with `kit: plan ended with exit N` or `kit: plan timed out after Ns` after
-  them. It gets 60 s, or `--timeout`. It must change nothing, since `--plan` is a read. It is
-  not part of the stage's definition.
+- `targets = "CMD"` declares that the stage takes targets and the form a targeted run will use:
+  a shell line with `{targets}` once, for a runner that takes a list (`pytest -x {targets}`),
+  or `{targets FLAG}` for a runner that takes a flag before each target (`scripts/verify.py
+  {targets --pytest-target}`). Any other `{targets…}`, or a second one, exits 2. In this
+  version kit checks the form, `kit test --plan` shows it, and so does the note below on a full
+  run that repeats on a branch; nothing puts targets into it yet, and targeted runs come with
+  `kit test --stage NAME --target T`. It is part of the stage's definition when set.
+- `plan = "CMD"` is a hatch for a runner's own dry run, such as `pytest --collect-only -qq` or
+  a runner's `--dry-run`: `kit test --plan` runs it, for each stage a run would run, locally
+  at the project root also with `--on`, with the variables a stage gets and the stage's `env`
+  but values with `{port}`. kit reads its output to the end and shows its first 10 lines that
+  are not blank, each cut to 200 characters, with `kit: plan ended with exit N` or `kit: plan
+  timed out after Ns` after them, so keep its exit status: no `| tail -1`. The plan commands
+  of the stages run side by side and get 60 s each, or `--timeout`. A plan command must write
+  nothing and build nothing: it is the one thing `--plan` runs. It is not part of the stage's
+  definition.
 - `--changed` takes the files changed since the merge base with origin's default branch
   (`origin/HEAD`, else `origin/main` or `origin/master`, or `--base REF`): commits, staged and
   unstaged changes, both names of a rename, and untracked files that git does not ignore. In a
@@ -108,33 +112,37 @@ e2e ok 95.4s runtime/kit/test/20261029-200418/e2e.log
   it cut short as failed, and keeps the earlier record of the others. `--profile P` keeps the
   stages of profile P; alone it means `--all --profile P`, and a profile no stage has exits 2.
   A run needs one of the four, or exits 2.
-- `--plan` runs no stage, uploads nothing with `--on`, makes no run folder, records nothing and
-  stops no orphaned group; alone it means `--changed`, and it takes the other picks and
-  `--force` as a run does. It prints the files changed since the base, their count and top
-  folders (`14 files changed since origin/main (merge base a1b2c3d4e5f6): src/ 9, docs/ 4,
-  Cargo.toml`; without `--changed` those since origin's default branch, where git tells them),
-  then a line per stage of kit.toml, manual ones too:
+- `--plan` runs no stage: it runs only the `plan` commands of the stages a run would run
+  (above), which must write nothing. It uploads nothing with `--on`, makes no run folder,
+  records nothing and stops no orphaned group; alone it means `--changed`, and it takes the
+  other picks and `--force` as a run does. It prints the files changed since the base, their
+  count and top folders (`14 files changed since origin/main (merge base a1b2c3d4e5f6): api/
+  9, docs/ 4, kit.toml`; without `--changed` those since origin's default branch, where git
+  tells them), then a line per stage of kit.toml, manual ones too:
 
   ```
-  unit: runs; matches src/test.rs, src/checks.rs, src/plan.rs and 6 more; usually 41 s; failed at 13:50 on this code (log …); takes targets: cargo test {targets}
-    312 tests, 0 benchmarks
+  unit: runs; matches api/export.py, api/users.py, tests/unit/test_export.py and 6 more; usually 41 s; failed at 13:50 on this code (log …); takes targets: pytest -x {targets}
+    tests/unit/test_export.py: 12
+    tests/unit/test_users.py: 31
   build: reuses its pass; needed by e2e; usually 63 s; passed at 14:02 on this code (log …)
   docs: skipped; no file under its paths changed; no history; never ran on this code
   ```
 
-  What a run would do: `runs`, `reuses its pass`, `carries its pass` or `skipped`, and why,
-  where the matches don't say it: `any change picks it`, `needed by e2e`, `manual: …`, `not in
-  profile P`, `no file under its paths changed`, `paths = []: only --all runs it`, `tied by
-  needs to a stage that runs` or `--force` for a stage with a pass that runs anyway. Then the
+  What a run would do: `runs`, `reuses its pass`, `carries its pass`, `skipped`, or `blocked`
+  with `--on` for a stage the host cannot run (`{port} cannot be reserved on ALIAS, so a run
+  exits 2`), and why, where the matches don't say it: `any change picks it`, `needed by e2e`,
+  `manual: …`, `not in profile P`, `no file under its paths changed` (`no file changed` for a
+  stage without `paths`), `paths = []: only --all runs it`, `tied by needs to a stage that
+  runs` or `--force` for a stage with a pass that runs anyway. Then the
   first 3 changed files its paths match, kit.toml included, and how many more; its usual
   duration, the median of its last 10 passes that ran on this machine (with `--on`, on that
   host), or `no history`; its state on this code from its newest result with its definition
   (as reuse finds it): `passed … on this code`, a pass that carries (`passed on 3f2a1c9 at …;
   nothing under its paths changed since`), `failed`, on this code or on older code, `never
   ran on this code`, or `code unknown` when git cannot write the code; and its `targets`
-  command. Under a stage a run would run come the lines of its `plan` command. With `--json`:
+  form. Under a stage a run would run come the lines of its `plan` command. With `--json`:
   `base`, `merge_base`, `files` (null without a change list), `folders` (`folder`, `files`),
-  and per stage `name`, `action` (`runs`, `reused`, `carried`, `skipped`), `why`, `matched`,
+  and per stage `name`, `action` (`runs`, `reused`, `carried`, `skipped`, `blocked`), `why`, `matched`,
   `matches`, `usual_seconds`, `state` (`passed`, `carried`, `failed`, `never`, `unknown`),
   `on_this_code`, `time` (UTC), `head` and `log` of that result, `targets` and `plan`.
 - A stage that passed on the same code does not run: kit prints `unit passed at 14:02 on this
@@ -176,11 +184,11 @@ e2e ok 95.4s runtime/kit/test/20261029-200418/e2e.log
   of test slots, so the slots bound the run as they bound runs in other worktrees. Lines print
   as stages end; the summary and `--json` keep the run order.
 - A stage that usually takes 30 s or more, by the median `--plan` shows, prints `e2e starts,
-  usually 11 min` as it starts. A stage with `targets` that already ran fully on this branch,
-  on a commit since the merge base (`--changed`'s, else the one with origin's default branch),
-  in any of the repository's recorded runs of the project, adds `e2e ran fully 3 times on this
-  branch since 13:10; to check a fix, run only its failed targets: CMD`, or `once on this
-  branch, at 13:10`. Neither prints with `--json`.
+  usually 11 min` as it starts. A stage with `targets` that already ran fully with its current
+  definition on this branch, on a commit since the merge base (`--changed`'s, else the one
+  with origin's default branch), in any of the repository's recorded runs of the project, adds
+  `e2e ran fully 3 times on this branch since 13:10; to check a fix, pass its targets: FORM`
+  with its `targets` form, or `once on this branch, at 13:10`. Neither prints with `--json`.
 - A failure starts no new stage: the running ones finish, and the stages not started print
   `skipped`, with `needs X` when a stage X they need failed; `--keep-going` runs them. After an
   error in kit itself, not a stage's failure, no new stage starts either: the running ones
