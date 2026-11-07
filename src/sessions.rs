@@ -360,10 +360,13 @@ impl Scope {
     }
 }
 
-/// Whether an item belongs to the scope and is not older than `--since`.
+/// Whether an item belongs to the scope and is not older than `--since`. A result without a
+/// time (an OpenCode tool part without its own) goes with its call, which has one.
 fn wanted(item: &Item, scope: &Scope, since: Option<u64>) -> bool {
+    let undated = item.role == Role::Output && item.time.is_empty();
     scope.name().is_none_or(|name| name == item.project)
-        && since.is_none_or(|since| seconds(&item.time).is_some_and(|time| time >= since))
+        && (undated
+            || since.is_none_or(|since| seconds(&item.time).is_some_and(|time| time >= since)))
 }
 
 fn sources(since: Option<u64>) -> Result<Vec<transcripts::Source>> {
@@ -1006,9 +1009,9 @@ fn scripts(ctx: &Ctx, args: CountArgs, scope: &Scope) -> Result<()> {
         let runs = item.shell && SCRIPTS.iter().any(|ext| item.text.contains(ext));
         // Claude's subagents share their session's id and have a file each, in `subagents/`
         // or a workflow's folder under it; OpenCode's child sessions carry their top one's.
-        let subagent = own_agent(source);
+        let own = own_agent(source);
         (runs || !writes.is_empty()).then(|| Scratch {
-            scope: if subagent { source.path.to_string_lossy().into() } else { item.session },
+            scope: if own { source.path.to_string_lossy().into() } else { item.session },
             key: item.key,
             time: item.time,
             writes,

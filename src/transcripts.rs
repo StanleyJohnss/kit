@@ -2,11 +2,13 @@
 //! `kit sessions`. It only reads: no transcript is ever opened for writing, and the database is
 //! opened read-only.
 
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::env;
 use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, Read};
 use std::iter::Peekable;
+use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::str::Chars;
 use std::sync::Mutex;
@@ -53,6 +55,8 @@ pub struct Session {
     pub title: String,
     db: PathBuf,
     project: String,
+    /// The first and last rowid of its messages; none without messages.
+    rows: Option<(i64, i64)>,
 }
 
 impl Session {
@@ -364,9 +368,10 @@ fn database() -> Option<PathBuf> {
     fs::canonicalize(data.join("opencode/opencode.db")).ok()
 }
 
-/// One session's messages in order.
+/// One session's messages in order. The bounds of its rowids, from `sessions`, keep the scan
+/// to the stretch of the table that holds them where no index on `session_id` serves it.
 const MESSAGES: &str = "SELECT id, type, time_created, data FROM session_message \
-                        WHERE session_id = ?1 ORDER BY seq, id";
+                        WHERE rowid BETWEEN ?2 AND ?3 AND session_id = ?1 ORDER BY seq, id";
 
 /// The sessions in OpenCode's database updated at or after `since`, each a source whose path
 /// is `<database>/<session id>`. A machine without the database has none, silently; a database
@@ -384,11 +389,29 @@ pub fn opencode(since: Option<SystemTime>) -> Vec<Source> {
 }
 
 /// Opens the database read-only. OpenCode's service keeps writing to it in WAL mode, where a
-/// reader does not wait for the writer; the timeout covers a checkpoint's short lock.
+/// reader does not wait for the writer; the short timeout covers a checkpoint's lock, and a
+/// longer lock fails the listing in `sessions` once. Without a `-wal` file (OpenCode is not
+/// running) it opens as immutable, with no locks, so that SQLite creates no `-wal` and `-shm`
+/// files in OpenCode's folder.
 fn open(db: &Path) -> rusqlite::Result<Connection> {
     let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
-    let connection = Connection::open_with_flags(db, flags)?;
-    connection.busy_timeout(Duration::from_secs(10))?;
+    let mut wal = db.as_os_str().to_owned();
+    wal.push("-wal");
+    let connection = if Path::new(&wal).exists() {
+        Connection::open_with_flags(db, flags)?
+    } else {
+        let mut uri = String::from("file:");
+        for &byte in db.as_os_str().as_bytes() {
+            if byte.is_ascii_alphanumeric() || b"/-._~".contains(&byte) {
+                uri.push(char::from(byte));
+            } else {
+                uri.push_str(&format!("%{byte:02X}"));
+            }
+        }
+        uri.push_str("?immutable=1");
+        Connection::open_with_flags(uri, flags | OpenFlags::SQLITE_OPEN_URI)?
+    };
+    connection.busy_timeout(Duration::from_secs(2))?;
     Ok(connection)
 }
 
@@ -396,12 +419,19 @@ fn sessions(db: &Path, since: Option<SystemTime>, home: &str) -> rusqlite::Resul
     let connection = open(db)?;
     // Prepared here so that a missing column of the messages fails once, before any is read.
     connection.prepare(MESSAGES)?;
+    let since = since.map(|since| since.duration_since(UNIX_EPOCH).unwrap_or_default());
+    let since = since.map(|since| i64::try_from(since.as_millis()).unwrap_or(i64::MAX));
+    // The messages of the sessions read: how many, and the bounds of their rowids. A locked
+    // database fails here, once, rather than in every session.
     let mut counts = HashMap::new();
-    let query = "SELECT session_id, count(*) FROM session_message GROUP BY session_id";
+    let query = "SELECT session_id, count(*), min(rowid), max(rowid) FROM session_message \
+                 WHERE session_id IN (SELECT id FROM session_v2 WHERE ?1 IS NULL \
+                 OR time_updated IS NULL OR time_updated >= ?1) GROUP BY session_id";
     let mut statement = connection.prepare(query)?;
-    let mut rows = statement.query([])?;
+    let mut rows = statement.query([since])?;
     while let Some(row) = rows.next()? {
-        counts.insert(string(row, 0)?, number(row, 1)?.unwrap_or_default());
+        let rows = number(row, 2)?.zip(number(row, 3)?);
+        counts.insert(string(row, 0)?, (number(row, 1)?.unwrap_or_default(), rows));
     }
     let query = "SELECT id, parent_id, directory, title, agent, time_updated FROM session_v2";
     let mut statement = connection.prepare(query)?;
@@ -414,8 +444,6 @@ fn sessions(db: &Path, since: Option<SystemTime>, home: &str) -> rusqlite::Resul
     let parents = all.iter().filter(|([_, parent, _], ..)| !parent.is_empty());
     let parents = parents.map(|([id, parent, _], ..)| (id.as_str(), parent.as_str()));
     let parents = parents.collect::<HashMap<_, _>>();
-    let since = since.map(|since| since.duration_since(UNIX_EPOCH).unwrap_or_default());
-    let since = since.map(|since| i64::try_from(since.as_millis()).unwrap_or(i64::MAX));
     let mut found = Vec::new();
     for ([id, _, directory], title, agent, updated) in &all {
         if since.zip(*updated).is_some_and(|(since, updated)| updated < since) {
@@ -438,9 +466,10 @@ fn sessions(db: &Path, since: Option<SystemTime>, home: &str) -> rusqlite::Resul
             title: title.clone(),
             db: db.to_owned(),
             project: project(directory, home),
+            rows: counts.get(id).and_then(|(_, rows)| *rows),
         };
         // About 4 KB a message, to read the larger sessions first.
-        let size = counts.get(id).map_or(0, |count: &i64| count.unsigned_abs() * 4096);
+        let size = counts.get(id).map_or(0, |(count, _)| count.unsigned_abs() * 4096);
         let path = db.join(id);
         found.push(Source { path, kind: Kind::OpenCode, size, session: Some(session) });
     }
@@ -479,9 +508,32 @@ fn opened(
         }
         only.found.store(true, Ordering::Relaxed);
     }
-    let connection = open(&session.db)?;
+    let Some((first, last)) = session.rows else { return Ok(()) };
+    // Taken out while it reads, so that an `emit` that reads another session opens its own.
+    let (db, connection) = match CONNECTION.take().filter(|(db, _)| *db == session.db) {
+        Some(kept) => kept,
+        None => (session.db.clone(), open(&session.db)?),
+    };
+    let read = messages(&connection, session, (first, last), finders, emit);
+    CONNECTION.set(Some((db, connection)));
+    read
+}
+
+thread_local! {
+    /// The database connection of a thread that reads OpenCode sessions, opened by its first.
+    static CONNECTION: Cell<Option<(PathBuf, Connection)>> = const { Cell::new(None) };
+}
+
+fn messages(
+    connection: &Connection,
+    session: &Session,
+    (first, last): (i64, i64),
+    finders: &[Finder],
+    emit: &mut impl FnMut(Item) -> bool,
+) -> rusqlite::Result<()> {
+    // On an open connection, whose schema is read, preparing costs microseconds.
     let mut statement = connection.prepare(MESSAGES)?;
-    let mut rows = statement.query([&session.id])?;
+    let mut rows = statement.query(rusqlite::params![session.id, first, last])?;
     while let Some(row) = rows.next()? {
         let (ValueRef::Text(data) | ValueRef::Blob(data)) = row.get_ref(3)? else { continue };
         // The data is JSON, escaped as a transcript line is.
@@ -551,9 +603,8 @@ fn message(
                 if state["content"].is_null() && status != "error" {
                     continue;
                 }
-                let done =
-                    millis(&part["time"]["completed"]).or(millis(&data["time"]["completed"]));
-                let done = done.map_or(called, utc);
+                // A result without its own time has none: the message's would time it wrong.
+                let done = millis(&part["time"]["completed"]).map(utc).unwrap_or_default();
                 let mut result = output(&state["content"]);
                 if result.is_empty() {
                     result = text(&state["error"]).to_owned();
