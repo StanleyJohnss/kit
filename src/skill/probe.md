@@ -4,3 +4,26 @@
 - `--wait-for CSS`, `--wait-js EXPR` and `--settle MS` on `kit shot` and `kit probe`: wait for an element, an expression or quiet time after the fonts.
 - `--clock 2026-09-14[T12:00Z]`, `--timezone Europe/Moscow`, `--locale de-DE` and `--reduced-motion` on `kit shot`, `kit probe` and `kit site check`: a fixed `Date`, time zone, locale and reduced motion instead of a patching script; `[page]` keys set them per project, `=false` turns them off.
 - `--engine chromium,webkit` on `kit shot`, `kit probe` and `kit site check`: the page in Playwright's WebKit too (files end in `-webkit`) for Safari layout and CSS, not codecs, fonts, safe areas or Low Power Mode; `pinch`, `probe --ax` and `--cls` are Chromium only.
+- One line per finding, prefixed by the width: `390 overflow 31px: section.pricing +31`, `390 clipped: …`, `390 wraps: a.btn "Buy" on 2 lines`, `390 ellipsis: …`, `390 orphan: …`, `390 contrast: span.badge "Paid" 2.9:1, needs 4.5:1`; some lines (`target`, `tiny text`) are notes, and exit 1 means a problem. `--crops` appends each finding's PNG path, and `--out DIR` sets the crops' directory (`probe/` in kit's output directory).
+- `--select CSS` (repeatable) measures the matching elements; `--style P,...` adds their computed styles (`font-size,padding`). `--contrast CSS` (repeatable) checks the text inside the matches against WCAG. `--ax` prints the accessibility tree per width, `--ax-root CSS` only the part under the first match. `--cls` scrolls the page and prints the cumulative layout shift; above 0.1 is a problem.
+- `--width` is a comma list (default 360,390,768,1024,1440), `--height` 900, `--mobile` emulates a phone with touch. `--serve[=NAME]` measures a path on the worktree's dev server, `kit probe --serve /pricing`. `--timeout S` (30) covers the browser slot and each width's load.
+- `--settle MS` is 400 after the fonts load; `--wait-js 'window.ready'` waits for an app that renders late.
+
+kit.toml:
+
+- `[page]`: `consent`, `storage`, `cookies`, `clock`, `timezone`, `locale`, `reduced_motion`, `init`/`init_file` and `setup` apply to the page before its own scripts, as for `kit shot`. `[dev]` supplies `--serve`'s server.
+
+Invocations:
+
+- `kit probe http://localhost:4321/ --width 360,390 --crops`
+- `kit probe /pricing --serve --contrast '.hero, .card' --cls`
+- `kit probe page.html --select '.btn' --style font-size,padding,line-height`
+- `kit probe URL --ax-root 'nav' --width 390`
+- `kit probe URL --engine chromium,webkit --width 390`: Safari layout beside Chromium.
+
+Mistakes:
+
+- A hand-written Playwright script that measures `scrollWidth`: `kit probe` already finds overflow, clipping and wraps at five widths.
+- Reading findings from a full-size `kit shot` instead of `kit probe --crops`: the crop shows the element.
+- Probing before the app has drawn: add `--wait-for CSS` or `--wait-js EXPR`, not a `sleep`.
+- A cookie banner covering the page: set `[page] consent` rather than clicking it away.

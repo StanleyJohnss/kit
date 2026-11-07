@@ -46,7 +46,7 @@ When a command falls a little short, use its hatch instead of a scratch script (
 - `kit port`: a leased free port; `kit slots`: load and the holders of kit's slots.
 - `kit test --changed|--all|--rerun-failed`: the `[test.NAME]` stages a change touches, one line per stage.
 - `kit run -- PROGRAM ARGS...`: a long build or test, its output in a log, head and tail printed.
-- `kit replace PATH... --old TEXT --new TEXT`: all-or-nothing replacement instead of `sed -i`; also `--regex`, `--pairs F.toml`, `--section`.
+- `kit replace PATH... --old TEXT --new TEXT`: all-or-nothing replacement instead of `sed -i`; also `--old-file`/`--new-file`, `--from`/`--until`/`--through` for a span, `--regex`, `--pairs F.toml`, `--section`.
 - `kit docs show|find|toc|for|check`: Markdown doc sections by ref, heading or search.
 - `kit db query --sql SQL`: read-only SQL through psql, locally, in a container or on a host.
 - `kit init NAME`: a new project with a Gitea origin.

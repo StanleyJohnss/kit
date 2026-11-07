@@ -1,8 +1,9 @@
 # kit test — test selection
 
-`kit test --changed | --all | --rerun-failed | --profile P [--keep-going] [--jobs N] [--on ALIAS]`
-runs the project's test stages from `kit.toml` and prints one line per stage as it ends: name,
-`ok` or `FAILED`, seconds and the log, then a summary. It exits 1 when a stage failed. The models are
+`kit test --changed | --all | --rerun-failed | --profile P [--keep-going] [--jobs N] [--force]
+[--on ALIAS]` runs the project's test stages from `kit.toml` and prints one line per stage as it
+ends: name, `ok` or `FAILED`, seconds and the log, then a summary. A stage that already passed
+on the same code does not run again (below). It exits 1 when a stage failed. The models are
 `~/dev/acme-dashboard/scripts/verify.py` (2,225 lines, 38 stages) and box's `suite.sh` wrappers
 (flock, a log, an exit marker).
 
@@ -92,6 +93,40 @@ e2e ok 95.4s runtime/kit/test/20261029-200418/e2e.log
   it cut short as failed, and keeps the earlier record of the others. `--profile P` keeps the
   stages of profile P; alone it means `--all --profile P`, and a profile no stage has exits 2.
   A run needs one of the four, or exits 2.
+- A stage that passed on the same code does not run: kit prints `unit passed at 14:02 on this
+  code (log …)`, with the date when it was not today, and the stage counts as passed, `reused`
+  in `--json` and the summary (`3 ok (2 reused), 0 failed`). The same code is the worktree's
+  content as git would commit it, HEAD with every staged, unstaged and untracked file git does
+  not ignore (the git tree `git add -A` would write, built in a copy of the index, so the real
+  index stays as it is), together with the stage's definition: its `command`, `paths`, `env`,
+  `home`, `lock` and `needs`. Another worktree with the same content shares the pass. A pass
+  also carries to newer code when nothing the stage's `paths` match changed since and its
+  definition is the same, so a docs fix after a backend run leaves the backend alone: `unit
+  passed on 3f2a1c9 at 14:02; nothing under its paths changed since (log …)`, `carried` in
+  `--json`. A stage without `paths`, or with `paths = []`, never carries. kit takes the newest
+  result of the stage with that definition, on this code or on code it carries from, among the
+  runs this machine recorded (with `--on`, those on that host): when it failed, or there is
+  none, the stage runs. A stage stands on a pass only when every stage it needs and every stage
+  that needs it does too: a stage that a stage which runs needs runs too, since it may make what
+  that one uses, and a stage that needs one which runs runs after it, skipped when it fails.
+  When git cannot write the code, as with an untracked file it cannot read, kit prints
+  `kit: warning: git add -A: …; the run counts as one on a dirty tree and no stage is reused`,
+  every stage runs and the run is recorded as dirty. With `--on` the code is HEAD's tree, the
+  one uploaded, and local changes are not read. When no stage runs, kit makes no run folder, and with `--on` uploads nothing.
+  The key leaves out the machine's tools, such as a new node or Rust, the environment and
+  `KIT_TEST_BASE`: `--force` runs every picked stage. The log a reused pass names goes when its
+  run folder is pruned.
+- When another kit runs the same stage on the same code, in this worktree or another, kit
+  prints `kit: unit: another kit test runs it on this code; waiting for its result`, waits for
+  it within the stage's timeout, before its slots, and reports its result: a pass as `reused`,
+  a failure as `FAILED` with that run's log. A run that gave no result of the code (cut short
+  by a signal or an error in kit, or `not run`, as with busy slots) leaves the stage to this
+  one, which gets what is left of the timeout after its wait. With less than 1 s or 5% of the
+  timeout left it does not start the stage, and when the stage runs out of a remainder under
+  90% of the timeout it is cut by the wait: both are `not run`, which says nothing of the code,
+  and so is a wait that runs out. A timeout with more left is a failure, as in any run. The
+  runs meet in `<state>/test/turns/`, a lock and a small result file per stage and code; files
+  older than a week go, a lock only when no run holds it.
 - `--jobs N` runs up to N stages at once, 1 by default. A stage starts when a job is free and
   the stages it needs have passed, the first such in run order; it still waits for its weight
   of test slots, so the slots bound the run as they bound runs in other worktrees. Lines print
@@ -193,22 +228,26 @@ e2e ok 95.4s runtime/kit/test/20261029-200418/e2e.log
   findings take only the room the others leave, and kit stops reading the log after 10,010 of
   them, so an error past those is not listed. A stage that timed out prints them too; a log
   kit cannot read prints none.
-- `--json` prints the run directory and per stage `name`, `status` (`ok`, `failed`, `skipped`),
-  `seconds`, `log`, `note` and, for a failed stage with error lines, `errors` (`line`,
-  `text`).
+- `--json` prints the run directory (null when no stage ran) and per stage `name`, `status`
+  (`ok`, `reused`, `carried`, `failed`, `skipped`), `seconds`, `log` (for a reused or carried
+  stage the log of the pass it stands on), `note` and, for a failed stage with error lines,
+  `errors` (`line`, `text`).
 - In git, each run that ran a stage, and a `--changed` run that matched none, adds a JSON line
   to `<state>/test/runs-<hash>.jsonl`, keyed by the repository's common git directory, so
   every worktree on the machine writes to one file, under a flock: `time` (UTC), `machine`,
   `project` (the sub-project's folder below the worktree root, empty at the top), the full
   `head` SHA, `tree` (`clean`, or
-  `dirty` with a fingerprint of the changed and untracked files git does not ignore, or
-  `dirty, changed during the run` when HEAD or the files moved while the stages ran), the
+  `dirty` with the start of `code`, or
+  `dirty, changed during the run` when HEAD or the files moved while the stages ran), `code`
+  (the git tree of the same code, above; left out for a tree that changed during the run), the
   `selection` (`pick`: `changed`, `all` or `rerun-failed`, `profile`, `base`), `required` (the
   stages `--all` runs by the kit.toml of the run, or when every stage is manual those of the
   run's `--profile`, with the stages they need, before `--changed` or `--rerun-failed` narrows
   them: what `kit pr merge` checks), `rules` (each required stage's `paths`, null without
   them, and `needs`, so `kit pr merge` asks only for the stages the PR's files pick) and per
-  picked stage `name`, `status` and `seconds`.
+  picked stage `name`, `status`, `seconds`, `def` (a hash of its definition), `log` and, for a
+  reused or carried pass, recorded as `ok`, `via` (`kind`, and the `time`, `head` and `log` of
+  the pass it stands on).
   The status is `ok`, `failed` or `skipped` as printed, except that a stage a signal cut short
   is `interrupted` and one whose slots stayed busy or that did not start before the run ended
   is `not run`, neither of which counts as a result of the code; one an error in kit cut short
