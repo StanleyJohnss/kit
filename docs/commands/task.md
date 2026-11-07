@@ -262,12 +262,14 @@ recently updated one in any state, and
   (Gitea's merge commit from `kit pr merge --update`) is fetched from `refs/pull/N/head`;
   `git worktree remove` runs without `--force`, so changes and untracked files keep it, but
   ignored files in it (`.env`, `runtime/`, `node_modules/`) are deleted with it;
-- stops, once nothing else keeps the worktree (it has no changes or untracked files, which
-  `git worktree remove` would refuse), the dev servers that run in it or a folder of it
-  (`kit dev start` or `--serve`, warm or kept), as `kit dev stop` does, each under its start
-  flock, which it holds until the worktree has gone so no `--serve` starts it again meanwhile
-  (one that is starting is waited for, up to 120 seconds), and removes their logs and locks,
-  with a line `stopped dev server NAME pid PID` each. A server kit could not stop, or one whose
+- stops, once nothing else it can check keeps the worktree (it is not locked and has no
+  changes or untracked files, which `git worktree remove` would refuse), the dev servers that
+  run in it or a folder of it (`kit dev start` or `--serve`, warm or kept), as `kit dev stop`
+  does, and removes their logs and locks, with a line `stopped dev server NAME pid PID` each.
+  First it takes the start flock of each server of the worktree's project that has a lock file,
+  waiting up to 120 seconds for a start in progress, then of each server it finds by pidfile,
+  and holds them until the worktree has gone, so no `--serve` starts one meanwhile. When
+  `git worktree remove` still fails after that, the worktree stays with its servers stopped. A server kit could not stop, or one whose
   pidfile it cannot read (named by its pidfile, `dev-HASH-NAME`, when HASH is that of the
   worktree's project root), gets a `kept` line saying how to stop it, and keeps the worktree;
   a worktree that stays for any reason keeps its servers;

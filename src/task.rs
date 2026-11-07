@@ -870,9 +870,9 @@ fn temporary_pid(name: &str) -> Option<i32> {
 /// Removes the temporary worktrees in `dir` that a killed kit left: a folder whose pid does not
 /// run and whose lock kit takes at once, so a run in another PID namespace keeps its own. First
 /// the bootstrap group the run recorded stops and `stop_in` stops the dev servers that run
-/// there, then the worktree goes from the repository
+/// there (a server that may still run keeps the folder), then the worktree goes from the repository
 /// its `.git` file names; a folder without one goes, with `root`'s entry for it.
-fn sweep_temporary(dir: &Path, root: &Path, stop_in: impl Fn(&Path)) {
+fn sweep_temporary(dir: &Path, root: &Path, stop_in: impl Fn(&Path) -> bool) {
     let Ok(entries) = fs::read_dir(dir) else { return };
     let files: Vec<String> =
         entries.flatten().filter_map(|entry| entry.file_name().into_string().ok()).collect();
@@ -916,7 +916,10 @@ fn sweep_temporary(dir: &Path, root: &Path, stop_in: impl Fn(&Path)) {
             }
         }
         if fs::symlink_metadata(&path).is_ok() {
-            stop_in(&path);
+            // A server that may still run there keeps the folder, after stop_in's warning.
+            if !stop_in(&path) {
+                continue;
+            }
             // `gitdir: REPO/.git/worktrees/NAME`, relative to the folder or absolute: git runs
             // in REPO/.git, which works for a bare repository too.
             let gitdir = fs::read_to_string(path.join(".git")).ok();
@@ -1131,6 +1134,8 @@ struct Worktree {
     path: PathBuf,
     head: Option<String>,
     branch: Option<String>,
+    /// `git worktree lock` locked it, so `git worktree remove` without `--force` refuses it.
+    locked: bool,
 }
 
 impl Worktree {
@@ -1149,13 +1154,18 @@ fn worktrees(dir: &Path) -> Result<Vec<Worktree>> {
     let mut found: Vec<Worktree> = Vec::new();
     for line in list.lines() {
         if let Some(path) = line.strip_prefix("worktree ") {
-            found.push(Worktree { path: PathBuf::from(path), head: None, branch: None });
+            let path = PathBuf::from(path);
+            found.push(Worktree { path, head: None, branch: None, locked: false });
         } else if let (Some(head), Some(last)) = (line.strip_prefix("HEAD "), found.last_mut()) {
             last.head = Some(head.to_owned());
         } else if let (Some(branch), Some(last)) =
             (line.strip_prefix("branch refs/heads/"), found.last_mut())
         {
             last.branch = Some(branch.to_owned());
+        } else if let (true, Some(last)) =
+            (line == "locked" || line.starts_with("locked "), found.last_mut())
+        {
+            last.locked = true;
         }
     }
     Ok(found)
@@ -1215,28 +1225,32 @@ fn remove_worktree(
     if git(root, &["merge-base", "--is-ancestor", head, &merged]).is_err() {
         return Err(format!("HEAD {head} is not in {what}"));
     }
-    // `git worktree remove` refuses a worktree with changes or untracked files, whose servers
-    // then stay up with it.
-    if fs::symlink_metadata(&worktree.path).is_ok() {
-        let status = git(&worktree.path, &["status", "--porcelain", "--untracked-files=all"]);
-        if !status.map_err(|error| error.to_string())?.is_empty() {
-            return Err("it has changes or untracked files".into());
-        }
-    }
-    remove_stopped(root, &worktree.path, dir, false, steps)
+    remove_stopped(root, worktree, dir, false, steps)
 }
 
-/// Stops the dev servers that run in the worktree at `path`, of the project in its folder
-/// `dir`, then removes it, by force with `force`: a `stopped` step for each server. A server
-/// that may still run, or whose pidfile kit cannot read, gets a `kept` step and keeps the
-/// worktree, and the error says so. No server starts there until the worktree has gone.
+/// Stops the dev servers that run in `worktree`, of the project in its folder `dir`, then
+/// removes it, by force with `force`: a `stopped` step for each server. Without `force`, a
+/// locked worktree or one with changes or untracked files, which `git worktree remove` refuses,
+/// stays with its servers running. A server that may still run, or whose pidfile kit cannot
+/// read, gets a `kept` step and keeps the worktree, and the error says so. No server starts
+/// there until the worktree has gone.
 fn remove_stopped(
     root: &Path,
-    path: &Path,
+    worktree: &Worktree,
     dir: &Path,
     force: bool,
     steps: &mut Vec<Step>,
 ) -> Result<(), String> {
+    let path = &worktree.path;
+    if !force && worktree.locked {
+        return Err("it is locked: git worktree unlock it first".into());
+    }
+    if !force && fs::symlink_metadata(path).is_ok() {
+        let status = git(path, &["status", "--porcelain", "--untracked-files=all"]);
+        if !status.map_err(|error| error.to_string())?.is_empty() {
+            return Err("it has changes or untracked files".into());
+        }
+    }
     let stopping = crate::dev::stop_under(path, dir);
     let mut running = Vec::new();
     for (server, stopped) in &stopping.servers {
@@ -1574,7 +1588,7 @@ fn discard(
             };
             let removed = match worktree_kept {
                 Some(reason) => Err(reason),
-                None => remove_stopped(root, &worktree.path, &task.dir, false, &mut steps),
+                None => remove_stopped(root, &worktree, &task.dir, false, &mut steps),
             };
             let (removed, stays) = match removed {
                 Ok(_) => {
@@ -2081,7 +2095,7 @@ fn replace_candidate(root: &Path, path: &Path, dir: &Path, cwd: &Path) -> Result
         return Err(usage(format!("the current directory is inside the candidate {text}")));
     }
     let mut steps = Vec::new();
-    let removed = remove_stopped(root, &old.path, dir, true, &mut steps);
+    let removed = remove_stopped(root, &old, dir, true, &mut steps);
     for step in steps {
         let reason = step.reason.map(|reason| format!(": {reason}")).unwrap_or_default();
         eprintln!("kit: {} {} of the previous candidate{reason}", step.action, step.what);
@@ -2118,7 +2132,7 @@ fn remove_candidate_at(root: &Path, path: &Path, dir: &Path, cwd: &Path, stays: 
     } else if resolved(cwd).starts_with(resolved(&candidate.path)) {
         "the current directory is inside it".to_owned()
     } else {
-        match remove_stopped(root, &candidate.path, dir, true, &mut steps) {
+        match remove_stopped(root, &candidate, dir, true, &mut steps) {
             Ok(()) => {
                 steps.push(step("deleted", what, None));
                 return steps;
@@ -2629,7 +2643,7 @@ mod tests {
         let temp = dir.join("0badf00d-2147483646.json.2147483646.tmp");
         fs::write(&temp, "{").unwrap();
         let reaper = std::thread::spawn(move || ({ sleep }).wait());
-        sweep_temporary(&dir, root, |_| {});
+        sweep_temporary(&dir, root, |_| true);
         let status = reaper.join().unwrap().unwrap();
         assert_eq!(std::os::unix::process::ExitStatusExt::signal(&status), Some(libc::SIGINT));
         assert!(!record.exists() && !temp.exists());

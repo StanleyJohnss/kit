@@ -106,7 +106,8 @@ a run in another PID namespace keeps its own): it stops the bootstrap group the 
 `worktrees/HASH-PID.group`, in case its leader is gone too, as kit ends it (SIGINT, SIGTERM at
 3 s, SIGKILL at 5 s; a group kit may not signal, as with a sudo child, is left with a warning,
 and one still there 2 s after SIGKILL keeps its record and its worktree for a later sweep),
-stops the servers that run there, removes their logs and locks, and removes the worktree from the
+stops the servers that run there (one that may still run keeps the folder, with a warning, for a
+later sweep), removes their logs and locks, and removes the worktree from the
 repository its `.git` file names, or the folder when git cannot; a folder without a `.git` file
 goes, with this repository's entry for it. `--compare` without `--pages` and `--serve`, with
 `--sheet`, `--look` or `--slice`, whose images would be compared as pages, outside git, with a

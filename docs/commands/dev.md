@@ -49,9 +49,12 @@ web http://localhost:38367/ already running, pid 274530, log /Users/me/.local/st
   processes have all ended, so a command that exits and leaves its server running (a wrapper
   such as `sh -c 'a & wait'` or a package manager's script) keeps its keeper. On Linux the
   keeper is the subreaper of the server's orphaned descendants, and its stop also reaches the
-  group of a child that left the server's group. A SIGTERM to the group, as `kit dev stop`
-  sends, makes the keeper stop the server the same way. Its pidfile is `<state>/pids/dev-<root hash>-NAME.json`,
-  which also records the `[dev]` command and the idle time, and its log
+  group of a child that left the server's group. A SIGTERM to the keeper, as `kit dev stop`
+  sends, makes it stop the server the same way. When the command exits with a code other than 0
+  while processes it started still run, the keeper records the code in the pidfile, and a start
+  waiting for the server fails at once as for a server that exited. Its pidfile is
+  `<state>/pids/dev-<root hash>-NAME.json`, which also records the `[dev]` command and the idle
+  time, and its log
   `<state>/logs/dev-<root hash>-NAME.log`, emptied at each start. The root hash is a hash of
   the project root: the worktree root, or in a sub-project its folder, so each sub-project of
   a worktree has servers of its own.
@@ -95,8 +98,12 @@ web http://localhost:38367/ already running, pid 274530, log /Users/me/.local/st
   the servers it starts. The server of `--compare REF` in kit's temporary worktree still stops
   after the run.
 
-**`kit dev stop [NAME]`** sends SIGTERM to the server's process group, keeper included, SIGKILL
-after 5 seconds, and removes its pidfile. It never matches processes by name.
+**`kit dev stop [NAME]`** sends SIGTERM to the server's keeper alone, which sends SIGTERM to the
+server's group and to its children that left the group, and SIGKILL to what is left after 5
+seconds. kit sends SIGKILL to the group itself only when the keeper is still there 3 seconds
+after that, or, for a server a kit older than this started without a keeper, SIGTERM and then
+SIGKILL after 5 seconds. It removes the pidfile when it still names that server (same pid and
+start time), so a server started meanwhile keeps its own. It never matches processes by name.
 
 **`kit dev ls`** (`kit dev list`) lists the servers of every worktree on the machine, one line each: name,
 worktree, URL, pid, uptime, how long a warm server has been idle and when it stops (`idle 2m,
@@ -122,7 +129,8 @@ and exits 3 without it (unverified on a Mac). `--json` prints the results of all
 commands as structured data; for `start` it adds `started` (whether this call started the
 server) and `ready_after` (the seconds it took to answer, null when it was already running),
 each server has `idle_limit` (null when it is kept until `kit dev stop`), `idle` and
-`stops_in` (seconds; null when kept, in use or without a use file),
+`stops_in` (seconds; null when kept, in use or without a use file) and `idle_unknown` (true
+without a use file, the case `idle unknown, kept until its next use`),
 and `ls --all` prints `{servers, listeners}` with `port`, `address`, `pid`, `command`,
 `worktree` and `kit` (null for `not kit`) for each listener, while plain `ls` keeps its array
 of servers.
