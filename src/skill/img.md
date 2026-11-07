@@ -8,3 +8,24 @@
 - `kit img convert FILE... --format png|jpeg[:Q]|webp [--width W,...] [--bg COLOR] [--fresh]`: another format or widths; `--fresh` keeps a result newer than its input.
 - `kit img sheet FILE... [--cols N] [--width W] [--labels A,B] [--dark]`: a labelled grid, such as before and after or light and dark.
 - `kit img stats FILE... [--at X,Y] [--alpha N | --bg COLOR] [--colors N]`: content box, coverage, mean luma, main colours and pixels; `kit img level FILE... --mean-luma L [--toward COLOR] [--width W]`: brings a set of images to one brightness.
+- Every subcommand takes `--out FILE|DIR` (kit's output directory by default) and prints one line per result: path, width×height, bytes. `--box` is in pixels and `--frac` in fractions from 0 to 1; use `--frac` when files differ in size.
+- `zoom`: `--scale` is a factor (8, 0.5), `--width` a comma list; `nearest` is the default up to 64 px, `smooth` is Lanczos; `--bg` flattens transparency. `slice` strips default to 2400 px; `--overlap` repeats pixels between strips.
+- `convert --format`: `png`, `png8` (256 colours), `jpeg:70`, `webp` (lossless) or `webp:80` (lossy, through ffmpeg); with `--width` each result is `NAME-WIDTH`, and a width above the image's own is skipped.
+- `diff --threshold` is the largest channel difference still counted the same (0 to 255). `stats --alpha N` takes pixels above alpha N as content, `--bg COLOR` those that differ from a background; `--at X,Y` (repeatable) prints a pixel; `--colors N` the N main colours (5). `level --mean-luma L` (0 to 255) blends dark images toward `--toward` (white).
+
+Invocations:
+
+- `kit img info public/*.png`
+- `kit img zoom icon.png --scale 8`: pixel by pixel, to see an icon's edges.
+- `kit img crop shot.png --frac 0,0,1,0.25 --sheet`: the top quarter of each capture.
+- `kit img slice runtime/kit/shot/page-1440.png --height 1600 --overlap 100 --scale 0.5`
+- `kit img diff before.png after.png` and `kit img diff shots-main shots-branch`
+- `kit img convert hero.png --format webp:82 --width 800,1600 --fresh`
+- `kit img sheet a.png b.png --labels before,after`
+
+Mistakes:
+
+- Pillow, ImageMagick, `sips` or `convert` for these jobs: kit has no such dependency to find missing.
+- Reading a tall capture whole: it is downscaled until text is unreadable; `slice` it, or use `kit shot --look`.
+- `kit img convert` with `--width` larger than the image: that width is skipped, not upscaled; use `zoom --smooth`.
+- Comparing screenshots by eye when `kit img diff` says exactly where; exit 1 means they differ.
