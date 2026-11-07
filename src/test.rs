@@ -164,7 +164,8 @@ struct Stage {
     /// A command that says what the stage would run without writing anything, as a runner's
     /// own dry run, which `kit test --plan` runs locally and shows the first lines of.
     plan: Option<String>,
-    /// The targets this run gives the stage, through `targets`; empty for a full run.
+    /// The targets this run gives the stage, through `targets`, sorted and each once, as the
+    /// run, the record and the reuse all take them; empty for a full run.
     #[serde(skip)]
     picked: Vec<String>,
 }
@@ -221,16 +222,6 @@ impl Stage {
             .collect();
         let (before, after) = (fill(&targets[..at.start]), fill(&targets[at.end..]));
         format!("{before}{}{after}", words.join(" "))
-    }
-
-    /// The targets as kit keys and records a run on them: sorted and once each, so neither
-    /// their order nor a repeat changes what a run reuses or waits on. The run gets them as
-    /// given.
-    fn target_key(&self) -> Vec<String> {
-        let mut targets = self.picked.clone();
-        targets.sort();
-        targets.dedup();
-        targets
     }
 
     /// Whether the stage takes a port: `{port}` in the stage's text of the command it runs,
@@ -526,6 +517,10 @@ pub fn run(ctx: &Ctx, mut args: Args) -> Result<()> {
     let project = ctx.project.as_ref().ok_or_else(|| {
         usage("kit test needs a project: a git checkout or a directory with kit.toml")
     })?;
+    // The targets in one order, each once, for the run, its keys, the record and the plan:
+    // their order and repeats mean nothing to kit.
+    args.target.sort();
+    args.target.dedup();
     // `--plan` alone plans a `--changed` run.
     args.changed |= args.plan
         && !args.all
@@ -554,7 +549,7 @@ pub fn run(ctx: &Ctx, mut args: Args) -> Result<()> {
     {
         return Err(usage(format!("no stage has the profile {profile}")));
     }
-    // The stages --stage names, manual ones too, each with the targets of --target as given.
+    // The stages --stage names, manual ones too, each with the targets of --target.
     for name in args.stage.iter().chain(&args.unaffected) {
         if !all.iter().any(|stage| stage.name == *name) {
             let names: Vec<&str> = all.iter().map(|stage| stage.name.as_str()).collect();
@@ -727,7 +722,7 @@ pub fn run(ctx: &Ctx, mut args: Args) -> Result<()> {
         for (index, stage) in stages.iter().enumerate() {
             let paths = stage.paths.0.as_ref().map(|(patterns, _)| &patterns[..]);
             let (name, def) = ((folder.as_str(), stage.name.as_str()), (&*stage.def(), paths));
-            let found = checks::earlier(&runs, code, &machine, name, def, &stage.target_key());
+            let found = checks::earlier(&runs, code, &machine, name, def, &stage.picked);
             earlier[index] = found.map(|via| stood_on(stage, via));
         }
         tie_to_needs(&stages, &mut earlier);
@@ -901,7 +896,7 @@ pub fn run(ctx: &Ctx, mut args: Args) -> Result<()> {
                 let (lock_key, vars, upload) = (lock_key.as_deref(), &vars, upload.as_ref());
                 let turn = turns.as_ref().map(|(dir, key)| {
                     let mut key = format!("{key}\0{}\0{}", stage.name, stage.def());
-                    for target in &stage.target_key() {
+                    for target in &stage.picked {
                         key.push_str(&format!("\0{target}"));
                     }
                     dir.join(format!("{:016x}", crate::dev::fnv1a(key.as_bytes())))
@@ -986,7 +981,7 @@ pub fn run(ctx: &Ctx, mut args: Args) -> Result<()> {
                         errors,
                         via,
                         timed_out,
-                        targets: stages[index].target_key(),
+                        targets: stages[index].picked.clone(),
                     };
                     done[index] = Some(failed);
                     continue;
@@ -1500,7 +1495,7 @@ fn not_run(stage: &Stage, log: &Path, seconds: f64, note: String) -> StageResult
         errors: Vec::new(),
         via: None,
         timed_out: false,
-        targets: stage.target_key(),
+        targets: stage.picked.clone(),
     }
 }
 
@@ -1513,7 +1508,7 @@ fn told(left: &Left) -> bool {
 fn theirs(stage: &Stage, left: Left) -> StageResult {
     if left.status == "ok" {
         let (time, head, log) = (left.time, left.head, left.log);
-        let (kind, targets) = ("reused".to_owned(), stage.target_key());
+        let (kind, targets) = ("reused".to_owned(), stage.picked.clone());
         return stood_on(stage, checks::Via { kind, time, head, log, targets });
     }
     let errors = left.log.as_deref().and_then(|log| capture::error_lines(log, 10).ok());
@@ -1527,7 +1522,7 @@ fn theirs(stage: &Stage, left: Left) -> StageResult {
         errors: errors.unwrap_or_default(),
         via: None,
         timed_out: false,
-        targets: stage.target_key(),
+        targets: stage.picked.clone(),
     }
 }
 
@@ -1551,7 +1546,7 @@ fn skipped(stage: &Stage, note: Option<String>) -> StageResult {
     let (name, seconds, recorded) = (stage.name.clone(), 0.0, None);
     let (log, errors, via) = (None, Vec::new(), None);
     let timed_out = false;
-    let targets = stage.target_key();
+    let targets = stage.picked.clone();
     StageResult {
         name,
         status: "skipped",
@@ -1788,7 +1783,7 @@ fn run_stage(
         errors: Vec::new(),
         via: None,
         timed_out: false,
-        targets: stage.target_key(),
+        targets: stage.picked.clone(),
     };
     let file = File::create(log).with_context(|| format!("creating {}", log.display()))?;
     let waited = Instant::now();
@@ -1919,7 +1914,7 @@ fn outcome(
         errors: Vec::new(),
         via: None,
         timed_out: false,
-        targets: stage.target_key(),
+        targets: stage.picked.clone(),
     };
     let what = match (&end, status.code(), status.signal()) {
         (End::Interrupted, ..) => "interrupted".to_owned(),
