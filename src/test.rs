@@ -464,12 +464,15 @@ fn passed(status: &str) -> bool {
 }
 
 /// What `--rerun-failed` reads: a worktree's last run and the stages that failed or were
-/// skipped in its runs and have not passed since.
+/// skipped in its runs and have not passed since, with the targets of those whose newest
+/// failure was a run on targets, which it reruns on them.
 #[derive(Serialize, Deserialize)]
 struct LastRun {
     root: PathBuf,
     run: PathBuf,
     failed: Vec<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    targets: BTreeMap<String, Vec<String>>,
 }
 
 /// Records the stages this run failed or skipped, and keeps the earlier record of the stages
@@ -485,25 +488,34 @@ fn record(
     fs::create_dir_all(state.parent().unwrap_or(state))?;
     let lock = File::options().create(true).append(true).open(state.with_extension("lock"))?;
     lock.lock()?;
-    let earlier = fs::read_to_string(state)
+    let (earlier, mut earlier_targets) = fs::read_to_string(state)
         .ok()
         .and_then(|text| serde_json::from_str::<LastRun>(&text).ok())
         .filter(|last| last.root == root)
-        .map_or_else(Vec::new, |last| last.failed);
-    let failed = all
-        .iter()
-        .map(|stage| &stage.name)
-        .filter(|&name| match results.iter().find(|result| result.name == *name) {
-            // A pass on targets says nothing of the rest of the stage.
+        .map_or_else(Default::default, |last| (last.failed, last.targets));
+    let mut targets = BTreeMap::new();
+    let mut failed = Vec::new();
+    for name in all.iter().map(|stage| &stage.name) {
+        let kept = earlier_targets.remove(name);
+        let (listed, on) = match results.iter().find(|result| result.name == *name) {
+            // A pass on targets says nothing of the rest of the stage; once it covers the
+            // targets that failed, a rerun runs the whole stage.
             Some(result) if passed(result.status) && !result.targets.is_empty() => {
-                earlier.contains(name)
+                let covered = |on: &Vec<String>| on.iter().all(|t| result.targets.contains(t));
+                (earlier.contains(name), kept.filter(|on| !covered(on)))
             }
-            Some(result) => !passed(result.status),
-            None => earlier.contains(name),
-        })
-        .cloned()
-        .collect();
-    let last = LastRun { root: root.to_owned(), run: run.to_owned(), failed };
+            Some(result) if passed(result.status) => (false, None),
+            Some(result) => (true, Some(result.targets.clone()).filter(|on| !on.is_empty())),
+            None => (earlier.contains(name), kept),
+        };
+        if listed {
+            failed.push(name.clone());
+            if let Some(on) = on {
+                targets.insert(name.clone(), on);
+            }
+        }
+    }
+    let last = LastRun { root: root.to_owned(), run: run.to_owned(), failed, targets };
     let temp = state.with_extension(format!("{}.tmp", std::process::id()));
     fs::write(&temp, serde_json::to_string(&last)?)?;
     fs::rename(&temp, state)
@@ -660,6 +672,14 @@ pub fn run(ctx: &Ctx, mut args: Args) -> Result<()> {
         stages.retain(|stage| last.failed.contains(&stage.name));
         if stages.is_empty() && !args.plan {
             return nothing(format!("nothing to rerun after {}", last.run.display()));
+        }
+        // A stage whose newest failure was on targets reruns on them, while its `targets`
+        // command still takes them.
+        for stage in &stages {
+            let takes = stage.targets.as_deref().and_then(targets_slot).is_some();
+            if let Some(on) = last.targets.get(&stage.name).filter(|_| takes) {
+                named.push(Stage { picked: on.clone(), ..(*stage).clone() });
+            }
         }
     }
     // What every stage gets before its own `env`: how the run picked it, its profile and the

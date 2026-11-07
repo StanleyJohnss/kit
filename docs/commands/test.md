@@ -118,7 +118,9 @@ e2e ok 95.4s runtime/kit/test/20261029-200418/e2e.log
   project's runs and have not passed since, kept in `<state>/test/<root hash>.json` (the hash
   of the project root, as `kit dev` names its files, so a sub-project keeps its own): each
   run records the stages it ran, also when an error or a signal cuts it short, with the stage
-  it cut short as failed, and keeps the earlier record of the others. `--profile P` keeps the
+  it cut short as failed, and keeps the earlier record of the others. A stage whose newest
+  failure was a run on targets reruns on those targets, through its `targets` command; once a
+  pass on targets covers them, it reruns fully. `--profile P` keeps the
   stages of profile P; alone it means `--all --profile P`, and a profile no stage has exits 2.
   A run needs one of the four, `--stage`, `--unaffected` or `--plan`, or exits 2.
 - `--plan` runs no stage: it runs only the `plan` commands of the stages a run would run
@@ -212,7 +214,8 @@ e2e ok 95.4s runtime/kit/test/20261029-200418/e2e.log
   is recorded with its targets as `targeted` when it passed, `failed` when not. A full pass on
   this code, or one that carries to it, stands for it, and so does a pass on the same targets
   on this code: `unit tests/a.py passed at 14:02 on this code`. A pass on targets stands for
-  no full run, does not take the stage off `--rerun-failed`'s list and is left out of the usual
+  no full run, does not take the stage off `--rerun-failed`'s list (a failure on targets puts
+  it there with them, see `--rerun-failed`) and is left out of the usual
   duration; a failure on targets makes the next full run run. `--plan --stage NAME --target T`
   plans that run.
 - Two decisions let `kit pr merge` take a stage as checked without a full run, recorded on the
