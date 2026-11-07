@@ -584,7 +584,7 @@ pub fn among(near: &[impl AsRef<str>]) -> String {
 }
 
 /// The Levenshtein distance between `a` and `b`, by characters.
-fn distance(a: &str, b: &str) -> usize {
+pub fn distance(a: &str, b: &str) -> usize {
     let b: Vec<char> = b.chars().collect();
     let mut row: Vec<usize> = (0..=b.len()).collect();
     for (i, ca) in a.chars().enumerate() {

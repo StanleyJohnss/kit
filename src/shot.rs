@@ -21,11 +21,16 @@ use crate::{css, dev, process, serve, site, slot, tools};
 mod compare;
 mod steps;
 
+pub use steps::not_a_command as not_a_steps_command;
+
 #[derive(clap::Args)]
 pub struct Args {
     /// A URL or a local HTML file; with --serve a path such as /pricing [default: /].
-    #[arg(required_unless_present_any = ["pages", "serve"])]
+    #[arg(required_unless_present_any = ["pages", "serve", "help_steps"])]
     target: Option<String>,
+    /// Print the grammar of a steps file, as `kit skill steps` does.
+    #[arg(long, hide = true, alias = "steps-help")]
+    pub(crate) help_steps: bool,
     /// Shoot every page of `[page] pages` in kit.toml (the server's own with --serve=NAME) on
     /// the --base site or the --serve server into one directory.
     #[arg(long, conflicts_with = "target")]
