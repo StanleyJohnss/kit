@@ -1,6 +1,6 @@
 # kit pr
 
-Gitea commands go through tea, with the repository from origin and no `--login` or `--repo`.
+Gitea commands go through tea, with the repository from origin and no `--login` or `--repo` flag.
 
 - `kit pr open --body-file F [--base main] [--title T] [--checks] [--template]`: pushes the branch and opens its PR, or updates the open one; prints number, URL and head SHA; `--checks` puts the `kit test` results on HEAD into its "## Checks".
 - `kit pr update N --title T | --body-file F [--template] | --replace OLD NEW | --base B | --checks | --from-base`: edits guarded by `content_version`; `--from-base` merges the base into the branch on the server, leaving an unchecked head.

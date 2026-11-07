@@ -25,8 +25,11 @@ reads the top-level command from its arguments before clap parses them (the firs
 neither a flag nor the value of `--project`), so the pointer follows clap's own errors, an
 unknown flag or subcommand or a missing argument, and every `output::usage` error of a
 command, a new one included. A first word that names no sheet points to the core,
-`kit: see kit skill`; `kit steps` points to `kit skill steps`. `kit skill`'s own errors list
-the sheets instead. `--help` and `--version` print and exit as clap makes them.
+`kit: see kit skill`; `kit steps` points to `kit skill steps`. `kit skill`'s own errors end
+with the list of the sheets instead. An error about `--project` or a `kit.toml` that does not
+parse has no pointer, since the sheet says nothing about it, and the pointer goes straight to
+stderr, so it stays out of the journal and of `kit issue file --last`. `--help` and
+`--version` print and exit as clap makes them.
 
 The skill file in agent-config keeps its front matter, whose description decides when the
 skill loads, and a body that tells the agent to run `kit skill` first, and to update kit when
@@ -37,8 +40,8 @@ A PR that adds or changes a command or flag changes its sheet in the same diff, 
 when the command's line there changes. A test in `cargo test` (the `test` stage of `kit test`)
 reads the code spans of the core and of each command's sheet line by line and fails when:
 
-- a command, such as `kit pr merge`, is in no span of the core or its sheet that documents
-  it, or one of its long flags is in none of them. A span that starts with the command and
+- a command, such as `kit pr merge`, is in no span of its sheet that documents it, or one of
+  its long flags is in none of them; the core's line is a summary and counts for nothing. A span that starts with the command and
   goes on documents it, wherever it stands in a list item (`kit img slice FILE... --scale 0.5`).
   An item without such a span documents the flags of its head, the part before its first
   colon outside a span, for each command the head names alone (`` `--clock ISO` on `kit shot`: ``)

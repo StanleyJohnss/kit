@@ -229,13 +229,17 @@ fn quiet_broken_pipe() {
 }
 
 fn kit_main() -> ExitCode {
-    // A usage error, clap's or kit's, ends with a pointer to the command's sheet.
-    output::point_to(skill::command_of(std::env::args_os()));
+    // A usage error about the arguments, clap's or a command's, ends with a pointer to the
+    // command's sheet; one about the project or kit.toml does not.
+    let sheet = skill::command_of(std::env::args_os());
     let cli = match Cli::try_parse() {
         Ok(cli) => cli,
-        Err(error) => return output::clap_exit(error),
+        Err(error) => return output::clap_exit(error, sheet),
     };
     let ctx = Ctx::new(&cli);
+    if ctx.is_ok() {
+        output::point_to(sheet);
+    }
     // The journal feeds kit issue file --last, so that call stays out of it; the keeper is not
     // a call of an agent's.
     if !matches!(cli.command, Command::Issue(issue::Command::File(_)) | Command::BrowserKeeper(_)) {

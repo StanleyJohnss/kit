@@ -38,7 +38,8 @@ pub fn missing(message: impl Into<String>) -> anyhow::Error {
     Fail::Missing(message.into()).into()
 }
 
-/// The sheet of the call's top-level command, which its usage errors point to.
+/// The sheet of the call's top-level command, which its usage errors point to; unset until kit
+/// has found the project, so a broken `kit.toml` or `--project` gets no pointer.
 static SHEET: OnceLock<Option<&'static str>> = OnceLock::new();
 
 /// Sets the sheet usage errors point to: the command's, or None for a call that names no
@@ -47,25 +48,32 @@ pub fn point_to(sheet: Option<&'static str>) {
     let _ = SHEET.set(sheet);
 }
 
-/// The line that ends a usage error. kit skill's own errors list the sheets instead.
-fn pointer() -> Option<String> {
-    match SHEET.get().copied().flatten() {
-        Some("skill") => None,
-        Some(sheet) => Some(format!("kit: see kit skill {sheet}")),
-        None => Some("kit: see kit skill".to_owned()),
+/// The line that ends a usage error about the arguments of a call naming `sheet`; kit skill's
+/// lists the sheets.
+fn pointer(sheet: Option<&str>) -> String {
+    match sheet {
+        Some("skill") => {
+            format!("kit: see kit skill NAME, one of: {}", crate::skill::names().join(", "))
+        }
+        Some(sheet) => format!("kit: see kit skill {sheet}"),
+        None => "kit: see kit skill".to_owned(),
     }
 }
 
+/// Writes the pointer straight to stderr, so it stays out of the journal and of
+/// `kit issue file --last`.
+fn print_pointer(sheet: Option<&str>) {
+    let _ = writeln!(std::io::stderr(), "{}", pointer(sheet));
+}
+
 /// Ends a call whose arguments clap refused: help and version print as clap prints them, and
-/// an error is followed by the pointer to the sheet.
-pub fn clap_exit(error: clap::Error) -> ExitCode {
+/// an error is followed by the pointer to `sheet`, the sheet of the command typed.
+pub fn clap_exit(error: clap::Error, sheet: Option<&str>) -> ExitCode {
     if !error.use_stderr() {
         error.exit();
     }
     let _ = error.print();
-    if let Some(line) = pointer() {
-        eprintln!("{line}");
-    }
+    print_pointer(sheet);
     ExitCode::from(u8::try_from(error.exit_code()).unwrap_or(2))
 }
 
@@ -91,8 +99,8 @@ pub fn exit(result: anyhow::Result<()>) -> ExitCode {
             eprintln!("kit: {error:#}");
             match error.downcast_ref::<Fail>() {
                 Some(Fail::Usage(_)) => {
-                    if let Some(line) = pointer() {
-                        eprintln!("{line}");
+                    if let Some(sheet) = SHEET.get() {
+                        print_pointer(*sheet);
                     }
                     2
                 }

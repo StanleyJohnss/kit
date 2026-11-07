@@ -14,7 +14,7 @@ const CORE: &str = include_str!("skill.md");
 
 /// The sheets, by the top-level command's name as typed, and `steps` for the grammar of
 /// `kit shot --steps` files.
-const SHEETS: [(&str, &str); 26] = [
+const SHEETS: &[(&str, &str)] = &[
     ("db", include_str!("skill/db.md")),
     ("deploy", include_str!("skill/deploy.md")),
     ("dev", include_str!("skill/dev.md")),
@@ -59,6 +59,11 @@ pub fn sheet(name: &str) -> Option<&'static str> {
     SHEETS.iter().find(|(sheet, _)| *sheet == name).map(|(_, text)| *text)
 }
 
+/// The names of the sheets.
+pub fn names() -> Vec<&'static str> {
+    SHEETS.iter().map(|(name, _)| *name).collect()
+}
+
 /// The sheet of the top-level command in kit's arguments, the first word that is neither a
 /// flag nor the value of `--project`; None when that word names no sheet or there is none.
 pub fn command_of(args: impl IntoIterator<Item = OsString>) -> Option<&'static str> {
@@ -84,9 +89,9 @@ pub fn run(json: bool, name: Option<&str>) -> Result<()> {
         print!("{CORE}");
         return Ok(());
     };
+    // The usage error's pointer lists the sheets.
     let Some(text) = sheet(name) else {
-        let names: Vec<&str> = SHEETS.iter().map(|(name, _)| *name).collect();
-        return Err(usage(format!("no sheet {name}; the sheets: {}", names.join(", "))));
+        return Err(usage(format!("no sheet {name}")));
     };
     if json {
         return print_json(&Sheet { name, text });
@@ -258,8 +263,8 @@ mod tests {
             };
             let mut all = BTreeMap::new();
             commands(top, &format!("kit {name}"), &mut all);
-            let text = format!("{CORE}\n{sheet}");
-            let documented = documented(&text, &all);
+            // The core's line is a summary: the sheet names every subcommand and flag itself.
+            let documented = documented(sheet, &all);
             for (path, wanted) in &all {
                 let Some(found) = documented.get(path.as_str()) else {
                     missing.push(format!("{path} in src/skill/{name}.md"));

@@ -50,7 +50,9 @@ transcript study AGENTS.md describes.
   dev server's and test stages' directory and `runtime/kit/` are the sub-project's.
 - Exit code 1 means a check found problems or the operation failed; the message is on stderr.
   A usage error (exit 2), clap's or kit's, ends with `kit: see kit skill CMD`, the sheet of
-  the command typed, or `kit: see kit skill` when kit knows no such command.
+  the command typed (`kit steps` points to `kit skill steps`), or `kit: see kit skill` when
+  kit knows no such command. An error about `--project` or a `kit.toml` that does not parse
+  has no pointer.
   When the reader of stdout goes away (`kit … | head`), kit ends quietly by SIGPIPE, as `grep`
   does: status 141 in the shell.
 - `kit.toml` is TOML. A file that does not parse or has an unknown key stops every command with

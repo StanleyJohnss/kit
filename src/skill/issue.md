@@ -1,6 +1,6 @@
 # kit issue
 
-Gitea commands go through tea, with the repository from origin and no `--login` or `--repo`.
+Gitea commands go through tea, with the repository from origin; they take no `--login`, and only `kit issue file` takes `--repo NAME|OWNER/REPO`, to file in another repository such as `toolkit`.
 
 - `kit issue ls [--state S] [--label L] [--query TEXT]`: issues, newest first.
 - `kit issue show N [--comments]`: state, title, URL, body and comments.
