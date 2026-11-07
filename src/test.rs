@@ -223,6 +223,16 @@ impl Stage {
         format!("{before}{}{after}", words.join(" "))
     }
 
+    /// The targets as kit keys and records a run on them: sorted and once each, so neither
+    /// their order nor a repeat changes what a run reuses or waits on. The run gets them as
+    /// given.
+    fn target_key(&self) -> Vec<String> {
+        let mut targets = self.picked.clone();
+        targets.sort();
+        targets.dedup();
+        targets
+    }
+
     /// Whether the stage takes a port: `{port}` in the stage's text of the command it runs,
     /// its targets left out, or in an env value.
     fn uses_port(&self) -> bool {
@@ -544,11 +554,7 @@ pub fn run(ctx: &Ctx, mut args: Args) -> Result<()> {
     {
         return Err(usage(format!("no stage has the profile {profile}")));
     }
-    // The stages --stage names, manual ones too, each with the targets of --target, sorted
-    // and once each, so neither their order nor a repeat changes what a run reuses or waits on.
-    let mut targets = args.target.clone();
-    targets.sort();
-    targets.dedup();
+    // The stages --stage names, manual ones too, each with the targets of --target as given.
     for name in args.stage.iter().chain(&args.unaffected) {
         if !all.iter().any(|stage| stage.name == *name) {
             let names: Vec<&str> = all.iter().map(|stage| stage.name.as_str()).collect();
@@ -568,7 +574,7 @@ pub fn run(ctx: &Ctx, mut args: Args) -> Result<()> {
             let what = "no `targets` command in kit.toml to put --target in";
             return Err(usage(format!("stage {}: {what}", stage.name)));
         }
-        named.push(Stage { picked: targets.clone(), ..stage.clone() });
+        named.push(Stage { picked: args.target.clone(), ..stage.clone() });
     }
     let blank = |text: &String| text.trim().is_empty();
     for (flag, text) in [("--enough", &args.enough), ("--reason", &args.reason)] {
@@ -666,10 +672,10 @@ pub fn run(ctx: &Ctx, mut args: Args) -> Result<()> {
         }
         // A stage whose newest failure was on targets reruns on them, while its `targets`
         // command still takes them.
-        for stage in &stages {
+        for &stage in &stages {
             let takes = stage.targets.as_deref().and_then(targets_slot).is_some();
             if let Some(on) = last.targets.get(&stage.name).filter(|_| takes) {
-                named.push(Stage { picked: on.clone(), ..(*stage).clone() });
+                named.push(Stage { picked: on.clone(), ..stage.clone() });
             }
         }
     }
@@ -721,7 +727,7 @@ pub fn run(ctx: &Ctx, mut args: Args) -> Result<()> {
         for (index, stage) in stages.iter().enumerate() {
             let paths = stage.paths.0.as_ref().map(|(patterns, _)| &patterns[..]);
             let (name, def) = ((folder.as_str(), stage.name.as_str()), (&*stage.def(), paths));
-            let found = checks::earlier(&runs, code, &machine, name, def, &stage.picked);
+            let found = checks::earlier(&runs, code, &machine, name, def, &stage.target_key());
             earlier[index] = found.map(|via| stood_on(stage, via));
         }
         tie_to_needs(&stages, &mut earlier);
@@ -895,7 +901,7 @@ pub fn run(ctx: &Ctx, mut args: Args) -> Result<()> {
                 let (lock_key, vars, upload) = (lock_key.as_deref(), &vars, upload.as_ref());
                 let turn = turns.as_ref().map(|(dir, key)| {
                     let mut key = format!("{key}\0{}\0{}", stage.name, stage.def());
-                    for target in &stage.picked {
+                    for target in &stage.target_key() {
                         key.push_str(&format!("\0{target}"));
                     }
                     dir.join(format!("{:016x}", crate::dev::fnv1a(key.as_bytes())))
@@ -980,7 +986,7 @@ pub fn run(ctx: &Ctx, mut args: Args) -> Result<()> {
                         errors,
                         via,
                         timed_out,
-                        targets: stages[index].picked.clone(),
+                        targets: stages[index].target_key(),
                     };
                     done[index] = Some(failed);
                     continue;
@@ -1486,7 +1492,7 @@ fn not_run(stage: &Stage, log: &Path, seconds: f64, note: String) -> StageResult
         errors: Vec::new(),
         via: None,
         timed_out: false,
-        targets: stage.picked.clone(),
+        targets: stage.target_key(),
     }
 }
 
@@ -1499,7 +1505,7 @@ fn told(left: &Left) -> bool {
 fn theirs(stage: &Stage, left: Left) -> StageResult {
     if left.status == "ok" {
         let (time, head, log) = (left.time, left.head, left.log);
-        let (kind, targets) = ("reused".to_owned(), stage.picked.clone());
+        let (kind, targets) = ("reused".to_owned(), stage.target_key());
         return stood_on(stage, checks::Via { kind, time, head, log, targets });
     }
     let errors = left.log.as_deref().and_then(|log| capture::error_lines(log, 10).ok());
@@ -1513,7 +1519,7 @@ fn theirs(stage: &Stage, left: Left) -> StageResult {
         errors: errors.unwrap_or_default(),
         via: None,
         timed_out: false,
-        targets: stage.picked.clone(),
+        targets: stage.target_key(),
     }
 }
 
@@ -1537,7 +1543,7 @@ fn skipped(stage: &Stage, note: Option<String>) -> StageResult {
     let (name, seconds, recorded) = (stage.name.clone(), 0.0, None);
     let (log, errors, via) = (None, Vec::new(), None);
     let timed_out = false;
-    let targets = stage.picked.clone();
+    let targets = stage.target_key();
     StageResult {
         name,
         status: "skipped",
@@ -1774,7 +1780,7 @@ fn run_stage(
         errors: Vec::new(),
         via: None,
         timed_out: false,
-        targets: stage.picked.clone(),
+        targets: stage.target_key(),
     };
     let file = File::create(log).with_context(|| format!("creating {}", log.display()))?;
     let waited = Instant::now();
@@ -1905,7 +1911,7 @@ fn outcome(
         errors: Vec::new(),
         via: None,
         timed_out: false,
-        targets: stage.picked.clone(),
+        targets: stage.target_key(),
     };
     let what = match (&end, status.code(), status.signal()) {
         (End::Interrupted, ..) => "interrupted".to_owned(),

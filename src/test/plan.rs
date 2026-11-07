@@ -285,7 +285,7 @@ impl Plan<'_, '_> {
             let paths = stage.paths.0.as_ref().map(|(patterns, _)| &patterns[..]);
             let name = (self.folder, stage.name.as_str());
             let def = (&*stage.def(), paths);
-            let last = checks::last(self.runs, code, self.machine, name, def, &stage.picked);
+            let last = checks::last(self.runs, code, self.machine, name, def, &stage.target_key());
             line.state = "never";
             if let Some(last) = last {
                 let (state, via) = match last.stage.status.as_str() {
