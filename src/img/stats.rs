@@ -75,8 +75,7 @@ struct Combined {
     area: Option<[u32; 4]>,
     /// The box's centre minus the regions' centre; none when the box is.
     centre: Option<[f64; 2]>,
-    /// Why there is no box: the files' `sizes differ` or `regions differ`, so their boxes don't
-    /// compare.
+    /// Why there is no box: the files' `regions differ`, so their boxes don't compare.
     #[serde(skip_serializing_if = "Option::is_none")]
     reason: Option<&'static str>,
 }
@@ -146,15 +145,9 @@ pub fn stats(ctx: &Ctx, args: StatsArgs) -> Result<()> {
         }
     }
     if inputs.len() > 1 {
-        // Boxes of images of other sizes, or of other regions, are not in the same coordinates.
-        let size = |input: &Input| (input.width, input.height);
-        combined.reason = if inputs.iter().any(|input| size(input) != size(&inputs[0])) {
-            Some("sizes differ")
-        } else if regions.iter().any(|region| *region != regions[0]) {
-            Some("regions differ")
-        } else {
-            None
-        };
+        // Boxes of other pixel regions are not in the same coordinates.
+        combined.reason =
+            regions.iter().any(|region| *region != regions[0]).then_some("regions differ");
         if combined.reason.is_none() {
             combined.area = union;
             combined.centre = union.map(|found| offset(found, regions[0]));
