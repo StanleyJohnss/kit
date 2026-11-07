@@ -483,14 +483,11 @@ fn newest<'a>(runs: &'a [Run], sha: &str, code: &Code, diff: Option<&'a Diff>) -
             from.and_then(|from| code.changed(from, &run.project)).is_some_and(same_toml)
         })
         .collect();
-    let mut results: Vec<Found> = Vec::new();
+    let source = |run: &Run| sources.iter().any(|source| std::ptr::eq(*source, run));
     let mut last: BTreeMap<(&str, &str), String> = BTreeMap::new();
     let mut required: Vec<(&str, &str)> = Vec::new();
     let mut rules: BTreeMap<(&str, &str), &Rule> = BTreeMap::new();
-    let head_runs = runs.iter().filter(|run| on_head(run));
-    for (run, head) in
-        head_runs.map(|run| (run, true)).chain(sources.iter().map(|&run| (run, false)))
-    {
+    for run in runs.iter().filter(|run| on_head(run)).chain(sources.iter().copied()) {
         for name in &run.required {
             if !required.contains(&key(run, name)) {
                 required.push(key(run, name));
@@ -499,70 +496,70 @@ fn newest<'a>(runs: &'a [Run], sha: &str, code: &Code, diff: Option<&'a Diff>) -
         for (name, rule) in &run.rules {
             rules.entry(key(run, name)).or_insert(rule);
         }
-        if !head {
+    }
+    // Each stage's records in time order, on this code and on older code they carry to: a
+    // failure undoes what came before it, a full pass counts and clears it, and a decision
+    // counts unless a failure stands since the last full pass.
+    #[derive(Default)]
+    struct Tally<'a> {
+        counted: Option<(&'a StageRun, &'a Run)>,
+        failed: Option<(&'a StageRun, &'a Run)>,
+        /// Whether a record is on this code.
+        head: bool,
+    }
+    let mut tally: Vec<((&str, &str), Tally)> = Vec::new();
+    for run in runs {
+        let head = on_head(run);
+        if !head && !source(run) {
             continue;
         }
         for stage in &run.stages {
-            last.insert(key(run, &stage.name), stage.status.clone());
+            let want = key(run, &stage.name);
+            if head {
+                last.insert(want, stage.status.clone());
+            }
             if !weighs(stage) {
                 continue;
             }
-            let other = run.head != sha || run.tree != CLEAN;
-            let found = (
-                stage,
-                run,
-                stage.via.clone().or_else(|| other.then(|| via("reused", stage, run))),
-            );
-            let same = |seen: &&mut Found| key(seen.1, &seen.0.name) == key(run, &stage.name);
-            match results.iter_mut().find(same) {
-                // A decision does not stand over a failure on the same code.
-                Some(entry) if decision(stage) && failure(entry.0) => {}
-                Some(entry) => *entry = found,
-                None => results.push(found),
+            let paths = rules.get(&want).and_then(|rule| rule.paths.as_deref());
+            let carries = |from: &str| code.carries(from, want.0, paths, true);
+            if !head && !run.code.as_deref().is_some_and(carries) {
+                continue;
+            }
+            let at = match tally.iter().position(|(seen, _)| *seen == want) {
+                Some(at) => at,
+                None => {
+                    tally.push((want, Tally::default()));
+                    tally.len() - 1
+                }
+            };
+            let entry = &mut tally[at].1;
+            entry.head |= head;
+            if failure(stage) {
+                (entry.failed, entry.counted) = (Some((stage, run)), None);
+            } else if !decision(stage) {
+                (entry.failed, entry.counted) = (None, Some((stage, run)));
+            } else if entry.failed.is_none() {
+                entry.counted = Some((stage, run));
             }
         }
     }
-    // The newest result of a run of the stage `want` on older code that carries to this code,
-    // a decision left out: a failure there stands over a decision on this code.
-    let ran = |want: (&str, &str), decisions: bool| {
-        let paths = rules.get(&want).and_then(|rule| rule.paths.as_deref());
-        sources.iter().filter(|run| run.project == want.0).find_map(|&run| {
-            let stage = run.stages.iter().rev().find(|stage| {
-                stage.name == want.1 && weighs(stage) && (decisions || !decision(stage))
-            })?;
-            let from = run.code.as_deref()?;
-            code.carries(from, want.0, paths, true).then_some((stage, run))
-        })
-    };
     let failed_on = |stage: &StageRun, run: &Run| {
         let head = run.head.get(..7).unwrap_or(&run.head);
         format!("{} on {head}, {}", status(stage), time(&run.time))
     };
-    results.retain(|(stage, run, _)| {
-        let want = key(run, &stage.name);
-        match ran(want, false) {
-            Some((older, older_run)) if decision(stage) && failure(older) => {
-                last.insert(want, failed_on(older, older_run));
-                false
-            }
-            _ => true,
-        }
-    });
-    // A stage without a result on this code takes the newest result on older code that carries
-    // to it, when that passed.
-    for &want in &required {
-        if results.iter().any(|(stage, run, _)| key(run, &stage.name) == want) {
+    let mut results: Vec<Found> = Vec::new();
+    for (want, entry) in tally {
+        // Older code speaks only for the stages a merge needs.
+        if !entry.head && !required.contains(&want) {
             continue;
         }
-        // A decision carries as a pass does, unless a failure under it carries too.
-        let carried = match ran(want, true) {
-            Some((stage, _)) if decision(stage) => match ran(want, false) {
-                Some(older) if failure(older.0) => Some(older),
-                _ => ran(want, true),
-            },
-            carried => carried,
-        };
-        match carried {
+        match entry.counted.or(entry.failed) {
+            Some((stage, run)) if on_head(run) => {
+                let other = run.head != sha || run.tree != CLEAN;
+                let via = stage.via.clone().or_else(|| other.then(|| via("reused", stage, run)));
+                results.push((stage, run, via));
+            }
             Some((stage, run)) if !failure(stage) => {
                 results.push((stage, run, Some(via("carried", stage, run))));
             }
@@ -593,7 +590,7 @@ fn newest<'a>(runs: &'a [Run], sha: &str, code: &Code, diff: Option<&'a Diff>) -
             (want.0, want.1, last)
         })
         .collect();
-    let ran = |run: &Run| on_head(run) || sources.iter().any(|source| std::ptr::eq(*source, run));
+    let ran = |run: &Run| on_head(run) || source(run);
     let unrun = diff.map_or_else(Vec::new, |diff| unrun(runs, ran, diff));
     Newest { results, missing, not_needed, unrun, required: any }
 }
@@ -1160,6 +1157,17 @@ mod tests {
             ["unit not run", "docs FAILED on 89abcde, 2026-10-29 20:13 UTC"]
         );
         assert_eq!(lacks[0].settle(), "kit test --stage unit");
+        // A full pass on the head's code clears that failure, and a decision after it counts.
+        let mut broke = decided(B, "failed", None);
+        broke.code = Some("old-tree".into());
+        let runs = [broke, unit(), decided(A, "ok", None), decided(A, "unaffected", Some("c"))];
+        assert!(lacking(&runs, A, &head(&["README.md"]), None).unwrap().is_empty());
+        // A failure after the decision stands, whichever code it ran on.
+        let mut broke = decided(B, "failed", None);
+        broke.code = Some("old-tree".into());
+        let runs = [unit(), decided(A, "unaffected", Some("c")), broke];
+        let lacks = lacking(&runs, A, &head(&["README.md"]), None).unwrap();
+        assert_eq!(lacks, ["docs FAILED on 89abcde, 2026-10-29 20:13 UTC"]);
     }
 
     #[test]
