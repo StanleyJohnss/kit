@@ -2,10 +2,16 @@
 
 Gitea commands go through tea, with the repository from origin; they take no `--login`, and only `kit issue file` takes `--repo NAME|OWNER/REPO`, to file in another repository such as `toolkit`.
 
-- `kit issue ls [--state S] [--label L] [--query TEXT]`: issues, newest first.
+- `kit issue ls [--state S] [--label L] [--query TEXT] [--limit N]`: issues, newest first; `--limit N` keeps the newest N after the other filters.
 - `kit issue show N [--comments]`: state, title, URL, body and comments.
 - `kit issue comment N --body TEXT | --body-file F [--edit ID]`: a comment, or your comment ID rewritten.
-- `kit issue edit N --replace OLD NEW | --tick TEXT`: one change to the body, or a checklist item ticked.
+- `kit issue edit N --replace OLD NEW | --old-file OLD --new-file NEW | --body-file F | --tick TEXT`: exactly one change, under the `content_version` guard: one place replaced (the files hold OLD and NEW, for text too long for an argument; a trailing newline of either is dropped), the whole body replaced by the file (exit 2 on an empty file), or a checklist item ticked.
 - `kit issue close N [--body TEXT | --comment F]`: closes, after a comment.
 - `kit issue new --title T --body TEXT | --body-file F`: a new issue.
 - `kit issue file --title T --body TEXT | --body-file F [--repo NAME|OWNER/REPO] [--label L] [--to N | --new] [--last ID]`: a bug found outside the task, unless similar open issues exist; adds kit's build and host for toolkit; `--last` alone lists your last three failed kit calls, `--last ID` adds one.
+
+Mistakes:
+
+- `kit issue list`, `issue view` and `issue create` work as hidden names; type `issue ls`, `issue show`, `issue new`.
+- `tea api ... --data @epic.md.json` to rewrite or open an issue from a file: use `kit issue edit N --body-file epic.md` or `kit issue new --title T --body-file epic.md`.
+- `$(cat old.txt)` inside a script for a one-place edit: use `kit issue edit N --old-file a.txt --new-file b.txt`.
