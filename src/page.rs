@@ -1,5 +1,5 @@
 //! Opening a page and waiting until it is ready, the same way for every browser command:
-//! network idle, an element to wait for, fonts and a pause, and a fresh start when the dev
+//! network idle, an element to wait for, fonts and a still layout, and a fresh start when the dev
 //! server reloads the page.
 
 use std::cell::Cell;
@@ -29,8 +29,28 @@ pub mod route;
 use net::{Listening, Net};
 use route::{Route, Routing};
 
-/// The pause once fonts have loaded, unless a command is told otherwise.
-pub const SETTLE: Duration = Duration::from_millis(400);
+/// What a page waits for once fonts have loaded, unless a command is told otherwise.
+pub const SETTLE: Settle = Settle::Still;
+
+/// The longest `Settle::Still` waits, and the fixed pause kit used to make.
+pub const PAUSE: Duration = Duration::from_millis(400);
+
+/// The wait once fonts have loaded.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Settle {
+    /// Until the page's finite animations and transitions have ended and its layout has held
+    /// still for two frames, `PAUSE` at most.
+    Still,
+    /// A fixed pause, as `--settle MS` asks.
+    Pause(Duration),
+}
+
+impl Settle {
+    /// `--settle MS`.
+    pub fn ms(ms: u64) -> Settle {
+        Settle::Pause(Duration::from_millis(ms))
+    }
+}
 
 /// How long a step waits for the document request of a page that announced it is leaving: a
 /// `beforeunload` that runs longer, or a leave that never sends one, no longer holds it.
@@ -459,8 +479,8 @@ pub struct Load {
     pub wait_for: Option<String>,
     /// A JavaScript expression to wait for until it is truthy, after `wait_for`.
     pub wait_js: Option<String>,
-    /// The pause once fonts have loaded.
-    pub settle: Duration,
+    /// The wait once fonts have loaded.
+    pub settle: Settle,
     /// The bound on the load and network idle.
     pub timeout: Duration,
     /// Scripts, cookies and emulation the page gets before it loads.
@@ -1134,7 +1154,7 @@ impl Prelude {
                     url: url.into(),
                     wait_for: None,
                     wait_js: None,
-                    settle: Duration::ZERO,
+                    settle: Settle::Pause(Duration::ZERO),
                     timeout,
                     setup: pages.clone(),
                 })),
@@ -1503,7 +1523,7 @@ impl Watch {
     }
 
     /// Waits until the document of the pending navigation is ready as after `open`: network
-    /// idle, the element to wait for, fonts and the pause. Returns false when no navigation is
+    /// idle, the element to wait for, fonts and the settle. Returns false when no navigation is
     /// pending, or when its requests all ended without a document, as a `mailto:` link, a
     /// download or an answer with no content do. One that failed otherwise is an error.
     pub async fn follow(&self, page: &Page, deadline: Instant) -> Result<bool, Stop> {
@@ -1527,7 +1547,7 @@ impl Watch {
     }
 
     /// `--freeze-scripts`, once the page is ready: stops its clock with `clock::pause`, then
-    /// waits again for the network, fonts and the pause, since the timers that ran may have
+    /// waits again for the network, fonts and the settle, since the timers that ran may have
     /// started requests. A page those timers navigated is followed and taken as it is, with its
     /// scripts running and a warning, rather than started over.
     async fn freeze(&self, page: &Page, deadline: Instant) -> Result<(), Stop> {
@@ -1819,7 +1839,7 @@ fn same_document(shown: &str, url: &str) -> bool {
 }
 
 /// The steps once the network is idle: Chromium's error page, the element to wait for, fonts
-/// and the pause. `name` is the page in messages.
+/// and the settle. `name` is the page in messages.
 async fn ready(
     page: &Page,
     load: &Load,
@@ -1848,7 +1868,7 @@ async fn ready(
     settle(page, load, deadline, warnings).await
 }
 
-/// The end of `ready`: fonts, then the pause.
+/// The end of `ready`: fonts, then `load.settle`.
 async fn settle(
     page: &Page,
     load: &Load,
@@ -1864,9 +1884,99 @@ async fn settle(
         }
         Err(_) => warnings.lock().unwrap().push("fonts were still loading".into()),
     }
-    tokio::time::sleep(load.settle).await;
+    match load.settle {
+        Settle::Pause(pause) => tokio::time::sleep(pause).await,
+        Settle::Still => {
+            // The script ends itself at `PAUSE`. A page too busy to answer by `STILL_BOUND` goes
+            // on as after the fixed pause, once kit has told the script to stop; a script that
+            // failed in the page makes the fixed pause kit used to make instead.
+            let start = Instant::now();
+            let script = format!("{STILL}({})", PAUSE.as_millis());
+            let still = evaluate::<Option<bool>>(page, script);
+            match tokio::time::timeout(STILL_BOUND, still).await {
+                Ok(still) => {
+                    if still?.is_none() {
+                        tokio::time::sleep(PAUSE.saturating_sub(start.elapsed())).await;
+                    }
+                }
+                Err(_) => {
+                    let stop = "globalThis[Symbol.for('kit.still.stop')]?.(), true";
+                    let stop = evaluate::<bool>(page, stop.into());
+                    let _ = tokio::time::timeout(Duration::from_millis(100), stop).await;
+                }
+            }
+        }
+    }
     Ok(())
 }
+
+/// How long kit waits for `STILL`, which ends itself at `PAUSE`, before it goes on without it.
+const STILL_BOUND: Duration = PAUSE.saturating_add(Duration::from_millis(200));
+
+/// `Settle::Still`, a function of the most milliseconds it waits: resolves to true once no
+/// finite animation or transition on the document's timeline runs, no element or text changed,
+/// the window did not scroll and every HTML element's layout box stayed where it was, for two
+/// frames in a row, to false when the time ran out first or kit stopped it, and to null when
+/// it failed. An infinite animation, a scroll-driven one, a transform (which leaves the layout
+/// box alone) and SVG geometry do not hold it. Frames, timers and time come from the browser's
+/// own `requestAnimationFrame`, `setTimeout` and `performance`, which kit's clock keeps in
+/// `builtins` when it replaces them. A timer ends the wait at the bound even when no frame
+/// comes, and `globalThis[Symbol.for('kit.still.stop')]()` ends it at once.
+const STILL: &str = "(async (most) => {
+  let observer;
+  let timer;
+  const builtins = globalThis.__pwClock?.builtins ?? globalThis;
+  const key = Symbol.for('kit.still.stop');
+  let stop;
+  try {
+    let over = false;
+    const end = new Promise((resolve) => {
+      timer = builtins.setTimeout(resolve, most);
+      stop = resolve;
+    });
+    globalThis[key] = stop;
+    end.then(() => (over = true));
+    const frame = () =>
+      Promise.race([new Promise((resolve) => builtins.requestAnimationFrame(resolve)), end]);
+    const moving = () =>
+      document.getAnimations().some((animation) => {
+        if (animation.playState !== 'running') return false;
+        if (!(animation.timeline instanceof DocumentTimeline)) return false;
+        return animation.effect?.getComputedTiming().endTime !== Infinity;
+      });
+    const layout = () => {
+      const root = document.documentElement;
+      let hash = 0;
+      const add = (value) => (hash = (Math.imul(hash, 31) + Math.round(value * 4)) | 0);
+      [root?.scrollWidth ?? 0, root?.scrollHeight ?? 0, scrollX, scrollY].forEach(add);
+      for (const node of document.querySelectorAll('*')) {
+        if (!(node instanceof HTMLElement)) continue;
+        [node.offsetLeft, node.offsetTop, node.offsetWidth, node.offsetHeight].forEach(add);
+      }
+      return hash;
+    };
+    let changed = false;
+    observer = new MutationObserver(() => (changed = true));
+    const all = { subtree: true, childList: true, attributes: true, characterData: true };
+    observer.observe(document, all);
+    let last = layout();
+    let still = 0;
+    while (true) {
+      await frame();
+      if (over) return false;
+      const now = layout();
+      still = changed || moving() || now !== last ? 0 : still + 1;
+      [changed, last] = [false, now];
+      if (still === 2) return true;
+    }
+  } catch {
+    return null;
+  } finally {
+    builtins.clearTimeout(timer);
+    observer?.disconnect();
+    if (globalThis[key] === stop) delete globalThis[key];
+  }
+})";
 
 /// `shown(node)`: whether an element is visible, as Playwright's `visible` state: a box that is
 /// not empty and no `visibility: hidden`. An element with `display: contents` has no box, and

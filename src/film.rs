@@ -393,7 +393,7 @@ impl Scene {
             url: self.url.clone(),
             wait_for: None,
             wait_js: None,
-            settle: Duration::ZERO,
+            settle: page::Settle::Pause(Duration::ZERO),
             timeout: self.timeout,
             setup: Setup { scripts: vec![format!("window.FILM = {film};")], ..Setup::default() },
         };
