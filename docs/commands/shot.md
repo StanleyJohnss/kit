@@ -181,6 +181,10 @@ Flags, with what agents used in ~480 scratch scripts:
   `--clock=false` and `--timezone=false` turn the keys off. Agents shot pages at a fixed date ~114 times
   with scratch scripts (`clockshot.mjs`): acme's member Studio at `2026-09-14T12:00Z` shows
   «14 сент.» where today's date shows «Сегодня».
+- `--auth FILE` opens the pages signed in, in every mode, from a session file of cookies and
+  localStorage, as "Common flags and files" in docs/commands.md describes. Agents loaded
+  acme's panel session into six Playwright scripts with `context.addCookies` before it
+  (#286).
 - `--locale TAG` sets the page's locale, such as `de-DE` or `ar`, as `locale` of `[page]`
   does, in every mode: `navigator.language`, `Intl` and `Accept-Language` follow it, for
   pages that pick their language from the browser, such as verifio's Arabic redirect.
@@ -261,8 +265,9 @@ Flags, with what agents used in ~480 scratch scripts:
   Playwright's `clock.pauseAt` does: each timer, interval and animation frame due by then runs
   once, at that moment, and none runs after. An exception one of them throws is a
   `page error:` warning. Since those timers may start requests, kit then waits up to 3 s more
-  for network idle (a page with a long poll never gets there, and has a warning), then for
-  fonts and `--settle`, before it hides, unsticks or scrolls anything. A frame drawn from the
+  for no request to be in flight for 500 ms counted from when the clock moved (a page with a
+  long poll never gets there, and has a warning), then for fonts and `--settle`, before it
+  hides, unsticks or scrolls anything. A frame drawn from the
   `requestAnimationFrame` timestamp or `performance.now()`, which read 10000, is then the same
   in every run, and with `--clock` so is one drawn from `Date`. A frame that counts its
   callbacks still depends on how long the page took to load. A page or same-origin frame
@@ -288,8 +293,11 @@ Flags, with what agents used in ~480 scratch scripts:
   on its GPU, so a WebGL capture can differ between the machines.
   `Math.random` has no seed in kit: a page that draws from it differs between runs unless it
   takes a seed of its own, such as from the URL.
-- `--settle MS` is the pause after the fonts load, 400 by default (by hand, agents waited 300
-  and 1500 ms most often).
+- `--settle MS` is a fixed pause after the fonts load, and `--settle 0` none. Without it, kit
+  waits until the page holds still, 400 ms at most (the fixed pause kit made before; by hand,
+  agents waited 300 and 1500 ms most often), as step 3 of "Each capture" below describes, with
+  the pages that need `--settle MS` or `--wait-js`. `settle` in `[shot]` or a preset is a
+  fixed pause too. `kit render` keeps the fixed 400 ms pause before `window.ready`.
 - `--format png|jpeg[:Q]`: PNG, or JPEG at quality Q, 80 by default. A `.jpg` or `.jpeg`
   `--out` means JPEG. polyshop shoots its screens in JPEG q66–70
   (`~/dev/polyshop/design/qa/*.mjs`). WebP comes from `kit img convert`.
@@ -377,16 +385,30 @@ Each capture:
    reduced motion, the time zone, the locale, after the pages and requests of `setup`;
 2. waits for network idle, which kit counts by Playwright's rule: the document now shown has
    fired its load event, or failed to load, and no request of the page's frames or their
-   CORS preflights has been in flight for 500 ms since it came. Favicons, event streams,
+   CORS preflights has been in flight for 500 ms since it came, counted from the end of the
+   last request even when that came before kit began to wait. Favicons, event streams,
    WebSockets and the requests of workers do not count, the requests of the documents it
    replaced end when it comes, and in Chromium a `fetch` or XHR ends once as many body bytes
    as its Content-Length came, since Chromium reports its end only when the page reads its
    body; an unread compressed or chunked response, which has no such length, keeps the
    network busy;
-3. waits for `--wait-for`, `--wait-js`, `document.fonts.ready` and `--settle`, stops the
-   page's scripts with `--freeze-scripts` and waits for network idle, fonts and `--settle`
-   again, hides the text caret and the `--hide` elements, unsticks with `--unstick`, then for
-   each screenshot scrolls to the match with `--selector`, freezes the animations with `--freeze` and takes it;
+3. waits for `--wait-for`, `--wait-js`, `document.fonts.ready` and a still page (or the
+   `--settle` pause), stops the page's scripts with `--freeze-scripts` and waits for network
+   idle, fonts and a still page again, hides the text caret and the `--hide` elements,
+   unsticks with `--unstick`, then for
+   each screenshot scrolls to the match with `--selector`, freezes the animations with `--freeze` and takes it.
+   A still page is one where, for two frames in a row, no finite animation or transition on
+   the document's timeline runs, no element or text of the document changes, the window does
+   not scroll and no HTML element's offset box moves or resizes, nor the document's scroll
+   size. An infinite animation, a scroll-driven one and a transform do not hold the wait by
+   themselves, but an infinite one that moves layout boxes, such as one of `width` or `top`,
+   holds it to the 400 ms bound. A wait that fails in the page gets the fixed 400 ms pause
+   instead. The wait sees none of these, so a page with them needs `--settle MS` or a
+   `--wait-js` expression that is true once it is drawn: content a timer, an idle callback or
+   a worker adds after the page held still; what draws without moving an HTML box (a canvas,
+   WebGL, video, SVG geometry and SMIL animations, style sheet rules a script changes); the
+   scrolling of an element inside the page; and
+   changes inside shadow roots or iframes, of which only the host's or frame's box counts;
 4. starts over, up to three times, when the dev server reloads the page in between.
 
 The warnings on a file's line are page errors, console errors, horizontal overflow, a network
