@@ -1161,8 +1161,8 @@ fn worktrees(dir: &Path) -> Result<Vec<Worktree>> {
     Ok(found)
 }
 
-/// What `task land` did to one thing: `deleted`, `skipped` when there was nothing to delete,
-/// or `kept` when it stays for a reason.
+/// What `task land` did to one thing: `deleted`, `stopped` for a dev server, `skipped` when
+/// there was nothing to delete, or `kept` when it stays for a reason.
 #[derive(Serialize)]
 struct Step {
     action: &'static str,
@@ -1186,8 +1186,14 @@ fn step(action: &'static str, what: impl Into<String>, reason: Option<String>) -
 
 /// Removes the task's worktree only when its HEAD is in the merged work, the PR's head or the
 /// local base branch, so the worktree of a later task with the same name stays; otherwise the
-/// reason it stays. A worktree whose folder was deleted loses only git's entry.
-fn remove_worktree(root: &Path, worktree: &Worktree, evidence: &Evidence) -> Result<(), String> {
+/// reason it stays. A worktree whose folder was deleted loses only git's entry. The dev servers
+/// that run in it stop first, each with a step.
+fn remove_worktree(
+    root: &Path,
+    worktree: &Worktree,
+    evidence: &Evidence,
+    steps: &mut Vec<Step>,
+) -> Result<(), String> {
     let (merged, what) = match evidence {
         Evidence::Pr(pr) => {
             // Gitea's merge commit from `kit pr merge --update` can be the PR's head and exist
@@ -1207,8 +1213,21 @@ fn remove_worktree(root: &Path, worktree: &Worktree, evidence: &Evidence) -> Res
     if git(root, &["merge-base", "--is-ancestor", head, &merged]).is_err() {
         return Err(format!("HEAD {head} is not in {what}"));
     }
+    stop_servers(&worktree.path, steps);
     let path = worktree.path.to_string_lossy();
     git(root, &["worktree", "remove", &path]).map(drop).map_err(|error| error.to_string())
+}
+
+/// Stops the dev servers that run in the worktree at `path` before it goes, a `stopped` step
+/// each, or `kept` for one kit could not stop.
+fn stop_servers(path: &Path, steps: &mut Vec<Step>) {
+    for (server, stopped) in crate::dev::stop_under(path) {
+        let what = format!("dev server {server}");
+        steps.push(match stopped {
+            Ok(_) => step("stopped", what, None),
+            Err(error) => step("kept", what, Some(error)),
+        });
+    }
 }
 
 /// `path` without `.` and with each `..` dropping the part before it, by spelling alone.
@@ -1403,7 +1422,7 @@ fn land(
         }
         Some(worktree) => {
             let what = worktree.path.display().to_string();
-            let (removed, stays) = match remove_worktree(root, &worktree, &evidence) {
+            let (removed, stays) = match remove_worktree(root, &worktree, &evidence, &mut steps) {
                 Ok(()) => {
                     task.remove_empty_parents(cwd);
                     (step("deleted", what, None), false)
@@ -1517,7 +1536,10 @@ fn discard(
             };
             let removed = match worktree_kept {
                 Some(reason) => Err(reason),
-                None => git(root, &["worktree", "remove", &path]).map_err(|e| e.to_string()),
+                None => {
+                    stop_servers(&worktree.path, &mut steps);
+                    git(root, &["worktree", "remove", &path]).map_err(|e| e.to_string())
+                }
             };
             let (removed, stays) = match removed {
                 Ok(_) => {
@@ -2169,6 +2191,24 @@ mod tests {
         let (local, remote) = fixture.branches();
         assert!(local.is_empty() && !remote.contains("t1"));
         assert!(!fixture.worktree.exists() && !fixture.task.root.join("runtime/t1").exists());
+    }
+
+    #[test]
+    fn land_stops_the_worktrees_dev_server_before_removing_it() {
+        let fixture = fixture("server", true);
+        let key =
+            format!("{}{}-web", crate::dev::PREFIX, crate::project::root_hash(&fixture.worktree));
+        let log = fixture.dir.join("server.log");
+        let command = ["sleep".to_owned(), "30".to_owned()];
+        let server = process::spawn(&key, &command, &fixture.worktree, &log, None, None).unwrap();
+        let steps = fixture.land(true).unwrap();
+        let at = |action: &str, what: &str| {
+            steps.iter().position(|step| step.action == action && step.what.contains(what))
+        };
+        let stopped = at("stopped", "dev server web").expect("a stopped step");
+        let removed = at("deleted", &fixture.worktree.display().to_string()).unwrap();
+        assert!(stopped < removed);
+        assert!(!server.running() && process::read(&key).unwrap().is_none());
     }
 
     #[test]

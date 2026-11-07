@@ -260,6 +260,10 @@ recently updated one in any state, and
   (Gitea's merge commit from `kit pr merge --update`) is fetched from `refs/pull/N/head`;
   `git worktree remove` runs without `--force`, so changes and untracked files keep it, but
   ignored files in it (`.env`, `runtime/`, `node_modules/`) are deleted with it;
+- stops, just before it removes the worktree, the dev servers that run in it or a folder of it
+  (`kit dev start` or `--serve`, warm or kept), as `kit dev stop` does, and removes their logs
+  and locks, with a line `stopped dev server NAME pid PID` each, or `kept` with the error for
+  one kit could not stop; a worktree that stays keeps its servers;
 - keeps any other worktree with the branch checked out, at whatever path, with a `kept` line
   naming it, and then keeps the local branch and `runtime/NAME/` too;
 - deletes the local branch only after `git merge-base --is-ancestor` finds it in
@@ -271,11 +275,12 @@ recently updated one in any state, and
   at any depth), when the current directory is inside it, or when
   it or `runtime/` is a symbolic link, and never deletes `runtime/kit/`, kit's own output
   directory, which a task named `kit` keeps (on macOS, which ignores case, `KIT` too);
-- prints one line per item, `deleted`, `skipped` (nothing there) or `kept` with the reason,
-  and exits 1 when something was kept:
+- prints one line per item, `deleted`, `stopped`, `skipped` (nothing there) or `kept` with the
+  reason, and exits 1 when something was kept:
 
 ```
 skipped origin/kit-pr: not on origin
+stopped dev server web pid 274530
 deleted /home/me/dev/toolkit/.claude/worktrees/kit-pr
 deleted branch kit-pr
 deleted runtime/kit-pr/
@@ -300,7 +305,8 @@ and what stays; a worktree whose folder is gone holds nothing to lose. It
 - removes the task's worktree with `git worktree remove`, without `--force`; a detached HEAD
   goes only when it is in the local branch or the remote tip it deletes (fetched first when it
   is not here), and the line names its SHA; any other detached HEAD keeps the worktree, and with it `runtime/NAME/`, since it
-  may hold a later task with the same name;
+  may hold a later task with the same name; the worktree's dev servers stop first, as in
+  `land`;
 - deletes the local branch with `git branch -D`;
 - keeps another worktree with the branch checked out, and then the local branch and
   `runtime/NAME/`, and treats `runtime/NAME/` by `land`'s rules otherwise;
