@@ -12,6 +12,10 @@ use reqwest::header::{HeaderName, HeaderValue};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
+mod hint;
+
+pub use hint::{not_a_command, sheet};
+
 use super::{Plan, engine_tag, hide_caret, screenshot, write_capture};
 use crate::browser::View;
 use crate::output::{self, Fail, FileResult, file_line, print_json, short, usage};
@@ -384,8 +388,8 @@ pub fn read(path: &Path, flag: &str, target: &str, slice: bool, mobile: bool) ->
     let file_name = path.display();
     let text = std::fs::read_to_string(path)
         .map_err(|error| usage(format!("{flag} {file_name}: {error}")))?;
-    let file: File =
-        toml::from_str(&text).map_err(|error| usage(format!("{file_name}: {error}")))?;
+    let file: File = toml::from_str(&text)
+        .map_err(|error| usage(hint::toml_error(&file_name.to_string(), &text, &error)))?;
     let base = url::Url::parse(target).map_err(|error| usage(format!("{target}: {error}")))?;
     let first = Stage { label: "the target".into(), url: target.into(), steps: Vec::new() };
     let mut stages = vec![first];
@@ -398,7 +402,9 @@ pub fn read(path: &Path, flag: &str, target: &str, slice: bool, mobile: bool) ->
     let dir = path.parent().unwrap_or(Path::new("."));
     for (index, mut fields) in file.steps.into_iter().enumerate() {
         let number = index + 1;
-        let fail = |message: String| usage(format!("{file_name}: step {number}: {message}"));
+        let fail = |message: String| {
+            usage(hint::grammar(&format!("{file_name}: step {number}: {message}")))
+        };
         let timeout = fields.timeout.map(Duration::from_millis);
         let frame = match fields.frame.take() {
             Some(Frame::One(css)) => vec![css],
@@ -419,6 +425,9 @@ pub fn read(path: &Path, flag: &str, target: &str, slice: bool, mobile: bool) ->
             return Err(fail("frame: a selector is blank".into()));
         }
         for css in action.selectors().into_iter().chain(frame.iter().map(String::as_str)) {
+            if let Some(why) = hint::selector(key, css) {
+                return Err(fail(why));
+            }
             selectors.push((format!("{file_name}: step {number}"), css.to_owned()));
         }
         let mut shown = format!("{key}{value}");
@@ -619,10 +628,17 @@ fn parse(
         ),
     ];
     if let Some((.., message)) = pairs.iter().find(|(given, needed, _)| *given && !*needed) {
-        return Err((*message).into());
+        return Err(with_example(message));
     }
     if text.is_some() != fill.is_some() {
-        return Err(if text.is_some() { "text goes with fill" } else { "fill needs text" }.into());
+        let message = match text.is_some() {
+            true => {
+                "text goes with fill, which types it into a field; click a button by its text \
+                 with click-text, and check a text with expect-text"
+            }
+            false => "fill needs text",
+        };
+        return Err(with_example(message));
     }
     if on.is_some() && press.is_none() && dispatch.is_none() {
         return Err("on goes with press and dispatch".into());
@@ -839,11 +855,22 @@ fn parse(
                   dispatch, select, check, uncheck, swipe, drag, pinch, upload, clipboard, \
                   reload, back, forward, viewport, scroll, shot, clock, route, wait-response or \
                   an expect- check"
-            .into()),
+            .to_owned()
+            + "\n"
+            + hint::ONE_ACTION),
         _ => {
             let keys: Vec<&str> = actions.iter().map(|(key, ..)| *key).collect();
-            Err(format!("one action per step, not {}", keys.join(" and ")))
+            Err(format!("one action per step, not {}\n{}", keys.join(" and "), hint::ONE_ACTION))
         }
+    }
+}
+
+/// A pairing error with a step that works, where the grammar has one for its key.
+fn with_example(message: &str) -> String {
+    let key = message.split_whitespace().next().unwrap_or_default();
+    match hint::example(key) {
+        Some(example) => format!("{message}. A step that works:\n  {example}"),
+        None => message.to_owned(),
     }
 }
 
@@ -1187,7 +1214,7 @@ async fn check_selectors(page: &Page, steps: &Steps) -> Result<Option<anyhow::Er
 }})()"
     );
     let invalid: String = evaluate(page, script).await?;
-    Ok((!invalid.is_empty()).then(|| usage(invalid)))
+    Ok((!invalid.is_empty()).then(|| usage(hint::grammar(&invalid))))
 }
 
 /// Runs every stage in one tab and returns the failed steps, followed by the reload or other

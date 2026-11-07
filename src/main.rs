@@ -226,6 +226,9 @@ fn quiet_broken_pipe() {
 }
 
 fn kit_main() -> ExitCode {
+    if let Some(code) = steps_hint(std::env::args().skip(1)) {
+        return code;
+    }
     let cli = Cli::parse();
     let ctx = Ctx::new(&cli);
     // The journal feeds kit issue file --last, so that call stays out of it; the keeper is not
@@ -262,6 +265,33 @@ fn kit_main() -> ExitCode {
         Command::Docs(command) => docs::run(&ctx, command),
     });
     output::exit(result)
+}
+
+/// The steps hint, before clap sees the arguments, for what agents try: `kit steps` and
+/// `kit shot-steps` are not commands, and `--help-steps` or `--steps-help` on `kit shot` and
+/// `kit site` prints the steps sheet. None for any other call.
+fn steps_hint(args: impl Iterator<Item = String>) -> Option<ExitCode> {
+    let mut args = args.peekable();
+    while let Some(arg) = args.next_if(|arg| arg.starts_with('-')) {
+        match arg.as_str() {
+            "--json" => {}
+            "--project" => {
+                args.next();
+            }
+            _ if arg.starts_with("--project=") => {}
+            _ => return None,
+        }
+    }
+    match args.next()?.as_str() {
+        "steps" | "shot-steps" => Some(output::exit(Err(shot::not_a_steps_command()))),
+        "shot" | "site"
+            if args.any(|arg| matches!(arg.as_str(), "--help-steps" | "--steps-help")) =>
+        {
+            print!("{}", shot::steps_sheet());
+            Some(ExitCode::SUCCESS)
+        }
+        _ => None,
+    }
 }
 
 impl Ctx {

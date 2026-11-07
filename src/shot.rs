@@ -21,6 +21,8 @@ use crate::{css, dev, process, serve, site, slot, tools};
 mod compare;
 mod steps;
 
+pub use steps::{not_a_command as not_a_steps_command, sheet as steps_sheet};
+
 #[derive(clap::Args)]
 pub struct Args {
     /// A URL or a local HTML file; with --serve a path such as /pricing [default: /].
