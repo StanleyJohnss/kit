@@ -95,8 +95,9 @@ with `--enough`, `- backend ok on tests/test_export.py 3.1s, 2026-11-07 14:02 UT
 enough: only the export serializer changed`, and `--unaffected`, `- docs unaffected,
 2026-11-07 14:02 UTC on box: Rust comments only` (`unaffected, carried from 3f2a1c9, decided
 …` from older code). A pass on targets without `--enough` is no result: `- backend passed only
-its targets, with no --enough`. A decision does not stand over a failure of the stage on the
-same code, nor one carried to it, which shows as the failure. Each line ends with the log of
+its targets, with no --enough`. kit weighs a stage's records on this code and carried to it in
+time order: a failure or `error` undoes what came before it, a full pass clears it, and a
+decision does not stand over a failure since the last full pass, which shows as the failure. Each line ends with the log of
 the run it names, ` (log PATH)`, where there is one. The
 others that have no result go on one line,
 `Not needed by the diff: fmt, clippy, test.` A `--changed` run that matched no stage records

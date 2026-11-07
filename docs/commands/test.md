@@ -220,15 +220,17 @@ e2e ok 95.4s runtime/kit/test/20261029-200418/e2e.log
   - `kit test --unaffected NAME --reason "REASON"`, repeated for more stages with one reason,
     runs nothing and records that the stage needs no run on this code: `docs unaffected on this
     code: Rust comments only`. It needs git and a code git can write; it takes no other flag
-    but `--project` and `--json`. When the stage's newest result here, on this code or on code
-    that carries to it, is a failure, kit warns that the merge counts the failure over the
-    decision.
+    but `--project` and `--json`. When a failure or `error` of the stage stands, from any
+    machine, `--on` hosts included, on this code or on code that carries to it, with no full
+    pass after it, kit warns that the merge counts it over the decision: `kit: warning: docs:
+    failed at 14:02 on this code (box); …`.
 
   A decision carries to newer code as a pass does: while nothing its stage's `paths` match
   changes and kit.toml stays the same; a stage without `paths` never carries one. It counts
   only for `kit pr merge` and `--checks`: `kit test` still runs the stage, and `--plan` shows
-  its runs only. A decision does not stand over a failure of the stage on the same code, nor
-  over one that carries to it; a full pass after the failure does.
+  its runs only. The merge weighs a stage's records on this code and on code that carries to
+  it in time order: a failure or `error` undoes what came before it, a full pass counts and
+  clears it, and a decision counts unless a failure stands since the last full pass.
 - The flow for a change: `kit test --plan` shows the touched stages, what each costs and takes.
   For each touched stage decide: targets that cover the change, a full run, or `--unaffected`
   with a reason. While fixing, rerun only the targets that failed (`--stage NAME --target T`),

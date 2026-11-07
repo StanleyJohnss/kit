@@ -1100,21 +1100,27 @@ fn unaffected(ctx: &Ctx, project: &Project, args: &Args, all: &[Stage]) -> Resul
     let picked: Vec<&Stage> =
         all.iter().filter(|stage| args.unaffected.contains(&stage.name)).collect();
     let reason = args.reason.as_deref().unwrap_or_default();
-    let (folder, machine) = (project.dir.to_string_lossy(), checks::machine());
+    let folder = project.dir.to_string_lossy();
     let runs = checks::load(repo).unwrap_or_default();
     let code_of = checks::Code::of(repo, &code);
     let mut results = Vec::new();
     for stage in &picked {
-        let paths = stage.paths.0.as_ref().map(|(patterns, _)| &patterns[..]);
-        let (name, def) = ((&*folder, stage.name.as_str()), (&*stage.def(), paths));
-        if let Some(last) = checks::last(&runs, &code_of, &machine, name, def, &[])
-            && last.stage.status != "ok"
+        // What `kit pr merge` weighs: every machine's records, `--on` hosts included.
+        let name = (&*folder, stage.name.as_str());
+        if let Some((failed, run, same)) =
+            checks::standing_failure(&runs, &before.head, &code_of, name)
         {
-            let at = when(&last.run.time);
+            let (status, at) = (&failed.status, when(&run.time));
+            let head = run.head.get(..7).unwrap_or(&run.head);
+            let place = match same {
+                true => format!("at {at} on this code"),
+                false => format!("on {head} at {at}, and nothing under its paths changed since"),
+            };
             let _ = writeln!(
                 io::stderr(),
-                "kit: warning: {} failed at {at} on this code or on code that carries to it; kit pr merge counts that failure over this decision",
-                stage.name
+                "kit: warning: {}: {status} {place} ({}); kit pr merge counts that over this decision until a full run passes",
+                stage.name,
+                run.machine
             );
         }
         results.push(StageResult {

@@ -465,13 +465,35 @@ fn no_run_in(folder: &str) -> String {
     }
 }
 
-/// `code` is `sha`'s: runs on the same code count as runs on it, and the passes of runs on
-/// older code with the same kit.toml carry to it where nothing under the stage's paths
-/// changed. `diff` is what the PR changes; None needs every required stage of the projects
-/// that ran.
-fn newest<'a>(runs: &'a [Run], sha: &str, code: &Code, diff: Option<&'a Diff>) -> Newest<'a> {
-    let files = diff.map(|diff| &diff.files[..]);
-    let on_head = |run: &Run| (run.head == sha && run.tree == CLEAN) || code.holds(run);
+/// Whether `run` is on `sha` with a clean tree, or on `code`, `sha`'s code.
+fn on_head(run: &Run, sha: &str, code: &Code) -> bool {
+    (run.head == sha && run.tree == CLEAN) || code.holds(run)
+}
+
+/// A stage's records, on this code and on older code they carry to, weighed in time order: a
+/// failure undoes what came before it, a full pass counts and clears it, and a decision counts
+/// unless a failure stands since the last full pass.
+#[derive(Default)]
+struct Tally<'a> {
+    counted: Option<(&'a StageRun, &'a Run)>,
+    failed: Option<(&'a StageRun, &'a Run)>,
+    /// Whether a record is on this code.
+    head: bool,
+}
+
+/// What the runs say of `sha`'s code `code`: the runs on older code with the same kit.toml,
+/// newest first, the stages the runs require, what picks each, each stage's `Tally`, in the
+/// order of its first record, and the status each stage last had on this code.
+struct Records<'a> {
+    sources: Vec<&'a Run>,
+    required: Vec<(&'a str, &'a str)>,
+    rules: BTreeMap<(&'a str, &'a str), &'a Rule>,
+    tally: Vec<((&'a str, &'a str), Tally<'a>)>,
+    last: BTreeMap<(&'a str, &'a str), String>,
+}
+
+fn records<'a>(runs: &'a [Run], sha: &str, code: &Code) -> Records<'a> {
+    let on_head = |run: &Run| on_head(run, sha, code);
     // Newest first, as `Code` compares only so many.
     let sources: Vec<&Run> = runs
         .iter()
@@ -496,16 +518,6 @@ fn newest<'a>(runs: &'a [Run], sha: &str, code: &Code, diff: Option<&'a Diff>) -
         for (name, rule) in &run.rules {
             rules.entry(key(run, name)).or_insert(rule);
         }
-    }
-    // Each stage's records in time order, on this code and on older code they carry to: a
-    // failure undoes what came before it, a full pass counts and clears it, and a decision
-    // counts unless a failure stands since the last full pass.
-    #[derive(Default)]
-    struct Tally<'a> {
-        counted: Option<(&'a StageRun, &'a Run)>,
-        failed: Option<(&'a StageRun, &'a Run)>,
-        /// Whether a record is on this code.
-        head: bool,
     }
     let mut tally: Vec<((&str, &str), Tally)> = Vec::new();
     for run in runs {
@@ -544,6 +556,32 @@ fn newest<'a>(runs: &'a [Run], sha: &str, code: &Code, diff: Option<&'a Diff>) -
             }
         }
     }
+    Records { sources, required, rules, tally, last }
+}
+
+/// The failure that stands over a decision on the stage `name` of the project `project` on
+/// `sha`'s code `code`, from any machine: the newest failure or `error` on this code, or on
+/// older code it carries to, with no full pass after it; and whether it ran on this code.
+pub fn standing_failure<'a>(
+    runs: &'a [Run],
+    sha: &str,
+    code: &Code,
+    (project, name): (&str, &str),
+) -> Option<(&'a StageRun, &'a Run, bool)> {
+    let Records { tally, .. } = records(runs, sha, code);
+    let (_, entry) = tally.into_iter().find(|(want, _)| *want == (project, name))?;
+    entry.failed.map(|(stage, run)| (stage, run, on_head(run, sha, code)))
+}
+
+/// `code` is `sha`'s: runs on the same code count as runs on it, and the passes of runs on
+/// older code with the same kit.toml carry to it where nothing under the stage's paths
+/// changed. `diff` is what the PR changes; None needs every required stage of the projects
+/// that ran.
+fn newest<'a>(runs: &'a [Run], sha: &str, code: &Code, diff: Option<&'a Diff>) -> Newest<'a> {
+    let files = diff.map(|diff| &diff.files[..]);
+    let Records { sources, required, rules, tally, mut last } = records(runs, sha, code);
+    let on_head = |run: &Run| on_head(run, sha, code);
+    let source = |run: &Run| sources.iter().any(|source| std::ptr::eq(*source, run));
     let failed_on = |stage: &StageRun, run: &Run| {
         let head = run.head.get(..7).unwrap_or(&run.head);
         format!("{} on {head}, {}", status(stage), time(&run.time))
