@@ -1871,11 +1871,11 @@ async fn settle(
     match load.settle {
         Settle::Pause(pause) => tokio::time::sleep(pause).await,
         Settle::Still => {
-            // The script stops itself at `PAUSE`; a page that draws no frames stops it here.
+            // The script stops itself at `PAUSE`, after a frame; a page that draws none is
+            // stopped here, so the wait never runs past the fixed pause kit used to make.
             let script = format!("{STILL}({})", PAUSE.as_millis());
             let still = evaluate::<bool>(page, script);
-            if let Ok(still) = tokio::time::timeout(PAUSE + Duration::from_millis(100), still).await
-            {
+            if let Ok(still) = tokio::time::timeout(PAUSE, still).await {
                 still?;
             }
         }
