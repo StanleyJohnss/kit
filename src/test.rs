@@ -533,19 +533,26 @@ pub fn run(ctx: &Ctx, mut args: Args) -> Result<()> {
     let mut targets = args.target.clone();
     targets.sort();
     targets.dedup();
-    let mut named: Vec<Stage> = Vec::new();
     for name in args.stage.iter().chain(&args.unaffected) {
-        let Some(stage) = all.iter().find(|stage| stage.name == *name) else {
+        if !all.iter().any(|stage| stage.name == *name) {
             let names: Vec<&str> = all.iter().map(|stage| stage.name.as_str()).collect();
             return Err(usage(format!("no stage {name}; the stages: {}", names.join(", "))));
-        };
+        }
+    }
+    let listed: Vec<&Stage> = all.iter().filter(|stage| args.stage.contains(&stage.name)).collect();
+    let mut named: Vec<Stage> = Vec::new();
+    for &stage in &listed {
+        // A stage another named stage needs runs fully, as every stage pulled in by needs does.
+        let others: Vec<&Stage> =
+            listed.iter().copied().filter(|other| other.name != stage.name).collect();
+        if with_needs(all, &others).iter().any(|other| other.name == stage.name) {
+            continue;
+        }
         if !args.target.is_empty() && stage.targets.is_none() {
             let what = "no `targets` command in kit.toml to put --target in";
-            return Err(usage(format!("stage {name}: {what}")));
+            return Err(usage(format!("stage {}: {what}", stage.name)));
         }
-        if args.stage.contains(name) && !named.iter().any(|known| known.name == *name) {
-            named.push(Stage { picked: targets.clone(), ..stage.clone() });
-        }
+        named.push(Stage { picked: targets.clone(), ..stage.clone() });
     }
     let blank = |text: &String| text.trim().is_empty();
     for (flag, text) in [("--enough", &args.enough), ("--reason", &args.reason)] {
