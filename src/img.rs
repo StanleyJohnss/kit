@@ -1410,6 +1410,12 @@ pub fn rename_over(temp: &Path, path: &Path) -> Result<u64> {
 }
 
 impl Staged {
+    /// `temp`, a file `temp_file` created next to `path`, to be renamed over `path` itself: a
+    /// link there is replaced rather than followed.
+    pub fn at(path: &Path, temp: PathBuf) -> Staged {
+        Staged { path: path.to_path_buf(), target: path.to_path_buf(), temp: Some(temp) }
+    }
+
     /// The temporary file.
     pub fn temp(&self) -> &Path {
         self.temp.as_deref().expect("set until commit")

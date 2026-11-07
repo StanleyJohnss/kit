@@ -320,7 +320,8 @@ Flags, with what agents used in ~480 scratch scripts:
   ```
 - `--preset NAME` takes defaults from `[shot.preset.NAME]` in `kit.toml`.
 - `--steps FILE` runs a scenario of opens, clicks, typing and checks, prints the checks and
-  saves the captures it names; see "Steps" below.
+  saves the captures it names; see "Steps" below. `--save-auth` lets its `save-auth` steps
+  write the session files they name.
 - `--timeout S`, 30 by default, bounds the wait for a browser slot, the page load and network
   idle; `--wait-for` and `--wait-js` get at least 5 seconds more.
 - `--out`: a `.png`, `.jpg` or `.jpeg` path is the file of a single capture. Any other `--out`

@@ -799,11 +799,12 @@ impl Page {
         }
     }
 
-    /// The cookies of the tab's browser context, HttpOnly ones included, for `save-auth`.
-    pub async fn context_cookies(&self) -> Result<Vec<Cookie>> {
+    /// The cookies of the tab's browser context, HttpOnly ones included, that go to the page at
+    /// `host`, and how many others it holds, for `save-auth`.
+    pub async fn context_cookies(&self, host: &str) -> Result<(Vec<Cookie>, usize)> {
         match &self.driver {
-            Driver::Chromium(tab) => tab.context_cookies().await,
-            Driver::Webkit(tab) => tab.context_cookies().await,
+            Driver::Chromium(tab) => tab.context_cookies(host).await,
+            Driver::Webkit(tab) => tab.context_cookies(host).await,
         }
     }
 

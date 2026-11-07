@@ -40,13 +40,7 @@ impl Stored {
     /// Whether the browser sends the cookie to `host`: a domain with a leading dot covers its
     /// subdomains, one without it is host-only, as both engines set it.
     fn on(&self, host: &str) -> bool {
-        let Some(domain) = self.domain.strip_prefix('.') else {
-            return host.eq_ignore_ascii_case(&self.domain);
-        };
-        host.eq_ignore_ascii_case(domain)
-            || host.len() > domain.len()
-                && host[host.len() - domain.len()..].eq_ignore_ascii_case(domain)
-                && host.as_bytes()[host.len() - domain.len() - 1] == b'.'
+        sent_to(&self.domain, host)
     }
 }
 
@@ -137,8 +131,8 @@ pub fn read(flag: &Flag) -> Result<Option<Auth>> {
 }
 
 /// Refuses a file in a git repository that git does not ignore, which a commit would publish.
-/// Outside a repository, or where git cannot run, the file is taken.
-fn ignored(path: &Path) -> Result<(), String> {
+/// Outside a repository the file is taken; where git cannot say, it is refused.
+pub(crate) fn ignored(path: &Path) -> Result<(), String> {
     let path = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     let (Some(dir), Some(name)) = (path.parent(), path.file_name()) else { return Ok(()) };
     ignored_in(dir, name.to_str())
@@ -148,8 +142,27 @@ fn ignored(path: &Path) -> Result<(), String> {
 /// name git cannot be asked about (None: not UTF-8) is refused too.
 fn ignored_in(dir: &Path, name: Option<&str>) -> Result<(), String> {
     let dir = if dir.as_os_str().is_empty() { Path::new(".") } else { dir };
-    if crate::gitea::git(dir, &["rev-parse", "--show-toplevel"]).is_err() {
+    if !dir.is_dir() {
+        // Reading or writing the file fails on its own.
         return Ok(());
+    }
+    // Only git's own "not a git repository" means outside one: another failure, as a
+    // repository of another owner git distrusts, could hide one that would commit the file.
+    let toplevel = std::process::Command::new("git")
+        .args(["rev-parse", "--show-toplevel"])
+        .current_dir(dir)
+        .env("LC_ALL", "C")
+        .output();
+    match toplevel {
+        Ok(out) if out.status.success() => {}
+        Ok(out) if String::from_utf8_lossy(&out.stderr).contains("not a git repository") => {
+            return Ok(());
+        }
+        _ => {
+            return Err("git could not say whether it ignores it; keep session files where git \
+                        ignores them, such as runtime/ or the job's tmp folder"
+                .into());
+        }
     }
     // `./` keeps a name that starts with `:` from reading as pathspec magic.
     let asked = name.map(|name| format!("./{name}"));
@@ -337,15 +350,48 @@ fn netscape(
     Ok(())
 }
 
-/// Where a `save-auth` step writes `path`: the file in its folder, the folder's links resolved.
-/// The rename that writes it replaces a link at `path` rather than follow it, so that place is
-/// the one checked. A missing folder, or a repository that does not ignore the file, is refused.
-pub fn save_target(path: &Path) -> Result<PathBuf, String> {
-    let name = path.file_name().and_then(|name| name.to_str()).ok_or("not a file name")?;
+/// Where a `save-auth = "FILE"` step writes `path`, which joins the steps file's folder and
+/// FILE as written (`given`): the file in its folder, the folder's links resolved. The rename
+/// that writes it replaces a link at `path` rather than follow it, so that place is the one
+/// checked. A FILE that names no file (empty, `.`, `..`, a trailing `/` or an existing folder),
+/// a missing folder, or a repository that does not ignore the file or kit's temporary file
+/// next to it, is refused.
+pub fn save_target(path: &Path, given: &str) -> Result<PathBuf, String> {
+    let last = given.rsplit('/').next().unwrap_or_default();
+    let name = path.file_name().filter(|_| !matches!(last, "" | "." | ".."));
+    let name = name.ok_or("expected the path of a file")?;
     let dir = path.parent().filter(|dir| !dir.as_os_str().is_empty()).unwrap_or(Path::new("."));
     let dir = std::fs::canonicalize(dir).map_err(|error| format!("{}: {error}", dir.display()))?;
-    ignored_in(&dir, Some(name))?;
-    Ok(dir.join(name))
+    let target = dir.join(name);
+    if std::fs::symlink_metadata(&target).is_ok_and(|meta| meta.is_dir()) {
+        return Err("a folder: expected the path of a file".into());
+    }
+    ignored_in(&dir, name.to_str())?;
+    temp_ignored(&dir, &format!(".kit-{}-0.tmp", std::process::id()))?;
+    Ok(target)
+}
+
+/// Refuses a folder where git would not ignore kit's temporary file `name`, which holds the
+/// session until it is renamed and stays if kit is killed before.
+fn temp_ignored(dir: &Path, name: &str) -> Result<(), String> {
+    ignored_in(dir, Some(name)).map_err(|_| {
+        format!(
+            "git does not ignore kit's temporary file {name} next to it; keep session files in a \
+             folder git ignores, such as runtime/ or the job's tmp folder"
+        )
+    })
+}
+
+/// Whether a cookie of `domain` goes to `host`: a domain with a leading dot covers its
+/// subdomains, one without it is host-only, as both engines list and set it.
+fn sent_to(domain: &str, host: &str) -> bool {
+    let Some(domain) = domain.strip_prefix('.') else {
+        return host.eq_ignore_ascii_case(domain);
+    };
+    host.eq_ignore_ascii_case(domain)
+        || host.len() > domain.len()
+            && host[host.len() - domain.len()..].eq_ignore_ascii_case(domain)
+            && host.as_bytes()[host.len() - domain.len() - 1] == b'.'
 }
 
 /// The localStorage items of the top document's origin, as the page read them.
@@ -354,19 +400,19 @@ pub struct Local {
     pub items: Vec<(String, String)>,
 }
 
-/// The cookies a browser lists for a tab's context: Chromium's `Storage.getCookies`, expiry in
-/// seconds, or WebKit's `Playwright.getAllCookies`, in milliseconds; -1 or `session` for a
-/// session cookie. Chromium's partitioned cookies, which belong to a page embedded in another
-/// site, are left out. Messages name a cookie's place, never its value.
-pub fn listed(cookies: &Value, engine: Engine) -> Result<Vec<Cookie>> {
+/// The cookies a browser lists for a tab's context that it sends to the page at `host`:
+/// Chromium's `Network.getAllCookies`, expiry in seconds, or WebKit's
+/// `Playwright.getAllCookies`, in milliseconds; -1 or `session` for a session cookie. Cookies
+/// of other hosts, as a sign-in popup's or a third-party frame's, are left out and counted, and
+/// so are partitioned ones but those the page's own site keeps for itself, which are saved as
+/// plain cookies. Messages name a cookie's place, never its value.
+pub fn listed(cookies: &Value, engine: Engine, host: &str) -> Result<(Vec<Cookie>, usize)> {
     let Some(cookies) = cookies.as_array() else {
         return Err(anyhow!("{} listed no cookies", engine.name()));
     };
     let mut kept = Vec::new();
+    let mut left = 0;
     for (index, cookie) in cookies.iter().enumerate() {
-        if cookie.get("partitionKey").is_some_and(|key| !key.is_null()) {
-            continue;
-        }
         let text = |key: &str| cookie.get(key).and_then(Value::as_str).map(str::to_owned);
         let flag = |key: &str| cookie.get(key).and_then(Value::as_bool).unwrap_or(false);
         let (Some(name), Some(value), Some(domain)) = (text("name"), text("value"), text("domain"))
@@ -376,6 +422,23 @@ pub fn listed(cookies: &Value, engine: Engine) -> Result<Vec<Cookie>> {
                 engine.name()
             ));
         };
+        // A partition key is a string in older Chromium, an object of the top-level site and
+        // whether a cross-site frame sits above the cookie's in newer ones.
+        let own = match cookie.get("partitionKey").filter(|key| !key.is_null()) {
+            None => true,
+            Some(key) => {
+                let site = key.as_str().or_else(|| key["topLevelSite"].as_str());
+                let site = site.and_then(|site| url::Url::parse(site).ok());
+                let site =
+                    site.as_ref().and_then(url::Url::host_str).map(|site| format!(".{site}"));
+                key["hasCrossSiteAncestor"].as_bool() != Some(true)
+                    && site.is_some_and(|site| sent_to(&site, host))
+            }
+        };
+        if !own || flag("partitionKeyOpaque") || !sent_to(&domain, host) {
+            left += 1;
+            continue;
+        }
         let scale = match engine {
             Engine::Chromium => 1.0,
             Engine::Webkit => 1000.0,
@@ -401,21 +464,24 @@ pub fn listed(cookies: &Value, engine: Engine) -> Result<Vec<Cookie>> {
             same_site,
         });
     }
-    Ok(kept)
+    Ok((kept, left))
 }
 
-/// Writes `cookies` and `local` as Playwright's storage state to `path`, mode 0600: a file in
-/// the same folder renamed over it, so a failed run leaves neither a half-written file nor a
-/// readable one. Returns what it saved, without a value: `4 cookies for a.test, localStorage of
-/// https://a.test`. A tab with nothing to save fails, since `--auth` would refuse the file.
-pub fn save(path: &Path, cookies: &[Cookie], local: Option<&Local>) -> Result<String> {
-    use std::io::Write;
-    use std::os::unix::fs::OpenOptionsExt;
-    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// A session a `save-auth` step gathered, kept in memory until its view ends well: the file's
+/// bytes and the line that says what it holds, without a value.
+pub struct Saved {
+    bytes: Vec<u8>,
+    pub line: String,
+}
+
+/// `cookies` and `local` as Playwright's storage state, and the line `4 cookies for a.test,
+/// localStorage of https://a.test, 2 cookies of other hosts or frames left out`. A tab with
+/// nothing to save fails, since `--auth` would refuse the file.
+pub fn gather(cookies: &[Cookie], left: usize, local: Option<&Local>) -> Result<Saved> {
     let local = local.filter(|local| !local.items.is_empty());
     if cookies.is_empty() && local.is_none() {
         return Err(anyhow!(
-            "the tab has no cookies or localStorage to save: wait for the signed-in page first"
+            "the page has no cookies or localStorage to save: wait for the signed-in page first"
         ));
     }
     let listed: Vec<Value> = (cookies.iter())
@@ -444,21 +510,6 @@ pub fn save(path: &Path, cookies: &[Cookie], local: Option<&Local>) -> Result<St
     let state = serde_json::json!({ "cookies": listed, "origins": origins });
     let mut bytes = serde_json::to_vec_pretty(&state)?;
     bytes.push(b'\n');
-    let dir = path.parent().unwrap_or(Path::new("."));
-    let name = path.file_name().map(|name| name.to_string_lossy()).unwrap_or_default();
-    let next = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let temp = dir.join(format!(".{name}.{}-{next}.kit-tmp", std::process::id()));
-    let written = (|| {
-        let mut file =
-            std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&temp)?;
-        file.write_all(&bytes)?;
-        file.sync_all()?;
-        std::fs::rename(&temp, path)
-    })();
-    if let Err(error) = written {
-        let _ = std::fs::remove_file(&temp);
-        return Err(anyhow!("{}: {error}", path.display()));
-    }
     let mut hosts: Vec<&str> = Vec::new();
     for cookie in cookies {
         let host = cookie.domain.as_deref().unwrap_or_default().trim_start_matches('.');
@@ -466,23 +517,44 @@ pub fn save(path: &Path, cookies: &[Cookie], local: Option<&Local>) -> Result<St
             hosts.push(host);
         }
     }
-    let mut saved = match cookies.len() {
+    let mut line = match cookies.len() {
         0 => "no cookies".to_owned(),
         1 => format!("1 cookie for {}", hosts.join(", ")),
-        count if hosts.len() > 3 => {
-            format!(
-                "{count} cookies for {} and {} more hosts",
-                hosts[..3].join(", "),
-                hosts.len() - 3
-            )
-        }
         count => format!("{count} cookies for {}", hosts.join(", ")),
     };
     match local {
-        Some(local) => saved.push_str(&format!(", localStorage of {}", local.origin)),
-        None => saved.push_str(", no localStorage"),
+        Some(local) => line.push_str(&format!(", localStorage of {}", local.origin)),
+        None => line.push_str(", no localStorage"),
     }
-    Ok(saved)
+    match left {
+        0 => {}
+        1 => line.push_str(", 1 cookie of another host or frame left out"),
+        left => line.push_str(&format!(", {left} cookies of other hosts or frames left out")),
+    }
+    Ok(Saved { bytes, line })
+}
+
+/// Writes `saved` to `path`, mode 0600: a new file in the same folder, made 0600 before it gets
+/// a byte, and refused unless git ignores its name too, then renamed over `path`, so a failed
+/// run leaves neither a half-written file nor a readable one.
+pub fn write(path: &Path, saved: &Saved) -> Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::PermissionsExt;
+    let dir = path.parent().unwrap_or(Path::new("."));
+    let (temp, mut file) = crate::img::temp_file(dir)?;
+    // Dropped before the rename, it deletes the file it created and only that one.
+    let staged = crate::img::Staged::at(path, temp);
+    let written = (|| -> Result<()> {
+        file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+        let name = staged.temp().file_name().and_then(|name| name.to_str()).unwrap_or_default();
+        temp_ignored(dir, name).map_err(|error| anyhow!(error))?;
+        file.write_all(&saved.bytes)?;
+        file.sync_all()?;
+        Ok(())
+    })();
+    written.map_err(|error| anyhow!("{}: {error:#}", path.display()))?;
+    staged.commit()?;
+    Ok(())
 }
 
 impl Auth {
@@ -560,9 +632,24 @@ impl Auth {
 
     /// The script that sets `origin`'s localStorage items in a document of that origin; None
     /// without any. The page runs it only in the first document of the origin in a tab, so a
-    /// value the page changes or clears stays as the page left it.
+    /// value the page changes or clears stays as the page left it. A loopback origin without
+    /// items of its own takes those of the same scheme and host at another port, as its
+    /// cookies do, since `--serve` and dev servers take a free port each run.
     pub fn storage(&self, origin: &str) -> Option<String> {
-        let (_, items) = self.storage.iter().find(|(stored, _)| stored == origin)?;
+        let exact = self.storage.iter().find(|(stored, _)| stored == origin);
+        let unported = |origin: &str| {
+            let url = url::Url::parse(origin).ok()?;
+            let loopback = match url.host()? {
+                url::Host::Domain(host) => host == "localhost" || host.ends_with(".localhost"),
+                url::Host::Ipv4(ip) => ip.is_loopback(),
+                url::Host::Ipv6(ip) => ip.is_loopback(),
+            };
+            loopback.then(|| (url.scheme().to_owned(), url.host_str().map(str::to_owned)))
+        };
+        let (_, items) = exact.or_else(|| {
+            let wanted = unported(origin)?;
+            self.storage.iter().find(|(stored, _)| unported(stored).as_ref() == Some(&wanted))
+        })?;
         if items.is_empty() {
             return None;
         }
@@ -654,10 +741,14 @@ mod tests {
     fn save_auth_refuses_a_file_git_does_not_ignore() {
         let dir = folder("save-git");
         crate::gitea::git(&dir, &["init", "-q"]).unwrap();
-        let error = save_target(&dir.join("session.json")).err().unwrap();
+        let error = save_target(&dir.join("session.json"), "session.json").err().unwrap();
         assert!(error.contains("runtime/"), "{error}");
         std::fs::write(dir.join(".gitignore"), "session.json\n").unwrap();
-        assert!(save_target(&dir.join("session.json")).is_ok());
+        // kit's temporary file beside it holds the session too.
+        assert!(save_target(&dir.join("session.json"), "session.json").is_err());
+        std::fs::write(dir.join(".gitignore"), "session.json\n.kit-*.tmp\n").unwrap();
+        assert!(save_target(&dir.join("session.json"), "session.json").is_ok());
+        assert!(save_target(&dir.join("."), ".").is_err());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -681,8 +772,9 @@ mod tests {
         };
         let items = vec![("token".to_owned(), SECRET.to_owned())];
         let local = Local { origin: "https://a.test".into(), items };
-        let line = save(&path, &[cookie], Some(&local)).unwrap();
-        assert_eq!(line, "1 cookie for a.test, localStorage of https://a.test");
+        let saved = gather(&[cookie], 0, Some(&local)).unwrap();
+        assert_eq!(saved.line, "1 cookie for a.test, localStorage of https://a.test");
+        write(&path, &saved).unwrap();
         let mode = std::fs::metadata(&path).unwrap().permissions().mode();
         assert_eq!(mode & 0o777, 0o600);
         let saved = read(&Flag { auth: Some(path) }).unwrap().unwrap();

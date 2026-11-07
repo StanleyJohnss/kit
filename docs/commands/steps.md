@@ -169,19 +169,32 @@ The actions:
   from one. A `dispatch` whose handler uses the clipboard does not; the page's own script can
   use it in the handler of a click.
 - `save-auth = "FILE"`, relative to the steps file, saves the tab's session for `--auth` on
-  later calls: every cookie of the tab, HttpOnly ones included, and the localStorage of the
-  current page's origin, as Playwright's storage state. kit writes a file of mode 0600 beside
-  FILE and renames it over FILE, so a failed run leaves neither a half-written file nor a
-  readable one, and prints `1440px step 5 (save-auth "session.json"): saved session to
+  later calls, and runs only when the command line has `--save-auth`, so a call that writes a
+  session says so; a steps file with the step exits 2 without it. kit saves the cookies the
+  browser sends to the current page, HttpOnly ones included, and the localStorage of the page's
+  origin, as Playwright's storage state. Cookies of other hosts, such as a sign-in popup's or a
+  third-party frame's, and partitioned cookies but those the page's own site keeps for itself,
+  saved as plain cookies, are left out and counted. kit keeps the session in memory until the
+  view ends without a failed step or check, then writes a file of mode 0600 beside FILE and
+  renames it over FILE, so a failed or restarted view leaves the old FILE as it was, and no
+  run leaves a half-written or readable file; a failed view prints that save-auth wrote
+  nothing. A saved session prints `1440px step 5 (save-auth "session.json"): saved session to
   session.json: 4 cookies for panel.example.com, localStorage of https://panel.example.com`,
-  with no name or value. As with `--auth`, a FILE inside a git repository that does not ignore
-  it exits 2; a steps file that types a password belongs where git ignores it too. With
-  several views or engines only the first view of the first engine writes, and the others skip
-  the step without a line. A tab with no cookie or localStorage item fails the step: wait for
-  the signed-in page before it. A sign-in through a form, then a capture behind it:
+  with no name or value. As with `--auth`, kit exits 2 inside a git repository that does not
+  ignore FILE, kit's temporary file beside it (`.kit-PID-N.tmp`, so keep FILE in an ignored
+  folder such as `runtime/`) or the steps file, whose fills may type a password, and on a FILE
+  that names a folder or no file. With several views or engines only the first view of the
+  first engine writes, and the others skip the step without a line; still, run a sign-in at
+  one width in one engine, since each view signs in again and a site that ends earlier
+  sessions at a new sign-in would end the saved one. A tab with no cookie or localStorage item
+  fails the step, and so does a page whose localStorage cannot be read: wait for the
+  signed-in page before it. localStorage belongs to an origin, port included: `--auth` gives a
+  loopback origin's items, as a dev server's, to that host at any port, as it does its cookies,
+  so a later `--serve` run on another port gets them. A sign-in through a form, then a capture
+  behind it:
 
   ```toml
-  # kit shot https://panel.example.com/login --steps runtime/signin.toml
+  # kit shot https://panel.example.com/login --width 1440 --steps runtime/signin.toml --save-auth
   [[steps]]
   fill = "#email"
   text = "agent@example.com"
@@ -285,7 +298,7 @@ not know its line; so do a key or combo `press` does not know, a blank `click-te
 `clipboard`, `save-auth`,
 `scroll = "top"`/`"bottom"` or a `press` without `on`, two captures that write one file, a
 `swipe` without `--mobile` or with another `to`, a `distance` or `scale` not above 0, an
-`upload` file kit cannot find, a `save-auth` FILE in a missing folder or one git would commit, a blank `expect-clipboard` without `exact = true`, a
+`upload` file kit cannot find, a `save-auth` FILE in a missing folder, one git would commit or no file name, a blank `expect-clipboard` without `exact = true`, a
 `route` GLOB that `expect-url` would refuse, a `route` with no answer, `abort` with a response
 key, `body` with `body-file`, a `body-file` kit cannot read, a status outside 200 to 599, a
 header name that is not a token, a control character other than tab in a header value or

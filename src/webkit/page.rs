@@ -127,13 +127,14 @@ impl Tab {
         Ok(())
     }
 
-    /// The cookies of the tab's browser context, HttpOnly ones included.
-    pub async fn context_cookies(&self) -> Result<Vec<Cookie>> {
+    /// The cookies of the tab's browser context, HttpOnly ones included, that go to the page at
+    /// `host`, and how many others it holds.
+    pub async fn context_cookies(&self, host: &str) -> Result<(Vec<Cookie>, usize)> {
         let params = json!({ "browserContextId": self.state.context });
         let got =
             self.bounded(async |by| self.pipe.call("Playwright.getAllCookies", params, by).await);
         let got = got.await.map_err(|error| anyhow!("reading the tab's cookies: {error:#}"))?;
-        crate::page::auth::listed(&got["cookies"], crate::page::Engine::Webkit)
+        crate::page::auth::listed(&got["cookies"], crate::page::Engine::Webkit, host)
     }
 
     /// Adds a script that runs before the page's own in every later document of the tab, after

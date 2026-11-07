@@ -224,7 +224,7 @@ transcript study AGENTS.md describes.
   hold one (with `=`, `;`, whitespace or control characters), in text, `--json`, errors or
   warnings, and a FILE inside a git repository that git does not ignore, or cannot be asked
   about, exits 2; keep it in `runtime/` or the job's tmp folder. A `save-auth` step of
-  `kit shot --steps` writes the storage state of a sign-in through a form
+  `kit shot --steps --save-auth` writes the storage state of a sign-in through a form
   (docs/commands/steps.md).
 - The browser commands share one Chromium per machine, one per executable, switches (the proxy
   among them) and rendering environment: `TZ`, `LANG`, `LANGUAGE`, `LC_*` and `FONTCONFIG_*`,

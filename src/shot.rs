@@ -150,6 +150,9 @@ pub struct Args {
     /// per width and scheme, print its checks and save the captures it names.
     #[arg(long, value_name = "FILE", conflicts_with_all = ["all", "hide", "unstick", "freeze", "at", "freeze_scripts", "pages"])]
     steps: Option<PathBuf>,
+    /// Let the --steps file's save-auth steps write the session files they name.
+    #[arg(long, requires = "steps")]
+    save_auth: bool,
     /// Browser engines, comma-separated or repeated: chromium, webkit or both, one after the
     /// other; WebKit's captures end in -webkit [default: chromium].
     #[arg(long, value_delimiter = ',', ignore_case = true)]
@@ -617,6 +620,11 @@ fn plan(ctx: &Ctx, args: Args) -> Result<Plan> {
     let mut wanted = page_list(&url, args.serve.is_none())?;
     let (mut steps, paths, mut pages) = resolve(&url, &open, &wanted)?;
     if let Some(steps) = &steps {
+        if steps.saves_auth && !args.save_auth {
+            return Err(usage(
+                "--steps: a save-auth step writes a session file only with --save-auth",
+            ));
+        }
         steps.view_deadline(Duration::from_secs(args.timeout))?;
         if engines.len() > 1 {
             steps.check_engines(&views, args.slice.is_some() || args.look)?;
