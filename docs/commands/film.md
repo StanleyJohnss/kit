@@ -276,15 +276,16 @@ $ kit film web avatar/%04d.png --size 800x800 --fps 24 --max-kb 2048 --loop
 - FRAMES is a folder of PNG frames, played in name order with the numbers counted
   (`frame2.png` before `frame10.png`; hidden files and other extensions are skipped), or a
   printf pattern, a file name ending in `.png` with one `%d` or `%0Nd` (`frames/%04d.png`,
-  `frames/f%d.png`; `%4d` exits 2) and any start number, 0 or 1 among them. A `%` elsewhere,
-  in a folder name or an MP4's name, is a plain character. A number missing between the first and the last file in a pattern exits with 2
+  `frames/f%d.png`; `%4d` and a name not ending in `.png` exit 2) and any start number, 0 or 1
+  among them. A name holding `%d` or `%0Nd` that is no existing file is a pattern; a `%` in a
+  folder name or in an MP4's name is a plain character. A number missing between the first and the last file in a pattern exits with 2
   naming the missing file. The frames play at `--fps` (30 by default, 1 to 240), and the
   default output is named after the folder, or the pattern's text before its number
   (the folder when there is none). The encode is the one above with no audio track. Frames of
   different sizes, a file that is no PNG (a JPEG named `.png` too) and a path with a newline
   in it exit with 2 naming the file; the aspect ratio of
   the frames is checked against the profile or the size like a video's. `--fps`, `--bg` and
-  `--loop` with an MP4 exit with 2;
+  `--loop` with an MP4 exit with 2, and `--loop` with fewer than two frames too;
 - a frame with a pixel that is not opaque (an alpha under 255) needs `--bg
   COLOR`, `#rrggbb`, `white` or `black` (an alpha in the colour is ignored): the frames
   are flattened onto it in the encode, since an MP4 carries no alpha. Without it kit exits

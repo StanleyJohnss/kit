@@ -393,6 +393,9 @@ pub fn web(ctx: &Ctx, args: WebArgs) -> Result<()> {
     let bg = args.bg.map(|bg| image::Rgba([bg[0], bg[1], bg[2], 255]));
     let (name_of, source) = if is_frames {
         let (paths, label) = frames::resolve(&args.input)?;
+        if args.looped && paths.len() < 2 {
+            return Err(usage("--loop needs at least two frames"));
+        }
         let size = frames::dimensions(&paths[0])?;
         let fps = args.fps.unwrap_or(30.0);
         (label, Source::Frames { paths, size, fps })
@@ -462,6 +465,9 @@ pub fn web(ctx: &Ctx, args: WebArgs) -> Result<()> {
     // The poster and the MP4 are staged before the encode, so a path that cannot be written
     // fails first, and committed after both are written, so the poster reads the input even
     // when the MP4 replaces it.
+    // A signal from here to the end stops kit at its next check, and the staged files go with the
+    // error; `run_fed` exits in the middle of an ffmpeg run and removes them itself.
+    let _signals = process::Signals::catch();
     let staged_poster = poster.as_deref().map(stage).transpose()?;
     // Held through the poster too, a frame next to the encode.
     let (threads, _video) = slot::video(Duration::from_secs(args.timeout))?;
@@ -474,6 +480,9 @@ pub fn web(ctx: &Ctx, args: WebArgs) -> Result<()> {
     };
     let transparent = scan.as_ref().is_some_and(|scan| scan.transparent);
     let encode = |crf: u8| -> Result<(img::Staged, u64)> {
+        if process::interrupted() != 0 {
+            bail!("interrupted");
+        }
         let staged = stage(&out)?;
         write_staged(&ffmpeg, &staged, &out, list.clone(), |command| {
             limit_threads(command, threads);
@@ -549,7 +558,8 @@ pub fn web(ctx: &Ctx, args: WebArgs) -> Result<()> {
                 Source::Frames { paths, size, fps } => {
                     // A time on a frame boundary picks that frame: 0.7 * 30 is 20.999...
                     let index = ((t * fps + 1e-6) as usize).min(paths.len() - 1);
-                    command.arg("-i").arg(url(&paths[index]));
+                    // A `%d` in the folder's path is no sequence pattern.
+                    command.args(["-pattern_type", "none", "-i"]).arg(url(&paths[index]));
                     let flat = bg.filter(|_| transparent);
                     let (flag, graph) = frames::graph(flat, *size, None, &scale);
                     command.args([flag, &graph]);
@@ -557,6 +567,9 @@ pub fn web(ctx: &Ctx, args: WebArgs) -> Result<()> {
             }
             command.args(["-frames:v", "1", "-q:v", "3", "-f", "mjpeg"]);
         })?;
+    }
+    if process::interrupted() != 0 {
+        bail!("interrupted");
     }
     let bytes = staged_out.commit()?;
     let mut files = vec![FileResult { path: out, width, height, bytes, warnings, timings: None }];

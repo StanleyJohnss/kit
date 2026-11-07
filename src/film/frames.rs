@@ -6,15 +6,16 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::thread;
 
-use anyhow::Result;
+use anyhow::{Result, bail};
 use image::codecs::png::PngDecoder;
-use image::{DynamicImage, ImageDecoder, Rgba};
+use image::{DynamicImage, ImageDecoder, Limits, Rgba};
 use regex::Regex;
 
 use super::music::median;
 use crate::gallery::natural;
 use crate::img;
 use crate::output::usage;
+use crate::process;
 
 /// A mean difference under this (of 255) between the last frame and the first is a repeat.
 const REPEAT: f64 = 0.01;
@@ -22,11 +23,20 @@ const REPEAT: f64 = 0.01;
 /// The seam is a problem above this many times the median step between frames.
 const SEAM_LIMIT: f64 = 2.0;
 
-/// Whether `web`'s input is a sequence of frames: a folder, or a PNG whose file name has a `%`
-/// (a `%` in a folder name or in an MP4's name is just a character).
+/// `%d` or `%0Nd` in a pattern's file name. A space-padded `%4d` is not a pattern kit counts.
+fn spec() -> Regex {
+    Regex::new(r"%(0(\d*))?d").expect("static pattern")
+}
+
+/// Whether `web`'s input is a sequence of frames: a folder, or a file name holding `%d` or
+/// `%0Nd` that is no existing file (a `%` in a folder name or in an MP4's name is just a
+/// character). A PNG name with another `%` is a pattern too, for `pattern` to refuse.
 pub fn is_frames(input: &Path) -> bool {
     let file = input.file_name().map(|name| name.to_string_lossy());
-    input.is_dir() || file.is_some_and(|file| is_png(&file) && file.contains('%'))
+    input.is_dir()
+        || file.is_some_and(|file| {
+            file.contains('%') && !input.exists() && (is_png(&file) || spec().is_match(&file))
+        })
 }
 
 /// The frame files in playing order and the name the default output takes.
@@ -59,9 +69,7 @@ fn pattern(input: &Path) -> Result<(Vec<PathBuf>, String)> {
     let Some(file) = file.filter(|file| is_png(file)) else {
         return Err(usage(format!("{shown}: a pattern of PNG frames ends in .png")));
     };
-    // Only `%d` and `%0Nd`: a space-padded `%4d` is not a pattern kit counts.
-    let spec = Regex::new(r"%(0(\d*))?d").expect("static pattern");
-    let caps = spec.captures(&file).filter(|_| file.matches('%').count() == 1);
+    let caps = spec().captures(&file).filter(|_| file.matches('%').count() == 1);
     let Some(caps) = caps else {
         return Err(usage(format!("{shown}: the file name needs one %d or %04d")));
     };
@@ -167,11 +175,8 @@ struct Part {
 }
 
 /// Opens every frame: all must be the first frame's size, and transparent ones need `bg`. With
-/// `looped` it also measures the steps. Runs of frames go to a few threads of their own.
+/// `looped` (and at least two frames) it also measures the steps. Runs of frames go to a few threads of their own.
 pub fn scan(paths: &[PathBuf], bg: Option<Rgba<u8>>, looped: bool) -> Result<Scan> {
-    if looped && paths.len() < 2 {
-        return Err(usage("--loop needs at least two frames"));
-    }
     let (width, height) = dimensions(&paths[0])?;
     let workers = thread::available_parallelism().map_or(1, |n| n.get()).clamp(1, 4);
     let run = paths.len().div_ceil(workers);
@@ -215,6 +220,9 @@ fn part(
         previous = load(&paths[range.start - 1], size, bg, true)?.pixels;
     }
     for index in range.clone() {
+        if process::interrupted() != 0 {
+            bail!("interrupted");
+        }
         let frame = load(&paths[index], size, bg, looped)?;
         part.transparent |= frame.transparent;
         if let Some(pixels) = frame.pixels {
@@ -249,7 +257,22 @@ fn decoder(path: &Path) -> Result<PngDecoder<std::io::BufReader<fs::File>>> {
     let bad =
         |e: &dyn std::fmt::Display| usage(format!("{}: not a PNG frame: {e}", path.display()));
     let file = fs::File::open(path).map_err(|e| usage(format!("{}: {e}", path.display())))?;
-    PngDecoder::new(std::io::BufReader::new(file)).map_err(|e| bad(&e))
+    // The decoder's own limits do not cover the pixels `from_decoder` allocates from the header's
+    // size, so the decoded size is held to the default allocation limit here: a header that
+    // claims 40000x40000 fails at once, not in every scan thread's allocation.
+    let limits = Limits::default();
+    let max = limits.max_alloc.unwrap_or(u64::MAX);
+    let decoder =
+        PngDecoder::with_limits(std::io::BufReader::new(file), limits).map_err(|e| bad(&e))?;
+    if decoder.total_bytes() > max {
+        let (width, height) = decoder.dimensions();
+        return Err(usage(format!(
+            "{}: {width}x{height} is too large to decode (over {} MiB)",
+            path.display(),
+            max >> 20
+        )));
+    }
+    Ok(decoder)
 }
 
 /// Reads one frame. A PNG without an alpha channel is opaque and, unless the pixels are wanted,
@@ -299,7 +322,8 @@ fn difference(a: &[u8], b: &[u8]) -> f64 {
 /// frames as pipes. Single quotes in a name are escaped for the list's quoting; a name with a
 /// newline would add directives and exits with 2. Each PNG would keep the image demuxer's
 /// 1/25 s time base, which rounds frame times to 40 ms and makes the fps filter drop and repeat
-/// frames above 25 fps, so `option framerate` gives it the frame rate. The demuxer ignores the
+/// frames above 25 fps, so `option framerate` gives it the frame rate. `option pattern_type none`
+/// keeps a `%d` in the folder's path from being read as a sequence pattern. The demuxer ignores the
 /// time of the last entry, so the last frame is listed twice and the encode stops after the
 /// frames there are (`-frames:v`).
 pub fn list(paths: &[PathBuf], fps: f64) -> Result<Vec<u8>> {
@@ -312,7 +336,7 @@ pub fn list(paths: &[PathBuf], fps: f64) -> Result<Vec<u8>> {
         }
         let quoted = name.replace('\'', "'\\''");
         text.push_str(&format!(
-            "file 'file:{quoted}'\noption framerate {fps}\nduration {:.9}\n",
+            "file 'file:{quoted}'\noption pattern_type none\noption framerate {fps}\nduration {:.9}\n",
             1.0 / fps
         ));
     }
