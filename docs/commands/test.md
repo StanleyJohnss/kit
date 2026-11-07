@@ -72,7 +72,8 @@ e2e ok 95.4s runtime/kit/test/20261029-200418/e2e.log
   while caches and state stay the machine's (kit's slots, Playwright's browsers):
   `XDG_CACHE_HOME` and `XDG_STATE_HOME` keep kit's values, or without them point to `.cache`
   and `.local/state` in the real HOME. A variable the stage's `env` sets stays as it sets it.
-  `{port}` in `command` or an `env` value takes a free loopback port under kit's port lock, as
+  `{port}` in `command` (in `targets` on a run on targets, the targets themselves left as
+  given) or an `env` value takes a free loopback port under kit's port lock, as
   `kit dev` does, so stages in two worktrees get different ports; the stage gets it as
   `{port}` and as `KIT_TEST_PORT`, and holds it until its group has ended. The log's first
   lines name the port, and the HOME with the XDG variables kit set.

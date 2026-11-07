@@ -199,10 +199,16 @@ impl Stage {
     /// The command this run runs: the stage's, or with targets its `targets` command with them
     /// in place of `{targets}`, each a shell word, or each after FLAG for `{targets FLAG}`.
     fn command(&self) -> String {
+        self.command_with(str::to_owned)
+    }
+
+    /// `command` with `fill` applied to the stage's own text only: the targets go in after it,
+    /// as given, so a `{port}` in a target stays as it is.
+    fn command_with(&self, fill: impl Fn(&str) -> String) -> String {
         let slot =
             self.targets.as_deref().and_then(|targets| Some((targets, targets_slot(targets)?)));
         let Some((targets, (at, flag))) = slot.filter(|_| !self.picked.is_empty()) else {
-            return self.command.clone();
+            return fill(&self.command);
         };
         let words: Vec<String> = self
             .picked
@@ -212,12 +218,19 @@ impl Stage {
                 None => word(target),
             })
             .collect();
-        format!("{}{}{}", &targets[..at.start], words.join(" "), &targets[at.end..])
+        let (before, after) = (fill(&targets[..at.start]), fill(&targets[at.end..]));
+        format!("{before}{}{after}", words.join(" "))
     }
 
-    /// Whether the stage takes a port: `{port}` in the command it runs or an env value.
+    /// Whether the stage takes a port: `{port}` in the stage's text of the command it runs,
+    /// its targets left out, or in an env value.
     fn uses_port(&self) -> bool {
-        self.command().contains(PORT) || self.env.values().any(|value| value.contains(PORT))
+        let found = std::cell::Cell::new(false);
+        self.command_with(|text| {
+            found.set(found.get() || text.contains(PORT));
+            String::new()
+        });
+        found.get() || self.env.values().any(|value| value.contains(PORT))
     }
 
     /// A reason the stage's own settings are wrong.
@@ -1817,7 +1830,7 @@ fn run_stage(
         env.extend(fresh.into_iter().chain(kept).map(|(name, path)| (name, Some(path.into()))));
     }
     let started = Instant::now();
-    let command = ["sh".to_owned(), "-c".to_owned(), fill(&stage.command())];
+    let command = ["sh".to_owned(), "-c".to_owned(), stage.command_with(fill)];
     let mut sh = Command::new(&command[0]);
     for (name, value) in env {
         match value {
