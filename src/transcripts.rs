@@ -8,7 +8,6 @@ use std::env;
 use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, Read};
 use std::iter::Peekable;
-use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::str::Chars;
 use std::sync::Mutex;
@@ -390,27 +389,11 @@ pub fn opencode(since: Option<SystemTime>) -> Vec<Source> {
 
 /// Opens the database read-only. OpenCode's service keeps writing to it in WAL mode, where a
 /// reader does not wait for the writer; the short timeout covers a checkpoint's lock, and a
-/// longer lock fails the listing in `sessions` once. Without a `-wal` file (OpenCode is not
-/// running) it opens as immutable, with no locks, so that SQLite creates no `-wal` and `-shm`
-/// files in OpenCode's folder.
+/// longer lock fails the listing in `sessions` once. When OpenCode is not running, SQLite may
+/// leave empty `-wal` and `-shm` files next to the database, which do no harm.
 fn open(db: &Path) -> rusqlite::Result<Connection> {
     let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
-    let mut wal = db.as_os_str().to_owned();
-    wal.push("-wal");
-    let connection = if Path::new(&wal).exists() {
-        Connection::open_with_flags(db, flags)?
-    } else {
-        let mut uri = String::from("file:");
-        for &byte in db.as_os_str().as_bytes() {
-            if byte.is_ascii_alphanumeric() || b"/-._~".contains(&byte) {
-                uri.push(char::from(byte));
-            } else {
-                uri.push_str(&format!("%{byte:02X}"));
-            }
-        }
-        uri.push_str("?immutable=1");
-        Connection::open_with_flags(uri, flags | OpenFlags::SQLITE_OPEN_URI)?
-    };
+    let connection = Connection::open_with_flags(db, flags)?;
     connection.busy_timeout(Duration::from_secs(2))?;
     Ok(connection)
 }

@@ -282,8 +282,8 @@ folder reached through symlinks read once (box's `~/.claude-2/projects` is a sym
 the database read-only with the SQLite built into it, while OpenCode's service keeps writing to
 it in WAL mode, where a reader does not wait for the writer and sees what was committed when its
 query starts; a database locked for longer than 2 s skips OpenCode with one note on stderr. When
-OpenCode is not running (no `-wal` file), kit opens the database as immutable, so that SQLite
-creates no `-wal` and `-shm` files next to it. Each session updated within `--since` is a
+OpenCode is not running, SQLite may leave its empty `-wal` and `-shm` files next to the
+database, which do no harm. Each session updated within `--since` is a
 source of its own. A machine without the database (box) skips it silently; one without a table
 or column kit reads skips OpenCode with one note on stderr, and the rest of the command runs.
 The sources are read on every core, largest first, and a line (an OpenCode message's `data`) is parsed only when it
