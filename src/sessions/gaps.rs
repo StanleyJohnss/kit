@@ -55,6 +55,8 @@ struct Class {
     words: &'static [&'static str],
     /// The index in `CONTENT` of what its scripts do.
     content: Option<usize>,
+    /// A test a command the regex found must pass too, from its program and words.
+    check: Option<fn(&str, &[String]) -> bool>,
 }
 
 const BROWSER: usize = 0;
@@ -74,11 +76,10 @@ const CONTENT: [&str; 6] = [
     r#"\.claude(-2)?(/|["'] */ *["']|["'], *["'])projects|\.codex/sessions|opencode\.db"#,
 ];
 
-const READS: [&str; 6] =
-    ["read_text(", ".read()", "readFileSync", "File.read(", "readlines()", "fs.readFile"];
+const READS: [&str; 5] = ["read_text(", "readFileSync", "File.read(", "readlines()", "fs.readFile"];
 const REPLACES: [&str; 5] = [".replace(", "re.sub(", "re.subn(", ".gsub(", "str_replace"];
-const WRITES: [&str; 6] =
-    ["write_text(", ".write(", "writeFileSync", "File.write(", "writelines(", "fs.writeFile"];
+/// A write to a file by path: not `.write(` alone, which `sys.stdout` takes as well.
+const WRITES: &str = r#"write_text\(|write_bytes\(|writeFileSync|fs\.(promises\.)?writeFile|File\.write\(|IO\.write\(|\bopen\([^\n]*?,\s*(mode\s*=\s*)?['"](w|a|x|r\+|>)"#;
 
 const VISUAL: &[&str] = &[
     "shot",
@@ -110,7 +111,7 @@ const fn class(
     words: &'static [&'static str],
     content: Option<usize>,
 ) -> Class {
-    Class { name, kit, cover, command, words, content }
+    Class { name, kit, cover, command, words, content, check: None }
 }
 
 const PR_ISSUE: &str = r"(^|/)kit (pr|issue)( |$)";
@@ -140,7 +141,10 @@ const CLASSES: [Class; 20] = [
         &[],
         None,
     ),
-    class("sed -i, perl -i", "kit replace", REPLACE, Some("^(sed -i|perl -[a-z]*i)"), &[], None),
+    Class {
+        check: Some(super::in_place),
+        ..class("sed -i, perl -i", "kit replace", REPLACE, Some("^(sed|perl) "), &[], None)
+    },
     class("sleep", "kit wait, dev, test", WAIT, Some("^sleep"), &[], None),
     class("pkill", "kit dev", WAIT, Some("^pkill"), &[], None),
     class("ssh", "kit ssh, deploy", r"(^|/)kit (ssh|deploy)( |$)", Some("^ssh "), &[], None),
@@ -282,6 +286,7 @@ struct Patterns {
     /// The index in `set` of each class's kit command.
     cover: Vec<usize>,
     content: Vec<Regex>,
+    writes: Regex,
     imports: [Regex; 4],
 }
 
@@ -310,6 +315,7 @@ impl Patterns {
             owner,
             cover,
             content: CONTENT.iter().map(|pattern| compile(pattern)).collect(),
+            writes: compile(WRITES),
             imports: [
                 import(r"^\+?\s*(?:from|import)\s+([A-Za-z_][A-Za-z0-9_]*)"),
                 import(r#"(?:require\(\s*|\bfrom\s+|^\+?\s*import\s+)['"]([^'"]+)['"]"#),
@@ -324,7 +330,7 @@ impl Patterns {
     fn content(&self, text: &str, path: &str) -> Content {
         let mut mask = 0;
         for (bit, pattern) in self.content.iter().enumerate() {
-            let found = if bit == REWRITE { rewrites(text) } else { pattern.is_match(text) };
+            let found = if bit == REWRITE { self.rewrites(text) } else { pattern.is_match(text) };
             mask |= u32::from(found) << bit;
         }
         let main = if path.is_empty() { String::new() } else { self.main(text, path) };
@@ -360,18 +366,79 @@ impl Patterns {
         found.unwrap_or_else(|| language.to_owned())
     }
 
-    /// Whether a command runs an inline script: a heredoc or `-c`/`-e` for an interpreter.
-    fn inline(&self, command: &shell::Simple) -> bool {
-        let Some((program, _)) = shell::program(&command.words) else { return false };
-        INTERPRETERS.contains(&program.as_str())
-            && (command.heredoc || command.words.iter().any(|w| matches!(w.as_str(), "-c" | "-e")))
+    /// Whether a script reads a file, replaces text in it and writes it to a file.
+    fn rewrites(&self, text: &str) -> bool {
+        let has = |list: &[&str]| list.iter().any(|part| text.contains(part));
+        // `sys.stdin.read()` reads no file.
+        let reads = has(&READS)
+            || text.match_indices(".read()").any(|(at, _)| !text[..at].ends_with("stdin"));
+        reads && has(&REPLACES) && self.writes.is_match(text)
     }
 }
 
-/// Whether a script reads a file, replaces text in it and writes it back.
-fn rewrites(text: &str) -> bool {
-    let has = |list: &[&str]| list.iter().any(|part| text.contains(part));
-    has(&READS) && has(&REPLACES) && has(&WRITES)
+/// The script text an interpreter command runs by itself: the argument of its `-c` or `-e`
+/// (`-p` for node) before any script path, or the heredoc that feeds it when it reads its script
+/// from stdin (no script path, or `-`). `fed` is the body of the heredoc that feeds the command,
+/// itself or through a pipe. A script path or a module (`python3 tool.py -c config.toml`) is not
+/// inline.
+fn inline(command: &shell::Simple, fed: Option<&str>) -> Option<String> {
+    let at = shell::program_at(&command.words)?;
+    let (program, _) = shell::program(&command.words)?;
+    if !INTERPRETERS.contains(&program.as_str()) {
+        return None;
+    }
+    // The letters whose value is the script, the letters that take the next word (or the rest of
+    // their cluster), and the letters that take the rest of their cluster.
+    let (code, valued, attached) = match program.trim_end_matches(|c: char| c.is_ascii_digit()) {
+        "python" => ("c", "WX", ""),
+        "perl" => ("eE", "I", "iFMmxdDC"),
+        "ruby" => ("e", "rI", "x"),
+        "node" | "nodejs" => ("ep", "r", ""),
+        _ => ("", "", ""),
+    };
+    let node = program.starts_with("node");
+    let mut words = command.words[at + 1..].iter();
+    while let Some(word) = words.next() {
+        if word == "-" {
+            return fed.map(str::to_owned);
+        }
+        if let Some(long) = word.strip_prefix("--") {
+            match long.split_once('=') {
+                Some(("eval" | "print", text)) if !text.is_empty() && node => {
+                    return Some(text.to_owned());
+                }
+                None if matches!(long, "eval" | "print") && node => {
+                    return words.next().cloned();
+                }
+                None if matches!(long, "require" | "import" | "loader") => {
+                    words.next();
+                }
+                _ => {}
+            }
+            continue;
+        }
+        let cluster = word.strip_prefix('-')?;
+        let mut letters = cluster.chars();
+        while let Some(letter) = letters.next() {
+            let rest = letters.as_str();
+            if code.contains(letter) {
+                return if rest.is_empty() { words.next().cloned() } else { Some(rest.to_owned()) };
+            }
+            if valued.contains(letter) {
+                if rest.is_empty() {
+                    words.next();
+                }
+                break;
+            }
+            if attached.contains(letter) {
+                break;
+            }
+            if program == "perl" && matches!(letter, 'l' | '0') {
+                letters = rest.trim_start_matches(|c: char| c.is_ascii_digit()).chars();
+            }
+        }
+    }
+    fed.map(str::to_owned)
 }
 
 /// A shell call's commands that fall in the classes, or its inline scripts' contents, and the
@@ -474,15 +541,26 @@ pub(super) fn run(ctx: &Ctx, args: Args, scope: &Scope) -> Result<()> {
             return None;
         }
         let mut counts: Vec<(usize, u64, String)> = Vec::new();
-        let mut inline = 0;
+        let mut inline_mask = 0;
         if item.shell {
             let commands = shell::split(&item.text);
+            // The heredoc that feeds the command, itself or through a pipe.
+            let mut fed: Option<&str> = None;
             for command in &commands {
-                if shell::program(&command.words).is_none() {
-                    continue;
+                fed = if command.heredoc {
+                    Some(&command.body)
+                } else {
+                    fed.filter(|_| command.piped)
+                };
+                if let Some(script) = inline(command, fed) {
+                    inline_mask |= patterns.content(&script, "").mask;
                 }
-                let text = command.words.join(" ");
+                let Some((program, text)) = from_program(command) else { continue };
                 for at in patterns.set.matches(&text).iter() {
+                    let check = patterns.owner.get(at).and_then(|class| CLASSES[*class].check);
+                    if check.is_some_and(|check| !check(&program, &command.words)) {
+                        continue;
+                    }
                     match counts.iter_mut().find(|found| found.0 == at) {
                         Some(found) => found.1 += 1,
                         None => counts.push((
@@ -493,10 +571,8 @@ pub(super) fn run(ctx: &Ctx, args: Args, scope: &Scope) -> Result<()> {
                     }
                 }
             }
-            if commands.iter().any(|command| patterns.inline(command)) {
-                inline = patterns.content(&item.text, "").mask;
-            }
         }
+        let inline = inline_mask;
         let hit = (!counts.is_empty() || inline != 0).then(|| Hit {
             key: item.key.clone(),
             now: seconds(&item.time).is_some_and(|time| time >= start),
@@ -540,16 +616,19 @@ pub(super) fn run(ctx: &Ctx, args: Args, scope: &Scope) -> Result<()> {
             source: hit.source,
             text: text.to_owned(),
         };
+        // A class counts a call once: by its commands, else by an inline script's contents.
+        let mut counted = [false; CLASSES.len()];
         for (found, count, text) in &hit.counts {
             if *found >= own {
                 covers[*found] += if hit.now { *count } else { 0 };
                 continue;
             }
+            counted[patterns.owner[*found]] = true;
             let tally = &mut classes[patterns.owner[*found]];
             tally.add(hit.now, *count, &hit.project, at, || make(text));
         }
-        for (class, tally) in CLASSES.iter().zip(&mut classes) {
-            if class.content.is_some_and(|bit| hit.inline >> bit & 1 == 1) {
+        for ((class, tally), counted) in CLASSES.iter().zip(&mut classes).zip(counted) {
+            if !counted && class.content.is_some_and(|bit| hit.inline >> bit & 1 == 1) {
                 tally.add(hit.now, 1, &hit.project, at, || make(&hit.text));
                 tally.runs += u64::from(hit.now);
             }
@@ -698,6 +777,30 @@ pub(super) fn run(ctx: &Ctx, args: Args, scope: &Scope) -> Result<()> {
     let more = if rest > 0 { format!("; {rest} more names, raise --limit") } else { String::new() };
     println!("{total} scripts in no class, window {window}, {}{more}", scope.read(sources.len()));
     Ok(())
+}
+
+/// A shell command's program and its text from the program's word on: any `VAR=1`, `sudo`,
+/// `timeout 30` or `do` before it left out, its path cut to the file name, and kit's global
+/// flags (`--json`, `--project DIR`) left out after `kit`. None for a command without a program.
+fn from_program(command: &shell::Simple) -> Option<(String, String)> {
+    let at = shell::program_at(&command.words)?;
+    let (program, _) = shell::program(&command.words)?;
+    let mut rest = command.words[at + 1..].iter().peekable();
+    if program == "kit" {
+        while let Some(flag) =
+            rest.next_if(|w| *w == "--json" || *w == "--project" || w.starts_with("--project="))
+        {
+            if flag == "--project" {
+                rest.next();
+            }
+        }
+    }
+    let mut text = program.clone();
+    for word in rest {
+        text.push(' ');
+        text.push_str(word);
+    }
+    Some((program, text))
 }
 
 /// A share in percent, `-` where there is none.

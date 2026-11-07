@@ -130,7 +130,8 @@ share of repeats, the average output in bytes and the time the calls took:
   `rebase`, `pull`, `reset`, `stash`, `cherry-pick`, `revert`, `apply` or `am`. An agent's
   calls go in time order, then by call id, a Codex `exec`'s patches before its commands; a
   call without a time is left out, unless it changes files: then it goes after the agent's
-  call before it in the same file. `repeats` is the share of the row's commands in repeated
+  call before it in the same file, or, when the file has no earlier call with a time, just
+  before the file's first call with one. `repeats` is the share of the row's commands in repeated
   calls.
 - The last line gives the commands, the calls, the files read and the scope; `--json` prints
   `commands` (with `count`, `errors`, `repeats`, the total output `bytes`, `time_ms`, and
@@ -214,37 +215,52 @@ command, and the rows of the adoption check (#234):
 - `--since` (14d by default) is the window; it is compared with the window of the same length
   just before it, so kit reads twice the days of files. A call counts in the window by its own
   time.
-- There is one row per class. `calls` counts the class's shell commands (as `cmds --match`
-  matches them, by the same text) or its scripts; `kit command` names the kit command that
-  covers the class; `share` is `calls` against the calls of that kit command in the window,
-  `calls / (calls + kit calls)` in percent, so a high share is work still done by hand;
-  `prev` and `change` give the window before and the change in percent (`new` where it had
-  none). The last column holds the top three projects with their calls and the newest call as
-  `grep` prints a match (`SESSION/agent-ID #ENTRY`), which `show` opens. A call in several
-  files counts once.
-- The first twelve classes keep #234's rows, so `calls` is the sum of `count` over the days of
-  `cmds --match REGEX --all` with that regular expression: `^tea api`,
-  `^tea (pulls|pr|issues|issue|comment)`, `^git worktree (add|remove)`,
-  `^(sed -i|perl -[a-z]*i)`, `^sleep`, `^pkill`, `^ssh `, `^(ffmpeg|ffprobe) `,
-  `^(convert|magick|sips) `, and three rows of scripts counted as `scripts` counts files: the
-  names with a word (split at `-`, `_` and `.`) of the visual (shot, shots, screenshot,
-  capture, probe, measure, overflow, split, crop, slice, zoom, sheet, grid, compare, diff,
-  cmp), Gitea (pr, pull, issue, issues, merge, tea, gitea, comment, body) or edit (edit,
-  replace, patch, rewrite) group. To leave the toolkit project out as the baseline did, take
-  its rows from `--project toolkit` and subtract: `--json` lists every project of a row.
+- There is one row per class. `calls` counts the class's shell commands or its scripts; `kit
+  command` names the kit command that covers the class; `share` is `calls` against the calls
+  of that kit command in the window, `calls / (calls + kit calls)` in percent, so a high share
+  is work still done by hand; `prev` and `change` give the window before and the change in
+  percent (`new` where it had none). The last column holds the top three projects with their
+  calls and the newest call as `grep` prints a match (`SESSION/agent-ID #ENTRY`), which `show`
+  opens. A call in several files counts once, and a call counts in a class by its commands or
+  by an inline script's contents, not both.
+- A command is matched from its program's word on, the one `cmds` counts: `do sleep 1`,
+  `timeout 30 ssh HOST`, `VAR=1 ssh HOST` and `then sed -i …` fall in their rows, which
+  `cmds --match '^sleep'` (the raw words from the first) misses. A path to the program is cut
+  to its name (`/usr/bin/ssh`), and kit's own `--json` and `--project DIR` before the
+  subcommand are skipped, so `kit --json pr show 1` counts as a call of `kit pr`.
+- The first twelve classes keep #234's rows, with the regular expression of each applied to the
+  command from its program's word: `^tea api`, `^tea (pulls|pr|issues|issue|comment)`,
+  `^git worktree (add|remove)`, `^sleep`, `^pkill`, `^ssh `, `^(ffmpeg|ffprobe) `,
+  `^(convert|magick|sips) `, and `sed -i, perl -i`, whose `^(sed -i|perl -[a-z]*i)` is the
+  command of `sed` or `perl` that edits in place by the rule `cmds` uses for a change of files
+  (`-i`, `-i.bak`, `-pi`, `-ni`, `-I`, `--in-place`, after other options or not), so the row
+  counts a little more than #234's expression did. Three rows of scripts are counted as
+  `scripts` counts files: the names with a word (split at `-`, `_` and `.`) of the visual
+  (shot, shots, screenshot, capture, probe, measure, overflow, split, crop, slice, zoom, sheet,
+  grid, compare, diff, cmp), Gitea (pr, pull, issue, issues, merge, tea, gitea, comment, body)
+  or edit (edit, replace, patch, rewrite) group. The count of a row is therefore at least what
+  the sum of `count` over the days of `cmds --match REGEX --all` gives. To leave the toolkit
+  project out as the baseline did, take its rows from `--project toolkit` and subtract:
+  `--json` lists every project of a row.
 - The added classes are `curl` of `/api/v1/` and scripts that call the Gitea API (kit pr and
   issue); `git -C` on a `worktrees/` path for `status` (kit task ls); `sed -n A,Bp` on a
   Markdown file (kit docs show); commands and scripts that read the transcripts of Claude
   Code, Codex or OpenCode (kit sessions); and four classes of scripts told by their content,
   not their name: a browser driven (`playwright`, `puppeteer`, `chromium.launch`,
   `addCookies`, `selenium`; kit shot, probe, site), an image edited (PIL, cv2, sharp; kit
-  img), a file read, text replaced and the file written back (Python, Node or Ruby with a
-  read, a `.replace(`, `re.sub(` or `gsub(` and a write; kit replace), and `ffmpeg` or
+  img), a file read, text replaced and the file written back (kit replace), and `ffmpeg` or
   `ffprobe` (kit film, render).
 - A script is counted from its content when it is written into a scratch folder (as `scripts`
-  finds them, once per agent), and also when a call runs it inline: a heredoc, `-c` or `-e` of
-  `python`, `node`, `bun`, `deno`, `ruby` or `perl`. A script that falls in several classes
-  counts in each.
+  finds them, once per agent; each file is classified from its own text: its heredoc, the
+  Write content or the added lines of its patch), and also when a call runs it inline: the
+  text of the `-c` or `-e` of `python`, `node`, `bun`, `deno`, `ruby` or `perl` given before a
+  script path, or the heredoc that feeds an interpreter reading its script from stdin
+  (`python3 - <<EOF`, `cat <<EOF | python3 -`). Only the interpreter's own script text counts:
+  `tea api … | python3 -c '…'` is a `tea api` call, not a script of the Gitea API, and
+  `python3 tool.py -c config.toml` runs no inline script. A script that falls in several
+  classes counts in each. A file read, replaced and written back needs a read, a
+  `.replace(`, `re.sub(` or `gsub(` and a write to a path (`open(PATH, 'w')`, `write_text(`,
+  `writeFileSync`), so a filter from stdin to stdout is not one.
 - Uncovered scripts are the scratch scripts in no class, by name and by main import or
   command: a Python script's first import outside the standard library (else `python`), a
   Node script's first `require` or `from` that is not built in or relative (else `node`), a

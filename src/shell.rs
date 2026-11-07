@@ -41,6 +41,8 @@ pub struct Simple {
     pub targets: Vec<String>,
     /// Whether it reads a heredoc (`<<`).
     pub heredoc: bool,
+    /// The bodies of its heredocs, joined by newlines, without the delimiter lines.
+    pub body: String,
     /// Whether a pipe (`|`, `|&`) feeds it the output of the command before it.
     pub piped: bool,
 }
@@ -62,7 +64,8 @@ struct Parser {
     word: String,
     started: bool,
     next: Next,
-    heredocs: Vec<String>,
+    /// The heredocs the line opened: the index of the command that reads each, and its delimiter.
+    heredocs: Vec<(usize, String)>,
 }
 
 /// The simple commands of a shell line, in order. Heredoc bodies are skipped.
@@ -255,7 +258,7 @@ impl Parser {
         match self.next {
             Next::Word => self.current.words.push(word),
             Next::Target => self.current.targets.push(word),
-            Next::Delimiter => self.heredocs.push(word),
+            Next::Delimiter => self.heredocs.push((self.commands.len(), word)),
             Next::Skip => {}
         }
         self.next = Next::Word;
@@ -273,9 +276,11 @@ impl Parser {
         }
     }
 
-    /// Skips the bodies of the heredocs the line opened, each up to its delimiter line.
+    /// Reads the bodies of the heredocs the line opened, each up to its delimiter line, into the
+    /// commands that read them.
     fn skip_heredocs(&mut self) {
-        for delimiter in std::mem::take(&mut self.heredocs) {
+        for (command, delimiter) in std::mem::take(&mut self.heredocs) {
+            let mut body = String::new();
             while self.at < self.chars.len() {
                 let end = self.chars[self.at..].iter().position(|&c| c == '\n');
                 let end = end.map_or(self.chars.len(), |end| self.at + end);
@@ -284,6 +289,11 @@ impl Parser {
                 if line.trim() == delimiter {
                     break;
                 }
+                body.push_str(&line);
+                body.push('\n');
+            }
+            if let Some(command) = self.commands.get_mut(command) {
+                command.body.push_str(&body);
             }
         }
     }
@@ -296,9 +306,25 @@ impl Parser {
 /// `-c NAME=VALUE` after it. `command -v X` is `command`. `cd`, `pushd`, `popd` and keywords
 /// that end a block or open a loop are not counted: None.
 pub fn program(words: &[String]) -> Option<(String, Option<String>)> {
-    let mut words = words.iter().map(String::as_str).peekable();
-    let program = loop {
-        let word = words.next()?;
+    let (_, program, sub) = locate(words)?;
+    Some((program, sub))
+}
+
+/// The index of the program's word in a simple command's words (see `program`).
+pub fn program_at(words: &[String]) -> Option<usize> {
+    locate(words).map(|(at, ..)| at)
+}
+
+fn locate(words: &[String]) -> Option<(usize, String, Option<String>)> {
+    let mut at = 0;
+    let next = |at: &mut usize| {
+        let word = words.get(*at)?;
+        *at += 1;
+        Some(word.as_str())
+    };
+    let (start, program) = loop {
+        let start = at;
+        let word = next(&mut at)?;
         let assignment = word.split_once('=').is_some_and(|(name, _)| {
             name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
                 && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
@@ -307,36 +333,39 @@ pub fn program(words: &[String]) -> Option<(String, Option<String>)> {
             _ if assignment => {}
             "sudo" | "env" | "time" | "nohup" | "exec" | "command" | "nice" | "timeout" | "!"
             | "{" | "if" | "then" | "else" | "elif" | "while" | "until" | "do" => {
-                while let Some(option) = words.next_if(|word| word.starts_with('-')) {
+                while let Some(option) =
+                    words.get(at).map(String::as_str).filter(|w| w.starts_with('-'))
+                {
+                    at += 1;
                     let letters = option.strip_prefix('-').filter(|rest| !rest.starts_with('-'));
                     if word == "command" && letters.is_some_and(|rest| rest.contains(['v', 'V'])) {
-                        return Some(("command".to_owned(), None));
+                        return Some((start, "command".to_owned(), None));
                     }
                     if takes_value(word, option) {
-                        words.next();
+                        at += 1;
                     }
                 }
                 if word == "timeout" {
-                    words.next();
+                    at += 1;
                 }
             }
             "cd" | "pushd" | "popd" | "}" | "fi" | "done" | "esac" | "for" | "case" | "in"
             | "select" | "function" => return None,
-            _ => break word,
+            _ => break (start, word),
         }
     };
     let program = program.rsplit('/').find(|part| !part.is_empty()).unwrap_or(program);
-    while program == "git" && words.next_if(|word| matches!(*word, "-C" | "-c")).is_some() {
-        words.next();
+    while program == "git" && words.get(at).is_some_and(|w| matches!(w.as_str(), "-C" | "-c")) {
+        at += 2;
     }
-    let sub = words.next().filter(|word| {
+    let sub = words.get(at).map(String::as_str).filter(|word| {
         word.len() <= 32
             && word.starts_with(|c: char| c.is_ascii_lowercase())
             && word
                 .chars()
                 .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || "-_:".contains(c))
     });
-    Some((program.to_owned(), sub.map(str::to_owned)))
+    Some((start, program.to_owned(), sub.map(str::to_owned)))
 }
 
 /// Whether a wrapper's option takes the next word as its value: `sudo -u USER`, or a group of

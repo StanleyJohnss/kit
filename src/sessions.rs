@@ -629,11 +629,11 @@ fn own_agent(source: &transcripts::Source) -> bool {
 /// files; `changes` places such a call, and an edit without a time, by file order (see `order`).
 fn repeats<'a>(
     calls: &'a HashMap<String, Call>,
-    changes: &'a HashMap<String, (u64, u64, u32)>,
+    changes: &'a HashMap<String, (u64, u64, i32)>,
 ) -> HashSet<&'a str> {
     // Each agent's calls: time, place after the last timed call, key, the shell call's text,
     // and whether it changes files.
-    type Calls<'a> = Vec<(u64, u32, &'a str, Option<u64>, bool)>;
+    type Calls<'a> = Vec<(u64, i32, &'a str, Option<u64>, bool)>;
     let mut agents: HashMap<u64, Calls> = HashMap::new();
     for (key, call) in calls {
         let Some(time) = call.time else { continue };
@@ -649,7 +649,7 @@ fn repeats<'a>(
     let mut repeated = HashSet::new();
     for calls in agents.values_mut() {
         calls.sort_unstable_by(|a, b| {
-            let rank = |c: &(u64, u32, &'a str, Option<u64>, bool)| {
+            let rank = |c: &(u64, i32, &'a str, Option<u64>, bool)| {
                 (c.0, c.1, call(c.2), c.3.is_some(), c.2)
             };
             rank(a).cmp(&rank(b))
@@ -674,19 +674,47 @@ fn repeats<'a>(
 
 /// Where an agent's call goes among its calls: its own time, or for a call without one the
 /// time of the agent's last call before it in the same file with a place after it (1, 2, …),
-/// since a file's items come in order and another file's clock says nothing of this one's.
-/// `clocks` holds each agent's and file's last time and the count of calls without a time since.
+/// since a file's items come in order and another file's clock says nothing of this one's. A
+/// call without a time before the file's first timed call takes that call's time and a place
+/// before it (…, -2, -1; the timed call is 0), as the file's other times are all we know of it.
+/// `clocks` holds each agent's and file's last time and the count of calls without a time since;
+/// a file's start is set by `lead`.
 fn order<'a>(
-    clocks: &mut HashMap<(u64, &'a Path), (u64, u32)>,
+    clocks: &mut HashMap<(u64, &'a Path), (u64, i32)>,
     at: (u64, &'a Path),
     time: Option<u64>,
-) -> (u64, u32) {
+) -> (u64, i32) {
     let clock = clocks.entry(at).or_default();
     *clock = match time {
         Some(time) => (time, 0),
         None => (clock.0, clock.1 + 1),
     };
     *clock
+}
+
+/// The start of a file's clock for `order`: the first timed time of the agent's calls in it and
+/// minus the count of calls without a time before it, plus one. A file with no timed call starts
+/// at zero.
+fn lead<'a>(pieces: &[Piece<'a>]) -> HashMap<(u64, &'a Path), (u64, i32)> {
+    // The first time, and how many calls came before it.
+    let mut first: HashMap<(u64, &'a Path), (Option<u64>, i32)> = HashMap::new();
+    for piece in pieces {
+        let (at, time) = match piece {
+            Piece::Call { file, call, .. } => ((call.agent, *file), call.time),
+            Piece::Edit { file, agent, time, .. } => ((*agent, *file), *time),
+            _ => continue,
+        };
+        let seen = first.entry(at).or_default();
+        if seen.0.is_none() {
+            match time {
+                Some(_) => seen.0 = time,
+                None => seen.1 += 1,
+            }
+        }
+    }
+    let starts =
+        first.into_iter().filter_map(|(at, (time, before))| Some((at, (time?, -before - 1))));
+    starts.collect()
 }
 
 /// A call's error, output size and time count for every command of the call, and so does a
@@ -752,7 +780,8 @@ fn cmds(ctx: &Ctx, args: CmdsArgs, scope: &Scope) -> Result<()> {
         }
     });
     let (mut calls, mut results, mut found) = (HashMap::new(), HashMap::new(), HashMap::new());
-    let (mut changes, mut clocks) = (HashMap::new(), HashMap::new());
+    let mut changes = HashMap::new();
+    let mut clocks = lead(&pieces);
     for piece in pieces {
         match piece {
             Piece::Call { key, file, call } => {
@@ -962,7 +991,8 @@ struct Scratch<'a> {
     text: Option<String>,
     /// Where it is and what it does, when it writes a script into a scratch folder.
     origin: Option<Origin<'a>>,
-    content: gaps::Content,
+    /// What each of `writes` does, in the same order.
+    contents: Vec<gaps::Content>,
 }
 
 /// Where a call is: its transcript, project and (for a subagent) parent session.
@@ -1000,57 +1030,75 @@ struct Script<'a> {
 const SCRIPTS: [&str; 11] =
     [".py", ".js", ".mjs", ".cjs", ".ts", ".mts", ".sh", ".bash", ".zsh", ".rb", ".pl"];
 
-/// What a call writes or runs of scratch scripts. `classify` tells what the script does from the
-/// call's text and the first script's path; it runs only for a call that writes one. The item's
-/// text and ids are taken.
+/// What a call writes or runs of scratch scripts. `classify` tells what a script does from its
+/// own text (the heredoc body, the Write content or the patch's added lines) and its path; it
+/// runs only for a script the call writes into a scratch folder. The item's text and ids are
+/// taken.
 fn scratch_of<'a>(
     source: &'a transcripts::Source,
     item: &mut Item,
     classify: &dyn Fn(&str, &str) -> gaps::Content,
 ) -> Option<Scratch<'a>> {
-    let mut writes = Vec::new();
-    if matches!(item.tool.as_deref(), Some("Write" | "write")) {
-        writes.extend(item.path.clone());
+    // The files the call writes, each with its text.
+    let mut writes: Vec<(String, String)> = Vec::new();
+    if let (Some(tool), Some(path)) = (item.tool.as_deref(), &item.path)
+        && matches!(tool, "Write" | "write")
+    {
+        // The item's text is the tool's string arguments: the content and the path.
+        let mut body = String::new();
+        for line in item.text.lines().filter(|line| line != path) {
+            body.push_str(line);
+            body.push('\n');
+        }
+        writes.push((path.clone(), body));
     }
     let commands = if item.shell { shell::split(&item.text) } else { Vec::new() };
-    // Whether a heredoc feeds the command, itself or through a pipe.
-    let mut fed = false;
-    for command in commands {
-        fed = command.heredoc || fed && command.piped;
-        if !fed {
-            continue;
-        }
+    // The heredoc that feeds the command, itself or through a pipe.
+    let mut fed: Option<&str> = None;
+    for command in &commands {
+        fed = if command.heredoc { Some(&command.body) } else { fed.filter(|_| command.piped) };
+        let Some(body) = fed else { continue };
         let tee = command.words.iter().skip_while(|word| *word != "tee").skip(1);
-        writes.extend(tee.filter(|word| !word.starts_with('-')).cloned());
-        if command.heredoc {
-            writes.extend(command.targets);
-        }
+        let tee = tee.filter(|word| !word.starts_with('-'));
+        let targets = command.targets.iter().filter(|_| command.heredoc);
+        writes.extend(tee.chain(targets).map(|path| (path.clone(), body.to_owned())));
     }
     let mut patched = Vec::new();
     if item.shell || matches!(item.tool.as_deref(), Some("apply_patch" | "patch")) {
+        // The lines of an added file, up to the next `***` header.
+        let mut added: Option<usize> = None;
         for line in item.text.lines() {
             if let Some(path) = line.strip_prefix("*** Add File: ") {
-                writes.push(path.trim().to_owned());
+                writes.push((path.trim().to_owned(), String::new()));
+                added = Some(writes.len() - 1);
             } else if let Some(path) = line.strip_prefix("*** Update File: ") {
                 patched.push(path.trim().to_owned());
+                added = None;
+            } else if line.starts_with("*** ") {
+                added = None;
+            } else if let Some(at) = added {
+                let body = &mut writes[at].1;
+                body.push_str(line.strip_prefix('+').unwrap_or(line));
+                body.push('\n');
             }
         }
     }
-    writes.retain(|path| SCRIPTS.iter().any(|ext| path.ends_with(ext)));
+    writes.retain(|(path, _)| SCRIPTS.iter().any(|ext| path.ends_with(ext)));
     patched.retain(|path| SCRIPTS.iter().any(|ext| path.ends_with(ext)));
-    let wrote = writes.iter().chain(&patched).map(|path| file_name(path).to_owned()).collect();
-    writes.retain(|path| scratch(path));
+    let wrote = writes.iter().map(|(path, _)| path).chain(&patched);
+    let wrote = wrote.map(|path| file_name(path).to_owned()).collect();
+    writes.retain(|(path, _)| scratch(path));
     let runs = item.shell && SCRIPTS.iter().any(|ext| item.text.contains(ext));
     if !runs && writes.is_empty() {
         return None;
     }
-    let (origin, content) = match writes.first() {
-        Some(first) => {
-            let (project, session) = (item.project.clone(), item.session.clone());
-            (Some(Origin { source, project, session }), classify(&item.text, first))
-        }
-        None => (None, gaps::Content::default()),
-    };
+    let origin = (!writes.is_empty()).then(|| Origin {
+        source,
+        project: item.project.clone(),
+        session: item.session.clone(),
+    });
+    let contents = writes.iter().map(|(path, body)| classify(body, path)).collect();
+    let writes = writes.into_iter().map(|(path, _)| path).collect();
     // Claude's subagents share their session's id and have a file each, in `subagents/` or a
     // workflow's folder under it; OpenCode's child sessions carry their top one's.
     let scope = if own_agent(source) {
@@ -1066,7 +1114,7 @@ fn scratch_of<'a>(
         wrote,
         text: runs.then(|| std::mem::take(&mut item.text)),
         origin,
-        content,
+        contents,
     })
 }
 
@@ -1076,15 +1124,15 @@ fn scratch_of<'a>(
 fn script_files(found: Vec<Scratch>) -> Vec<Script> {
     let found = one_scope(found);
     let mut commands: HashMap<&str, Vec<&Scratch>> = HashMap::new();
-    let mut files: HashMap<(&str, &str), &Scratch> = HashMap::new();
+    let mut files: HashMap<(&str, &str), (&Scratch, usize)> = HashMap::new();
     for scratch in &found {
         if scratch.text.is_some() {
             commands.entry(&scratch.scope).or_default().push(scratch);
         }
-        for path in &scratch.writes {
-            let first = files.entry((&scratch.scope, path)).or_insert(scratch);
-            if (&scratch.time, &scratch.key) < (&first.time, &first.key) {
-                *first = scratch;
+        for (at, path) in scratch.writes.iter().enumerate() {
+            let first = files.entry((&scratch.scope, path)).or_insert((scratch, at));
+            if (&scratch.time, &scratch.key) < (&first.0.time, &first.0.key) {
+                *first = (scratch, at);
             }
         }
     }
@@ -1103,7 +1151,7 @@ fn script_files(found: Vec<Scratch>) -> Vec<Script> {
         }
     }
     let mut credited = HashSet::new();
-    let scripts = files.into_iter().map(|((scope, path), writer)| {
+    let scripts = files.into_iter().map(|((scope, path), (writer, at))| {
         let file = file_name(path);
         let runs =
             if credited.insert((scope, file)) { ran[&(scope, file)].len() as u64 } else { 0 };
@@ -1114,7 +1162,7 @@ fn script_files(found: Vec<Scratch>) -> Vec<Script> {
             time: writer.time.clone(),
             key: writer.key.clone(),
             origin: writer.origin.clone(),
-            content: writer.content.clone(),
+            content: writer.contents[at].clone(),
         }
     });
     scripts.collect()
