@@ -254,7 +254,7 @@ impl Pipe {
         match tokio::time::timeout_at(deadline.into(), answer).await {
             Err(_) => bail!("WebKit did not answer {method} in {}", seconds(started, deadline)),
             Ok(Ok(Ok(result))) => Ok(result),
-            Ok(Ok(Err(error))) => bail!("WebKit: {method}: {error}"),
+            Ok(Ok(Err(error))) => Err(Refused(format!("WebKit: {method}: {error}")).into()),
             Ok(Err(_)) => Err(self.exited()),
         }
     }
@@ -439,3 +439,16 @@ fn keep_lines(output: &Output, tail: &Mutex<VecDeque<String>>) {
         tail.push_back(line);
     }
 }
+
+/// A call WebKit answered with an error, as the protocol refuses one: its text may quote the
+/// call's parameters.
+#[derive(Debug)]
+pub(crate) struct Refused(String);
+
+impl std::fmt::Display for Refused {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
+        formatter.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Refused {}

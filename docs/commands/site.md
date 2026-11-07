@@ -1,7 +1,7 @@
 # kit site check — site checks
 
 `kit site check [TARGET | --serve[=NAME]] [--live URL [--resolve HOST:IP] [--cacert FILE]
-[--header 'Name: value']...] [--page PATH]... [--max-pages N] [--width W,...] [--engine chromium,webkit] [--reduced-motion] [--clock ISO] [--timezone TZ] [--locale TAG] [--timeout 30]` opens every
+[--header 'Name: value']...] [--page PATH]... [--max-pages N] [--width W,...] [--engine chromium,webkit] [--reduced-motion] [--clock ISO] [--timezone TZ] [--locale TAG] [--auth FILE] [--timeout 30]` opens every
 page of a site at each width and checks it the way `~/dev/appdock/tests/smoke.spec.ts` and
 `tests/a11y.spec.ts` do. The widths are `--width`, else `widths` in `[site]` of `kit.toml`, else 1440, 390 and 360,
 each once in its first order; a width outside 1 to 10000 and an empty `widths` exit 2, and so
@@ -64,8 +64,10 @@ are, in order:
 - TARGET alone, with a note on stderr.
 
 Each page opens as in `kit probe` (a fresh browser context, the `[page]` setup with
-`--reduced-motion`, `--clock`, `--timezone` and `--locale`, network idle, fonts, a fresh start
-when the dev server reloads the page). The problems, one line each, after the page's path:
+`--reduced-motion`, `--clock`, `--timezone`, `--locale` and `--auth`, network idle, fonts, a
+fresh start when the dev server reloads the page). `--auth FILE`'s session, described in
+"Common flags and files" of docs/commands.md, goes to the browser's tabs alone, never to
+kit's HTTP requests or to `--live`. The problems, one line each, after the page's path:
 
 ```
 / dash: span "…tickets during April–September 2025 than…"
@@ -165,7 +167,16 @@ kit: problems on 4 of 22 pages
   to TARGET's host at any scheme and port, and, when TARGET is https or a loopback host
   (where the cookies are Secure), only to https or loopback URLs on it. `[page] setup` is not
   replayed for these requests, so a link that needs the login a setup step makes gets the
-  answer a guest gets. A GET that answers 5xx or 429, or fails to connect or send other than
+  answer a guest gets. `--auth`'s session never goes with them either, so a link to
+  `/logout` cannot end it. Under `--auth` kit does not ask the made-up page, and a link on a
+  session host (the browsed host and its site family, as "Common flags and files" of
+  docs/commands.md defines them) is a problem only when it answers 404, 410 or 5xx or fails
+  to load: any other status, such as a 401 or a 403 a guest gets, goes into one note on the
+  first page, with a count and no URLs: `3 links on session hosts asked without the
+  session: only 404, 410, 5xx and failures count`. A site that answers guests 404 for its
+  signed-in pages shows them as broken links. Links to other hosts are asked as before. A
+  GET that
+  answers 5xx or 429, or fails to connect or send other than
   by a timeout, is asked a second time, since a busy site fails some of 8 requests at once;
   after a 5xx or 429 kit waits for its `Retry-After` when that is 5 seconds or less, else 1
   second;
