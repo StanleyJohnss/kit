@@ -77,7 +77,15 @@ for the files the PR changes (`git diff --name-only` from the merge base of `ori
 the head, both names of a rename, a sub-project's files taken below its folder): those whose
 `paths` match one, every stage of a project whose kit.toml changed, and the stages these
 need. Stages without `paths` and with `paths = []` are always needed, although `--changed`
-leaves the second kind to `--all`. The others that have no result go on one line,
+leaves the second kind to `--all`. Runs on other commits or with a dirty tree count as runs on
+the head when their code (see `kit test`) is the head's tree: `- unit ok, reused from 3f2a1c9,
+passed 2026-11-07 14:02 UTC on box`. A stage without a result on the head's code takes a pass
+carried from older code: the newest result of the stage in a run on code where the project's
+kit.toml is the head's, when it passed, the stage has `paths` and none of the files changed
+since matches them: `- unit ok, carried from 3f2a1c9, passed 2026-11-07 14:02 UTC on box`. Such
+runs also supply the stages a PR needs. kit compares the head with the 40 newest other codes at
+most. A pass `kit test` itself reused or carried shows the pass it stands on the same way. The
+others that have no result go on one line,
 `Not needed by the diff: fmt, clippy, test.` A `--changed` run that matched no stage records
 the stages it did not need, so a diff that needs none shows that line after
 `` `kit test` on SHA, clean tree: the diff needs no stage. `` A record from before kit wrote
@@ -227,10 +235,10 @@ poster. It exits 2 too when it cannot read that user (`GET user`, which a token 
   up to `--timeout`; any other refusal fails at once. A head that moves, or a PR merged or
   closed, while kit waits stops it;
 - prints a warning on stderr, before the head check, and merges anyway, unless the runs
-  `kit test` recorded on FULLSHA with a clean tree add up to a pass: the newest result of every
-  stage the PR needs (above, with the files FULLSHA changes against the fetched base) is `ok`,
-  and no stage's newest result is a failure or an `error`, and every project with stages the
-  PR touches has a clean run there. The warning names what is missing, `kit: warning: kit
+  `kit test` recorded on FULLSHA's code, with passes carried to it (above), add up to a pass:
+  the newest result of every stage the PR needs (above, with the files FULLSHA changes against
+  the fetched base) is `ok`, and no stage's newest result is a failure or an `error`, and every
+  project with stages the PR touches has a run on its code or one that passes carry from. The warning names what is missing, `kit: warning: kit
   test on FULLSHA with a clean tree has not passed: test not run, fmt FAILED, no kit test run
   in web`, or says `no kit test run on FULLSHA with a clean tree`, or, when the clean runs
   come from a kit that did not record the stages a merge needs, says that and to run

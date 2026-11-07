@@ -25,6 +25,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::Ctx;
 use crate::capture::{self, ErrorLine};
+use crate::journal::local_time;
 use crate::output::{print_json, usage};
 use crate::process::End;
 use crate::project::{OutBase, default_out, out_base, root_hash, stamp, state_dir, words};
@@ -55,6 +56,9 @@ pub struct Args {
     /// Run the remaining stages after a failure.
     #[arg(long)]
     keep_going: bool,
+    /// Run the stages even where they passed on this code, or a pass carries to it.
+    #[arg(long)]
+    force: bool,
     /// Run up to N stages at once, each under its slots and after the stages it needs.
     #[arg(long, value_name = "N", default_value_t = 1, value_parser = clap::value_parser!(u64).range(1..))]
     jobs: u64,
@@ -141,6 +145,15 @@ enum Lock {
 }
 
 impl Stage {
+    /// A hash of what the stage runs: its command, paths, env, HOME, lock and needs; its weight,
+    /// timeout and profiles change when it runs and for how long, not what.
+    fn def(&self) -> String {
+        let paths = self.paths.0.as_ref().map(|(patterns, _)| patterns);
+        let (home, lock) = (format!("{:?}", self.home), format!("{:?}", self.lock));
+        let what = serde_json::json!([self.command, paths, self.env, home, lock, self.needs]);
+        format!("{:016x}", crate::dev::fnv1a(what.to_string().as_bytes()))
+    }
+
     /// Whether the stage takes a port: `{port}` in its command or an env value.
     fn uses_port(&self) -> bool {
         self.command.contains(PORT) || self.env.values().any(|value| value.contains(PORT))
@@ -315,6 +328,15 @@ struct StageResult {
     /// A failed stage's first error lines in its log.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     errors: Vec<ErrorLine>,
+    /// The pass a `reused` or `carried` stage stands on.
+    #[serde(skip)]
+    via: Option<checks::Via>,
+}
+
+/// Whether a stage's status counts as a pass: it ran and passed, or a pass on this code or
+/// carried to it stands for it.
+fn passed(status: &str) -> bool {
+    matches!(status, "ok" | "reused" | "carried")
 }
 
 /// What `--rerun-failed` reads: a worktree's last run and the stages that failed or were
@@ -348,7 +370,7 @@ fn record(
         .iter()
         .map(|stage| &stage.name)
         .filter(|&name| match results.iter().find(|result| result.name == *name) {
-            Some(result) => result.status != "ok",
+            Some(result) => !passed(result.status),
             None => earlier.contains(name),
         })
         .cloned()
@@ -410,8 +432,17 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
     if stages.is_empty() {
         return nothing("every stage is manual: pick them with --profile".to_owned());
     }
-    // The commit and tree the stages start on, for the repository's record of runs.
-    let before = if project.git { checks::state(project.repo_root()).ok() } else { None };
+    // The commit, tree and code the stages start on, for the repository's record of runs. On
+    // another host the stages run on HEAD's tree exactly, so the record says clean.
+    let mut dirty_here = false;
+    let mut before = if project.git { checks::state(project.repo_root()).ok() } else { None };
+    if host.is_some()
+        && let Some(state) = &mut before
+    {
+        dirty_here = state.tree != checks::CLEAN;
+        state.tree = checks::CLEAN.to_owned();
+        state.code = git(root, &["rev-parse", "HEAD^{tree}"])?.trim().to_owned();
+    }
     // The commit `--changed` diffs against.
     let mut diffed = None;
     if args.changed {
@@ -424,11 +455,10 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
         if stages.is_empty() {
             // Recorded with no stages, so `kit pr merge` sees that the diff needs none; with
             // --on as the host would have run them, on HEAD's tree exactly.
-            if let Some((head, tree)) = before {
-                let tree = if host.is_some() { checks::CLEAN.to_owned() } else { tree };
+            if let Some(before) = before {
                 let folder = project.dir.to_string_lossy();
                 let (root, on) = (project.repo_root(), args.on.as_deref());
-                remember(root, &folder, on, (head, tree), &args, all, &[], &[]);
+                remember(root, &folder, on, before, &args, all, &[], &[]);
             }
             return nothing(format!("no stage matches the {} files changed", files.len()));
         }
@@ -463,6 +493,43 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
         true => Some(hash.clone()),
         false => None,
     };
+    let machine = args.on.clone().unwrap_or_else(checks::machine);
+    let folder = project.dir.to_string_lossy().into_owned();
+    let code = before.as_ref().map(|state| state.code.clone());
+    // The passes that stand for stages on this code, unless --force. From the last stage back,
+    // so a stage that a stage which runs needs runs too: it may make what that one uses.
+    let mut earlier: Vec<Option<StageResult>> = stages.iter().map(|_| None).collect();
+    if let Some(tree) = code.as_deref().filter(|_| !args.force) {
+        let repo = project.repo_root();
+        let runs = checks::load(repo).unwrap_or_else(|error| {
+            let _ = writeln!(io::stderr(), "kit: warning: {error:#}; every stage runs");
+            Vec::new()
+        });
+        let code = checks::Code::of(repo, tree);
+        for index in (0..stages.len()).rev() {
+            let stage = stages[index];
+            let needed = |(later, other): (usize, &&Stage)| {
+                earlier[later].is_none() && other.needs.contains(&stage.name)
+            };
+            if stages.iter().enumerate().skip(index + 1).any(needed) {
+                continue;
+            }
+            let paths = stage.paths.0.as_ref().map(|(patterns, _)| &patterns[..]);
+            let (name, def) = ((folder.as_str(), stage.name.as_str()), (&*stage.def(), paths));
+            let found = checks::earlier(&runs, &code, &machine, name, def);
+            earlier[index] = found.map(|via| stood_on(stage, via));
+        }
+    }
+    // Nothing runs: no upload and no run folder, which would push older logs out.
+    let idle = earlier.iter().all(Option::is_some);
+    // Where runs of a stage on the same code meet, in every worktree of the repository.
+    let turns = match &code {
+        Some(tree) if !idle => {
+            let key = format!("{}\0{machine}\0{folder}\0{tree}", checks::repository_hash(root)?);
+            Some((turns_dir()?, key))
+        }
+        _ => None,
+    };
 
     let base = match &args.out {
         Some(dir) => dir.clone(),
@@ -473,9 +540,8 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
     };
     // Caught for the whole run, so a signal between stages also ends it with 128 + the signal.
     process::catch_signals();
-    // On another host the stages run on HEAD's tree exactly, so the record says clean.
     let upload = match &host {
-        Some(host) => {
+        Some(host) if !idle => {
             let timeout = Duration::from_secs(args.timeout.unwrap_or(TIMEOUT));
             // The copy holds `--base` and origin's default branch, whichever resolve, also
             // without `--changed`: a stage may diff against either itself.
@@ -498,23 +564,26 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
                     upload.dir()
                 );
             }
-            if before.as_ref().is_some_and(|(_, tree)| tree != checks::CLEAN) {
+            if dirty_here {
                 let _ = writeln!(io::stderr(), "kit: warning: uncommitted changes stay here");
+            }
+            if let Some(state) = &mut before {
+                state.head = upload.head.clone();
             }
             Some(upload)
         }
-        None => None,
+        _ => None,
     };
-    let before = match &upload {
-        Some(upload) => Some((upload.head.clone(), checks::CLEAN.to_owned())),
-        None => before,
+    let (dir, _held) = match idle {
+        true => (None, None),
+        false => {
+            let _dirs = dirs_lock(&base)?;
+            let (dir, held, dirs) = run_dir(&base)?;
+            prune(&base, &dirs, &dir, keep);
+            (Some(dir), Some(held))
+        }
     };
-    let (dir, _held) = {
-        let _dirs = dirs_lock(&base)?;
-        let (dir, held, dirs) = run_dir(&base)?;
-        prune(&base, &dirs, &dir, keep);
-        (dir, held)
-    };
+    let head = before.as_ref().map(|state| state.head.clone()).unwrap_or_default();
     let started = Instant::now();
     // After SIGHUP the terminal may be gone, and println! would panic.
     let show = |result: &StageResult| {
@@ -525,6 +594,12 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
     // Each stage's result, in run order; None for a stage not started yet.
     let mut done: Vec<Option<StageResult>> = stages.iter().map(|_| None).collect();
     let mut started_at = vec![false; stages.len()];
+    for (index, result) in earlier.into_iter().enumerate() {
+        if let Some(result) = result {
+            show(&result);
+            (started_at[index], done[index]) = (true, Some(result));
+        }
+    }
     let mut running: u64 = 0;
     // Whether a `lock = "project"` stage of this run is running: another one would only wait for
     // the lock while taking a job and its own timeout.
@@ -545,7 +620,7 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
                 if started_at[index] {
                     continue;
                 }
-                if need_ended(stage, &stages, &done, |status| status != "ok").is_some() {
+                if need_ended(stage, &stages, &done, |status| !passed(status)).is_some() {
                     let result = skipped(stage, needs_note(stage, &stages, &done));
                     started_at[index] = true;
                     show(&result);
@@ -561,18 +636,43 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
                 started_at[index] = true;
                 running += 1;
                 locked |= stage.lock.is_some();
+                let dir = dir.as_ref().expect("a run that starts a stage has a folder");
                 let log = dir.join(format!("{}.log", stage.name));
                 let key = format!("{pids}{}-{}", std::process::id(), stage.name);
                 let timeout = Duration::from_secs(args.timeout(stage));
                 let send = send.clone();
                 let (lock_key, vars, upload) = (lock_key.as_deref(), &vars, upload.as_ref());
+                let turn = turns.as_ref().map(|(dir, key)| {
+                    let key = format!("{key}\0{}\0{}", stage.name, stage.def());
+                    dir.join(format!("{:016x}", crate::dev::fnv1a(key.as_bytes())))
+                });
+                let head = head.as_str();
                 scope.spawn(move || {
                     // A panic still reports, or the loop would wait for this stage forever.
-                    let stage_run = || match upload {
-                        Some(upload) => {
-                            upload.run_stage(stage, &log, &key, lock_key, vars, timeout)
+                    let stage_run = || {
+                        // Another kit running the stage on this code goes first, and its result
+                        // stands.
+                        let mut timeout = timeout;
+                        let mine = match &turn {
+                            Some(turn) => match take_turn(turn, stage, &log, timeout)? {
+                                Taken::Mine(lock, waited) => {
+                                    timeout = timeout.saturating_sub(waited);
+                                    Some(lock)
+                                }
+                                Taken::Done(result) => return Ok(*result),
+                            },
+                            None => None,
+                        };
+                        let result = match upload {
+                            Some(upload) => {
+                                upload.run_stage(stage, &log, &key, lock_key, vars, timeout)
+                            }
+                            None => run_stage(stage, root, &log, &key, lock_key, vars, timeout),
+                        }?;
+                        if let (Some(turn), Some(_lock)) = (&turn, mine) {
+                            leave(turn, &result, head);
                         }
-                        None => run_stage(stage, root, &log, &key, lock_key, vars, timeout),
+                        Ok(result)
                     };
                     let outcome = panic::catch_unwind(AssertUnwindSafe(stage_run))
                         .unwrap_or_else(|_| Err(anyhow!("the stage's thread panicked")));
@@ -600,7 +700,9 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
                     let cut = if process::interrupted() != 0 { "interrupted" } else { "error" };
                     let recorded = Some(cut);
                     let (status, seconds) = ("failed", 0.0);
-                    let failed = StageResult { name, status, seconds, log, note, recorded, errors };
+                    let via = None;
+                    let failed =
+                        StageResult { name, status, seconds, log, note, recorded, errors, via };
                     done[index] = Some(failed);
                     continue;
                 }
@@ -629,12 +731,11 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
         .map(|result| result.name.clone())
         .collect();
     // The stages that ran before an error or a signal still count for --rerun-failed.
-    let recorded = record(&state, root, &dir, all, &results);
+    let recorded = record(&state, root, dir.as_deref().unwrap_or(&base), all, &results);
     if let Some(before) = before
         && !results.is_empty()
     {
-        let folder = project.dir.to_string_lossy();
-        let on = upload.as_ref().map(|upload| upload.alias());
+        let on = args.on.as_deref();
         remember(project.repo_root(), &folder, on, before, &args, all, &stages, &results);
     }
     if let Some(error) = error {
@@ -645,14 +746,26 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
         bail!("interrupted");
     }
     let count = |status| results.iter().filter(|result| result.status == status).count();
-    let (ok, skipped) = (count("ok"), count("skipped"));
+    let ok = results.iter().filter(|result| passed(result.status)).count();
+    let skipped = count("skipped");
     let seconds = started.elapsed().as_secs_f64();
     if ctx.json {
-        print_json(&Report { run: Some(dir), stages: results })?;
+        print_json(&Report { run: dir, stages: results })?;
     } else {
+        let stood: Vec<String> = ["reused", "carried"]
+            .into_iter()
+            .map(|status| (count(status), status))
+            .filter(|&(n, _)| n > 0)
+            .map(|(n, status)| format!("{n} {status}"))
+            .collect();
+        let stood =
+            if stood.is_empty() { String::new() } else { format!(" ({})", stood.join(", ")) };
         let skipped = if skipped > 0 { format!(", {skipped} skipped") } else { String::new() };
-        let summary = format!("{ok} ok, {} failed{skipped} in {seconds:.1}s", failed.len());
-        println!("{summary}, logs in {}", dir.display());
+        let summary = format!("{ok} ok{stood}, {} failed{skipped} in {seconds:.1}s", failed.len());
+        match dir {
+            Some(dir) => println!("{summary}, logs in {}", dir.display()),
+            None => println!("{summary}"),
+        }
     }
     if !failed.is_empty() {
         bail!("failed: {}", failed.join(", "));
@@ -712,16 +825,19 @@ fn remember(
     root: &Path,
     project: &str,
     on: Option<&str>,
-    (head, tree): (String, String),
+    checks::State { head, tree, code }: checks::State,
     args: &Args,
     all: &[Stage],
     picked: &[&Stage],
     results: &[StageResult],
 ) {
-    let same = |after: (String, String)| after.0 == head && after.1 == tree;
+    let same = |after: checks::State| after.head == head && after.code == code;
     // Without stages nothing ran, so the tree is the one `before` read.
     let changed = on.is_none() && !results.is_empty() && !checks::state(root).is_ok_and(same);
-    let tree = if changed { "dirty, changed during the run".to_owned() } else { tree };
+    let (tree, code) = match changed {
+        true => ("dirty, changed during the run".to_owned(), None),
+        false => (tree, Some(code)),
+    };
     let selection = checks::Selection {
         pick: args.pick().to_owned(),
         profile: args.profile.clone(),
@@ -738,20 +854,41 @@ fn remember(
         .collect();
     let (time, machine) = (stamp(true), on.map_or_else(checks::machine, str::to_owned));
     let project = project.to_owned();
-    let run =
-        checks::Run { time, machine, project, head, tree, selection, required, rules, stages };
+    let run = checks::Run {
+        time,
+        machine,
+        project,
+        head,
+        tree,
+        code,
+        selection,
+        required,
+        rules,
+        stages,
+    };
     if let Err(error) = checks::append(root, &run) {
         let _ = writeln!(io::stderr(), "kit: {error:#}");
     }
 }
 
-/// The record of the picked stages: how each ended, or `not run` when it did not start.
+/// The record of the picked stages: how each ended, or `not run` when it did not start, with
+/// its definition and log; a reused or carried pass is an `ok` with the pass it stands on.
 fn stage_runs(picked: &[&Stage], results: &[StageResult]) -> Vec<checks::StageRun> {
     let run = |stage: &&Stage| {
         let result = results.iter().find(|result| result.name == stage.name);
-        let status = result.map_or("not run", |result| result.recorded.unwrap_or(result.status));
-        let seconds = result.map_or(0.0, |result| result.seconds);
-        checks::StageRun { name: stage.name.clone(), status: status.to_owned(), seconds }
+        let status = |result: &StageResult| match passed(result.status) {
+            true => "ok",
+            false => result.status,
+        };
+        let status = result.map_or("not run", |result| result.recorded.unwrap_or(status(result)));
+        checks::StageRun {
+            name: stage.name.clone(),
+            status: status.to_owned(),
+            seconds: result.map_or(0.0, |result| result.seconds),
+            def: Some(stage.def()),
+            log: result.and_then(|result| result.log.clone()),
+            via: result.and_then(|result| result.via.clone()),
+        }
     };
     picked.iter().map(run).collect()
 }
@@ -770,12 +907,20 @@ fn required(all: &[Stage], profile: Option<&str>) -> Vec<String> {
 }
 
 fn print_stage(result: &StageResult) {
-    let mut line = match &result.log {
-        Some(log) => {
+    let mut line = match (&result.log, &result.via) {
+        // A pass that stands for the stage: its note says which, then its log.
+        (log, Some(_)) => {
+            let note = result.note.as_deref().unwrap_or(result.status);
+            let log = log.as_ref().map_or(String::new(), |log| format!(" (log {})", log.display()));
+            println!("{} {note}{log}", result.name);
+            let _ = io::stdout().flush();
+            return;
+        }
+        (Some(log), None) => {
             let status = if result.status == "ok" { "ok" } else { "FAILED" };
             format!("{} {status} {:.1}s {}", result.name, result.seconds, log.display())
         }
-        None => format!("{} skipped", result.name),
+        (None, None) => format!("{} skipped", result.name),
     };
     if let Some(note) = &result.note {
         line.push_str("  ");
@@ -788,9 +933,169 @@ fn print_stage(result: &StageResult) {
     let _ = io::stdout().flush();
 }
 
+/// The result of a stage that a pass on this code, or one carried to it, stands for.
+fn stood_on(stage: &Stage, via: checks::Via) -> StageResult {
+    let (status, note) = match via.kind.as_str() {
+        "reused" => ("reused", format!("passed at {} on this code", when(&via.time))),
+        _ => {
+            let head = via.head.get(..7).unwrap_or(&via.head);
+            let since = "nothing under its paths changed since";
+            ("carried", format!("passed on {head} at {}; {since}", when(&via.time)))
+        }
+    };
+    StageResult {
+        name: stage.name.clone(),
+        status,
+        seconds: 0.0,
+        log: via.log.clone(),
+        note: Some(note),
+        recorded: None,
+        errors: Vec::new(),
+        via: Some(via),
+    }
+}
+
+/// A record's UTC time, `YYYYMMDDTHHMMSSZ`, as local `HH:MM`, with the date when it is not
+/// today's.
+fn when(stamp: &str) -> String {
+    let field = |at: usize, len: usize| stamp.get(at..at + len).and_then(|text| text.parse().ok());
+    let fields = [(0, 4), (4, 2), (6, 2), (9, 2), (11, 2), (13, 2)].map(|(at, len)| field(at, len));
+    let [Some(year), Some(month), Some(day), Some(hour), Some(min), Some(sec)] = fields else {
+        return stamp.to_owned();
+    };
+    // SAFETY: tm is plain data, so all zeros is a valid value, and timegm only reads and
+    // normalizes the tm it is given.
+    let secs = unsafe {
+        let mut tm: libc::tm = std::mem::zeroed();
+        (tm.tm_year, tm.tm_mon, tm.tm_mday) = (year - 1900, month - 1, day);
+        (tm.tm_hour, tm.tm_min, tm.tm_sec) = (hour, min, sec);
+        libc::timegm(&mut tm)
+    };
+    let (local, today) = (local_time(secs.max(0) as u64), local_time(slot::now()));
+    match local[..10] == today[..10] {
+        true => local[11..16].to_owned(),
+        false => local[..16].to_owned(),
+    }
+}
+
+/// Where runs of a stage on the same code meet: per stage and code, a lock its runner holds
+/// and the result it leaves (`<key>.lock`, `<key>.json`). Files older than a week go.
+fn turns_dir() -> Result<PathBuf> {
+    let dir = state_dir()?.join("test").join("turns");
+    fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
+    let week = Duration::from_secs(7 * 24 * 3600);
+    for entry in fs::read_dir(&dir).into_iter().flatten().flatten() {
+        let old = entry.metadata().and_then(|meta| meta.modified()).ok();
+        if old.and_then(|old| old.elapsed().ok()).is_some_and(|age| age > week) {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
+    Ok(dir)
+}
+
+/// What another kit's run of the stage on this code left: its status, time and commit.
+#[derive(Serialize, Deserialize)]
+struct Left {
+    status: String,
+    time: String,
+    head: String,
+    log: Option<PathBuf>,
+}
+
+enum Taken {
+    /// This run runs the stage, under the lock, after waiting this long for it.
+    Mine(File, Duration),
+    /// Another run's result, or the wait that ran out.
+    Done(Box<StageResult>),
+}
+
+/// Takes the turn `turn` to run `stage`, waiting within `timeout` while another kit runs it on
+/// the same code, and then reports that run's result. A run that left none, such as one cut
+/// short, hands the turn over.
+fn take_turn(turn: &Path, stage: &Stage, log: &Path, timeout: Duration) -> Result<Taken> {
+    let (asked, since) = (Instant::now(), SystemTime::now());
+    let mut waiting = false;
+    loop {
+        if let Some(lock) = slot::try_lock(&turn.with_extension("lock"))? {
+            let left = || -> Option<Left> {
+                let file = turn.with_extension("json");
+                (fs::metadata(&file).ok()?.modified().ok()? >= since).then_some(())?;
+                serde_json::from_str(&fs::read_to_string(file).ok()?).ok()
+            };
+            return Ok(match left().filter(|left| waiting && passed_or_failed(left)) {
+                Some(left) => Taken::Done(Box::new(theirs(stage, left))),
+                None => Taken::Mine(lock, asked.elapsed()),
+            });
+        }
+        if !waiting {
+            let what = "another kit test runs it on this code; waiting for its result";
+            let _ = writeln!(io::stderr(), "kit: {}: {what}", stage.name);
+            waiting = true;
+        }
+        if process::interrupted() != 0 {
+            bail!("interrupted");
+        }
+        let seconds = asked.elapsed().as_secs_f64();
+        if asked.elapsed() >= timeout {
+            let note = format!("another kit test ran it on this code for {seconds:.0}s");
+            let _ = fs::write(log, format!("kit: {note}\n"));
+            let busy = StageResult {
+                name: stage.name.clone(),
+                status: "failed",
+                seconds,
+                log: Some(log.to_owned()),
+                note: Some(note),
+                recorded: Some("not run"),
+                errors: Vec::new(),
+                via: None,
+            };
+            return Ok(Taken::Done(Box::new(busy)));
+        }
+        thread::sleep(Duration::from_millis(200));
+    }
+}
+
+fn passed_or_failed(left: &Left) -> bool {
+    left.status == "ok" || left.status == "failed"
+}
+
+/// The result another kit's run of `stage` on this code left, as this run's.
+fn theirs(stage: &Stage, left: Left) -> StageResult {
+    if left.status == "ok" {
+        let (time, head, log) = (left.time, left.head, left.log);
+        return stood_on(stage, checks::Via { kind: "reused".to_owned(), time, head, log });
+    }
+    let errors = left.log.as_deref().and_then(|log| capture::error_lines(log, 10).ok());
+    StageResult {
+        name: stage.name.clone(),
+        status: "failed",
+        seconds: 0.0,
+        log: left.log,
+        note: Some("failed in another kit test on this code".to_owned()),
+        recorded: None,
+        errors: errors.unwrap_or_default(),
+        via: None,
+    }
+}
+
+/// Leaves this run's `result` of the stage for runs waiting on `turn`; a result that says
+/// nothing of the code, such as busy slots, is left out.
+fn leave(turn: &Path, result: &StageResult, head: &str) {
+    if result.recorded.is_some() {
+        return;
+    }
+    let status = if result.status == "ok" { "ok" } else { "failed" };
+    let (time, head, log) = (stamp(true), head.to_owned(), result.log.clone());
+    let left = Left { status: status.to_owned(), time, head, log };
+    if let Ok(text) = serde_json::to_string(&left) {
+        let _ = fs::write(turn.with_extension("json"), text);
+    }
+}
+
 fn skipped(stage: &Stage, note: Option<String>) -> StageResult {
     let (name, seconds, recorded) = (stage.name.clone(), 0.0, None);
-    StageResult { name, status: "skipped", seconds, log: None, note, recorded, errors: Vec::new() }
+    let (log, errors, via) = (None, Vec::new(), None);
+    StageResult { name, status: "skipped", seconds, log, note, recorded, errors, via }
 }
 
 /// How many run directories `prune` keeps: `KIT_TEST_KEEP`, by default 20.
@@ -1013,6 +1318,7 @@ fn run_stage(
         note,
         recorded: None,
         errors: Vec::new(),
+        via: None,
     };
     let file = File::create(log).with_context(|| format!("creating {}", log.display()))?;
     let waited = Instant::now();
@@ -1141,6 +1447,7 @@ fn outcome(
         note,
         recorded: None,
         errors: Vec::new(),
+        via: None,
     };
     let what = match (&end, status.code(), status.signal()) {
         (End::Interrupted, ..) => "interrupted".to_owned(),
@@ -1321,6 +1628,7 @@ mod tests {
             note: None,
             recorded: Some(recorded),
             errors: Vec::new(),
+            via: None,
         };
         let runs = stage_runs(&picked, &[cut("unit", "interrupted"), cut("lint", "error")]);
         let statuses: Vec<&str> = runs.iter().map(|run| run.status.as_str()).collect();
