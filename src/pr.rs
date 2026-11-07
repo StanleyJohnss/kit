@@ -11,7 +11,7 @@ use serde_json::{Value, json};
 
 use crate::gitea::{
     self, CloseComment, CommentArgs, Done, Repo, User, comment_command, comments, fetch, git,
-    git_raw, minute, print_comments, read_text, replace_files, replace_once,
+    git_raw, minute, print_comments, read_body_file, read_text, replace_files, replace_once,
 };
 use crate::issue::State;
 use crate::output::{deadline, print_json, usage};
@@ -91,10 +91,11 @@ pub struct UpdateArgs {
     #[arg(action = clap::ArgAction::Set, allow_hyphen_values = true)]
     replace: Option<Vec<String>>,
     /// Replace the one occurrence of the text in this file with the text in --new-file, as
-    /// --replace does; a trailing newline of either file is dropped.
+    /// --replace does; the trailing newlines of either file are dropped.
     #[arg(long, value_name = "OLD", group = "change", requires = "new_file")]
     #[arg(conflicts_with = "replace")]
     old_file: Option<PathBuf>,
+    /// The text that takes the place of the one in --old-file.
     #[arg(long, value_name = "NEW", requires = "old_file")]
     new_file: Option<PathBuf>,
     /// Move the PR onto another base branch.
@@ -707,7 +708,9 @@ fn of_branch(repo: &Repo, branch: &str) -> Result<Option<Pull>> {
 
 fn list(ctx: &Ctx, repo: &Repo, state: State, limit: Option<u64>) -> Result<()> {
     let endpoint = format!("repos/{{owner}}/{{repo}}/pulls?state={}", state.query());
-    let mut pulls: Vec<Listed> = repo.pages(&endpoint)?;
+    // Gitea lists newest first.
+    let mut pulls: Vec<Listed> =
+        repo.pages_up_to(&endpoint, limit.map(|n| n as usize), |_| true)?;
     pulls.sort_by_key(|pr| std::cmp::Reverse(pr.number));
     pulls.truncate(limit.map_or(usize::MAX, |n| n as usize));
     let rows: Vec<Row> = pulls
@@ -782,7 +785,7 @@ fn update(ctx: &Ctx, repo: &Repo, args: UpdateArgs) -> Result<()> {
     // Fetched once for --template and --checks.
     let fetched = (args.template || args.checks).then(|| fetch(&repo.root, base));
     if let Some(file) = &args.body_file {
-        let mut body = read_text(file)?;
+        let mut body = read_body_file(file)?;
         if let Some(fetched) = fetched.as_ref().filter(|_| args.template) {
             let remote_base = match fetched {
                 Ok(remote_base) => remote_base.clone(),

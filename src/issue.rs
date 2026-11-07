@@ -13,7 +13,7 @@ use serde_json::{Value, json};
 use crate::Ctx;
 use crate::gitea::{
     Body, CloseComment, CommentArgs, Done, Repo, User, comment, comment_command, comments, git,
-    minute, optional_text, print_comments, read_text, replace_files, replace_once,
+    minute, optional_text, print_comments, read_body_file, replace_files, replace_once,
 };
 use crate::output::{print_json, usage};
 use crate::shell::quote;
@@ -133,9 +133,10 @@ pub struct EditArgs {
     #[arg(long, value_name = "TEXT", group = "change", allow_hyphen_values = true)]
     tick: Option<String>,
     /// Replace the one occurrence of the text in this file with the text in --new-file, as
-    /// --replace does; a trailing newline of either file is dropped.
+    /// --replace does; the trailing newlines of either file are dropped.
     #[arg(long, value_name = "OLD", group = "change", requires = "new_file")]
     old_file: Option<PathBuf>,
+    /// The text that takes the place of the one in --old-file.
     #[arg(long, value_name = "NEW", requires = "old_file")]
     new_file: Option<PathBuf>,
     /// Replace the whole body with this file's text.
@@ -279,8 +280,10 @@ fn list(
     if let Some(text) = query {
         endpoint.push_str(&format!("&q={}", utf8_percent_encode(text, NON_ALPHANUMERIC)));
     }
-    let mut issues: Vec<Listed> = repo.pages(&endpoint)?;
-    issues.retain(|issue| issue.pull_request.is_none());
+    // Gitea lists newest first, but a search (--query) ranks its own way.
+    let want = limit.filter(|_| query.is_none()).map(|n| n as usize);
+    let mut issues: Vec<Listed> =
+        repo.pages_up_to(&endpoint, want, |issue: &Listed| issue.pull_request.is_none())?;
     issues.sort_by_key(|issue| Reverse(issue.number));
     issues.truncate(limit.map_or(usize::MAX, |n| n as usize));
     if ctx.json {
@@ -326,12 +329,9 @@ fn edit(ctx: &Ctx, repo: &Repo, args: EditArgs) -> Result<()> {
         (body, "replaced", format!("{old:?} with {new:?}"))
     } else if let (Some(old), Some(new)) = (&args.old_file, &args.new_file) {
         let (body, old, new) = replace_files(&issue.body, old, new, issue.number)?;
-        (body, "replaced", format!("{old:?} with {new:?}"))
+        (body, "replaced", format!("{old} bytes with {new} bytes"))
     } else if let Some(file) = &args.body_file {
-        let body = read_text(file)?;
-        if body.trim().is_empty() {
-            return Err(usage(format!("{}: the body file is empty", file.display())));
-        }
+        let body = read_body_file(file)?;
         (body, "rewrote", format!("the body from {}", file.display()))
     } else if let Some(text) = &args.tick {
         let (body, line) = tick(&issue.body, text, issue.number)?;
