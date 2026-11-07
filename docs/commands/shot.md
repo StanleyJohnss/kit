@@ -248,9 +248,10 @@ Flags, with what agents used in ~480 scratch scripts:
   Playwright's `clock.pauseAt` does: each timer, interval and animation frame due by then runs
   once, at that moment, and none runs after. An exception one of them throws is a
   `page error:` warning. Since those timers may start requests, kit then waits up to 3 s more
-  for network idle, 500 ms from the end of the last request, which may have ended before the
-  clock moved (a page with a long poll never gets there, and has a warning), then for fonts and
-  `--settle`, before it hides, unsticks or scrolls anything. A frame drawn from the
+  for network idle: no request in flight for 500 ms counted from when the clock moved, so the
+  requests the timers started have time to be reported (a page with a long poll never gets
+  there, and has a warning; a network with no request since the clock moved has none), then
+  for fonts and `--settle`, before it hides, unsticks or scrolls anything. A frame drawn from the
   `requestAnimationFrame` timestamp or `performance.now()`, which read 10000, is then the same
   in every run, and with `--clock` so is one drawn from `Date`. A frame that counts its
   callbacks still depends on how long the page took to load. A page or same-origin frame
@@ -277,11 +278,9 @@ Flags, with what agents used in ~480 scratch scripts:
   `Math.random` has no seed in kit: a page that draws from it differs between runs unless it
   takes a seed of its own, such as from the URL.
 - `--settle MS` is a fixed pause after the fonts load, and `--settle 0` none. Without it, kit
-  waits until the page holds still: no finite animation or transition on the document's
-  timeline runs, no element or text changes and no element's layout box moves, for two frames
-  in a row, 400 ms at most (the fixed pause kit made before; by hand, agents waited 300 and
-  1500 ms most often). An infinite animation, a scroll-driven one and a transform, which
-  leaves the layout box where it is, do not hold it. `settle` in `[shot]` or a preset is a
+  waits until the page holds still, 400 ms at most (the fixed pause kit made before; by hand,
+  agents waited 300 and 1500 ms most often), as step 3 of "Each capture" below describes, with
+  the pages that need `--settle MS` or `--wait-js`. `settle` in `[shot]` or a preset is a
   fixed pause too. `kit render` keeps the fixed 400 ms pause before `window.ready`.
 - `--format png|jpeg[:Q]`: PNG, or JPEG at quality Q, 80 by default. A `.jpg` or `.jpeg`
   `--out` means JPEG. polyshop shoots its screens in JPEG q66–70
@@ -368,7 +367,19 @@ Each capture:
    `--settle` pause), stops the page's scripts with `--freeze-scripts` and waits for network
    idle, fonts and a still page again, hides the text caret and the `--hide` elements,
    unsticks with `--unstick`, then for
-   each screenshot scrolls to the match with `--selector`, freezes the animations with `--freeze` and takes it;
+   each screenshot scrolls to the match with `--selector`, freezes the animations with `--freeze` and takes it.
+   A still page is one where, for two frames in a row, no finite animation or transition on
+   the document's timeline runs, no element or text of the document changes, the page does
+   not scroll and no layout box moves or resizes: an HTML element's offset box, an SVG
+   element's `getBBox`, the document's scroll size. An infinite animation, a scroll-driven one
+   and a transform do not hold the wait by themselves, but an infinite one that moves layout
+   boxes, such as one of `width` or `top`, holds it to the 400 ms bound. A wait that fails in
+   the page, or a page that draws no frames, gets the fixed 400 ms pause instead. The wait
+   sees none of these, so a page with them needs `--settle MS` or a `--wait-js` expression
+   that is true once it is drawn: content a timer, an idle callback or a worker adds after the
+   page held still; what draws without moving a box (a canvas, WebGL, video, SMIL color or
+   `transform` animations, style sheet rules a script changes); and
+   changes inside shadow roots or iframes, of which only the host's or frame's box counts;
 4. starts over, up to three times, when the dev server reloads the page in between.
 
 The warnings on a file's line are page errors, console errors, horizontal overflow, a network

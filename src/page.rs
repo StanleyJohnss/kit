@@ -52,9 +52,6 @@ impl Settle {
     }
 }
 
-/// How long `--freeze-scripts` waits at least for the reports of requests its timers started.
-const GRACE: Duration = Duration::from_millis(100);
-
 /// How long a step waits for the document request of a page that announced it is leaving: a
 /// `beforeunload` that runs longer, or a leave that never sends one, no longer holds it.
 const LEAVING: Duration = Duration::from_secs(2);
@@ -1572,22 +1569,25 @@ impl Watch {
     }
 
     /// Waits until no request that network idle counts has been in flight for 500 ms, counted
-    /// from the end of the last one even when that came before now, for 3 s at most and not
-    /// past `deadline`, so that a long poll or a request that never ends costs no more; a
-    /// network still busy then is a warning. The reports of requests the clock's timers just
-    /// started get `GRACE` to come in.
+    /// from now at the earliest so that the requests the clock's timers just started have
+    /// time to be reported, for 3 s at most and not past `deadline`, so that a long poll or a
+    /// request that never ends costs no more. A network still busy then is a warning; one
+    /// with no request in flight and none ended since now is idle, however short the wait.
     async fn quiet(&self, deadline: Instant) {
         let start = Instant::now();
         let until = (start + Duration::from_secs(3)).min(deadline.max(start));
         loop {
+            let waited = start.elapsed();
             let quiet = self.net.lock().unwrap().quiet();
-            if quiet.is_some_and(|quiet| quiet >= net::QUIET) && start.elapsed() >= GRACE {
+            if quiet.is_some_and(|quiet| quiet.min(waited) >= net::QUIET) {
                 return;
             }
             if Instant::now() >= until {
-                let warning = "the network was still busy after --freeze-scripts stopped the clock, \
-                               so requests its timers started may be missing";
-                self.warnings.lock().unwrap().push(warning.into());
+                if quiet.is_none_or(|quiet| quiet < waited) {
+                    let warning = "the network was still busy after --freeze-scripts stopped \
+                                   the clock, so requests its timers started may be missing";
+                    self.warnings.lock().unwrap().push(warning.into());
+                }
                 return;
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
@@ -1871,64 +1871,92 @@ async fn settle(
     match load.settle {
         Settle::Pause(pause) => tokio::time::sleep(pause).await,
         Settle::Still => {
-            // The script stops itself at `PAUSE`, after a frame; a page that draws none is
-            // stopped here, so the wait never runs past the fixed pause kit used to make.
+            // The script ends itself at `PAUSE`; the bound here only covers a page that stops
+            // answering. A script that fails makes the fixed pause kit used to make instead.
+            let start = Instant::now();
             let script = format!("{STILL}({})", PAUSE.as_millis());
-            let still = evaluate::<bool>(page, script);
-            if let Ok(still) = tokio::time::timeout(PAUSE, still).await {
-                still?;
+            let still = evaluate::<Option<bool>>(page, script);
+            let failed = match tokio::time::timeout(STILL_BOUND, still).await {
+                Ok(Ok(still)) => still.is_none(),
+                Ok(Err(Stop::Failed(_))) => true,
+                Ok(Err(stop)) => return Err(stop),
+                Err(_) => false,
+            };
+            if failed {
+                tokio::time::sleep(PAUSE.saturating_sub(start.elapsed())).await;
             }
         }
     }
     Ok(())
 }
 
+/// How long kit waits for `STILL`, which ends itself at `PAUSE`, before it goes on without it.
+const STILL_BOUND: Duration = Duration::from_millis(600);
+
 /// `Settle::Still`, a function of the most milliseconds it waits: resolves to true once no
-/// finite animation or transition on the document's timeline runs, no element or text changed
-/// and every element's layout box stayed where it was, for two frames in a row, or to false
-/// when the time ran out first. An infinite animation, a scroll-driven one and a transform
-/// (which leaves the layout box alone) do not hold it. Frames and time come from the
-/// browser's own `requestAnimationFrame` and `performance`, which kit's clock keeps in
-/// `builtins` when it replaces them.
+/// finite animation or transition on the document's timeline runs, no element or text changed,
+/// the page did not scroll and every element's layout box stayed where it was, for two frames
+/// in a row, to false when the time ran out first, and to null when it failed. An infinite
+/// animation, a scroll-driven one and a transform (which leaves the layout box alone) do not
+/// hold it. An SVG element's box is its `getBBox`, which its own transform leaves alone too.
+/// Frames, timers and time come from the browser's own `requestAnimationFrame`, `setTimeout`
+/// and `performance`, which kit's clock keeps in `builtins` when it replaces them. A timer
+/// ends the wait at the bound even when no frame comes, and the wait stops observing then.
 const STILL: &str = "(async (most) => {
+  let observer;
+  let timer;
   const builtins = globalThis.__pwClock?.builtins ?? globalThis;
-  const frame = () => new Promise((resolve) => builtins.requestAnimationFrame(resolve));
-  const clock = builtins.performance;
-  const end = clock.now() + most;
-  const moving = () =>
-    document.getAnimations().some((animation) => {
-      if (animation.playState !== 'running') return false;
-      if (!(animation.timeline instanceof DocumentTimeline)) return false;
-      return animation.effect?.getComputedTiming().endTime !== Infinity;
-    });
-  const layout = () => {
-    const root = document.documentElement;
-    let hash = (root?.scrollWidth ?? 0) * 31 + (root?.scrollHeight ?? 0);
-    for (const node of document.querySelectorAll('*')) {
-      if (!(node instanceof HTMLElement)) continue;
-      for (const value of [node.offsetLeft, node.offsetTop, node.offsetWidth, node.offsetHeight]) {
-        hash = (Math.imul(hash, 31) + value) | 0;
-      }
-    }
-    return hash;
-  };
-  let changed = false;
-  const observer = new MutationObserver(() => (changed = true));
-  const all = { subtree: true, childList: true, attributes: true, characterData: true };
-  observer.observe(document, all);
   try {
+    let over = false;
+    const end = new Promise((resolve) => (timer = builtins.setTimeout(resolve, most)));
+    end.then(() => (over = true));
+    const frame = () =>
+      Promise.race([new Promise((resolve) => builtins.requestAnimationFrame(resolve)), end]);
+    const moving = () =>
+      document.getAnimations().some((animation) => {
+        if (animation.playState !== 'running') return false;
+        if (!(animation.timeline instanceof DocumentTimeline)) return false;
+        return animation.effect?.getComputedTiming().endTime !== Infinity;
+      });
+    const layout = () => {
+      const root = document.documentElement;
+      const scroller = document.scrollingElement;
+      let hash = 0;
+      const add = (value) => (hash = (Math.imul(hash, 31) + Math.round(value * 4)) | 0);
+      [root?.scrollWidth ?? 0, root?.scrollHeight ?? 0, scrollX, scrollY].forEach(add);
+      [scroller?.scrollLeft ?? 0, scroller?.scrollTop ?? 0].forEach(add);
+      for (const node of document.querySelectorAll('*')) {
+        if (node instanceof HTMLElement) {
+          [node.offsetLeft, node.offsetTop, node.offsetWidth, node.offsetHeight].forEach(add);
+        } else if (node instanceof SVGGraphicsElement) {
+          // An engine may refuse the box of an element it does not render.
+          const box = (() => {
+            try { return node.getBBox(); } catch { return null; }
+          })();
+          [box?.x ?? 0, box?.y ?? 0, box?.width ?? 0, box?.height ?? 0].forEach(add);
+        }
+      }
+      return hash;
+    };
+    let changed = false;
+    observer = new MutationObserver(() => (changed = true));
+    const all = { subtree: true, childList: true, attributes: true, characterData: true };
+    observer.observe(document, all);
     let last = layout();
     let still = 0;
-    while (clock.now() < end) {
+    while (true) {
       await frame();
+      if (over) return false;
       const now = layout();
       still = changed || moving() || now !== last ? 0 : still + 1;
       [changed, last] = [false, now];
       if (still === 2) return true;
     }
-    return false;
+  } catch {
+    return null;
   } finally {
-    observer.disconnect();
+    builtins.clearTimeout(timer);
+    observer?.disconnect();
   }
 })";
 
