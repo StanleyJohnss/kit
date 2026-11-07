@@ -64,6 +64,8 @@ pub struct Auth {
     plain: Vec<(String, String)>,
     /// The origins of the run's browsed targets, as URLs with the path `/`.
     targets: Vec<url::Url>,
+    /// The hosts the run's steps open besides the targets'.
+    opened: Vec<String>,
     /// localStorage items, each origin's.
     storage: Storage,
 }
@@ -75,7 +77,7 @@ pub fn read(flag: &Flag) -> Result<Option<Auth>> {
     let Some(path) = &flag.auth else { return Ok(None) };
     let file = path.display().to_string();
     let fail = |what: &str| usage(format!("--auth {file}: {what}"));
-    ignored(path).map_err(|what| fail(&what))?;
+    ignored(path).map_err(|why| why.fail(format!("--auth {file}: {why}")))?;
     let text = std::fs::read_to_string(path).map_err(|error| fail(&error.to_string()))?;
     let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
     let mut auth = Auth {
@@ -83,6 +85,7 @@ pub fn read(flag: &Flag) -> Result<Option<Auth>> {
         stored: Vec::new(),
         plain: Vec::new(),
         targets: Vec::new(),
+        opened: Vec::new(),
         storage: Vec::new(),
     };
     let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs_f64();
@@ -136,10 +139,39 @@ pub fn read(flag: &Flag) -> Result<Option<Auth>> {
     Ok(Some(auth))
 }
 
+/// Why `ignored` refused a file: git does not ignore it or cannot be asked (exit 2), or git is
+/// missing (exit 3). Its text says which.
+pub(crate) struct Unasked {
+    missing: bool,
+    why: String,
+}
+
+impl std::fmt::Display for Unasked {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
+        formatter.write_str(&self.why)
+    }
+}
+
+impl Unasked {
+    fn cannot(why: impl std::fmt::Display) -> Unasked {
+        let why = format!("kit cannot ask git whether it ignores the file: {why}");
+        Unasked { missing: false, why }
+    }
+
+    /// `message`, which should hold the refusal's text, as an error that exits 2, or 3 when
+    /// git is missing.
+    pub(crate) fn fail(&self, message: String) -> anyhow::Error {
+        match self.missing {
+            true => crate::output::missing(message),
+            false => usage(message),
+        }
+    }
+}
+
 /// Refuses a file in a git repository that git does not ignore, which a commit would publish.
 /// Only git's "not a git repository (or any of the parent directories)" lets a file through
-/// unasked; any other failure, git missing included, is refused, since kit cannot ask git.
-pub(crate) fn ignored(path: &Path) -> Result<(), String> {
+/// unasked; any other failure is refused, since kit cannot ask git.
+pub(crate) fn ignored(path: &Path) -> Result<(), Unasked> {
     let path = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     let (Some(dir), Some(name)) = (path.parent(), path.file_name()) else { return Ok(()) };
     ignored_in(dir, name.to_str())
@@ -147,43 +179,41 @@ pub(crate) fn ignored(path: &Path) -> Result<(), String> {
 
 /// `ignored` for the file `name` in `dir`, which need not exist yet. Inside a repository, a
 /// name git cannot be asked about (None: not UTF-8) is refused too.
-fn ignored_in(dir: &Path, name: Option<&str>) -> Result<(), String> {
+fn ignored_in(dir: &Path, name: Option<&str>) -> Result<(), Unasked> {
     let dir = if dir.as_os_str().is_empty() { Path::new(".") } else { dir };
-    let cannot = |why: &str| format!("kit cannot ask git whether it ignores the file: {why}");
-    let toplevel = git(dir, &["rev-parse", "--show-toplevel"]).map_err(|why| cannot(&why))?;
+    let toplevel = git(dir, &["rev-parse", "--show-toplevel"])?;
     if !toplevel.status.success() {
         let said = String::from_utf8_lossy(&toplevel.stderr);
         // A .git that names a missing repository says "not a git repository: PATH".
         let outside = "not a git repository (or any of the parent directories)";
         return match said.contains(outside) {
             true => Ok(()),
-            false => Err(cannot(said.trim())),
+            false => Err(Unasked::cannot(said.trim())),
         };
     }
-    let Some(name) = name else { return Err(cannot("its name is not UTF-8")) };
+    let Some(name) = name else { return Err(Unasked::cannot("its name is not UTF-8")) };
     // `./` keeps a name that starts with `:` from reading as pathspec magic.
-    let asked = git(dir, &["check-ignore", "-q", "--", &format!("./{name}")]);
-    match asked.map_err(|why| cannot(&why))?.status.code() {
+    match git(dir, &["check-ignore", "-q", "--", &format!("./{name}")])?.status.code() {
         Some(0) => Ok(()),
-        Some(1) => Err("inside a git repository that does not ignore it; keep session files \
-                        where git ignores them, such as runtime/ or the job's tmp folder"
-            .into()),
-        _ => Err(cannot("git check-ignore failed")),
+        Some(1) => Err(Unasked {
+            missing: false,
+            why: "inside a git repository that does not ignore it; keep session files where \
+                  git ignores them, such as runtime/ or the job's tmp folder"
+                .into(),
+        }),
+        _ => Err(Unasked::cannot("git check-ignore failed")),
     }
 }
 
-/// git's answer in `dir`, in English, about the repository `dir` is in rather than one that
-/// GIT_DIR, GIT_WORK_TREE or GIT_INDEX_FILE name.
-fn git(dir: &Path, args: &[&str]) -> Result<std::process::Output, String> {
-    let mut command = std::process::Command::new("git");
-    command.current_dir(dir).args(args).env("LC_ALL", "C");
-    for name in ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE"] {
-        command.env_remove(name);
-    }
-    // The tests' repositories see no global or system ignore files.
-    #[cfg(test)]
-    command.env("GIT_CONFIG_GLOBAL", "/dev/null").env("GIT_CONFIG_NOSYSTEM", "1");
-    command.output().map_err(|error| format!("git: {error}"))
+/// git's answer in `dir` about the repository `dir` is in, as `project::git_here` asks.
+fn git(dir: &Path, args: &[&str]) -> Result<std::process::Output, Unasked> {
+    let output = crate::project::git_here(dir).args(args).output();
+    output.map_err(|error| match error.kind() {
+        std::io::ErrorKind::NotFound => {
+            Unasked { missing: true, why: "git is not installed".into() }
+        }
+        _ => Unasked::cannot(format!("git: {error}")),
+    })
 }
 
 /// Refuses what the browser would refuse or never send: names and values as `cookie_problem`
@@ -398,6 +428,41 @@ impl Auth {
         Ok(())
     }
 
+    /// Adds the hosts of `urls`, the pages a steps file opens, to the session hosts, which
+    /// the stored cookies and localStorage go to; the `{name: value}` cookies stay on the
+    /// targets'.
+    pub fn opens<'a>(&mut self, urls: impl IntoIterator<Item = &'a str>) {
+        let urls = urls.into_iter().filter_map(|url| url::Url::parse(url).ok());
+        let hosts = urls.filter(|url| matches!(url.scheme(), "http" | "https"));
+        for host in hosts.filter_map(|url| url.host_str().map(str::to_owned)) {
+            if !self.opened.contains(&host) {
+                self.opened.push(host);
+            }
+        }
+    }
+
+    /// Whether `host` is one of the session hosts or of their site family: the run's browsed
+    /// hosts (targets, servers, the pages a steps file opens) and, for one of three labels or
+    /// more that is not an IP address or localhost, its parent (the host without its first
+    /// label) and every host under the parent. Stored cookies, localStorage and site check's
+    /// HTTP rules all follow it.
+    pub fn bound(&self, host: &str) -> bool {
+        let host = host.trim_start_matches('.').to_ascii_lowercase();
+        let targets = self.targets.iter().filter_map(|target| target.host_str());
+        let mut session = targets.chain(self.opened.iter().map(String::as_str));
+        session.any(|session| {
+            let labels = session.split('.').count();
+            let named = session.parse::<std::net::IpAddr>().is_err()
+                && !session.starts_with('[')
+                && session != "localhost";
+            let parent = (named && labels >= 3).then(|| session.split_once('.')).flatten();
+            host == session
+                || parent.is_some_and(|(_, parent)| {
+                    host == parent || host.ends_with(&format!(".{parent}"))
+                })
+        })
+    }
+
     /// The cookies a fresh tab of `engine` gets before its first page: the stored ones the
     /// browser sends one of the targets, as Playwright sets them, and the plain ones HttpOnly
     /// and host-only on each target's host.
@@ -409,8 +474,8 @@ impl Auth {
                 cookies.push(host_cookie(&from, engine, url, (name, value), true)?);
             }
         }
-        cookies.extend(self.stored.iter().filter(|stored| self.browsed(stored)).map(|stored| {
-            Cookie {
+        cookies.extend(self.stored.iter().filter(|stored| self.bound(&stored.domain)).map(
+            |stored| Cookie {
                 url: String::new(),
                 domain: Some(stored.domain.clone()),
                 path: stored.path.clone(),
@@ -420,25 +485,32 @@ impl Auth {
                 http_only: stored.http_only,
                 expires: stored.expires,
                 same_site: stored.same_site,
-            }
-        }));
+            },
+        ));
         Ok(cookies)
     }
 
-    /// Whether the browser sends `stored` to one of the targets' hosts, its own or a parent
-    /// domain's; a cookie of another site is never set.
-    fn browsed(&self, stored: &Stored) -> bool {
-        self.targets.iter().any(|target| stored.on(target.host_str().unwrap_or_default()))
+    /// Whether the localStorage of `origin` is the session's: its host is `bound`.
+    fn seeded(&self, origin: &str) -> bool {
+        let host = url::Url::parse(origin).ok();
+        host.is_some_and(|url| url.host_str().is_some_and(|host| self.bound(host)))
     }
 
     /// The session, bound for the last time, as the tabs share it; a warning counts the stored
-    /// cookies of other hosts, which no tab gets.
+    /// cookies and localStorage origins of other sites, which no tab gets.
     pub fn ready(self) -> Arc<Auth> {
-        let other = self.stored.iter().filter(|stored| !self.browsed(stored)).count();
-        if other > 0 {
-            let s = if other == 1 { "" } else { "s" };
-            let file = &self.file;
-            eprintln!("kit: warning: --auth {file}: left out {other} cookie{s} of other hosts");
+        let cookies = self.stored.iter().filter(|stored| !self.bound(&stored.domain)).count();
+        let origins = self.storage.iter().filter(|(origin, _)| !self.seeded(origin)).count();
+        let plural = |count: usize, what: &str| match count {
+            0 => None,
+            1 => Some(format!("1 {what}")),
+            _ => Some(format!("{count} {what}s")),
+        };
+        let parts = [plural(cookies, "cookie"), plural(origins, "localStorage origin")];
+        let parts: Vec<String> = parts.into_iter().flatten().collect();
+        if !parts.is_empty() {
+            let (file, parts) = (&self.file, parts.join(" and "));
+            eprintln!("kit: warning: --auth {file}: left out {parts} of other sites");
         }
         Arc::new(self)
     }
@@ -461,7 +533,7 @@ impl Auth {
         let plain = self.plain.iter().any(|(plain, _)| plain == name)
             && self.targets.iter().any(|target| target.host_str() == Some(host));
         let named = |stored: &&Stored| stored.name == name && stored.on(host);
-        plain || self.stored.iter().filter(named).any(|stored| self.browsed(stored))
+        plain || self.stored.iter().filter(named).any(|stored| self.bound(&stored.domain))
     }
 
     /// Each origin's script that sets its localStorage items, run in every frame before the
@@ -469,7 +541,8 @@ impl Auth {
     /// script once a top document of that origin commits, so the items go to the first one
     /// alone, and a value the page changes or clears later stays as the page left it.
     pub fn seeds(&self) -> Vec<(String, String)> {
-        let seeds = self.storage.iter().filter(|(_, items)| !items.is_empty());
+        let seeds = self.storage.iter();
+        let seeds = seeds.filter(|(origin, items)| !items.is_empty() && self.seeded(origin));
         seeds
             .map(|(origin, items)| {
                 let items = items
@@ -486,6 +559,15 @@ impl Auth {
             })
             .collect()
     }
+}
+
+/// Warns that the localStorage seed of `origin` stays in a tab, so its next top document gets
+/// the file's items again.
+pub fn undropped(origin: &str) {
+    eprintln!(
+        "kit: warning: could not drop the localStorage seed of {origin}; its next page starts \
+         from the file again"
+    );
 }
 
 /// The origin of a top document at `url`, as `seeds` names it; None for one without an http

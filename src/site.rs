@@ -900,9 +900,9 @@ enum Fetch {
 /// --live), or on any origin when the page names none, moves onto the origin the page has, as
 /// a sitemap's URLs do. `base`'s user name and password go to its origin and to the same host
 /// and port upgraded from http to https; the `[page]` cookies go where the browser sends them,
-/// and `--auth`'s session never goes. Under `--auth` the links on `base`'s host and the
-/// made-up page are not asked, since their answers would be a guest's: the first report gets
-/// a note that counts the links.
+/// and `--auth`'s session never goes. Under `--auth` the made-up page is not asked, and a link
+/// on a session host (`Auth::bound`), asked as a guest, is a problem only for 404, 410, 5xx
+/// or a failure; the first report gets a note that counts the ones with another status.
 fn fetched(
     base: &Url,
     reports: &mut Vec<Report>,
@@ -955,13 +955,8 @@ fn fetched(
         })
         .collect();
     let (mut jobs, mut seen) = (Vec::new(), HashSet::new());
-    // Under --auth, the pages of base's host need the session, which kit's requests never carry.
-    let session = |url: &Url| setup.auth.is_some() && url.host() == base.host();
-    let mut unasked = HashSet::new();
     let mut add = |url: Url, fetch| {
-        if fetch == Fetch::Link && session(&url) {
-            unasked.insert(url);
-        } else if seen.insert((url.clone(), fetch)) {
+        if seen.insert((url.clone(), fetch)) {
             jobs.push((url, fetch));
         }
     };
@@ -990,12 +985,6 @@ fn fetched(
     if process::interrupted() != 0 {
         bail!("interrupted");
     }
-    if let (false, Some(first)) = (unasked.is_empty(), reports.first_mut()) {
-        let host = &base[url::Position::BeforeHost..url::Position::AfterPort];
-        let (count, s) = (unasked.len(), if unasked.len() == 1 { "" } else { "s" });
-        let why = "--auth pages need the session";
-        first.notes.push(format!("{count} link{s} on {host} not checked over HTTP: {why}"));
-    }
     let answers: HashMap<&(Url, Fetch), _> = jobs.iter().zip(answers).collect();
     let answer = |url: &Url, fetch| answers.get(&(url.clone(), fetch)).cloned();
     // A path on base's origin, as the output prints pages; another origin's URL in full.
@@ -1003,14 +992,27 @@ fn fetched(
         true => url[url::Position::BeforePath..].to_owned(),
         false => bare(url).to_string(),
     };
+    // Under --auth a session host's pages answer kit's guest requests as a guest: only a page
+    // that is gone or failing counts.
+    let session = |url: &Url| {
+        let auth = setup.auth.as_ref();
+        auth.is_some_and(|auth| url.host_str().is_some_and(|host| auth.bound(host)))
+    };
+    let counted = |status: Option<u16>| {
+        status.is_none_or(|status| matches!(status, 404 | 410) || status >= 500)
+    };
+    let mut guest = HashSet::new();
     for ((report, found), image) in reports.iter_mut().zip(&found).zip(&images) {
         for (href, link) in &found.links {
             let Some(url) = on_site(href).filter(|_| !loaded.contains(href.as_str())) else {
                 continue;
             };
-            if let Some((_, Some(problem))) = answer(&url, Fetch::Link) {
-                report.problems.push(format!("link: {link} -> {}: {problem}", shown(&url)));
+            let Some((status, Some(problem))) = answer(&url, Fetch::Link) else { continue };
+            if session(&url) && !counted(status) {
+                guest.insert(url);
+                continue;
             }
+            report.problems.push(format!("link: {link} -> {}: {problem}", shown(&url)));
         }
         match image {
             None if found.og.as_deref() == Some("") => {
@@ -1024,6 +1026,13 @@ fn fetched(
                 }
             }
         }
+    }
+    if let (false, Some(first)) = (guest.is_empty(), reports.first_mut()) {
+        let (count, s) = (guest.len(), if guest.len() == 1 { "" } else { "s" });
+        let why = "only 404, 410, 5xx and failures count";
+        first
+            .notes
+            .push(format!("{count} link{s} on session hosts asked without the session: {why}"));
     }
     if let Some((url, _)) = jobs.iter().find(|(_, fetch)| *fetch == Fetch::Missing) {
         let mut report = Report::new(bare(url).as_str());

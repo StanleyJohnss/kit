@@ -731,6 +731,7 @@ fn plan(ctx: &Ctx, args: Args) -> Result<Plan> {
             [url.as_str()].into_iter().chain(other.as_ref().map(|o| o.url.as_str())),
             &engines,
         )?;
+        auth.opens(steps.iter().flat_map(|steps| steps.urls()));
     }
     setup.auth = auth.map(page::auth::Auth::ready);
     let load = Load {

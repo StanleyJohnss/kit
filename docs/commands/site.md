@@ -168,11 +168,14 @@ kit: problems on 4 of 22 pages
   (where the cookies are Secure), only to https or loopback URLs on it. `[page] setup` is not
   replayed for these requests, so a link that needs the login a setup step makes gets the
   answer a guest gets. `--auth`'s session never goes with them either, so a link to
-  `/logout` cannot end it, and under `--auth` kit asks neither the links on the browsed
-  host nor the made-up page, whose answers would be a guest's; the browser views still
-  check those pages. The first page gets one note instead, with a count and no URLs:
-  `3 links on 127.0.0.1:8080 not checked over HTTP: --auth pages need the session`. Links
-  to other hosts are asked as before. A GET that
+  `/logout` cannot end it. Under `--auth` kit does not ask the made-up page, and a link on a
+  session host (the browsed host and its site family, as "Common flags and files" of
+  docs/commands.md defines them) is a problem only when it answers 404, 410 or 5xx or fails
+  to load: any other status, such as a 401 or a 403 a guest gets, goes into one note on the
+  first page, with a count and no URLs: `3 links on session hosts asked without the
+  session: only 404, 410, 5xx and failures count`. A site that answers guests 404 for its
+  signed-in pages shows them as broken links. Links to other hosts are asked as before. A
+  GET that
   answers 5xx or 429, or fails to connect or send other than
   by a timeout, is asked a second time, since a busy site fails some of 8 requests at once;
   after a 5xx or 429 kit waits for its `Retry-After` when that is 5 seconds or less, else 1

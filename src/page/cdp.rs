@@ -405,7 +405,8 @@ impl Tab {
 
     /// Adds the localStorage script of each origin `auth` has items for, first, so it runs
     /// before the page's other scripts, and drops it once a top document of the origin commits.
-    /// A script that could not be dropped seeds the next top document of its origin again.
+    /// A script that could not be dropped seeds the next top document of its origin again, with
+    /// a warning.
     async fn seed(&self, auth: &super::auth::Auth) -> Result<()> {
         let mut seeds = std::collections::HashMap::new();
         for (origin, script) in auth.seeds() {
@@ -421,8 +422,13 @@ impl Tab {
             while let Some(event) = navigated.next().await {
                 let frame = &event.frame;
                 let origin = super::auth::origin(&frame.url).filter(|_| frame.parent_id.is_none());
-                if let Some(id) = origin.and_then(|origin| seeds.remove(&origin)) {
-                    let _ = page.execute(RemoveScriptToEvaluateOnNewDocumentParams::new(id)).await;
+                let Some((origin, id)) = origin.and_then(|origin| seeds.remove_entry(&origin))
+                else {
+                    continue;
+                };
+                let removed = page.execute(RemoveScriptToEvaluateOnNewDocumentParams::new(id));
+                if removed.await.is_err() {
+                    super::auth::undropped(&origin);
                 }
                 if seeds.is_empty() {
                     break;

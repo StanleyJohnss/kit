@@ -206,12 +206,19 @@ transcript study AGENTS.md describes.
     `origins` (entries of one origin merge, a later item winning), set before the page's
     scripts, `[page] init` included, in the first top document of each origin a tab shows,
     after a redirect or a click to another origin too; a value the page renews or clears
-    later, at a logout, stays as the page left it;
+    later, at a logout, stays as the page left it. A first document that cannot run the
+    script, such as one a CSP sandbox keeps from storage, uses it up all the same;
   - a Netscape cookie file as `curl -c` or Python's `MozillaCookieJar` writes it,
     `#HttpOnly_` lines included; an expiry of 0 or none is a session cookie.
 
-  A stored cookie goes only to the browsed hosts: one whose domain is such a host or a
-  parent domain of it. kit leaves out the others with one warning that counts them. Each
+  Stored cookies and localStorage go only to the session hosts: the browsed hosts (the
+  target, the servers of `--serve` and `--compare`, every page a steps file opens) and their
+  site family, which for a host of three labels or more that is not an IP address or
+  `localhost` is its parent (the host without its first label) and every host under it, so
+  `app.example.com` takes cookies of `example.com` and `api.example.com`. On a three-label
+  public suffix such as `example.co.uk` the family is the whole suffix. A cookie goes in when
+  its domain, without the leading dot, is in that set, an origin's localStorage when its host
+  is; kit leaves out the others with one warning that counts them. Each
   tab gets the cookies once, before its first page, so a cookie the site renews stays
   renewed in that tab. Within one call every new tab starts again from the file, so a site
   that rotates refresh tokens (each refresh replaces the token and revokes the old one) may
@@ -228,9 +235,11 @@ transcript study AGENTS.md describes.
   a host-only domain. A target that is a file exits 2 too: a session needs an http or https
   page. Session files hold secrets: kit prints none of their values or cookie names, in
   text, `--json`, errors or warnings. A FILE inside a git repository that git does not
-  ignore exits 2, and so does one kit cannot ask git about (git missing, a broken `.git`,
-  a name that is not UTF-8); only git's "not a git repository" lets a file through
-  unasked. Keep it in `runtime/` or the job's tmp folder.
+  ignore exits 2, and so does one kit cannot ask git about (a broken `.git`, dubious
+  ownership, a name that is not UTF-8); without git it exits 3. kit asks git in the file's
+  folder, across filesystems and without the `GIT_DIR`, `GIT_WORK_TREE`, `GIT_INDEX_FILE`
+  and `GIT_CEILING_DIRECTORIES` of its environment, and only git's "not a git repository"
+  lets a file through unasked. Keep it in `runtime/` or the job's tmp folder.
 - The browser commands share one Chromium per machine, one per executable, switches (the proxy
   among them) and rendering environment: `TZ`, `LANG`, `LANGUAGE`, `LC_*` and `FONTCONFIG_*`,
   which Chromium takes from the command that starts it, so a command with other values gets a

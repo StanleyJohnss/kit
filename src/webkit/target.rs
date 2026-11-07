@@ -280,6 +280,9 @@ pub(super) struct Inner {
     pub scripts: Vec<(String, String)>,
     /// `--auth`'s localStorage script of each origin no top document of the tab has shown yet.
     seeds: Vec<(String, String)>,
+    /// Each target's turn to be sent the bootstrap script: whoever holds it reads the source
+    /// and sends it, so an older source never overtakes a newer one.
+    sending: HashMap<String, Arc<tokio::sync::Mutex<()>>>,
     pub added: u64,
     /// Whether the tab has routes, so every target pauses its requests.
     pub intercepting: bool,
@@ -372,8 +375,13 @@ impl State {
         *lock(&self.view) = view;
     }
 
-    /// The bootstrap script every target gets: Playwright's prelude, the page scripts, then
-    /// the scripts added since.
+    /// The lock that orders the bootstrap scripts sent to `target`.
+    fn sending(&self, target: &str) -> Arc<tokio::sync::Mutex<()>> {
+        self.lock().sending.entry(target.to_owned()).or_default().clone()
+    }
+
+    /// The bootstrap script every target gets: `--auth`'s localStorage seeds still due,
+    /// Playwright's prelude, the page scripts, then the scripts added since.
     pub(super) fn source(&self, inner: &Inner) -> String {
         let added: Vec<String> = inner.scripts.iter().map(|(_, script)| script.clone()).collect();
         let seeds: Vec<String> = inner.seeds.iter().map(|(_, script)| script.clone()).collect();
@@ -422,6 +430,7 @@ impl State {
             "Target.targetDestroyed" => {
                 if let Some(target) = params["targetId"].as_str() {
                     inner.targets.remove(target);
+                    inner.sending.remove(target);
                     inner.prepared.remove(target);
                     inner.documents.remove(target);
                     let inside = format!("{target} ");
@@ -434,11 +443,13 @@ impl State {
                 let origin = params["frame"]["url"].as_str().and_then(page::auth::origin);
                 let before = inner.seeds.len();
                 inner.seeds.retain(|(seeded, _)| Some(seeded) != origin.as_ref());
-                if inner.seeds.len() < before {
+                if let Some(origin) = origin.filter(|_| inner.seeds.len() < before) {
                     let (pipe, state) = (pipe.clone(), self.clone());
                     let deadline = Instant::now() + Duration::from_secs(5);
                     tokio::spawn(async move {
-                        let _ = bootstrap(&pipe, &state, deadline).await;
+                        if bootstrap(&pipe, &state, deadline).await.is_err() {
+                            page::auth::undropped(&origin);
+                        }
                     });
                 }
                 if let (Some(target), Some(document)) =
@@ -500,6 +511,8 @@ impl State {
         deadline: Instant,
     ) -> Result<Document> {
         let View { width, height, dpr, mobile, dark } = self.view();
+        let turn = self.sending(target);
+        let _turn = turn.lock().await;
         // The main frame comes in getResourceTree's answer, sent right after Page.enable.
         const TREE: usize = 1;
         let mut calls = vec![
@@ -692,12 +705,11 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 /// `Tab::bootstrap` for the tab of `state`.
 pub(super) async fn bootstrap(pipe: &Pipe, state: &State, deadline: Instant) -> Result<()> {
     let proxy = state.proxy.get().context("WebKit has not created the page")?;
-    let (source, targets) = {
-        let inner = state.lock();
-        (state.source(&inner), inner.targets.iter().cloned().collect::<Vec<_>>())
-    };
+    let targets = state.lock().targets.iter().cloned().collect::<Vec<_>>();
     let send = async |target: String| {
-        let params = json!({ "source": source });
+        let turn = state.sending(&target);
+        let _turn = turn.lock().await;
+        let params = json!({ "source": state.source(&state.lock()) });
         let method = "Page.setBootstrapScript";
         match pipe.call_target(proxy, &target, method, params, deadline).await {
             Err(error) if !format!("{error:#}").contains(MISSING) => Err(error),
