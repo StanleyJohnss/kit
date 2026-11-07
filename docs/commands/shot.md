@@ -58,7 +58,7 @@ docs/commands/dev.md has the details. One line on stderr says which:
 
 ```
 $ kit shot --pages --serve --out /tmp/pages
-kit: web http://localhost:44451/ ready after 2.2s, stays up 10 min after its last use (kit dev stop)
+kit: web http://localhost:44451/ ready after 2.2s, stays up 10m after its last use (kit dev stop)
 /tmp/pages/index-1440.png 1440x900 12 KB
 /tmp/pages/pricing-1440.png 1440x900 13 KB
 $ kit shot --serve /pricing --out /tmp/pages
@@ -115,7 +115,7 @@ other usage errors do, before kit makes the output folders or starts a server.
 
 ```
 $ kit shot --pages --serve --compare main~4
-kit: web http://localhost:34205/ ready after 7.0s, stays up 10 min after its last use (kit dev stop)
+kit: web http://localhost:34205/ ready after 7.0s, stays up 10m after its last use (kit dev stop)
 kit: pnpm install --frozen-lockfile
 kit: web at main~4 http://localhost:42939/ ready after 7.6s, kit stops it after the run
 .../compare-main-4/diff/account-sign-in-1440-diff.png 1440x900 19 KB  261317 of 1296000 pixels (20.16%) differ by more than 24, box 0,14 1440x886; 885110 more by 24 or less

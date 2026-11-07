@@ -214,7 +214,8 @@ It
   prints (`--json`: its object), builds nothing and exits 1; a previous candidate stays as it
   was;
 - replaces kit's previous candidate at the same path, a detached worktree of this repository,
-  with `git worktree remove --force --force`; it refuses with exit 2, removing nothing, when
+  with `git worktree remove --force --force`, after stopping its dev servers (a line on stderr
+  for each; one that does not stop keeps it, and kit exits 1); it refuses with exit 2, removing nothing, when
   the current directory is inside it, or when the folder there is no worktree of this
   repository or has a branch checked out;
 - a failing bootstrap command exits 1 and leaves the candidate in place;
@@ -228,7 +229,8 @@ It
 ```
 
 `kit task land NAME` and `--drop` remove the task's candidate, the detached worktree at that
-path for NAME, by force, when they remove the task's worktree or it has none, and print
+path for NAME, by force, when they remove the task's worktree or it has none, after its dev
+servers stop as the task's worktree's do (a server that does not stop keeps it), and print
 `deleted candidate PATH`; when the task's worktree stays, or the current directory is inside
 the candidate, they print `kept candidate PATH` with the reason. A candidate of a task whose
 worktree went outside kit stays until `git worktree remove --force` or the next candidate of
@@ -260,10 +262,15 @@ recently updated one in any state, and
   (Gitea's merge commit from `kit pr merge --update`) is fetched from `refs/pull/N/head`;
   `git worktree remove` runs without `--force`, so changes and untracked files keep it, but
   ignored files in it (`.env`, `runtime/`, `node_modules/`) are deleted with it;
-- stops, just before it removes the worktree, the dev servers that run in it or a folder of it
-  (`kit dev start` or `--serve`, warm or kept), as `kit dev stop` does, and removes their logs
-  and locks, with a line `stopped dev server NAME pid PID` each, or `kept` with the error for
-  one kit could not stop; a worktree that stays keeps its servers;
+- stops, once nothing else keeps the worktree (it has no changes or untracked files, which
+  `git worktree remove` would refuse), the dev servers that run in it or a folder of it
+  (`kit dev start` or `--serve`, warm or kept), as `kit dev stop` does, each under its start
+  flock, which it holds until the worktree has gone so no `--serve` starts it again meanwhile
+  (one that is starting is waited for, up to 120 seconds), and removes their logs and locks,
+  with a line `stopped dev server NAME pid PID` each. A server kit could not stop, or one whose
+  pidfile it cannot read (named by its pidfile, `dev-HASH-NAME`, when HASH is that of the
+  worktree's project root), gets a `kept` line saying how to stop it, and keeps the worktree;
+  a worktree that stays for any reason keeps its servers;
 - keeps any other worktree with the branch checked out, at whatever path, with a `kept` line
   naming it, and then keeps the local branch and `runtime/NAME/` too;
 - deletes the local branch only after `git merge-base --is-ancestor` finds it in

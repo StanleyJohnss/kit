@@ -1187,10 +1187,12 @@ fn step(action: &'static str, what: impl Into<String>, reason: Option<String>) -
 /// Removes the task's worktree only when its HEAD is in the merged work, the PR's head or the
 /// local base branch, so the worktree of a later task with the same name stays; otherwise the
 /// reason it stays. A worktree whose folder was deleted loses only git's entry. The dev servers
-/// that run in it stop first, each with a step.
+/// of the project in its folder `dir` stop first, each with a step, and only once nothing else
+/// keeps the worktree.
 fn remove_worktree(
     root: &Path,
     worktree: &Worktree,
+    dir: &Path,
     evidence: &Evidence,
     steps: &mut Vec<Step>,
 ) -> Result<(), String> {
@@ -1213,21 +1215,56 @@ fn remove_worktree(
     if git(root, &["merge-base", "--is-ancestor", head, &merged]).is_err() {
         return Err(format!("HEAD {head} is not in {what}"));
     }
-    stop_servers(&worktree.path, steps);
-    let path = worktree.path.to_string_lossy();
-    git(root, &["worktree", "remove", &path]).map(drop).map_err(|error| error.to_string())
+    // `git worktree remove` refuses a worktree with changes or untracked files, whose servers
+    // then stay up with it.
+    if fs::symlink_metadata(&worktree.path).is_ok() {
+        let status = git(&worktree.path, &["status", "--porcelain", "--untracked-files=all"]);
+        if !status.map_err(|error| error.to_string())?.is_empty() {
+            return Err("it has changes or untracked files".into());
+        }
+    }
+    remove_stopped(root, &worktree.path, dir, false, steps)
 }
 
-/// Stops the dev servers that run in the worktree at `path` before it goes, a `stopped` step
-/// each, or `kept` for one kit could not stop.
-fn stop_servers(path: &Path, steps: &mut Vec<Step>) {
-    for (server, stopped) in crate::dev::stop_under(path) {
+/// Stops the dev servers that run in the worktree at `path`, of the project in its folder
+/// `dir`, then removes it, by force with `force`: a `stopped` step for each server. A server
+/// that may still run, or whose pidfile kit cannot read, gets a `kept` step and keeps the
+/// worktree, and the error says so. No server starts there until the worktree has gone.
+fn remove_stopped(
+    root: &Path,
+    path: &Path,
+    dir: &Path,
+    force: bool,
+    steps: &mut Vec<Step>,
+) -> Result<(), String> {
+    let stopping = crate::dev::stop_under(path, dir);
+    let mut running = Vec::new();
+    for (server, stopped) in &stopping.servers {
         let what = format!("dev server {server}");
         steps.push(match stopped {
             Ok(_) => step("stopped", what, None),
-            Err(error) => step("kept", what, Some(error)),
+            Err(error) => {
+                running.push(server.as_str());
+                step("kept", what, Some(error.clone()))
+            }
         });
     }
+    let removed = if running.is_empty() {
+        let path = path.to_string_lossy();
+        let mut remove = vec!["worktree", "remove"];
+        if force {
+            remove.extend(["--force", "--force"]);
+        }
+        remove.push(&path);
+        git(root, &remove).map(drop).map_err(|error| error.to_string())
+    } else {
+        let running = running.join(", ");
+        Err(format!(
+            "its dev server {running} did not stop: stop it as its line says, then run this again"
+        ))
+    };
+    stopping.finish();
+    removed
 }
 
 /// `path` without `.` and with each `..` dropping the part before it, by spelling alone.
@@ -1422,7 +1459,8 @@ fn land(
         }
         Some(worktree) => {
             let what = worktree.path.display().to_string();
-            let (removed, stays) = match remove_worktree(root, &worktree, &evidence, &mut steps) {
+            let removed = remove_worktree(root, &worktree, &task.dir, &evidence, &mut steps);
+            let (removed, stays) = match removed {
                 Ok(()) => {
                     task.remove_empty_parents(cwd);
                     (step("deleted", what, None), false)
@@ -1536,10 +1574,7 @@ fn discard(
             };
             let removed = match worktree_kept {
                 Some(reason) => Err(reason),
-                None => {
-                    stop_servers(&worktree.path, &mut steps);
-                    git(root, &["worktree", "remove", &path]).map_err(|e| e.to_string())
-                }
+                None => remove_stopped(root, &worktree.path, &task.dir, false, &mut steps),
             };
             let (removed, stays) = match removed {
                 Ok(_) => {
@@ -1978,7 +2013,8 @@ fn candidate(ctx: &Ctx, base: &Base, name: Option<&str>, onto: Option<&str>) -> 
     let commit = git(root, &commit_tree)?;
 
     let cwd = std::env::current_dir().context("reading the current directory")?;
-    replace_candidate(root, path, &cwd)?;
+    let dir = &project.dir;
+    replace_candidate(root, path, dir, &cwd)?;
     let path_text = path.to_string_lossy();
     let mut add = vec!["worktree", "add", "-q", "--detach"];
     if !config.sparse.is_empty() {
@@ -1986,7 +2022,6 @@ fn candidate(ctx: &Ctx, base: &Base, name: Option<&str>, onto: Option<&str>) -> 
     }
     add.extend([path_text.as_ref(), commit.as_str()]);
     git(root, &add)?;
-    let dir = &project.dir;
     let of = format!("the candidate {}", short(&commit));
     let folder = Folder { dir, of: &of, hint: "commit it" };
     let prepared = prepare(path, &commit, &config.sparse, &folder, &config.bootstrap, false);
@@ -2028,9 +2063,10 @@ fn candidate_path(root: &Path, name: &str) -> Result<PathBuf> {
 }
 
 /// Removes kit's previous candidate at `path`, a detached worktree of the repository at `root`,
-/// by force: it is kit's scratch. Exits 2, removing nothing, when the folder there is no
-/// worktree of the repository, has a branch checked out, or holds `cwd`.
-fn replace_candidate(root: &Path, path: &Path, cwd: &Path) -> Result<()> {
+/// by force: it is kit's scratch. Its dev servers, of the project in its folder `dir`, stop
+/// first. Exits 2, removing nothing, when the folder there is no worktree of the repository,
+/// has a branch checked out, or holds `cwd`.
+fn replace_candidate(root: &Path, path: &Path, dir: &Path, cwd: &Path) -> Result<()> {
     let text = path.display();
     let Some(old) = worktrees(root)?.into_iter().skip(1).find(|worktree| worktree.at(path)) else {
         if fs::symlink_metadata(path).is_ok() {
@@ -2044,46 +2080,54 @@ fn replace_candidate(root: &Path, path: &Path, cwd: &Path) -> Result<()> {
     if resolved(cwd).starts_with(resolved(&old.path)) {
         return Err(usage(format!("the current directory is inside the candidate {text}")));
     }
-    force_remove(root, &old.path)
+    let mut steps = Vec::new();
+    let removed = remove_stopped(root, &old.path, dir, true, &mut steps);
+    for step in steps {
+        let reason = step.reason.map(|reason| format!(": {reason}")).unwrap_or_default();
+        eprintln!("kit: {} {} of the previous candidate{reason}", step.action, step.what);
+    }
+    removed.map_err(|error| anyhow!("the previous candidate {text} stays: {error}"))
 }
 
-/// `git worktree remove --force --force`: changes, untracked files and a lock go with it.
-fn force_remove(root: &Path, path: &Path) -> Result<()> {
-    git(root, &["worktree", "remove", "--force", "--force", &path.to_string_lossy()]).map(drop)
-}
-
-/// Removes the task's candidate, by force, along with the task's worktree; it stays when that
-/// worktree stays (`worktree_stays`) or when it holds `cwd`.
-fn remove_candidate(task: &Task, cwd: &Path, worktree_stays: bool) -> Option<Step> {
+/// Removes the task's candidate, by force, along with the task's worktree, after its dev
+/// servers; it stays when that worktree stays (`worktree_stays`) or when it holds `cwd`.
+fn remove_candidate(task: &Task, cwd: &Path, worktree_stays: bool) -> Vec<Step> {
     // Without a state directory kit made no candidate.
-    let path = candidate_path(&task.root, &task.name).ok()?;
-    remove_candidate_at(&task.root, &path, cwd, worktree_stays)
+    let Ok(path) = candidate_path(&task.root, &task.name) else { return Vec::new() };
+    remove_candidate_at(&task.root, &path, &task.dir, cwd, worktree_stays)
 }
 
-/// `remove_candidate` for the candidate at `path`: none when git lists no detached worktree
-/// there.
-fn remove_candidate_at(root: &Path, path: &Path, cwd: &Path, stays: bool) -> Option<Step> {
+/// `remove_candidate` for the candidate at `path`, of the project in its folder `dir`: no
+/// steps when git lists no detached worktree there.
+fn remove_candidate_at(root: &Path, path: &Path, dir: &Path, cwd: &Path, stays: bool) -> Vec<Step> {
     let list = match worktrees(root) {
         Ok(list) => list,
         Err(error) => {
             let what = format!("candidate {}", path.display());
-            return Some(step("kept", what, Some(format!("{error:#}"))));
+            return vec![step("kept", what, Some(format!("{error:#}")))];
         }
     };
     let found = list.into_iter().skip(1).find(|worktree| worktree.at(path));
-    let candidate = found.filter(|worktree| worktree.branch.is_none())?;
+    let Some(candidate) = found.filter(|worktree| worktree.branch.is_none()) else {
+        return Vec::new();
+    };
     let what = format!("candidate {}", candidate.path.display());
+    let mut steps = Vec::new();
     let reason = if stays {
         "the task's worktree stays".to_owned()
     } else if resolved(cwd).starts_with(resolved(&candidate.path)) {
         "the current directory is inside it".to_owned()
     } else {
-        match force_remove(root, &candidate.path) {
-            Ok(()) => return Some(step("deleted", what, None)),
-            Err(error) => format!("{error:#}"),
+        match remove_stopped(root, &candidate.path, dir, true, &mut steps) {
+            Ok(()) => {
+                steps.push(step("deleted", what, None));
+                return steps;
+            }
+            Err(error) => error,
         }
     };
-    Some(step("kept", what, Some(reason)))
+    steps.push(step("kept", what, Some(reason)));
+    steps
 }
 #[cfg(test)]
 mod tests {
@@ -2212,6 +2256,25 @@ mod tests {
     }
 
     #[test]
+    fn land_keeps_a_worktree_whose_dev_server_it_cannot_stop() {
+        let fixture = fixture("unread", true);
+        let root = fs::canonicalize(&fixture.worktree).unwrap();
+        let key = format!("{}{}-web", crate::dev::PREFIX, crate::project::root_hash(&root));
+        let pids = crate::project::state_dir().unwrap().join("pids");
+        let pidfile = pids.join(format!("{key}.json"));
+        fs::create_dir_all(&pids).unwrap();
+        fs::write(&pidfile, "not a record").unwrap();
+        let steps = fixture.land(true);
+        fs::remove_file(&pidfile).unwrap();
+        let steps = steps.unwrap();
+        let kept = |what: &str| {
+            steps.iter().any(|step| step.action == "kept" && step.what.ends_with(what))
+        };
+        assert!(kept(&format!("dev server {key}")) && kept("t1"));
+        assert!(fixture.worktree.exists());
+    }
+
+    #[test]
     fn candidate_is_replaced_and_removed_only_at_its_path() {
         let fixture = fixture("cand", true);
         let (root, dir) = (&fixture.task.root, &fixture.dir);
@@ -2223,12 +2286,13 @@ mod tests {
         // A folder that is no worktree, or a worktree with a branch, is not kit's candidate.
         fs::create_dir_all(&path).unwrap();
         fs::write(path.join("keep"), "x").unwrap();
-        assert!(usage(replace_candidate(root, &path, dir).unwrap_err()));
+        let top = Path::new("");
+        assert!(usage(replace_candidate(root, &path, top, dir).unwrap_err()));
         assert!(path.join("keep").exists());
         fs::remove_dir_all(&path).unwrap();
         run(root, &["worktree", "add", "-q", "-b", "other", text, "main"]);
-        assert!(usage(replace_candidate(root, &path, dir).unwrap_err()));
-        assert!(remove_candidate_at(root, &path, dir, false).is_none());
+        assert!(usage(replace_candidate(root, &path, top, dir).unwrap_err()));
+        assert!(remove_candidate_at(root, &path, top, dir, false).is_empty());
         run(root, &["worktree", "remove", text]);
         // The previous candidate goes with its changes, unless it holds the current directory;
         // another detached worktree stays.
@@ -2237,16 +2301,16 @@ mod tests {
         }
         fs::write(path.join("work"), "changed\n").unwrap();
         fs::write(path.join("new"), "x").unwrap();
-        assert!(usage(replace_candidate(root, &path, &path).unwrap_err()));
-        replace_candidate(root, &path, dir).unwrap();
+        assert!(usage(replace_candidate(root, &path, top, &path).unwrap_err()));
+        replace_candidate(root, &path, top, dir).unwrap();
         assert!(!path.exists() && plain.join("work").exists());
         // land's removal: kept while the task's worktree stays, else removed with its changes.
         run(root, &["worktree", "add", "-q", "--detach", text, "main"]);
         fs::write(path.join("new"), "x").unwrap();
         let what = format!("candidate {}", fs::canonicalize(&path).unwrap().display());
-        let kept = remove_candidate_at(root, &path, dir, true).unwrap();
+        let kept = remove_candidate_at(root, &path, top, dir, true).pop().unwrap();
         assert_eq!((kept.action, &kept.what), ("kept", &what));
-        let removed = remove_candidate_at(root, &path, dir, false).unwrap();
+        let removed = remove_candidate_at(root, &path, top, dir, false).pop().unwrap();
         assert_eq!((removed.action, removed.what), ("deleted", what));
         assert!(!path.exists() && plain.join("work").exists());
         assert!(run(root, &["worktree", "list"]).contains("plain"));

@@ -123,6 +123,9 @@ struct Server {
     idle: Option<u64>,
     /// Seconds until it stops for being idle; null when it is kept or in use.
     stops_in: Option<u64>,
+    /// No use file records its last use, so its keeper keeps it until the next use.
+    #[serde(skip)]
+    unknown: bool,
     log: PathBuf,
 }
 
@@ -200,7 +203,17 @@ fn up(project: &Project, root: &Path, name: &str, timeout: u64, mut life: Life) 
     let deadline = deadline(Duration::from_secs(timeout))?;
     if let Some(mut record) = process::read(&key)? {
         let running = record.running();
-        let again = if running { restart(&record, &wanted) } else { None };
+        let mut again = if running { restart(&record, &wanted) } else { None };
+        // A server another kit command uses stays as it is: stopping it would fail that command.
+        if let Some(why) = again
+            && in_use(&key)
+        {
+            let url = record.url.as_deref().unwrap_or("-");
+            note(&format!(
+                "kit: {name} {url} {why}, but another kit command uses it: kit uses it as it is"
+            ));
+            again = None;
+        }
         match (running, &record.url) {
             (true, Some(url)) if again.is_none() => {
                 let url = format!("{}{ready}", url.trim_end_matches('/'));
@@ -266,13 +279,23 @@ fn up(project: &Project, root: &Path, name: &str, timeout: u64, mut life: Life) 
     let spawned = process::spawn(&key, &shell, root, &log, Some(&url), Some(port_slot.file()));
     let mut record = spawned?;
     let begun = Instant::now();
-    let using = using(&key)?;
+    // The command goes into the pidfile now, so a later call that finds this start cut off
+    // still sees it change.
+    record.spec = Some(wanted);
+    let using = process::save(&key, &record).and_then(|()| using(&key));
+    let using = match using {
+        Ok(using) => using,
+        Err(error) => {
+            process::stop(&key, GRACE)?;
+            return Err(error);
+        }
+    };
     let ready = format!("http://localhost:{port}{ready}");
     ready_or_stop(&key, &record, &ready, deadline, timeout)?;
     // Only a server that answered keeps the record: on an error the slot drops unclaimed and
     // empties it.
     port_slot.claim(record.pid, &format!("{name} dev server"), root);
-    (record.idle, record.spec) = (life.idle(), Some(wanted));
+    record.idle = life.idle();
     mark_ready(&key, &mut record)?;
     Ok(Up { key, record, started: Some(begun.elapsed()), lock, using })
 }
@@ -300,6 +323,11 @@ fn using(key: &str) -> Result<File> {
     file.lock_shared().with_context(|| format!("locking {}", path.display()))?;
     used(&file);
     Ok(file)
+}
+
+/// Whether a kit command uses server `key` now: it holds the use lock.
+fn in_use(key: &str) -> bool {
+    idle_for(key).is_some_and(|(_, in_use)| in_use)
 }
 
 /// Records a use of the server whose use lock is `file`, in the file's modification time.
@@ -333,8 +361,10 @@ fn kit_exe() -> Result<String> {
 }
 
 /// `kit dev keep KEY -- COMMAND`: leads the server's process group, runs COMMAND in it and
-/// exits when COMMAND does. While its pidfile records an idle time, it stops the group once
-/// no kit command has used the server for that long and none uses it.
+/// exits with COMMAND's code once the server's processes have all ended, those COMMAND left
+/// running included. While its pidfile records an idle time, it stops the server once no kit
+/// command has used it for that long and none uses it. A SIGTERM, as `kit dev stop` sends the
+/// group, stops the server the same way.
 fn keep(args: KeepArgs) -> Result<()> {
     // On Linux the server's orphaned descendants come to the keeper, which reaps them and so
     // sees when all of them have ended.
@@ -343,14 +373,22 @@ fn keep(args: KeepArgs) -> Result<()> {
     unsafe {
         libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1);
     }
+    // Before the start, so no signal ends the keeper without its server; exec resets the
+    // handlers in COMMAND.
+    process::catch_signals();
     let (program, rest) = args.command.split_first().context("an empty command")?;
     let child = Process::new(program).args(rest).spawn();
     let child = i32::try_from(child.with_context(|| format!("starting {program}"))?.id())?;
     let me = i32::try_from(std::process::id())?;
     let (begun, mut seen, mut checked) = (Instant::now(), false, Instant::now());
+    let mut code = None;
     loop {
-        if let Some(code) = reap(child) {
+        let running = reap(child, &mut code);
+        if let Some(code) = code.filter(|_| !left(me, running)) {
             std::process::exit(code);
+        }
+        if process::interrupted() != 0 {
+            retire(&args.key, me, Vec::new());
         }
         if checked.elapsed() >= KEEPER_CHECK {
             checked = Instant::now();
@@ -360,7 +398,7 @@ fn keep(args: KeepArgs) -> Result<()> {
                     if let Some(idle) = record.idle.filter(|_| record.ready)
                         && let Some(locks) = idle_locks(&args.key, Duration::from_secs(idle))
                     {
-                        println!("kit: unused for {}, stopping", idle_text(idle));
+                        println!("kit: unused for {}, stopping", age(idle));
                         retire(&args.key, me, locks);
                     }
                 }
@@ -377,20 +415,95 @@ fn keep(args: KeepArgs) -> Result<()> {
     }
 }
 
-/// Reaps the keeper's ended children; the exit code to end with once `child` has ended.
-fn reap(child: i32) -> Option<i32> {
+/// Reaps the keeper's ended children and puts `child`'s exit code in `code` once it has ended;
+/// whether a child of the keeper still runs.
+fn reap(child: i32, code: &mut Option<i32>) -> bool {
     loop {
         let mut status = 0;
         // SAFETY: WNOHANG returns at once and writes only into `status`.
         let pid = unsafe { libc::waitpid(-1, &mut status, libc::WNOHANG) };
-        if pid <= 0 {
-            return None;
+        if pid == 0 {
+            return true;
+        }
+        if pid < 0 {
+            // ECHILD: no child left; EINTR: a signal came, so look again later.
+            return std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR);
         }
         if pid == child {
-            return Some(match libc::WIFEXITED(status) {
+            *code = Some(match libc::WIFEXITED(status) {
                 true => libc::WEXITSTATUS(status),
                 false => 128 + libc::WTERMSIG(status),
             });
+        }
+    }
+}
+
+/// Whether a process of the server the keeper `me` leads is left, given whether a child of the
+/// keeper still `running`. On Linux every descendant whose parent ended is the keeper's child;
+/// elsewhere one may be left in the group without being its child.
+fn left(me: i32, running: bool) -> bool {
+    running || (cfg!(not(target_os = "linux")) && group_others(me))
+}
+
+/// Whether the process group `me` leads has a process other than `me`.
+#[cfg(target_os = "macos")]
+fn group_others(me: i32) -> bool {
+    let mut pids = [0 as libc::pid_t; 256];
+    let size = libc::c_int::try_from(std::mem::size_of_val(&pids)).unwrap_or(0);
+    // SAFETY: the buffer holds `size` bytes of pids, which the call fills in.
+    let bytes = unsafe { libc::proc_listpgrppids(me, pids.as_mut_ptr().cast(), size) };
+    let count = usize::try_from(bytes).unwrap_or(0) / std::mem::size_of::<libc::pid_t>();
+    pids.iter().take(count).any(|&pid| pid > 0 && pid != me)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn group_others(_me: i32) -> bool {
+    false
+}
+
+/// The keeper's children that left its group `me`, the subreaper's orphans among them, each
+/// with the group it leads, or None when it joined a group it does not lead.
+#[cfg(target_os = "linux")]
+fn strays(me: i32) -> Vec<(i32, Option<i32>)> {
+    let Ok(entries) = fs::read_dir("/proc") else { return Vec::new() };
+    let mut found = Vec::new();
+    for entry in entries.flatten() {
+        let Some(pid) = entry.file_name().to_str().and_then(|name| name.parse::<i32>().ok()) else {
+            continue;
+        };
+        let Ok(stat) = fs::read_to_string(format!("/proc/{pid}/stat")) else { continue };
+        // After the command name in parentheses: the state, the parent and the group.
+        let Some((_, rest)) = stat.rsplit_once(')') else { continue };
+        let mut fields = rest.split_whitespace().skip(1).map(|field| field.parse::<i32>().ok());
+        let (Some(Some(parent)), Some(Some(group))) = (fields.next(), fields.next()) else {
+            continue;
+        };
+        if parent == me && group != me {
+            found.push((pid, (group == pid).then_some(group)));
+        }
+    }
+    found
+}
+
+#[cfg(not(target_os = "linux"))]
+fn strays(_me: i32) -> Vec<(i32, Option<i32>)> {
+    Vec::new()
+}
+
+/// Sends `signal` to the keeper's children outside its group `me` that `done` does not list
+/// yet, the whole group of one that leads its own, else the child alone, and lists them there.
+fn signal_strays(me: i32, signal: i32, done: &mut Vec<i32>) {
+    for (pid, group) in strays(me) {
+        if done.contains(&pid) {
+            continue;
+        }
+        done.push(pid);
+        match group {
+            Some(group) => process::signal_group(group, signal),
+            // SAFETY: kill has no memory effects; a process that is gone gives ESRCH.
+            None => unsafe {
+                libc::kill(pid, signal);
+            },
         }
     }
 }
@@ -410,39 +523,34 @@ fn idle_locks(key: &str, idle: Duration) -> Option<Vec<File>> {
     (since >= idle).then(|| vec![start, use_lock])
 }
 
-/// Ends the keeper's group: SIGTERM to the server, SIGKILL after `GRACE` or once its processes
-/// have ended, and the pidfile removed in between. The keeper holds `locks` until it dies with
-/// the group, so no start begins before the server has gone.
+/// Ends the server the keeper `me` leads: SIGTERM to its group and to its children outside it
+/// (the groups they lead), SIGKILL once its processes have ended or after `GRACE`, and the pidfile
+/// removed in between. The keeper holds `locks` until it dies with the group, so no start
+/// begins before the server has gone.
 fn retire(key: &str, me: i32, locks: Vec<File>) -> ! {
     // SAFETY: ignoring SIGTERM only keeps the keeper alive through its own signal.
     unsafe { libc::signal(libc::SIGTERM, libc::SIG_IGN) };
+    let mut termed = Vec::new();
+    signal_strays(me, libc::SIGTERM, &mut termed);
     process::signal_group(me, libc::SIGTERM);
     let deadline = Instant::now() + GRACE;
-    while Instant::now() < deadline {
-        let mut status = 0;
-        // SAFETY: WNOHANG returns at once and writes only into `status`.
-        let pid = unsafe { libc::waitpid(-1, &mut status, libc::WNOHANG) };
-        // No children left: on Linux, none of the server's descendants either.
-        if pid < 0 {
-            break;
-        }
-        if pid == 0 {
-            thread::sleep(Duration::from_millis(50));
+    let (mut code, mut rounds) = (None, 0u32);
+    while left(me, reap(0, &mut code)) && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(50));
+        // A process of the server in a group of its own becomes the keeper's child once its
+        // parent has ended.
+        rounds += 1;
+        if rounds.is_multiple_of(5) {
+            signal_strays(me, libc::SIGTERM, &mut termed);
         }
     }
     let _ = process::forget(key, me);
     let _ = std::io::stdout().flush();
+    // The group last: the keeper dies with it.
+    signal_strays(me, libc::SIGKILL, &mut Vec::new());
     process::signal_group(me, libc::SIGKILL);
     drop(locks);
     std::process::exit(0)
-}
-
-/// `600` as `10 min`, `45` as `45 s`.
-fn idle_text(seconds: u64) -> String {
-    match seconds {
-        60.. if seconds.is_multiple_of(60) => format!("{} min", seconds / 60),
-        _ => format!("{seconds} s"),
-    }
 }
 
 /// `KIT_DEV_IDLE`: the seconds a server `--serve` starts stays up after its last use.
@@ -461,8 +569,6 @@ pub struct Served {
     pub url: String,
     /// The pidfile name of a server kit started in a temporary worktree.
     key: Option<String>,
-    /// The lock that keeps other starts waiting while kit uses a server it started there.
-    lock: Option<File>,
     /// The lock that marks the server in use.
     using: Option<File>,
 }
@@ -473,6 +579,8 @@ struct Started {
     name: String,
     /// In a temporary worktree: its log and lock go with it.
     temporary: bool,
+    /// The start lock, which keeps other starts waiting while kit uses the server.
+    lock: File,
 }
 
 /// The servers `--serve` started, for `stop_served`.
@@ -534,9 +642,10 @@ pub fn serve_in(
             // not stop.
             if at.is_some()
                 && let Ok(key) = key(root, name)
+                && let Ok(Some(lock)) = try_lock(&key)
             {
                 match process::stop(&key, GRACE) {
-                    Ok(_) => remove_files(&key),
+                    Ok(_) => remove_files(&key, &lock),
                     Err(stop) => note(&format!(
                         "kit: warning: stopping {name}: {stop:#}; its log and lock stay"
                     )),
@@ -547,19 +656,17 @@ pub fn serve_in(
     };
     let (seen, base) = (up.seen(), up.record.url.clone().unwrap_or_default());
     // Built before anything else can fail, so a server kit started is stopped on any error.
-    let mut served = Served { url: String::new(), key: None, lock: None, using: Some(up.using) };
+    let mut served = Served { url: String::new(), key: None, using: Some(up.using) };
     let line = match (up.started, life) {
         (Some(_), Life::Run) => {
             let (key, name, temporary) = (up.key.clone(), name.to_owned(), at.is_some());
-            served_keys().push(Started { key, name, temporary });
+            served_keys().push(Started { key, name, temporary, lock: up.lock });
             served.key = Some(up.key);
-            served.lock = Some(up.lock);
             format!("{seen}, kit stops it after the run")
         }
         (Some(_), _) => match up.record.idle {
             Some(idle) => {
-                let idle = idle_text(idle);
-                format!("{seen}, stays up {idle} after its last use (kit dev stop)")
+                format!("{seen}, stays up {} after its last use (kit dev stop)", age(idle))
             }
             None => format!("{seen}, stays up until kit dev stop"),
         },
@@ -596,56 +703,132 @@ fn stop_started(started: Started) {
         note(&format!("kit: warning: stopping {}: {error:#}", started.name));
     }
     if started.temporary {
-        remove_files(&started.key);
+        remove_files(&started.key, &started.lock);
     }
 }
 
 /// Stops the servers that run in the folder at `path`, a temporary worktree a killed kit left,
 /// and removes their files: their key is that worktree's, which no later call names.
 pub fn stop_in(path: &Path) {
-    for (key, stopped) in stop_under(path) {
+    let stopping = stop_under(path, Path::new(""));
+    for (key, stopped) in &stopping.servers {
         if let Err(error) = stopped {
             note(&format!("kit: warning: stopping {key}: {error}"));
         }
     }
+    stopping.finish();
 }
 
-/// Stops the servers that run in the folder at `path` or below, a worktree about to go, and
-/// removes their logs and locks. Gives each server's `NAME pid PID` (the pidfile name for one
-/// kit cannot read) and the pid it stopped, or why it could not; a server that had ended
-/// already is left out.
-pub fn stop_under(path: &Path) -> Vec<(String, Result<i32, String>)> {
-    let Ok(keys) = process::list(PREFIX) else { return Vec::new() };
-    let real = fs::canonicalize(path).unwrap_or_else(|_| path.to_owned());
-    let mut stopped = Vec::new();
-    for key in keys {
-        let Ok(Some(record)) = process::read(&key) else { continue };
-        let cwd = fs::canonicalize(&record.cwd).unwrap_or_else(|_| record.cwd.clone());
-        if !record.cwd.starts_with(path) && !cwd.starts_with(&real) {
-            continue;
-        }
-        let running = record.running();
-        let what = format!("{} pid {}", key.get(PREFIX.len() + 17..).unwrap_or(&key), record.pid);
-        match process::stop(&key, GRACE) {
-            Ok(_) => {
-                remove_files(&key);
-                if running {
-                    stopped.push((what, Ok(record.pid)));
-                }
-            }
-            Err(error) => stopped.push((what, Err(format!("{error:#}")))),
+/// The servers `stop_under` stopped, or could not, in a worktree about to go.
+pub struct Stopping {
+    /// Each server's `NAME pid PID`, or its pidfile name when kit cannot read the pidfile, and
+    /// the pid kit stopped, or why the server may still run and how to stop it; a server that
+    /// had ended already is left out.
+    pub servers: Vec<(String, Result<i32, String>)>,
+    /// The start locks of the servers that are gone, held so none starts again before the
+    /// worktree has gone.
+    held: Vec<(String, File)>,
+}
+
+impl Stopping {
+    /// Removes the logs, use files and start locks of the servers that are gone, and lets the
+    /// starts that waited for them go on; call it once the worktree has gone, or stays.
+    pub fn finish(self) {
+        for (key, lock) in self.held {
+            remove_files(&key, &lock);
         }
     }
-    stopped
 }
 
-/// Removes the log, the start lock and the use file of the server `key` names.
-fn remove_files(key: &str) {
+/// Stops the servers that run in the folder at `path` or below, a worktree about to go whose
+/// project is in its folder `dir`, each under its start lock, so a start waits until it has
+/// gone. A pidfile kit cannot read counts when its name holds the hash of that project's root.
+pub fn stop_under(path: &Path, dir: &Path) -> Stopping {
+    let mut stopping = Stopping { servers: Vec::new(), held: Vec::new() };
+    let Ok(keys) = process::list(PREFIX) else { return stopping };
+    let real = fs::canonicalize(path).unwrap_or_else(|_| path.to_owned());
+    // A join with an empty folder would add a slash the project root lacks.
+    let root = |top: &Path| match dir.as_os_str().is_empty() {
+        true => root_hash(top),
+        false => root_hash(&top.join(dir)),
+    };
+    let hashes = [root(path), root(&real)];
+    let under = |record: &Record| {
+        let cwd = fs::canonicalize(&record.cwd).unwrap_or_else(|_| record.cwd.clone());
+        record.cwd.starts_with(path) || cwd.starts_with(&real)
+    };
+    let unreadable = |key: &str, error: anyhow::Error| {
+        let pidfile = state_dir().map(|state| state.join("pids").join(format!("{key}.json")));
+        let pidfile = pidfile.map(|path| path.display().to_string()).unwrap_or_default();
+        format!(
+            "kit cannot read its pidfile: {error:#}; remove {pidfile} once its server has ended"
+        )
+    };
+    for key in keys {
+        let name = key.get(PREFIX.len() + 17..).unwrap_or(&key);
+        match process::read(&key) {
+            Ok(Some(record)) if under(&record) => {}
+            Ok(_) => continue,
+            Err(error) => {
+                let ours = key.get(PREFIX.len()..PREFIX.len() + 16);
+                if ours.is_some_and(|hash| hashes.iter().any(|ours| ours == hash)) {
+                    stopping.servers.push((key.clone(), Err(unreadable(&key, error))));
+                }
+                continue;
+            }
+        }
+        let wait = Instant::now() + Duration::from_secs(START_TIMEOUT);
+        let lock = match lock(&key, name, wait, START_TIMEOUT) {
+            Ok(lock) => lock,
+            Err(error) => {
+                stopping.servers.push((name.to_owned(), Err(format!("{error:#}"))));
+                continue;
+            }
+        };
+        // Read again under the lock: a start or a stop may have replaced it meanwhile.
+        let record = match process::read(&key) {
+            Ok(Some(record)) => record,
+            Ok(None) => {
+                stopping.held.push((key, lock));
+                continue;
+            }
+            Err(error) => {
+                stopping.servers.push((key.clone(), Err(unreadable(&key, error))));
+                continue;
+            }
+        };
+        let running = record.running();
+        let what = format!("{name} pid {}", record.pid);
+        match process::stop(&key, GRACE) {
+            Ok(_) => {
+                if running {
+                    stopping.servers.push((what, Ok(record.pid)));
+                }
+                stopping.held.push((key, lock));
+            }
+            Err(error) => {
+                let cwd = record.cwd.display();
+                let how = format!("stop it with kit dev stop {name} in {cwd}");
+                let how = format!("{how}, or end its process group {}", record.pgid);
+                stopping.servers.push((what, Err(format!("{error:#}; {how}"))));
+            }
+        }
+    }
+    stopping
+}
+
+/// Removes the log, the use file and the start lock of the server `key` names, which has gone,
+/// while kit holds its start lock `lock`: no command uses a server it cannot start, and a start
+/// waiting for the lock takes the next lock file (see `try_lock`).
+fn remove_files(key: &str, lock: &File) {
     if let Ok(state) = state_dir() {
         let _ = fs::remove_file(state.join("logs").join(format!("{key}.log")));
         let pids = state.join("pids");
-        let _ = fs::remove_file(pids.join(format!("{key}.lock")));
         let _ = fs::remove_file(pids.join(format!("{key}.used")));
+        let path = pids.join(format!("{key}.lock"));
+        if slot::still_at(lock, &path) {
+            let _ = fs::remove_file(path);
+        }
     }
 }
 
@@ -814,10 +997,14 @@ fn ls(ctx: &Ctx, all: bool) -> Result<()> {
         groups.insert(record.pgid, name.to_owned());
         let mut server = server(name, &record);
         if let Some(limit) = record.idle {
-            let (since, in_use) = idle_for(&key).unwrap_or_default();
-            if !in_use {
-                server.idle = Some(since.as_secs());
-                server.stops_in = Some(limit.saturating_sub(since.as_secs()));
+            // Without a use file the keeper keeps the server until a command uses it again.
+            server.unknown = true;
+            if let Some((since, in_use)) = idle_for(&key) {
+                server.unknown = false;
+                if !in_use {
+                    server.idle = Some(since.as_secs());
+                    server.stops_in = Some(limit.saturating_sub(since.as_secs()));
+                }
             }
         }
         servers.push(server);
@@ -840,6 +1027,7 @@ fn ls(ctx: &Ctx, all: bool) -> Result<()> {
         let uptime = server.uptime.map_or("-".into(), age);
         let life = match (server.idle_limit, server.idle, server.stops_in) {
             (None, _, _) => "until kit dev stop".into(),
+            (Some(_), _, _) if server.unknown => "idle unknown, kept until its next use".into(),
             (Some(_), Some(idle), Some(left)) => {
                 format!("idle {}, stops in {}", age(idle), age(left))
             }
@@ -873,6 +1061,7 @@ fn server(name: &str, record: &Record) -> Server {
         idle_limit: record.idle,
         idle: None,
         stops_in: None,
+        unknown: false,
         log: record.log.clone(),
     }
 }
@@ -928,7 +1117,13 @@ fn try_lock(key: &str) -> Result<Option<File>> {
     let path = state_dir()?.join("pids").join(format!("{key}.lock"));
     let dir = path.parent().context("a lock without a directory")?;
     fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
-    slot::try_lock(&path)
+    loop {
+        let Some(lock) = slot::try_lock(&path)? else { return Ok(None) };
+        // A stop that removed the lock file while kit took it leaves the next one at the path.
+        if slot::still_at(&lock, &path) {
+            return Ok(Some(lock));
+        }
+    }
 }
 
 /// The command template of server `name`, None when kit has to guess it, and its ready path.
