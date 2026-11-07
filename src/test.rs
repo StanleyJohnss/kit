@@ -331,6 +331,9 @@ struct StageResult {
     /// The pass a `reused` or `carried` stage stands on.
     #[serde(skip)]
     via: Option<checks::Via>,
+    /// The stage ran out of its timeout.
+    #[serde(skip)]
+    timed_out: bool,
 }
 
 /// Whether a stage's status counts as a pass: it ran and passed, or a pass on this code or
@@ -657,21 +660,27 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
                             None => (None, Duration::ZERO),
                         };
                         let left = timeout.saturating_sub(waited);
+                        let short = |what: &str| {
+                            let (left, waited) = (left.as_secs(), waited.as_secs());
+                            format!(
+                                "{what} {left}s left after waiting {waited}s for another kit test"
+                            )
+                        };
+                        // Too little time after a wait to try the code: the stage did not run.
+                        let floor = (timeout / 20).max(Duration::from_secs(1));
+                        if !waited.is_zero() && left < floor {
+                            return Ok(not_run(stage, &log, waited.as_secs_f64(), short("only")));
+                        }
                         let mut result = match upload {
                             Some(upload) => {
                                 upload.run_stage(stage, &log, &key, lock_key, vars, left)
                             }
                             None => run_stage(stage, root, &log, &key, lock_key, vars, left),
                         }?;
-                        // Cut short by the wait, not by the code: the stage did not run.
-                        if !waited.is_zero() && timed_out(&result) {
-                            let (waited, left) = (waited.as_secs(), left.as_secs());
-                            let note = format!(
-                                "the {left}s left after waiting {waited}s for another kit test ran \
-                                 out"
-                            );
-                            let _ = writeln!(io::stderr(), "kit: {}: {note}", stage.name);
-                            result.note = Some(note);
+                        // Cut short by the wait rather than by the code: the stage did not run. A
+                        // timeout with nearly the whole budget is the code's, as in any run.
+                        if !waited.is_zero() && result.timed_out && left < timeout.mul_f64(0.9) {
+                            result.note = Some(short("ran out of the"));
                             result.recorded = Some("not run");
                             result.errors.clear();
                         }
@@ -706,9 +715,18 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
                     let cut = if process::interrupted() != 0 { "interrupted" } else { "error" };
                     let recorded = Some(cut);
                     let (status, seconds) = ("failed", 0.0);
-                    let via = None;
-                    let failed =
-                        StageResult { name, status, seconds, log, note, recorded, errors, via };
+                    let (via, timed_out) = (None, false);
+                    let failed = StageResult {
+                        name,
+                        status,
+                        seconds,
+                        log,
+                        note,
+                        recorded,
+                        errors,
+                        via,
+                        timed_out,
+                    };
                     done[index] = Some(failed);
                     continue;
                 }
@@ -984,6 +1002,7 @@ fn stood_on(stage: &Stage, via: checks::Via) -> StageResult {
         recorded: None,
         errors: Vec::new(),
         via: Some(via),
+        timed_out: false,
     }
 }
 
@@ -1050,8 +1069,8 @@ fn held_lock(path: &Path) -> Result<Held> {
     Ok(if same { Held::Mine(lock) } else { Held::Gone })
 }
 
-/// What another kit's run of the stage on this code left: its status (`ok`, `failed` or `not
-/// run`), time and commit.
+/// What another kit's run of the stage on this code left: its status (`ok` or `failed`), time
+/// and commit.
 #[derive(Serialize, Deserialize)]
 struct Left {
     status: String,
@@ -1069,7 +1088,7 @@ enum Taken {
 
 /// Takes the turn `turn` to run `stage`, waiting within `timeout` while another kit runs it on
 /// the same code, and then reports that run's result. A run that left none, such as one cut
-/// short, hands the turn over.
+/// short or one that could not run the stage, hands the turn over.
 fn take_turn(turn: &Path, stage: &Stage, log: &Path, timeout: Duration) -> Result<Taken> {
     let (asked, since) = (Instant::now(), SystemTime::now());
     let mut waiting = false;
@@ -1087,14 +1106,14 @@ fn take_turn(turn: &Path, stage: &Stage, log: &Path, timeout: Duration) -> Resul
                     None => Taken::Mine(lock, waited),
                 });
             }
-            // No other kit held it: lock the file now at the path.
-            Held::Gone => continue,
+            // No other kit held it: the lock file at the path is a new one, tried next round.
+            Held::Gone => {}
+            Held::Theirs if !waiting => {
+                let what = "another kit test runs it on this code; waiting for its result";
+                let _ = writeln!(io::stderr(), "kit: {}: {what}", stage.name);
+                waiting = true;
+            }
             Held::Theirs => {}
-        }
-        if !waiting {
-            let what = "another kit test runs it on this code; waiting for its result";
-            let _ = writeln!(io::stderr(), "kit: {}: {what}", stage.name);
-            waiting = true;
         }
         if process::interrupted() != 0 {
             bail!("interrupted");
@@ -1102,26 +1121,32 @@ fn take_turn(turn: &Path, stage: &Stage, log: &Path, timeout: Duration) -> Resul
         let seconds = asked.elapsed().as_secs_f64();
         if asked.elapsed() >= timeout {
             let note = format!("another kit test ran it on this code for {seconds:.0}s");
-            let _ = fs::write(log, format!("kit: {note}\n"));
-            let busy = StageResult {
-                name: stage.name.clone(),
-                status: "failed",
-                seconds,
-                log: Some(log.to_owned()),
-                note: Some(note),
-                recorded: Some("not run"),
-                errors: Vec::new(),
-                via: None,
-            };
-            return Ok(Taken::Done(Box::new(busy)));
+            return Ok(Taken::Done(Box::new(not_run(stage, log, seconds, note))));
         }
         thread::sleep(Duration::from_millis(200));
     }
 }
 
+/// A stage this run could not run in its time, which says nothing of the code: `not run` in the
+/// record, with `note` in its `log`.
+fn not_run(stage: &Stage, log: &Path, seconds: f64, note: String) -> StageResult {
+    let _ = fs::write(log, format!("kit: {note}\n"));
+    StageResult {
+        name: stage.name.clone(),
+        status: "failed",
+        seconds,
+        log: Some(log.to_owned()),
+        note: Some(note),
+        recorded: Some("not run"),
+        errors: Vec::new(),
+        via: None,
+        timed_out: false,
+    }
+}
+
 /// Whether `left` tells the stage's result, which waiting runs take as theirs.
 fn told(left: &Left) -> bool {
-    ["ok", "failed", "not run"].contains(&left.status.as_str())
+    ["ok", "failed"].contains(&left.status.as_str())
 }
 
 /// The result another kit's run of `stage` on this code left, as this run's.
@@ -1130,36 +1155,27 @@ fn theirs(stage: &Stage, left: Left) -> StageResult {
         let (time, head, log) = (left.time, left.head, left.log);
         return stood_on(stage, checks::Via { kind: "reused".to_owned(), time, head, log });
     }
-    // A run that ran out of time before the stage could run says nothing of the code.
-    let not_run = left.status == "not run";
-    let errors = match (not_run, left.log.as_deref()) {
-        (false, Some(log)) => capture::error_lines(log, 10).unwrap_or_default(),
-        _ => Vec::new(),
-    };
-    let note = match not_run {
-        true => "another kit test could not run it on this code in time",
-        false => "failed in another kit test on this code",
-    };
+    let errors = left.log.as_deref().and_then(|log| capture::error_lines(log, 10).ok());
     StageResult {
         name: stage.name.clone(),
         status: "failed",
         seconds: 0.0,
         log: left.log,
-        note: Some(note.to_owned()),
-        recorded: not_run.then_some("not run"),
-        errors,
+        note: Some("failed in another kit test on this code".to_owned()),
+        recorded: None,
+        errors: errors.unwrap_or_default(),
         via: None,
+        timed_out: false,
     }
 }
 
-/// Leaves this run's `result` of the stage for runs waiting on `turn`: passed, failed, or not
-/// run, as with busy slots, which waiting runs would only meet again. A run cut short, by a
-/// signal or an error in kit, is left out, so a waiting run takes the turn over.
+/// Leaves this run's `result` of the stage for runs waiting on `turn` when it is one of the
+/// code, passed or failed. Any other, cut short or not run, as with busy slots or too little
+/// time left, is left out, so a waiting run takes the turn over and tries in its own time.
 fn leave(turn: &Path, result: &StageResult, head: &str) {
     let status = match result.recorded {
         None if result.status == "ok" => "ok",
         None => "failed",
-        Some("not run") => "not run",
         Some(_) => return,
     };
     let (time, head, log) = (stamp(true), head.to_owned(), result.log.clone());
@@ -1172,7 +1188,8 @@ fn leave(turn: &Path, result: &StageResult, head: &str) {
 fn skipped(stage: &Stage, note: Option<String>) -> StageResult {
     let (name, seconds, recorded) = (stage.name.clone(), 0.0, None);
     let (log, errors, via) = (None, Vec::new(), None);
-    StageResult { name, status: "skipped", seconds, log, note, recorded, errors, via }
+    let timed_out = false;
+    StageResult { name, status: "skipped", seconds, log, note, recorded, errors, via, timed_out }
 }
 
 /// How many run directories `prune` keeps: `KIT_TEST_KEEP`, by default 20.
@@ -1396,6 +1413,7 @@ fn run_stage(
         recorded: None,
         errors: Vec::new(),
         via: None,
+        timed_out: false,
     };
     let file = File::create(log).with_context(|| format!("creating {}", log.display()))?;
     let waited = Instant::now();
@@ -1525,6 +1543,7 @@ fn outcome(
         recorded: None,
         errors: Vec::new(),
         via: None,
+        timed_out: false,
     };
     let what = match (&end, status.code(), status.signal()) {
         (End::Interrupted, ..) => "interrupted".to_owned(),
@@ -1538,19 +1557,13 @@ fn outcome(
     let failed = |note| StageResult { errors: errors(), ..result("failed", seconds, note) };
     Ok(match end {
         End::Interrupted => bail!("interrupted"),
-        End::TimedOut => failed(Some(format!("{TIMED_OUT}{}s", timeout.as_secs()))),
+        End::TimedOut => StageResult {
+            timed_out: true,
+            ..failed(Some(format!("timed out after {}s", timeout.as_secs())))
+        },
         End::Exited if what == "exit 0" => result("ok", seconds, None),
         End::Exited => failed(Some(what)),
     })
-}
-
-/// How the note of a stage that ran out of time begins.
-const TIMED_OUT: &str = "timed out after ";
-
-/// Whether `result` is a stage's that ran out of time.
-fn timed_out(result: &StageResult) -> bool {
-    let note = result.note.as_deref().unwrap_or_default();
-    result.status == "failed" && result.recorded.is_none() && note.starts_with(TIMED_OUT)
 }
 
 type Dirs = Vec<(&'static str, PathBuf)>;
@@ -1715,6 +1728,7 @@ mod tests {
             recorded: Some(recorded),
             errors: Vec::new(),
             via: None,
+            timed_out: false,
         };
         let runs = stage_runs(&picked, &[cut("unit", "interrupted"), cut("lint", "error")]);
         let statuses: Vec<&str> = runs.iter().map(|run| run.status.as_str()).collect();
