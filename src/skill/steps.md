@@ -57,10 +57,13 @@ the stage, and kit exits 1 after every view ran.
 
 ## Runs
 
-A failed action stops its stage, the steps up to the next `open`; the other stages and views
-go on, and kit exits 1. kit follows every navigation: a step that already acted owns it, a step
-cut short before it acted runs again on the new page, and `on-open` runs there. A dev server's
-reload shows as a later FAIL that names the navigation, so before a `shot` of a new page wait
+A failed action stops its stage, the steps up to the next `open`; the other stages go on, and
+kit exits 1. The views after a view with a failed action are not run, as the same step would
+fail in each after the same wait, and kit says so in one line; `kit shot --keep-going` runs
+every view. A FAIL check stops no view.
+
+kit follows every navigation: a step that already acted owns it, a step cut short before it
+acted runs again on the new page, and `on-open` runs there. A dev server's reload shows as a later FAIL that names the navigation, so before a `shot` of a new page wait
 with `wait = "CSS"` or `expect-url`. A file without `shot` steps writes no images.
 
 ## Mistakes and the form that works

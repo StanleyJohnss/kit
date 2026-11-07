@@ -19,6 +19,7 @@ pub use hint::not_a_command;
 use super::{Plan, engine_tag, hide_caret, screenshot, write_capture};
 use crate::browser::View;
 use crate::output::{self, Fail, FileResult, file_line, print_json, short, usage};
+use crate::page::cdp::FrameGone;
 use crate::page::input::Combo;
 use crate::page::route::{Reply, Route, Tally};
 use crate::page::{self, Browser, DEEP, Engine, Load, Page, SHOWN, Stop, Watch, evaluate};
@@ -986,7 +987,7 @@ pub enum Entry {
 
 #[derive(Serialize)]
 pub struct Line {
-    /// `ok`, `fail`, `value` or `warning`.
+    /// `ok`, `fail`, `value`, `warning` or `skipped`.
     result: &'static str,
     /// None for a line of the whole run, as the unused-route warning.
     view: Option<String>,
@@ -1133,8 +1134,8 @@ fn strip_of(strip: &str, base: &str) -> bool {
 }
 
 /// Runs the steps once per view in `engine` and lists the captures, checks and values. A failed
-/// step stops its stage, from one open to the next, and the other stages and views go on; a
-/// failed check stops nothing. An error that stops every view, as a selector the browser cannot
+/// step stops its stage, from one open to the next, and the other stages go on; the views after
+/// a view with a failure are not run without `--keep-going`. A failed check stops nothing. An error that stops every view, as a selector the browser cannot
 /// parse, is the `Err`.
 pub async fn run(
     browser: Browser<'_>,
@@ -1152,6 +1153,7 @@ pub async fn run(
     let out = RefCell::new(Vec::new());
     let mut failures = Vec::new();
     let suffixes = view_suffixes(&plan.views);
+    let schemes_vary = plan.views.iter().any(|view| view.dark != plan.views[0].dark);
     for (index, &view) in plan.views.iter().enumerate() {
         let suffix = format!("{}{}", suffixes[index], engine.suffix());
         let name = format!("{}px{}{tag}", view.width, if view.dark { " dark" } else { "" });
@@ -1171,6 +1173,32 @@ pub async fn run(
         };
         let errors = run_view(browser, &run, index == 0).await?;
         failures.extend(errors.iter().map(|error| format!("{name}, {error:#}")));
+        // A failed step is likely to fail again in the views after it, each after the same
+        // wait, so they stay unrun unless `--keep-going` asks for them.
+        let rest = &plan.views[index + 1..];
+        if !errors.is_empty() && !rest.is_empty() && !plan.keep_going {
+            let named = |view: &View| {
+                let scheme = match (schemes_vary, view.dark) {
+                    (false, _) => "",
+                    (true, false) => " light",
+                    (true, true) => " dark",
+                };
+                format!("{}px{scheme}{tag}", view.width)
+            };
+            let text = format!(
+                "not run after the failure at {} (--keep-going runs every view)",
+                named(&plan.views[index])
+            );
+            let view = rest.iter().map(named).collect::<Vec<_>>().join(", ");
+            run.out.borrow_mut().push(Entry::Line(Line {
+                result: "skipped",
+                view: Some(view),
+                step: None,
+                action: None,
+                text,
+            }));
+            break;
+        }
     }
     // A route step that a failed step before it kept from running says nothing.
     for (number, shown, route) in &steps.routes {
@@ -1820,18 +1848,28 @@ impl Run<'_> {
                 let aim = async {
                     let [reached, x, y, wide, high, scale]: [f64; 6] =
                         find(page, Some(watch), to, AHEAD, deadline, None).await?;
-                    // Placing that fails, as for a point the frame does not show, takes the
-                    // start move, and the scroll after it fails the step again where the frame
-                    // is gone; a navigation stops the step here.
+                    // Placing that fails because the frame does not show the point takes the
+                    // start move; a frame that left the page or a navigation stops the step here.
                     if reached == 1.0 {
                         match page.place([x, y]).await {
                             Ok(at) => return Ok((None, Some(at))),
+                            Err(Stop::Failed(error)) if error.is::<FrameGone>() => {
+                                return Err(Stop::Failed(error));
+                            }
                             Err(Stop::Failed(_)) => {}
                             Err(stop) => return Err(stop),
                         }
                     }
                     let [wide, high, scale] = screen.unwrap_or([wide, high, scale]);
-                    let to = [pressed[0] + x - start[0], pressed[1] + y - start[1]];
+                    // The press may have scrolled the page or frame, so the direction is of the
+                    // source where it is now, not where it was before the press.
+                    let soon = (Instant::now() + Duration::from_millis(500)).min(deadline);
+                    let source = match find(page, Some(watch), from, MIDDLE, soon, None).await {
+                        Ok(source) => source,
+                        Err(Stop::Failed(_)) => start,
+                        Err(stop) => return Err(stop),
+                    };
+                    let to = [pressed[0] + x - source[0], pressed[1] + y - source[1]];
                     Ok((Some(toward(pressed, to, [wide, high], scale)), None))
                 };
                 let (begin, at) = match aim.await {
@@ -2434,6 +2472,12 @@ const AHEAD: &str = "const view = visualViewport;
     ? [view.width / 2, view.height / 2]
     : [box.x + box.width / 2 - view.offsetLeft, box.y + box.height / 2 - view.offsetTop];
   return [0, x, y, view.width, view.height, view.scale];";
+
+/// Where the middle of an element's box is now, scrolled or not, in the CSS pixels of the visual
+/// viewport as `AHEAD` gives a target that would scroll.
+const MIDDLE: &str = "const view = visualViewport;
+  const box = element.getBoundingClientRect();
+  return [box.x + box.width / 2 - view.offsetLeft, box.y + box.height / 2 - view.offsetTop];";
 
 /// How far the move that starts a drag goes on its longer axis, in CSS pixels and at least in
 /// pixels of the screen: past the 40 WebKit wants on one axis to drag a link, counted on the

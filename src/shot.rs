@@ -148,6 +148,10 @@ pub struct Args {
     /// per width and scheme, print its checks and save the captures it names.
     #[arg(long, value_name = "FILE", conflicts_with_all = ["all", "hide", "unstick", "freeze", "at", "freeze_scripts", "pages"])]
     steps: Option<PathBuf>,
+    /// With --steps, run every view after a view's step failed; by default the views after it
+    /// are not run.
+    #[arg(long, requires = "steps")]
+    keep_going: bool,
     /// Browser engines, comma-separated or repeated: chromium, webkit or both, one after the
     /// other; WebKit's captures end in -webkit [default: chromium].
     #[arg(long, value_delimiter = ',', ignore_case = true)]
@@ -280,6 +284,8 @@ struct Plan {
     /// How many of `pages` are the current worktree's; with `--compare`, REF's follow.
     current: usize,
     steps: Option<steps::Steps>,
+    /// With `--keep-going`, the views after one whose step failed still run.
+    keep_going: bool,
     /// The server of `--serve`, stopped when the plan is dropped if kit started it.
     server: Option<dev::Served>,
     /// With `--compare`, the folders and the server and worktree of REF, whose pages follow the
@@ -735,6 +741,7 @@ fn plan(ctx: &Ctx, args: Args) -> Result<Plan> {
         pages,
         current,
         steps,
+        keep_going: args.keep_going,
         server,
         compare,
         other,
