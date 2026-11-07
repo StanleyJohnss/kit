@@ -4,12 +4,17 @@
 
 use std::path::Path;
 
+use percent_encoding::percent_decode_str;
+
 use crate::Ctx;
-use crate::docs::{LIMIT, size};
-use crate::markdown::{self, Heading};
+use crate::docs::{LIMIT, anchor_at, size, titled};
+use crate::markdown::Heading;
 use crate::output::usage;
 use crate::project::Project;
 use crate::shell::word;
+
+/// How many unshown headings the last line names, and gives a flag each in its command.
+const NAMED: usize = 8;
 
 /// The flags both commands share.
 #[derive(clap::Args)]
@@ -64,8 +69,8 @@ pub fn pick(headings: &[Heading], wanted: &[String], who: &str) -> anyhow::Resul
     Ok(kept)
 }
 
-/// The heading `raw` names, as `kit docs show` reads a heading: `## Title` at that level,
-/// `Title` at any, in any case, or `#anchor`.
+/// The heading `raw` names, as `kit docs show` reads a heading (its own matching): `## Title`
+/// at that level, `Title` at any, in any case, or `#anchor`.
 fn find(headings: &[Heading], raw: &str) -> anyhow::Result<Option<usize>> {
     let text = raw.trim();
     let hashes = text.bytes().take_while(|&byte| byte == b'#').count();
@@ -78,17 +83,13 @@ fn find(headings: &[Heading], raw: &str) -> anyhow::Result<Option<usize>> {
         return Err(usage(format!("--section {raw:?}: no heading text")));
     }
     if !marked && let Some(anchor) = text.strip_prefix('#') {
-        let anchor = anchor.to_lowercase();
-        return Ok(headings.iter().position(|heading| {
-            heading.slug.to_lowercase() == anchor || heading.anchor == anchor
-        }));
+        let anchor = percent_decode_str(anchor).decode_utf8_lossy();
+        if anchor.is_empty() {
+            return Err(usage(format!("--section {raw:?}: no anchor after the #")));
+        }
+        return Ok(anchor_at(headings, &anchor));
     }
-    let (lower, anchor) = (title.to_lowercase(), markdown::anchor(title));
-    Ok(headings.iter().position(|heading| {
-        level.is_none_or(|level| heading.level == level)
-            && (heading.title.to_lowercase() == lower
-                || (!anchor.is_empty() && heading.anchor == anchor))
-    }))
+    Ok(headings.iter().position(titled(title, level)))
 }
 
 /// The usage error for a heading the body lacks.
@@ -111,13 +112,12 @@ fn name(heading: &Heading) -> String {
 }
 
 /// The `--section` word that prints `heading` and no other: its line, or its anchor when an
-/// earlier heading has the same title.
-fn spec(headings: &[Heading], heading: &Heading) -> String {
-    let line = name(heading);
-    match find(headings, &line) {
-        Ok(Some(at)) if headings[at].start == heading.start => line,
-        _ => format!("#{}", heading.slug),
-    }
+/// earlier heading has the same title; None when neither names it alone.
+fn spec(headings: &[Heading], heading: &Heading) -> Option<String> {
+    let anchor = format!("#{}", heading.slug);
+    [name(heading), anchor].into_iter().find(
+        |word| matches!(find(headings, word), Ok(Some(at)) if headings[at].start == heading.start),
+    )
 }
 
 /// The `--project` flag that keeps a rerun in the project this call read, when the current
@@ -192,8 +192,28 @@ pub fn render(input: &Input) -> Printed {
     let touches = |heading: &Heading| {
         shown.iter().any(|&(from, to)| from < heading.end && heading.start < to)
     };
-    // The headings whose own text is not all printed, without those inside a section that is
-    // not printed at all. When the limit cut a call that picked sections, only the ones picked.
+    // Whether the body has text in `from..to` that does not print: blank lines do not count.
+    let body = input.body.unwrap_or_default();
+    let unshown = |from: usize, to: usize| {
+        let mut spans: Vec<(usize, usize)> = shown
+            .iter()
+            .filter(|&&(a, b)| a < to && from < b)
+            .map(|&(a, b)| (a.max(from), b.min(to)))
+            .collect();
+        spans.sort_unstable();
+        let blank = |a: usize, b: usize| body.get(a..b).is_some_and(|t| t.trim().is_empty());
+        let mut at = from;
+        for (a, b) in spans {
+            if a > at && !blank(at, a) {
+                return true;
+            }
+            at = at.max(b);
+        }
+        at < to && !blank(at, to)
+    };
+    // The headings whose own text is not all printed, without those inside another one listed
+    // (its section holds them). When the limit cut a call that picked sections, only the ones
+    // picked.
     let within = |heading: &Heading| match (cut_text, input.picks) {
         (true, Some(picks)) => picks.iter().any(|&at| {
             let pick = &input.headings[at];
@@ -202,68 +222,87 @@ pub fn render(input: &Input) -> Printed {
         _ => true,
     };
     let candidates: Vec<&Heading> = match input.body {
-        Some(_) => input.headings.iter().filter(|heading| within(heading)).collect(),
+        Some(_) => {
+            input.headings.iter().filter(|heading| within(heading) && !covers(heading)).collect()
+        }
         None => Vec::new(),
     };
     let left: Vec<&Heading> = candidates
         .iter()
         .copied()
-        .filter(|&heading| !covers(heading))
         .filter(|&heading| {
-            !candidates.iter().any(|&outer| {
-                outer.start < heading.start && heading.end <= outer.end && !touches(outer)
-            })
+            !candidates.iter().any(|&outer| outer.start < heading.start && heading.end <= outer.end)
         })
         .collect();
+    // Text outside every heading (before the first, or the whole body of one without headings)
+    // that does not print. A cut call that picked sections leaves it out: its rest command
+    // prints the sections.
+    let intro_end = input.headings.first().map_or(total, |heading| heading.start);
+    let outside =
+        input.body.is_some() && !(cut_text && input.picks.is_some()) && unshown(0, intro_end);
     let hidden: Vec<&Chunk> =
         chunks.iter().filter(|c| c.span.is_none() && cut < c.start + c.len).collect();
     let shown_bytes: usize = shown.iter().map(|&(from, to)| to - from).sum();
-    let part = input.picks.is_some() && shown_bytes < total;
+    let part = unshown(0, total);
     if !cut_text && !part {
         return Printed { text, note: None };
     }
 
     let mut notes: Vec<String> = Vec::new();
-    if !left.is_empty() {
-        let items: Vec<String> = left
-            .iter()
-            .map(|heading| {
-                let partly = if touches(heading) { ", partly shown" } else { "" };
-                format!("{} {}{partly}", name(heading), size(heading.end - heading.start))
-            })
-            .collect();
+    if !left.is_empty() || outside {
+        let mut items: Vec<String> = Vec::new();
+        if outside {
+            let what = match input.headings.is_empty() {
+                true => "the rest of the body",
+                false => "the text before the first heading",
+            };
+            items.push(what.to_owned());
+        }
+        for heading in left.iter().take(NAMED) {
+            let partly = if touches(heading) { ", partly shown" } else { "" };
+            items.push(format!("{} {}{partly}", name(heading), size(heading.end - heading.start)));
+        }
+        if left.len() > NAMED {
+            let rest: usize = left[NAMED..].iter().map(|heading| heading.end - heading.start).sum();
+            items.push(format!("and {} more ({})", left.len() - NAMED, size(rest)));
+        }
         notes.push(format!("not shown: {}", items.join(", ")));
-    } else if input.body.is_some() && (part || (cut_text && hidden.is_empty())) {
-        notes.push("not shown: the text before the first heading".to_owned());
     }
     if !hidden.is_empty() {
         let all = input.comments.len();
         notes.push(format!("{} of {all} comments not shown", hidden.len()));
     }
 
-    let mut words = vec![input.command.to_owned()];
-    // A cut call that picked sections prints them again with all their text.
+    // A cut call that picked sections prints them again with all their text; otherwise the
+    // headings left are named one by one when they are few and all have a name of their own.
     let picked = cut_text && input.picks.is_some();
-    if !left.is_empty() && !picked {
-        for heading in &left {
-            words.push(format!("--section {}", word(&spec(input.headings, heading))));
-        }
+    let words = |headings: Vec<&Heading>| -> Option<Vec<String>> {
+        headings
+            .into_iter()
+            .map(|heading| spec(input.headings, heading))
+            .map(|spec| spec.map(|spec| format!("--section {}", word(&spec))))
+            .collect()
+    };
+    let picks = || input.picks.map(|picks| picks.iter().map(|&at| &input.headings[at]).collect());
+    let flags = match (picked, outside, left.len()) {
+        (true, ..) => picks().and_then(words),
+        (false, false, 1..=NAMED) => words(left.clone()),
+        _ => None,
+    };
+    let mut parts = vec![input.command.to_owned()];
+    match &flags {
+        Some(flags) => parts.extend(flags.iter().cloned()),
+        None if input.body.is_some() => parts.push(input.whole.to_owned()),
+        None => {}
+    }
+    if flags.is_some() && !picked {
         if input.select.max_bytes != LIMIT {
-            words.push(format!("--max-bytes {}", input.select.max_bytes));
+            parts.push(format!("--max-bytes {}", input.select.max_bytes));
         }
     } else {
-        match input.picks.filter(|_| picked) {
-            Some(picks) => {
-                for &at in picks {
-                    let line = spec(input.headings, &input.headings[at]);
-                    words.push(format!("--section {}", word(&line)));
-                }
-            }
-            None => words.push(input.whole.to_owned()),
-        }
-        words.push("--max-bytes 0".to_owned());
+        parts.push("--max-bytes 0".to_owned());
     }
-    let command = words.into_iter().filter(|w| !w.is_empty()).collect::<Vec<_>>().join(" ");
+    let command = parts.into_iter().filter(|w| !w.is_empty()).collect::<Vec<_>>().join(" ");
 
     let sections = if input.picks.is_some() { "sections only, " } else { "" };
     let head = match cut_text {

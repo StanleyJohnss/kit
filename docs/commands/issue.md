@@ -42,7 +42,7 @@ $ kit issue ls --state all
     through the next heading of the same or a higher level, subsections included, in the order
     given, each once (a section inside another one given prints as part of it). HEADING is
     matched as `kit docs show` matches a heading: `'## Tasks'` at that level, `Tasks` at any
-    level, in any case and with or without its marks, or `#tasks`, an anchor. When several
+    level, in any case and with or without its marks, or `#tasks`, an anchor (an empty `#` exits 2). When several
     headings match, the first is meant (`#tasks-1` names the second). A heading the body lacks
     exits 2 and lists the body's headings with their sizes. Headings inside code fences and
     HTML comments are not headings.
@@ -54,12 +54,17 @@ $ kit issue ls --state all
     Wave 2 4.4 KB, partly shown, ## Not code 156 B: kit issue show 938 --section '### Wave 2'
     --section '## Not code']`, or `[sections only, 1.4 KB of the 19.8 KB body; not shown: …]`.
     It names the headings whose text is not all printed, outermost first, with their full
-    sizes (a heading inside a hidden section is not named separately), and the command that
-    prints them: `--section` for each, with `--comments`, `--project` and a changed
-    `--max-bytes` as the call had them. Comments that did not fit are counted (`2 of 2
-    comments not shown`). When no heading is left to name (the cut fell in the text before the
-    first heading, or in the comments) the command prints everything: `--max-bytes 0`; so it
-    does after a cut of picked sections, with the sections repeated.
+    sizes (a heading inside a section named is not named separately), the text outside every
+    heading that is not printed (the text before the first heading, or the rest of a body
+    without headings), and the comments that did not fit (`2 of 2 comments not shown`). Up to 8
+    headings are named, then `and K more (N KB)`. The command that prints the rest keeps
+    `--comments` and `--project` as the call had them. It gives `--section` for each heading
+    named, and a changed `--max-bytes`, when 8 or fewer are left, all of them nameable alone
+    (by their line, else by their anchor). It gives `--max-bytes 0` when the unshown text is
+    outside every heading, when more than 8 headings are left, when a heading cannot be named
+    alone (an empty title or anchor, repeated), when only comments are left and after a cut of
+    picked sections, which it repeats. `kit pr show` adds `--body` only when the call printed
+    the body.
   - `--json` is never cut: `body` stays whole and `--section` adds `sections`, each with
     `heading`, `level` and `text`.
 - `comment N --body TEXT | --body-file F [--edit ID]` adds a comment with the text, or with
