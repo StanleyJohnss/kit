@@ -105,26 +105,34 @@ pub fn run(ctx: &Ctx, project: &Project, all: bool, timeout: u64) -> Result<()> 
         return Ok(());
     }
     let against = base_ref(root, &base, config);
-    // The base branch has no PR to look for.
-    let base_name = against.as_deref().and_then(|r| r.strip_prefix("refs/remotes/origin/"));
-    let skip = ["main", "master"].into_iter().chain(base_name);
+    // The base branch has no PR to look for: origin's default branch and the configured base,
+    // else main and master.
+    let head = git(root, &["symbolic-ref", "-q", "refs/remotes/origin/HEAD"]).ok();
+    let default = head.as_deref().and_then(|head| head.strip_prefix("refs/remotes/origin/"));
+    let mut skip: Vec<&str> = default.into_iter().chain(config.base.as_deref()).collect();
+    if skip.is_empty() {
+        skip = vec!["main", "master"];
+    }
     let branches: Vec<&str> = match base {
         Base::Origin => chosen
             .iter()
             .filter_map(|worktree| worktree.branch.as_deref())
-            .filter(|branch| !skip.clone().any(|name| name == *branch))
+            .filter(|branch| !skip.contains(branch))
             .collect(),
         Base::Local(_) => Vec::new(),
     };
-    let (pulls, complete) = pulls(ctx, &branches, deadline);
+    let read = pulls(ctx, &branches, deadline);
     let rows: Vec<Row> = chosen
         .iter()
         .map(|worktree| {
-            let mut row = row(worktree, &main, template, against.as_deref(), &pulls);
+            let mut row = row(worktree, &main, template, against.as_deref(), &read.found);
             row.pr_looked_up =
                 worktree.branch.as_deref().is_some_and(|branch| branches.contains(&branch));
-            row.pr_recent_only = row.pr_looked_up && complete && row.pr.is_none();
-            row.pr_unknown = row.pr_looked_up && !complete && row.pr.is_none();
+            // A branch without a PR in what was read: unknown where a request failed or the
+            // open page was full, which an open PR may lie beyond.
+            let unmatched = row.pr_looked_up && row.pr.is_none();
+            row.pr_unknown = unmatched && (!read.complete || read.open_full);
+            row.pr_recent_only = unmatched && !row.pr_unknown;
             row
         })
         .collect();
@@ -164,18 +172,33 @@ fn base_ref(root: &Path, base: &Base, config: &TaskConfig) -> Option<String> {
 /// PRs a request lists, the most Gitea answers with (`limit=50`).
 const PAGE: usize = 50;
 
-/// The PRs of this repository that can be the `branches`': with two requests, the open ones (one
-/// page of 50) and the most recently updated closed and merged ones (one page of 50). Nothing
-/// is asked when `branches` is empty. The flag is false when reading stopped at `deadline`
-/// (checked before each request) or on an error, each with a warning on stderr.
-fn pulls(ctx: &Ctx, branches: &[&str], deadline: Instant) -> (Vec<Pull>, bool) {
+/// What `pulls` read.
+struct Read {
+    found: Vec<Pull>,
+    /// The open page held as many PRs as asked for, so more may exist.
+    open_full: bool,
+    /// False when the closed page was needed but a request failed or the deadline passed.
+    complete: bool,
+}
+
+/// The PRs of this repository that can be the `branches`': the open ones (one page of 50), then,
+/// only when a branch has no open PR, the most recently updated closed and merged ones (one page
+/// of 50). Nothing is asked when `branches` is empty. A request that fails or finds `deadline`
+/// passed (checked before each request) leaves `complete` false, with a warning on stderr.
+fn pulls(ctx: &Ctx, branches: &[&str], deadline: Instant) -> Read {
+    let mut read = Read { found: Vec::new(), open_full: false, complete: true };
     if branches.is_empty() {
-        return (Vec::new(), true);
+        return read;
     }
-    let mut found: Vec<Pull> = Vec::new();
-    let mut read = || -> Result<()> {
+    let mut ask = || -> Result<()> {
         let repo = Repo::find(ctx)?;
         for state in ["open", "closed"] {
+            if state == "closed" {
+                let open = |branch: &&str| read.found.iter().any(|pull| pull.is_of(branch));
+                if branches.iter().all(open) {
+                    break;
+                }
+            }
             if Instant::now() >= deadline {
                 bail!("--timeout reached; the {state} PRs are left out");
             }
@@ -185,7 +208,8 @@ fn pulls(ctx: &Ctx, branches: &[&str], deadline: Instant) -> (Vec<Pull>, bool) {
             let mut list: Vec<Pull> =
                 serde_json::from_value(repo.get(&query)?).context("reading the pull requests")?;
             if state == "open" && list.len() >= PAGE {
-                eprintln!("kit: warning: more than {PAGE} open PRs: only the newest {PAGE} read");
+                read.open_full = true;
+                eprintln!("kit: warning: {PAGE} or more open PRs: only the newest {PAGE} read");
             }
             // Only this repository's own branches, as `kit pr` takes them.
             list.retain(|pull| {
@@ -194,18 +218,15 @@ fn pulls(ctx: &Ctx, branches: &[&str], deadline: Instant) -> (Vec<Pull>, bool) {
                     .as_ref()
                     .is_some_and(|r| r.full_name.eq_ignore_ascii_case(&repo.slug))
             });
-            found.extend(list);
+            read.found.extend(list);
         }
         Ok(())
     };
-    let complete = match read() {
-        Ok(()) => true,
-        Err(error) => {
-            eprintln!("kit: warning: PRs not all read: {error:#}");
-            false
-        }
-    };
-    (found, complete)
+    if let Err(error) = ask() {
+        eprintln!("kit: warning: PRs not all read: {error:#}");
+        read.complete = false;
+    }
+    read
 }
 
 fn row(
