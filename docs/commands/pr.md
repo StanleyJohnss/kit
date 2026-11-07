@@ -84,7 +84,7 @@ carried from older code: the newest result of the stage in a run on code where t
 kit.toml is the head's, when it passed, the stage has `paths` and none of the files changed
 since matches them: `- unit ok, carried from 3f2a1c9, passed 2026-11-07 14:02 UTC on box`; when
 that result failed, the stage the PR needs shows as `- unit FAILED on 3f2a1c9, 2026-11-07 14:02
-UTC`, unless a run on the head's code gave it a status of its own. A failure on the head's code
+UTC`, also when a run on the head's code skipped it or did not run it. A failure on the head's code
 from another commit reads `- unit FAILED 3.2s on 3f2a1c9, 2026-11-07 14:02 UTC on box`. Such
 runs also supply the stages a PR needs. kit compares the head with the 40 newest other codes at
 most. A pass `kit test` itself reused or carried shows the pass it stands on the same way. The

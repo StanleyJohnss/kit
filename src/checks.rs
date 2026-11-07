@@ -488,11 +488,12 @@ fn newest<'a>(runs: &'a [Run], sha: &str, code: &Code, diff: Option<&'a Diff>) -
                 results.push((stage, run, Some(via("carried", stage, run))));
             }
             // Still failing as far as its paths tell: the merge names the failure and where it
-            // came from, unless the head has a status of its own.
+            // came from. A status the head's code has here says nothing of the code (skipped,
+            // not run, interrupted), as its results are above, so it does not hide the failure.
             Some((stage, run)) => {
                 let head = run.head.get(..7).unwrap_or(&run.head);
                 let failed = format!("{} on {head}, {}", status(stage), time(&run.time));
-                last.entry(want).or_insert(failed);
+                last.insert(want, failed);
             }
             None => {}
         }
@@ -907,7 +908,9 @@ mod tests {
         failed.code = Some("old-tree".into());
         failed.rules = BTreeMap::from([("unit".into(), rule(Some("src/**")))]);
         let failure = "unit FAILED on 89abcde, 2026-10-29 20:13 UTC";
-        assert_eq!(lacking(&[failed], A, &readme, None).unwrap(), [failure]);
+        // A head status that says nothing of the code does not hide it.
+        let skipped = run(A, CLEAN, &[("unit", "skipped")]);
+        assert_eq!(lacking(&[failed, skipped], A, &readme, None).unwrap(), [failure]);
     }
 
     #[test]
