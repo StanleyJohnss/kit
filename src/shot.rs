@@ -124,7 +124,8 @@ pub struct Args {
     /// Wait until a JavaScript expression is truthy, such as window.ready; a promise is awaited.
     #[arg(long, value_name = "EXPR")]
     wait_js: Option<String>,
-    /// Milliseconds to wait once fonts have loaded [default: 400].
+    /// A fixed pause in milliseconds once fonts have loaded, 0 for none [default: until
+    /// animations end and the layout holds still for two frames, 400 at most].
     #[arg(long, value_name = "MS")]
     settle: Option<u64>,
     /// png, or jpeg with an optional quality such as jpeg:70 [default: png, or jpeg for a .jpg --out].
@@ -707,7 +708,7 @@ fn plan(ctx: &Ctx, args: Args) -> Result<Plan> {
         url,
         wait_for: args.wait_for,
         wait_js: args.wait_js,
-        settle: args.settle.or(pick!(settle)).map_or(page::SETTLE, Duration::from_millis),
+        settle: args.settle.or(pick!(settle)).map_or(page::SETTLE, page::Settle::ms),
         timeout: Duration::from_secs(args.timeout),
         setup,
     };

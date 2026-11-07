@@ -248,8 +248,9 @@ Flags, with what agents used in ~480 scratch scripts:
   Playwright's `clock.pauseAt` does: each timer, interval and animation frame due by then runs
   once, at that moment, and none runs after. An exception one of them throws is a
   `page error:` warning. Since those timers may start requests, kit then waits up to 3 s more
-  for network idle (a page with a long poll never gets there, and has a warning), then for
-  fonts and `--settle`, before it hides, unsticks or scrolls anything. A frame drawn from the
+  for network idle, 500 ms from the end of the last request, which may have ended before the
+  clock moved (a page with a long poll never gets there, and has a warning), then for fonts and
+  `--settle`, before it hides, unsticks or scrolls anything. A frame drawn from the
   `requestAnimationFrame` timestamp or `performance.now()`, which read 10000, is then the same
   in every run, and with `--clock` so is one drawn from `Date`. A frame that counts its
   callbacks still depends on how long the page took to load. A page or same-origin frame
@@ -275,8 +276,13 @@ Flags, with what agents used in ~480 scratch scripts:
   on its GPU, so a WebGL capture can differ between the machines.
   `Math.random` has no seed in kit: a page that draws from it differs between runs unless it
   takes a seed of its own, such as from the URL.
-- `--settle MS` is the pause after the fonts load, 400 by default (by hand, agents waited 300
-  and 1500 ms most often).
+- `--settle MS` is a fixed pause after the fonts load, and `--settle 0` none. Without it, kit
+  waits until the page holds still: no finite animation or transition on the document's
+  timeline runs, no element or text changes and no element's layout box moves, for two frames
+  in a row, 400 ms at most (the fixed pause kit made before; by hand, agents waited 300 and
+  1500 ms most often). An infinite animation, a scroll-driven one and a transform, which
+  leaves the layout box where it is, do not hold it. `settle` in `[shot]` or a preset is a
+  fixed pause too. `kit render` keeps the fixed 400 ms pause before `window.ready`.
 - `--format png|jpeg[:Q]`: PNG, or JPEG at quality Q, 80 by default. A `.jpg` or `.jpeg`
   `--out` means JPEG. polyshop shoots its screens in JPEG q66–70
   (`~/dev/polyshop/design/qa/*.mjs`). WebP comes from `kit img convert`.
@@ -351,15 +357,17 @@ Each capture:
    reduced motion, the time zone, the locale, after the pages and requests of `setup`;
 2. waits for network idle, which kit counts by Playwright's rule: the document now shown has
    fired its load event, or failed to load, and no request of the page's frames or their
-   CORS preflights has been in flight for 500 ms since it came. Favicons, event streams,
+   CORS preflights has been in flight for 500 ms since it came, counted from the end of the
+   last request even when that came before kit began to wait. Favicons, event streams,
    WebSockets and the requests of workers do not count, the requests of the documents it
    replaced end when it comes, and in Chromium a `fetch` or XHR ends once as many body bytes
    as its Content-Length came, since Chromium reports its end only when the page reads its
    body; an unread compressed or chunked response, which has no such length, keeps the
    network busy;
-3. waits for `--wait-for`, `--wait-js`, `document.fonts.ready` and `--settle`, stops the
-   page's scripts with `--freeze-scripts` and waits for network idle, fonts and `--settle`
-   again, hides the text caret and the `--hide` elements, unsticks with `--unstick`, then for
+3. waits for `--wait-for`, `--wait-js`, `document.fonts.ready` and a still page (or the
+   `--settle` pause), stops the page's scripts with `--freeze-scripts` and waits for network
+   idle, fonts and a still page again, hides the text caret and the `--hide` elements,
+   unsticks with `--unstick`, then for
    each screenshot scrolls to the match with `--selector`, freezes the animations with `--freeze` and takes it;
 4. starts over, up to three times, when the dev server reloads the page in between.
 

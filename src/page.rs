@@ -1,5 +1,5 @@
 //! Opening a page and waiting until it is ready, the same way for every browser command:
-//! network idle, an element to wait for, fonts and a pause, and a fresh start when the dev
+//! network idle, an element to wait for, fonts and a still layout, and a fresh start when the dev
 //! server reloads the page.
 
 use std::cell::Cell;
@@ -29,8 +29,31 @@ pub mod route;
 use net::{Listening, Net};
 use route::{Route, Routing};
 
-/// The pause once fonts have loaded, unless a command is told otherwise.
-pub const SETTLE: Duration = Duration::from_millis(400);
+/// What a page waits for once fonts have loaded, unless a command is told otherwise.
+pub const SETTLE: Settle = Settle::Still;
+
+/// The longest `Settle::Still` waits, and the fixed pause kit used to make.
+pub const PAUSE: Duration = Duration::from_millis(400);
+
+/// The wait once fonts have loaded.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Settle {
+    /// Until the page's finite animations and transitions have ended and its layout has held
+    /// still for two frames, `PAUSE` at most.
+    Still,
+    /// A fixed pause, as `--settle MS` asks.
+    Pause(Duration),
+}
+
+impl Settle {
+    /// `--settle MS`.
+    pub fn ms(ms: u64) -> Settle {
+        Settle::Pause(Duration::from_millis(ms))
+    }
+}
+
+/// How long `--freeze-scripts` waits at least for the reports of requests its timers started.
+const GRACE: Duration = Duration::from_millis(100);
 
 /// How long a step waits for the document request of a page that announced it is leaving: a
 /// `beforeunload` that runs longer, or a leave that never sends one, no longer holds it.
@@ -459,8 +482,8 @@ pub struct Load {
     pub wait_for: Option<String>,
     /// A JavaScript expression to wait for until it is truthy, after `wait_for`.
     pub wait_js: Option<String>,
-    /// The pause once fonts have loaded.
-    pub settle: Duration,
+    /// The wait once fonts have loaded.
+    pub settle: Settle,
     /// The bound on the load and network idle.
     pub timeout: Duration,
     /// Scripts, cookies and emulation the page gets before it loads.
@@ -1118,7 +1141,7 @@ impl Prelude {
                     url: url.into(),
                     wait_for: None,
                     wait_js: None,
-                    settle: Duration::ZERO,
+                    settle: Settle::Pause(Duration::ZERO),
                     timeout,
                     setup: pages.clone(),
                 })),
@@ -1482,7 +1505,7 @@ impl Watch {
     }
 
     /// Waits until the document of the pending navigation is ready as after `open`: network
-    /// idle, the element to wait for, fonts and the pause. Returns false when no navigation is
+    /// idle, the element to wait for, fonts and the settle. Returns false when no navigation is
     /// pending, or when its requests all ended without a document, as a `mailto:` link, a
     /// download or an answer with no content do. One that failed otherwise is an error.
     pub async fn follow(&self, page: &Page, deadline: Instant) -> Result<bool, Stop> {
@@ -1506,7 +1529,7 @@ impl Watch {
     }
 
     /// `--freeze-scripts`, once the page is ready: stops its clock with `clock::pause`, then
-    /// waits again for the network, fonts and the pause, since the timers that ran may have
+    /// waits again for the network, fonts and the settle, since the timers that ran may have
     /// started requests. A page those timers navigated is followed and taken as it is, with its
     /// scripts running and a warning, rather than started over.
     async fn freeze(&self, page: &Page, deadline: Instant) -> Result<(), Stop> {
@@ -1548,15 +1571,17 @@ impl Watch {
         settle(page, &self.load, deadline, &self.warnings).await
     }
 
-    /// Waits until no request that network idle counts has been in flight for 500 ms since
-    /// now, for 3 s at most and not past `deadline`, so that a long poll or a request that
-    /// never ends costs no more; a network still busy then is a warning.
+    /// Waits until no request that network idle counts has been in flight for 500 ms, counted
+    /// from the end of the last one even when that came before now, for 3 s at most and not
+    /// past `deadline`, so that a long poll or a request that never ends costs no more; a
+    /// network still busy then is a warning. The reports of requests the clock's timers just
+    /// started get `GRACE` to come in.
     async fn quiet(&self, deadline: Instant) {
         let start = Instant::now();
         let until = (start + Duration::from_secs(3)).min(deadline.max(start));
         loop {
-            let quiet = self.net.lock().unwrap().quiet_since(start);
-            if quiet.is_some_and(|quiet| quiet >= net::QUIET) {
+            let quiet = self.net.lock().unwrap().quiet();
+            if quiet.is_some_and(|quiet| quiet >= net::QUIET) && start.elapsed() >= GRACE {
                 return;
             }
             if Instant::now() >= until {
@@ -1798,7 +1823,7 @@ fn same_document(shown: &str, url: &str) -> bool {
 }
 
 /// The steps once the network is idle: Chromium's error page, the element to wait for, fonts
-/// and the pause. `name` is the page in messages.
+/// and the settle. `name` is the page in messages.
 async fn ready(
     page: &Page,
     load: &Load,
@@ -1827,7 +1852,7 @@ async fn ready(
     settle(page, load, deadline, warnings).await
 }
 
-/// The end of `ready`: fonts, then the pause.
+/// The end of `ready`: fonts, then `load.settle`.
 async fn settle(
     page: &Page,
     load: &Load,
@@ -1843,9 +1868,69 @@ async fn settle(
         }
         Err(_) => warnings.lock().unwrap().push("fonts were still loading".into()),
     }
-    tokio::time::sleep(load.settle).await;
+    match load.settle {
+        Settle::Pause(pause) => tokio::time::sleep(pause).await,
+        Settle::Still => {
+            // The script stops itself at `PAUSE`; a page that draws no frames stops it here.
+            let script = format!("{STILL}({})", PAUSE.as_millis());
+            let still = evaluate::<bool>(page, script);
+            if let Ok(still) = tokio::time::timeout(PAUSE + Duration::from_millis(100), still).await
+            {
+                still?;
+            }
+        }
+    }
     Ok(())
 }
+
+/// `Settle::Still`, a function of the most milliseconds it waits: resolves to true once no
+/// finite animation or transition on the document's timeline runs, no element or text changed
+/// and every element's layout box stayed where it was, for two frames in a row, or to false
+/// when the time ran out first. An infinite animation, a scroll-driven one and a transform
+/// (which leaves the layout box alone) do not hold it. Frames and time come from the
+/// browser's own `requestAnimationFrame` and `performance`, which kit's clock keeps in
+/// `builtins` when it replaces them.
+const STILL: &str = "(async (most) => {
+  const builtins = globalThis.__pwClock?.builtins ?? globalThis;
+  const frame = () => new Promise((resolve) => builtins.requestAnimationFrame(resolve));
+  const clock = builtins.performance;
+  const end = clock.now() + most;
+  const moving = () =>
+    document.getAnimations().some((animation) => {
+      if (animation.playState !== 'running') return false;
+      if (!(animation.timeline instanceof DocumentTimeline)) return false;
+      return animation.effect?.getComputedTiming().endTime !== Infinity;
+    });
+  const layout = () => {
+    const root = document.documentElement;
+    let hash = (root?.scrollWidth ?? 0) * 31 + (root?.scrollHeight ?? 0);
+    for (const node of document.querySelectorAll('*')) {
+      if (!(node instanceof HTMLElement)) continue;
+      for (const value of [node.offsetLeft, node.offsetTop, node.offsetWidth, node.offsetHeight]) {
+        hash = (Math.imul(hash, 31) + value) | 0;
+      }
+    }
+    return hash;
+  };
+  let changed = false;
+  const observer = new MutationObserver(() => (changed = true));
+  const all = { subtree: true, childList: true, attributes: true, characterData: true };
+  observer.observe(document, all);
+  try {
+    let last = layout();
+    let still = 0;
+    while (clock.now() < end) {
+      await frame();
+      const now = layout();
+      still = changed || moving() || now !== last ? 0 : still + 1;
+      [changed, last] = [false, now];
+      if (still === 2) return true;
+    }
+    return false;
+  } finally {
+    observer.disconnect();
+  }
+})";
 
 /// `shown(node)`: whether an element is visible, as Playwright's `visible` state: a box that is
 /// not empty and no `visibility: hidden`. An element with `display: contents` has no box, and

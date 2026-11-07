@@ -738,7 +738,7 @@ fn template_load(
         url: url.into(),
         wait_for: None,
         wait_js: None,
-        settle: page::SETTLE,
+        settle: page::Settle::Pause(page::PAUSE),
         timeout,
         setup,
     })
