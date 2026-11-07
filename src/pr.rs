@@ -11,7 +11,7 @@ use serde_json::{Value, json};
 
 use crate::gitea::{
     self, CloseComment, CommentArgs, Done, Repo, User, comment_command, comments, fetch, git,
-    git_raw, minute, print_comments, read_text, replace_once,
+    git_raw, minute, print_comments, read_text, replace_files, replace_once,
 };
 use crate::issue::State;
 use crate::output::{deadline, print_json, usage};
@@ -20,6 +20,7 @@ use crate::{Ctx, checks, markdown, merge};
 #[derive(clap::Subcommand)]
 pub enum Command {
     /// Push the branch and open its PR, or update the open PR with the same head and base.
+    #[command(alias = "create")]
     Open {
         /// The PR description.
         #[arg(long, value_name = "FILE")]
@@ -37,14 +38,20 @@ pub enum Command {
         template: bool,
     },
     /// Change a PR's title, body or base, guarded by the content_version kit reads first.
+    #[command(alias = "edit")]
     Update(UpdateArgs),
     /// List PRs, newest first: number, head, base, title, author and last update.
+    #[command(alias = "list")]
     Ls {
         #[arg(long, value_enum, default_value_t = State::Open)]
         state: State,
+        /// Only the newest N PRs.
+        #[arg(long, value_name = "N", value_parser = clap::value_parser!(u64).range(1..))]
+        limit: Option<u64>,
     },
     /// Print whether a PR is merged and mergeable, its head and base SHAs, its line counts and
     /// its URL; the files that conflict when it is open and not mergeable.
+    #[command(alias = "view")]
     Show {
         /// [default: the PR of the current branch]
         number: Option<u64>,
@@ -73,7 +80,8 @@ pub struct UpdateArgs {
     #[arg(long, group = "change")]
     title: Option<String>,
     /// Replace the body with this file's text.
-    #[arg(long, value_name = "FILE", group = "change", conflicts_with = "replace")]
+    #[arg(long, value_name = "FILE", group = "change")]
+    #[arg(conflicts_with_all = ["replace", "old_file"])]
     body_file: Option<PathBuf>,
     /// Fill Gitea's PR template at origin/BASE with the body file's "## " sections.
     #[arg(long, requires = "body_file")]
@@ -82,6 +90,13 @@ pub struct UpdateArgs {
     #[arg(long, num_args = 2, value_names = ["OLD", "NEW"], group = "change")]
     #[arg(action = clap::ArgAction::Set, allow_hyphen_values = true)]
     replace: Option<Vec<String>>,
+    /// Replace the one occurrence of the text in this file with the text in --new-file, as
+    /// --replace does; a trailing newline of either file is dropped.
+    #[arg(long, value_name = "OLD", group = "change", requires = "new_file")]
+    #[arg(conflicts_with = "replace")]
+    old_file: Option<PathBuf>,
+    #[arg(long, value_name = "NEW", requires = "old_file")]
+    new_file: Option<PathBuf>,
     /// Move the PR onto another base branch.
     #[arg(long, group = "change")]
     base: Option<String>,
@@ -197,7 +212,7 @@ pub fn run(ctx: &Ctx, command: Command) -> Result<()> {
             open(ctx, &repo, &body_file, &base, title, checks, template)
         }
         Command::Update(args) => update(ctx, &repo, args),
-        Command::Ls { state } => list(ctx, &repo, state),
+        Command::Ls { state, limit } => list(ctx, &repo, state, limit),
         Command::Comment(args) => {
             comment_command(&repo, args, |repo, number| read(repo, number).map(drop))?
                 .print(ctx.json)
@@ -690,10 +705,11 @@ fn of_branch(repo: &Repo, branch: &str) -> Result<Option<Pull>> {
     }
 }
 
-fn list(ctx: &Ctx, repo: &Repo, state: State) -> Result<()> {
+fn list(ctx: &Ctx, repo: &Repo, state: State, limit: Option<u64>) -> Result<()> {
     let endpoint = format!("repos/{{owner}}/{{repo}}/pulls?state={}", state.query());
     let mut pulls: Vec<Listed> = repo.pages(&endpoint)?;
     pulls.sort_by_key(|pr| std::cmp::Reverse(pr.number));
+    pulls.truncate(limit.map_or(usize::MAX, |n| n as usize));
     let rows: Vec<Row> = pulls
         .iter()
         .map(|pr| Row {
@@ -790,6 +806,10 @@ fn update(ctx: &Ctx, repo: &Repo, args: UpdateArgs) -> Result<()> {
     if let Some([old, new]) = args.replace.as_deref() {
         let body = pr.body.as_deref().unwrap_or_default();
         change["body"] = replace_once(body, old, new, pr.number)?.into();
+    }
+    if let (Some(old), Some(new)) = (&args.old_file, &args.new_file) {
+        let body = pr.body.as_deref().unwrap_or_default();
+        change["body"] = replace_files(body, old, new, pr.number)?.0.into();
     }
     if args.checks {
         let runs = checks::load(&repo.root)?;

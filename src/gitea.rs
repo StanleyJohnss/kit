@@ -560,6 +560,8 @@ const OPTIONS: &[&str] = &[
     "--title",
     "--replace",
     "--tick",
+    "--old-file",
+    "--new-file",
     "--json",
     "--project",
     "--help",
@@ -576,11 +578,31 @@ pub fn replace_once(body: &str, old: &str, new: &str, number: u64) -> Result<Str
     }) {
         return Err(usage(format!("--replace takes OLD and NEW, and {option:?} is an option")));
     }
+    replace_in(body, old, new, number, "--replace")
+}
+
+/// `body` with the one occurrence of the text in `old_file` replaced by the text in `new_file`.
+/// A trailing newline of either file is dropped, as `$(cat FILE)` drops it. Returns the new body
+/// and the two texts.
+pub fn replace_files(
+    body: &str,
+    old_file: &Path,
+    new_file: &Path,
+    number: u64,
+) -> Result<(String, String, String)> {
+    let trim = |text: String| text.trim_end_matches(['\n', '\r']).to_owned();
+    let old = trim(read_text(old_file)?);
+    let new = trim(read_text(new_file)?);
+    let body = replace_in(body, &old, &new, number, "--old-file")?;
+    Ok((body, old, new))
+}
+
+fn replace_in(body: &str, old: &str, new: &str, number: u64, flag: &str) -> Result<String> {
     match body.matches(old).count() {
-        _ if old.is_empty() => Err(usage("--replace: OLD is empty")),
+        _ if old.is_empty() => Err(usage(format!("{flag}: OLD is empty"))),
         1 => Ok(body.replacen(old, new, 1)),
-        0 => Err(usage(format!("--replace: #{number} has no {old:?}"))),
-        n => Err(usage(format!("--replace: {old:?} is in #{number} {n} times"))),
+        0 => Err(usage(format!("{flag}: #{number} has no {old:?}"))),
+        n => Err(usage(format!("{flag}: {old:?} is in #{number} {n} times"))),
     }
 }
 

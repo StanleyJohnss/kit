@@ -13,7 +13,7 @@ use serde_json::{Value, json};
 use crate::Ctx;
 use crate::gitea::{
     Body, CloseComment, CommentArgs, Done, Repo, User, comment, comment_command, comments, git,
-    minute, optional_text, print_comments, replace_once,
+    minute, optional_text, print_comments, read_text, replace_files, replace_once,
 };
 use crate::output::{print_json, usage};
 use crate::shell::quote;
@@ -22,6 +22,7 @@ use crate::{journal, slot};
 #[derive(clap::Subcommand)]
 pub enum Command {
     /// List issues, newest first: number, title, labels and last update.
+    #[command(alias = "list")]
     Ls {
         #[arg(long, value_enum, default_value_t = State::Open)]
         state: State,
@@ -31,8 +32,12 @@ pub enum Command {
         /// Only issues whose title, body or comments contain this text.
         #[arg(long, value_name = "TEXT")]
         query: Option<String>,
+        /// Only the newest N issues.
+        #[arg(long, value_name = "N", value_parser = clap::value_parser!(u64).range(1..))]
+        limit: Option<u64>,
     },
     /// Print an issue's state, title, URL and body, and with --comments its comments.
+    #[command(alias = "view")]
     Show {
         number: u64,
         #[arg(long)]
@@ -40,7 +45,8 @@ pub enum Command {
     },
     /// Add a comment with --body or --body-file's text, or with --edit replace a comment's text.
     Comment(CommentArgs),
-    /// Change one place in the body, guarded by the content_version kit reads first.
+    /// Change one place in the body or the whole body, guarded by the content_version kit reads
+    /// first.
     Edit(EditArgs),
     /// Close an issue, after a comment with --comment or --body.
     Close {
@@ -49,6 +55,7 @@ pub enum Command {
         comment: CloseComment,
     },
     /// Open an issue.
+    #[command(alias = "create")]
     New {
         #[arg(long)]
         title: String,
@@ -125,6 +132,15 @@ pub struct EditArgs {
     /// Tick the one unticked "- [ ]" item whose line contains TEXT.
     #[arg(long, value_name = "TEXT", group = "change", allow_hyphen_values = true)]
     tick: Option<String>,
+    /// Replace the one occurrence of the text in this file with the text in --new-file, as
+    /// --replace does; a trailing newline of either file is dropped.
+    #[arg(long, value_name = "OLD", group = "change", requires = "new_file")]
+    old_file: Option<PathBuf>,
+    #[arg(long, value_name = "NEW", requires = "old_file")]
+    new_file: Option<PathBuf>,
+    /// Replace the whole body with this file's text.
+    #[arg(long, value_name = "FILE", group = "change")]
+    body_file: Option<PathBuf>,
 }
 
 /// The fields of a Gitea issue kit uses.
@@ -177,8 +193,8 @@ pub fn run(ctx: &Ctx, command: Command) -> Result<()> {
         _ => Repo::find(ctx)?,
     };
     match command {
-        Command::Ls { state, label, query } => {
-            list(ctx, &repo, state, label.as_deref(), query.as_deref())
+        Command::Ls { state, label, query, limit } => {
+            list(ctx, &repo, state, label.as_deref(), query.as_deref(), limit)
         }
         Command::File(args) => file(ctx, &repo, args),
         Command::Show { number, comments } => show(ctx, &repo, number, comments),
@@ -245,6 +261,7 @@ fn list(
     state: State,
     label: Option<&str>,
     query: Option<&str>,
+    limit: Option<u64>,
 ) -> Result<()> {
     if query.is_some_and(|text| text.trim().is_empty()) {
         return Err(usage("--query is empty"));
@@ -265,6 +282,7 @@ fn list(
     let mut issues: Vec<Listed> = repo.pages(&endpoint)?;
     issues.retain(|issue| issue.pull_request.is_none());
     issues.sort_by_key(|issue| Reverse(issue.number));
+    issues.truncate(limit.map_or(usize::MAX, |n| n as usize));
     if ctx.json {
         return print_json(&issues);
     }
@@ -306,11 +324,20 @@ fn edit(ctx: &Ctx, repo: &Repo, args: EditArgs) -> Result<()> {
     let (body, action, detail) = if let Some([old, new]) = args.replace.as_deref() {
         let body = replace_once(&issue.body, old, new, issue.number)?;
         (body, "replaced", format!("{old:?} with {new:?}"))
+    } else if let (Some(old), Some(new)) = (&args.old_file, &args.new_file) {
+        let (body, old, new) = replace_files(&issue.body, old, new, issue.number)?;
+        (body, "replaced", format!("{old:?} with {new:?}"))
+    } else if let Some(file) = &args.body_file {
+        let body = read_text(file)?;
+        if body.trim().is_empty() {
+            return Err(usage(format!("{}: the body file is empty", file.display())));
+        }
+        (body, "rewrote", format!("the body from {}", file.display()))
     } else if let Some(text) = &args.tick {
         let (body, line) = tick(&issue.body, text, issue.number)?;
         (body, "ticked", line)
     } else {
-        unreachable!("clap requires --replace or --tick")
+        unreachable!("clap requires a change")
     };
     // The content_version the issue was read at makes a concurrent edit fail instead of being
     // overwritten.

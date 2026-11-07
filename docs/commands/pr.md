@@ -113,15 +113,18 @@ else of the body's last line.
 
 Agents assembled this by hand 262 times, 32 of them through JSON.
 
-**`kit pr update N --title T | --body-file F [--template] | --replace OLD NEW | --base B |
---checks | --from-base`** reads the PR first and sends its `content_version`, so a concurrent
+**`kit pr update N --title T | --body-file F [--template] | --replace OLD NEW | --old-file OLD
+--new-file NEW | --base B | --checks | --from-base`** reads the PR first and sends its `content_version`, so a concurrent
 edit fails instead of being overwritten (only 65 of 157 edits by hand passed it). An empty
 `--title` exits 2. `--replace` refuses with exit 2 an `OLD` that is empty, not in the body, or
 in it more than once, and a second `--replace`. `OLD` and `NEW` may start with `-`, as a
 checklist item does (`--replace '- [ ] tests' '- [x] tests'`), so an `OLD` or `NEW` that is
 one of the command's options (`--title`, `--base`, `--body-file`, `--replace`, `--json`, also
-as `--base=B`) exits 2: it means NEW was left out. `--title` and `--base` combine with each
-other and with either of the other two. `--checks` puts the `## Checks` section for the head
+as `--base=B`) exits 2: it means NEW was left out. `--old-file OLD --new-file NEW` does the same
+for longer text: the one occurrence of the first file's text becomes the second file's, with
+the same refusals; a trailing newline of either file is dropped, as `$(cat FILE)` drops it. It
+excludes `--replace` and `--body-file`, and each of the two files needs the other (exit 2).
+`--title` and `--base` combine with each other and with either of the other two. `--checks` puts the `## Checks` section for the head
 Gitea reports, against the base (the one `--base` names, if given, fetched once with
 `--template`; a fetch that fails counts every stage, with the warning above), into the body,
 the new one when `--body-file` or `--replace` gives it, and combines with every option but
@@ -149,9 +152,10 @@ comment's URL after it. A PR that is merged or closed exits 1, an issue number e
 `--body-file F` is another name for `--comment F`, and `--body TEXT` gives the comment inline.
 Agents sent `PATCH pulls/N` 184 times on the Mac and 310 on box, closes among them.
 
-**`kit pr ls [--state open|closed|all]`** lists the PRs on every page, newest first, one line
+**`kit pr ls [--state open|closed|all] [--limit N]`** lists the PRs on every page, newest first, one line
 each: the number, head `->` base, the title, the author, the last update in the server's time
-zone and, when it is not open, `merged` or `closed`. Open is the default. With `--json` each PR
+zone and, when it is not open, `merged` or `closed`. Open is the default. `--limit N` keeps the
+newest N (N is at least 1). With `--json` each PR
 is an object with `number`, `title`, `state` (`open`, `closed` or `merged`), `head`, `base`,
 `user`, `updated_at` and `html_url`. Agents ran `tea pulls list` ~476 times and `api
 pulls?state` ~117 times, mostly to find their branch's PR number or see the open PRs.
@@ -258,10 +262,10 @@ requests on the issue endpoints too, and kit would otherwise close or rewrite th
 #14 ticked http://gitea.example.com:3030/owner/toolkit/issues/14 - [x] run the tests
 ```
 
-- `ls [--state open|closed|all] [--label L] [--query TEXT]` lists the issues on every page,
+- `ls [--state open|closed|all] [--label L] [--query TEXT] [--limit N]` lists the issues on every page,
   newest first, one line each: the number, the title, the labels in brackets, the last update
   in the server's time zone and, when it is not open, the state. Pull requests are left out.
-  Open is the default. Gitea ignores a label it does not have and lists every issue, so kit
+  Open is the default. `--limit N` keeps the newest N after the other filters (N is at least 1). Gitea ignores a label it does not have and lists every issue, so kit
   looks the label up first (ignoring case) and exits 2 without it. `--query` keeps the issues
   whose title, body or comments hold TEXT, together with `--state` and `--label`; an empty
   TEXT exits 2. Gitea's indexer matches several words as one phrase, in that order and next to
@@ -280,11 +284,15 @@ $ kit issue ls --state all
   each comment under a line with its author, time and URL; `--json` gives each comment's `id`.
 - `comment N --body TEXT | --body-file F [--edit ID]` adds a comment with the text, or with
   `--edit` replaces the text of your comment ID on #N, as `kit pr comment` does. `--file F` still works.
-- `edit N --replace OLD NEW | --tick TEXT` reads the issue first and sends its
+- `edit N --replace OLD NEW | --old-file OLD --new-file NEW | --body-file F | --tick TEXT` reads the issue first and sends its
   `content_version`, so a concurrent edit fails with 409 instead of being overwritten.
   `--replace` refuses with exit 2 an `OLD` that is empty, missing or repeated, as `kit pr
   update` does, and one that is an option of the command (`--tick`), which means NEW was left
-  out. `--tick` checks the one unticked task list line that contains `TEXT`, marker included: a
+  out. `--old-file OLD --new-file NEW` replaces the one occurrence of the first file's text with
+  the second's under the same refusals (a trailing newline of either file is dropped, as
+  `$(cat FILE)` drops it), and each of the two needs the other. `--body-file F` replaces the whole
+  body with the file's text, as `kit pr update --body-file` does, and exits 2 on an empty file.
+  The four changes exclude each other. `--tick` checks the one unticked task list line that contains `TEXT`, marker included: a
   `[ ]` after a `-`, `*` or `+` bullet or a `1.` or `1)` number, at any indent. It exits 2 when
   no unticked line or several contain it, and says so when the matching item is already ticked.
 - `close N [--comment F | --body TEXT]` comments first, then closes; an issue that is not open
@@ -294,6 +302,11 @@ $ kit issue ls --state all
   the issue may still be open or, after a timeout or an unreadable answer, already closed
   (`kit issue show N` tells). `--body-file F` is another name for `--comment F`.
 - `new --title T --body TEXT | --body-file F` opens an issue.
+
+`kit pr` and `kit issue` also answer to the names agents guess, which `--help` does not list:
+`pr list`, `view`, `create` and `edit` are `ls`, `show`, `open` and `update`, and `issue list`,
+`view` and `create` are `ls`, `show` and `new`. Agents typed them 90 times, 87 in acme-dashboard,
+mostly as `kit pr list 2>/dev/null | grep`, which hid the error.
 
 **`kit issue file --title T --body TEXT | --body-file F [--repo NAME|OWNER/REPO] [--label L] [--to N | --new] [--last ID] [--timeout 100]`**
 files a bug found outside the task: agents wrote about such bugs in ~78 sessions and filed an
