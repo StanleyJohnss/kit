@@ -139,6 +139,9 @@ pub struct FileResult {
     pub height: u32,
     pub bytes: u64,
     pub warnings: Vec<String>,
+    /// How long the parts of a browser capture took, with `--json`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub timings: Option<crate::views::Timings>,
 }
 
 /// One line per file: path, width×height, size and warnings; or a JSON array with `--json`.

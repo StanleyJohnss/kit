@@ -426,10 +426,10 @@ pub fn web(ctx: &Ctx, args: WebArgs) -> Result<()> {
         })?;
     }
     let bytes = staged_out.commit()?;
-    let mut files = vec![FileResult { path: out, width, height, bytes, warnings }];
+    let mut files = vec![FileResult { path: out, width, height, bytes, warnings, timings: None }];
     if let (Some(staged), Some(path)) = (staged_poster, poster) {
         let bytes = staged.commit()?;
-        files.push(FileResult { path, width, height, bytes, warnings: Vec::new() });
+        files.push(FileResult { path, width, height, bytes, warnings: Vec::new(), timings: None });
     }
     print_files(ctx.json, &files)
 }
