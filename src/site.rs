@@ -10,6 +10,7 @@ mod expect;
 mod live;
 mod status;
 
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::io::Read;
 use std::time::{Duration, Instant};
@@ -617,7 +618,8 @@ fn browse(
     // The production site's origin of --live, beside those each page names.
     let live: Vec<String> =
         live.map(|live| live.origin().ascii_serialization()).into_iter().collect();
-    // Each page's load, made once per engine rather than per width: the axe source is large.
+    // A page's load, built for each view that loads it, so that only the views under way hold
+    // a copy of the axe source.
     let load = |url: &Url, audit: bool| {
         let mut load = Load {
             url: url.to_string(),
@@ -632,150 +634,87 @@ fn browse(
         load
     };
     // One engine's reports and what its pages give to fetch; axe audits when `audit`. The views,
-    // each page at each width, run as many at once as `tabs` allows, and fold per page in the
-    // widths' order, so the reports are those of one view after the other.
+    // each page at each width, run as many at once as `tabs` allows and fold in their order as
+    // they finish, so the reports are those of one view after the other.
     let check = |launch: Launch<'_>, engine: Engine, audit: bool, tabs: &Tabs| {
-        let loads: Vec<Load> = urls.iter().map(|url| load(url, audit)).collect();
         page::run(launch, async |browser| {
-            // A view gives its findings and timings, or the page's error; a setting an engine
-            // refused, such as the time zone, is no problem of the page and stops the check
-            // with exit 2.
-            let results = views::run(tabs, urls.len() * widths.len(), async |index, waited| {
-                let (load, width) = (&loads[index / widths.len()], widths[index % widths.len()]);
-                let phone = width < browser::PHONE;
-                let view = View::new(width, 900, None, phone, false);
-                let hatch = hatch.as_deref().map(|body| self::hatch(body, view));
-                let visit = page::visit(browser, load, view, async |page| {
-                    let started = Instant::now();
-                    let checked = checked(evaluate(page, script.clone()).await?)?;
-                    let overflow = probe::overflow(page).await?;
-                    // Asked at each phone width; the fold keeps the first usable one's answer.
-                    let no_viewport =
-                        phone && evaluate::<bool>(page, NO_VIEWPORT.to_owned()).await?;
-                    // A failed audit, such as the page's own axe-core already running, is one
-                    // problem and keeps what the width found.
-                    let axe: Vec<String> = match audit {
-                        false => vec![],
-                        true => match evaluate(page, AUDIT.to_owned()).await {
-                            Err(Stop::Failed(error)) => vec![format!("{AXE_FAILED}{error:#}")],
-                            axe => axe?,
-                        },
-                    };
-                    let own: Vec<String> = match &hatch {
-                        Some(hatch) => evaluate(page, hatch.clone()).await?,
-                        None => vec![],
-                    };
-                    Ok((checked, overflow, no_viewport, axe, own, started.elapsed()))
-                });
-                match visit.await {
-                    Ok(visit) => {
-                        let timings = Timings::new(waited, visit.timings);
-                        let timings = Timings { capture: millis(visit.value.5), ..timings };
-                        Ok(Ok((visit, Took { width, engine, timings })))
+            let count = urls.len() * widths.len();
+            // The pages that failed at a width: their views that start later load nothing.
+            let failed: Vec<Cell<bool>> = urls.iter().map(|_| Cell::new(false)).collect();
+            let fold =
+                RefCell::new(Fold { seen: (0..count).map(|_| None).collect(), ..<_>::default() });
+            let results = views::run(tabs, count, async |index, waited| {
+                let (at, width) = (index / widths.len(), widths[index % widths.len()]);
+                let seen = if failed[at].get() || fold.borrow().stopped {
+                    Seen::Skipped
+                } else {
+                    let phone = width < browser::PHONE;
+                    let view = View::new(width, 900, None, phone, false);
+                    let hatch = hatch.as_deref().map(|body| self::hatch(body, view));
+                    let load = load(&urls[at], audit);
+                    // The viewport question's failure in the last run of the checks.
+                    let viewport = RefCell::new(None);
+                    let visit = page::visit(browser, &load, view, async |page| {
+                        let started = Instant::now();
+                        *viewport.borrow_mut() = None;
+                        let checked = checked(evaluate(page, script.clone()).await?)?;
+                        let overflow = probe::overflow(page).await?;
+                        // Asked at each phone width, as the fold cannot know yet which one is the
+                        // first usable one, whose answer or failure it keeps.
+                        let no_viewport = match phone {
+                            false => false,
+                            true => match evaluate::<bool>(page, NO_VIEWPORT.to_owned()).await {
+                                Err(Stop::Failed(error)) => {
+                                    *viewport.borrow_mut() = Some(error);
+                                    false
+                                }
+                                answer => answer?,
+                            },
+                        };
+                        // A failed audit, such as the page's own axe-core already running, is one
+                        // problem and keeps what the width found.
+                        let axe: Vec<String> = match audit {
+                            false => vec![],
+                            true => match evaluate(page, AUDIT.to_owned()).await {
+                                Err(Stop::Failed(error)) => vec![format!("{AXE_FAILED}{error:#}")],
+                                axe => axe?,
+                            },
+                        };
+                        let own: Vec<String> = match &hatch {
+                            Some(hatch) => evaluate(page, hatch.clone()).await?,
+                            None => vec![],
+                        };
+                        Ok((checked, overflow, no_viewport, axe, own, started.elapsed()))
+                    });
+                    match visit.await {
+                        Ok(visit) => {
+                            let timings = Timings::new(waited, visit.timings);
+                            let timings = Timings { capture: millis(visit.value.5), ..timings };
+                            Seen::Loaded(
+                                Box::new(visit),
+                                Took { width, engine, timings },
+                                viewport.take(),
+                            )
+                        }
+                        Err(error) => {
+                            if !matches!(error.downcast_ref(), Some(Fail::Usage(_))) {
+                                failed[at].set(true);
+                            }
+                            Seen::Failed(error, viewport.take())
+                        }
                     }
-                    Err(error) if matches!(error.downcast_ref(), Some(Fail::Usage(_))) => {
-                        Err(error)
-                    }
-                    Err(error) => Ok(Err(error)),
-                }
+                };
+                let mut fold = fold.borrow_mut();
+                fold.seen[index] = Some(seen);
+                fold.drain(&urls, &widths, &live, &failed)
             })
             .await;
-            let mut results = results.into_iter();
-            // A mistake of the run at a width after a page's error, which one view after the
-            // other would not have reached; it started no more views.
-            let mut skipped = None;
-            let (mut reports, mut founds) = (Vec::new(), Vec::new());
-            for url in &urls {
-                let mut report = Report::new(bare(url).as_str());
-                let mut found = Found { home: live.clone(), ..Found::default() };
-                // Each axe line with the widths that found it, and the widths audited.
-                let (mut found_axe, mut audited) = (Vec::<(String, Vec<u32>)>::new(), Vec::new());
-                // The viewport tag is asked about once, at the first phone width.
-                let mut viewport_asked = false;
-                // A page's error ends its widths.
-                let mut ended = false;
-                for &width in &widths {
-                    let Some(result) = results.next() else {
-                        return Err(skipped.unwrap_or_else(|| anyhow!("{url}: not checked")));
-                    };
-                    if ended {
-                        skipped = skipped.or(result.err());
-                        continue;
-                    }
-                    let (visit, took) = match result? {
-                        Ok(seen) => seen,
-                        Err(error) => {
-                            report.problems.push(format!("{width} {error:#}"));
-                            ended = true;
-                            continue;
-                        }
-                    };
-                    report.timings.push(took);
-                    let ask_viewport = width < browser::PHONE && !viewport_asked;
-                    let (mut checked, overflow, no_viewport, axe, script, _) = visit.value;
-                    for (href, link) in checked.links.drain(..) {
-                        if !found.links.iter().any(|(known, _)| *known == href) {
-                            found.links.push((href, link));
-                        }
-                    }
-                    found.og = found.og.or(checked.og.take());
-                    if found.at.is_none() {
-                        found.at = Url::parse(&checked.url).ok();
-                    }
-                    for origin in checked.home.drain(..) {
-                        once(&mut found.home, origin);
-                    }
-                    // A page that answered 404 is no link that resolves; status 0 is unknown.
-                    if checked.status == 0 || (200..300).contains(&checked.status) {
-                        once(&mut found.loaded, report.url.clone());
-                        once(&mut found.loaded, checked.url.clone());
-                    }
-                    if report.status.is_none() && checked.status != 0 {
-                        report.status = Some(checked.status);
-                        if checked.status != 200 {
-                            report.problems.push(format!("status {}", checked.status));
-                        }
-                    }
-                    // A page that is missing or failing logs its own load as a console error too,
-                    // with the URL it ended up at after redirects.
-                    let own = [format!("({url})"), format!("({})", checked.url)];
-                    let failed = report.status.is_some_and(|status| status != 200);
-                    let errors = visit.errors.into_iter().filter(|error| {
-                        !failed || !own.iter().any(|own| error.ends_with(own.as_str()))
-                    });
-                    let overflow = overflow.map(|line| format!("{width} {line}"));
-                    for problem in errors.chain(checked.problems).chain(overflow).chain(script) {
-                        once(&mut report.problems, problem);
-                    }
-                    for warning in visit.warnings {
-                        once(&mut report.warnings, warning);
-                    }
-                    // A missing or failing page, such as a bare 404, needs no viewport tag, and a
-                    // later phone width asks again; status 0 is unknown, as for file://.
-                    let usable = checked.status == 0 || (200..300).contains(&checked.status);
-                    viewport_asked |= ask_viewport && usable;
-                    if ask_viewport && no_viewport && usable {
-                        once(&mut report.problems, NO_VIEWPORT_LINE.to_owned());
-                    }
-                    if !axe.iter().any(|line| line.starts_with(AXE_FAILED)) {
-                        audited.push(width);
-                    }
-                    // One line per rule, with the first width's elements: the count of elements
-                    // and the first of them often differ between widths.
-                    for line in axe {
-                        match found_axe.iter_mut().find(|(found, _)| group(found) == group(&line)) {
-                            Some((_, at)) if at.last() != Some(&width) => at.push(width),
-                            Some(_) => {}
-                            None => found_axe.push((line, vec![width])),
-                        }
-                    }
-                }
-                for (line, at) in found_axe {
-                    once(&mut report.problems, at_widths(line, &at, &audited));
-                }
-                reports.push(report);
-                founds.push(found);
+            // A setting an engine refused, such as the time zone, is no problem of the page and
+            // stops the check with exit 2.
+            if let Some(error) = results.into_iter().find_map(Result::err) {
+                return Err(error);
             }
+            let Fold { reports, founds, .. } = fold.into_inner();
             anyhow::Ok((reports, founds))
         })
     };
@@ -807,6 +746,195 @@ fn browse(
 
 /// One engine's reports and what its pages give to fetch, one of each per page.
 type Pages = (Vec<Report>, Vec<Found>);
+
+/// What the checks of one width give: the script's findings, the overflow, whether a phone
+/// width's HTML page lacks a viewport tag, the axe lines, the hatch's and how long they took.
+type Checks = (Checked, Option<String>, bool, Vec<String>, Vec<String>, Duration);
+
+/// One view, a page at a width, as it ended. A failure of the viewport question rides along,
+/// since only the fold knows whether one view after the other would have asked it there.
+enum Seen {
+    /// Not loaded: an earlier width of the page failed, or the run stopped.
+    Skipped,
+    Loaded(Box<page::Visit<Checks>>, Took, Option<anyhow::Error>),
+    /// The view's error, the page's or a mistake of the run.
+    Failed(anyhow::Error, Option<anyhow::Error>),
+}
+
+/// The views of one engine's run folded in their order as they finish, into one report and
+/// one `Found` per page.
+#[derive(Default)]
+struct Fold {
+    /// The views that ended and wait for those before them.
+    seen: Vec<Option<Seen>>,
+    /// The first view not folded yet.
+    next: usize,
+    page: Option<Folding>,
+    reports: Vec<Report>,
+    founds: Vec<Found>,
+    /// A mistake of the run ended it.
+    stopped: bool,
+}
+
+impl Fold {
+    /// Folds the views that ended, in order, up to the first still under way. A mistake of the
+    /// run that one view after the other would have met ends the run with it.
+    fn drain(
+        &mut self,
+        urls: &[Url],
+        widths: &[u32],
+        live: &[String],
+        failed: &[Cell<bool>],
+    ) -> Result<()> {
+        while !self.stopped {
+            let Some(seen) = self.seen.get_mut(self.next).and_then(Option::take) else { break };
+            let (at, nth) = (self.next / widths.len(), self.next % widths.len());
+            self.next += 1;
+            let page = self.page.get_or_insert_with(|| Folding::new(&urls[at], live));
+            if let Err(error) = page.add(widths[nth], seen) {
+                self.stopped = true;
+                return Err(error);
+            }
+            if page.ended {
+                failed[at].set(true);
+            }
+            if nth + 1 == widths.len()
+                && let Some(page) = self.page.take()
+            {
+                let (report, found) = page.end();
+                self.reports.push(report);
+                self.founds.push(found);
+            }
+        }
+        Ok(())
+    }
+}
+
+/// One page's widths folded in their order.
+struct Folding {
+    url: String,
+    report: Report,
+    found: Found,
+    /// Each axe line with the widths that found it, and the widths audited.
+    axe: Vec<(String, Vec<u32>)>,
+    audited: Vec<u32>,
+    /// The viewport tag is asked about once, at the first usable phone width.
+    viewport_asked: bool,
+    /// A width failed: one view after the other loads none after it.
+    ended: bool,
+}
+
+impl Folding {
+    fn new(url: &Url, live: &[String]) -> Folding {
+        Folding {
+            url: url.to_string(),
+            report: Report::new(bare(url).as_str()),
+            found: Found { home: live.to_vec(), ..Found::default() },
+            axe: Vec::new(),
+            audited: Vec::new(),
+            viewport_asked: false,
+            ended: false,
+        }
+    }
+
+    /// Adds what the page gave at `width`, the next of its widths; a mistake of the run comes
+    /// back as the error.
+    fn add(&mut self, width: u32, seen: Seen) -> Result<()> {
+        // One view after the other asks about the viewport tag here, and a failed question
+        // fails the view.
+        let ask_viewport = width < browser::PHONE && !self.viewport_asked;
+        let (visit, took) = match seen {
+            // A width after the page's error, loaded or not, and its mistake of the run, which
+            // one view after the other never met.
+            _ if self.ended => return Ok(()),
+            Seen::Skipped => return Ok(()),
+            Seen::Loaded(_, _, Some(error)) if ask_viewport => return self.fail(width, error),
+            Seen::Loaded(visit, took, _) => (*visit, took),
+            Seen::Failed(error, viewport) => {
+                return self.fail(width, viewport.filter(|_| ask_viewport).unwrap_or(error));
+            }
+        };
+        let (report, found, url) = (&mut self.report, &mut self.found, &self.url);
+        report.timings.push(took);
+        let (mut checked, overflow, no_viewport, axe, script, _) = visit.value;
+        for (href, link) in checked.links.drain(..) {
+            if !found.links.iter().any(|(known, _)| *known == href) {
+                found.links.push((href, link));
+            }
+        }
+        found.og = found.og.take().or(checked.og.take());
+        if found.at.is_none() {
+            found.at = Url::parse(&checked.url).ok();
+        }
+        for origin in checked.home.drain(..) {
+            once(&mut found.home, origin);
+        }
+        // A page that answered 404 is no link that resolves; status 0 is unknown.
+        if checked.status == 0 || (200..300).contains(&checked.status) {
+            once(&mut found.loaded, report.url.clone());
+            once(&mut found.loaded, checked.url.clone());
+        }
+        if report.status.is_none() && checked.status != 0 {
+            report.status = Some(checked.status);
+            if checked.status != 200 {
+                report.problems.push(format!("status {}", checked.status));
+            }
+        }
+        // A page that is missing or failing logs its own load as a console error too, with the
+        // URL it ended up at after redirects.
+        let own = [format!("({url})"), format!("({})", checked.url)];
+        let failed = report.status.is_some_and(|status| status != 200);
+        let errors = visit
+            .errors
+            .into_iter()
+            .filter(|error| !failed || !own.iter().any(|own| error.ends_with(own.as_str())));
+        let overflow = overflow.map(|line| format!("{width} {line}"));
+        for problem in errors.chain(checked.problems).chain(overflow).chain(script) {
+            once(&mut report.problems, problem);
+        }
+        for warning in visit.warnings {
+            once(&mut report.warnings, warning);
+        }
+        // A missing or failing page, such as a bare 404, needs no viewport tag, and a later
+        // phone width asks again; status 0 is unknown, as for file://.
+        let usable = checked.status == 0 || (200..300).contains(&checked.status);
+        self.viewport_asked |= ask_viewport && usable;
+        if ask_viewport && no_viewport && usable {
+            once(&mut report.problems, NO_VIEWPORT_LINE.to_owned());
+        }
+        if !axe.iter().any(|line| line.starts_with(AXE_FAILED)) {
+            self.audited.push(width);
+        }
+        // One line per rule, with the first width's elements: the count of elements and the
+        // first of them often differ between widths.
+        for line in axe {
+            match self.axe.iter_mut().find(|(found, _)| group(found) == group(&line)) {
+                Some((_, at)) if at.last() != Some(&width) => at.push(width),
+                Some(_) => {}
+                None => self.axe.push((line, vec![width])),
+            }
+        }
+        Ok(())
+    }
+
+    /// The page's error at `width`, which ends its widths, or a mistake of the run, such as a
+    /// setting an engine refused, which comes back.
+    fn fail(&mut self, width: u32, error: anyhow::Error) -> Result<()> {
+        if matches!(error.downcast_ref(), Some(Fail::Usage(_))) {
+            return Err(error);
+        }
+        self.report.problems.push(format!("{width} {error:#}"));
+        self.ended = true;
+        Ok(())
+    }
+
+    fn end(mut self) -> (Report, Found) {
+        for (line, at) in self.axe {
+            once(&mut self.report.problems, at_widths(line, &at, &self.audited));
+        }
+        (self.report, self.found)
+    }
+}
 
 /// One report and one `Found` per page from the engines' runs, each in the pages' order. A
 /// problem or warning every engine found prints as it is, one only some found once per engine
