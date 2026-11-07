@@ -1075,6 +1075,19 @@ pub(crate) fn moves(from: [f64; 2], to: [f64; 2]) -> impl Iterator<Item = [f64; 
     })
 }
 
+/// The failure of a point in a frame that left the page, as `through` reports it, which `downcast_ref`
+/// tells from a point the parents' documents do not show.
+#[derive(Debug)]
+pub(crate) struct FrameGone;
+
+impl std::fmt::Display for FrameGone {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the frame left the page")
+    }
+}
+
+impl std::error::Error for FrameGone {}
+
 /// `at`, a point of the visual viewport of the innermost frame `holders` hold, as a point of the
 /// page's visual viewport in its CSS pixels, which mouse and touch input take at any zoom, and
 /// that viewport's width, height and scale once a frame element was passed. `held` calls
@@ -1093,7 +1106,7 @@ pub(crate) async fn through<H>(
         let value = held(holder, [x, y]).await?;
         let seen = value.and_then(|value| serde_json::from_value::<Seen>(value).ok());
         let Some(seen) = seen else {
-            return Err(Stop::Failed(anyhow!("the frame left the page")));
+            return Err(Stop::Failed(FrameGone.into()));
         };
         let why = match seen.6.as_deref() {
             None => None,

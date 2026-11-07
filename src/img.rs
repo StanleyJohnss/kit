@@ -317,7 +317,14 @@ fn info(ctx: &Ctx, files: &[PathBuf]) -> Result<()> {
     for file in files {
         let Input { path, width, height, .. } = Input::open(file)?;
         let bytes = fs::metadata(&path)?.len();
-        results.push(FileResult { path, width, height, bytes, warnings: Vec::new() });
+        results.push(FileResult {
+            path,
+            width,
+            height,
+            bytes,
+            warnings: Vec::new(),
+            timings: None,
+        });
     }
     print_files(ctx.json, &results)
 }
@@ -1295,7 +1302,14 @@ fn fresh(job: &Job) -> Option<FileResult> {
     }
     let (width, height) = reader(&job.path).ok()?.into_dimensions().ok()?;
     let (path, bytes) = (job.path.clone(), fs::metadata(&job.path).ok()?.len());
-    Some(FileResult { path, width, height, bytes, warnings: vec!["fresh, kept".into()] })
+    Some(FileResult {
+        path,
+        width,
+        height,
+        bytes,
+        warnings: vec!["fresh, kept".into()],
+        timings: None,
+    })
 }
 
 /// Prints the files a run wrote, the ones before a failure too, then returns its error.
@@ -1345,7 +1359,14 @@ pub fn save(image: &DynamicImage, path: &Path, format: Format) -> Result<FileRes
         _ => write_file(path, |file| encode(image, file, format))?,
     };
     let (width, height) = image.dimensions();
-    Ok(FileResult { path: path.to_path_buf(), width, height, bytes, warnings: Vec::new() })
+    Ok(FileResult {
+        path: path.to_path_buf(),
+        width,
+        height,
+        bytes,
+        warnings: Vec::new(),
+        timings: None,
+    })
 }
 
 /// Writes a file through `write` to a new temporary file next to `path` and renames it over
