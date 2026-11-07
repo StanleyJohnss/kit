@@ -363,12 +363,19 @@ impl Local {
     }
 }
 
+/// The default ssh port.
+const SSH_PORT: &str = "22";
+
 /// `origin` is a URL of Gitea's repository `slug`, which Gitea answered with as `remote`: the
-/// same slug, host and, for ssh, port, since one repository has many URLs: scp-like or ssh://,
-/// with or without .git, http or https, and an ssh alias of Gitea's host. For an scp-like or
-/// ssh:// origin `resolve` gives the hostname and port ssh's config has for its host (see
-/// `parse_g`); the port is the URL's own, else the config's, and Gitea's is `ssh_url`'s, else 22.
-/// An http(s) origin compares its host alone.
+/// same slug, host and port, since one repository has many URLs: scp-like or ssh:// (also
+/// git+ssh:// and ssh+git://), with or without .git, http or https, and an ssh alias of Gitea's
+/// host. Other schemes (git://, file://) match nothing.
+///
+/// For an ssh origin `resolve` takes `user@host` or `host` and gives the hostname and port ssh's
+/// config has for it (see `parse_g`). The port is the URL's own, else the config's, and Gitea's
+/// is `ssh_url`'s, else 22. When `resolve` has no answer, the origin's own host must be one of
+/// Gitea's, with no port check. An http(s) origin's port is its own, else 80 or 443, against
+/// `clone_url`'s.
 fn same_repo(
     origin: &str,
     slug: &str,
@@ -383,19 +390,50 @@ fn same_repo(
         .filter_map(|url| url_host(url.as_str()?))
         .collect();
     let Some(host) = url_host(origin) else { return false };
-    if !uses_ssh(origin) {
-        return hosts.contains(&host);
+    let kind = scheme(origin);
+    if is_ssh(&kind) {
+        let gitea = remote["ssh_url"].as_str();
+        let gitea_port = gitea.and_then(url_port_or_default).unwrap_or_else(|| SSH_PORT.into());
+        let target = ssh_arg(url_user(origin).as_deref(), &host);
+        return match resolve(&target) {
+            Some((name, config_port)) => {
+                hosts.contains(&name) && url_port(origin).unwrap_or(config_port) == gitea_port
+            }
+            None => hosts.contains(&host),
+        };
     }
-    // Without an answer from ssh the host stands for itself, on the default port.
-    let (name, config_port) = resolve(&host).unwrap_or((host, "22".to_owned()));
-    let port = url_port(origin).unwrap_or(config_port);
-    let gitea_port = remote["ssh_url"].as_str().and_then(url_port).unwrap_or_else(|| "22".into());
-    hosts.contains(&name) && port == gitea_port
+    let web = remote["clone_url"].as_str().and_then(url_port_or_default);
+    default_port(&kind).is_some() && hosts.contains(&host) && url_port_or_default(origin) == web
 }
 
-/// `origin` is scp-like (`user@host:path`) or `ssh://`; any other scheme is http(s).
-fn uses_ssh(origin: &str) -> bool {
-    !origin.contains("://") || origin.to_ascii_lowercase().starts_with("ssh://")
+/// The lowercased scheme of a git URL; an scp-like one is ssh.
+fn scheme(url: &str) -> String {
+    url.split_once("://").map_or("ssh".to_owned(), |(scheme, _)| scheme.to_ascii_lowercase())
+}
+
+/// The schemes git speaks ssh with.
+fn is_ssh(scheme: &str) -> bool {
+    matches!(scheme, "ssh" | "git+ssh" | "ssh+git")
+}
+
+/// The port a scheme uses when the URL names none.
+fn default_port(scheme: &str) -> Option<&'static str> {
+    match scheme {
+        "http" => Some("80"),
+        "https" => Some("443"),
+        _ if is_ssh(scheme) => Some(SSH_PORT),
+        _ => None,
+    }
+}
+
+/// The URL's explicit port, else its scheme's default.
+fn url_port_or_default(url: &str) -> Option<String> {
+    url_port(url).or_else(|| default_port(&scheme(url)).map(str::to_owned))
+}
+
+/// What `ssh -G` takes for a URL's user and host, as git's ssh would get it.
+fn ssh_arg(user: Option<&str>, host: &str) -> String {
+    user.map_or(host.to_owned(), |user| format!("{user}@{host}"))
 }
 
 /// `file` is in HEAD's tree; false on an unborn HEAD.
@@ -403,13 +441,24 @@ fn in_head(dir: &Path, file: &str) -> bool {
     git(dir, &["cat-file", "-e", &format!("HEAD:{file}")]).is_ok()
 }
 
-/// The host of a git URL, lowercased: `scheme://user@host:port/path` or scp-like
+/// The `user@host:port` part of a git URL: `scheme://user@host:port/path` or scp-like
 /// `user@host:path`.
+fn authority(url: &str) -> Option<&str> {
+    match url.split_once("://") {
+        Some((_, rest)) => rest.split('/').next(),
+        None => Some(url.split_once(':')?.0),
+    }
+}
+
+/// The user of a git URL, if it names one.
+fn url_user(url: &str) -> Option<String> {
+    let (user, _) = authority(url)?.rsplit_once('@')?;
+    (!user.is_empty()).then(|| user.to_owned())
+}
+
+/// The host of a git URL, lowercased.
 fn url_host(url: &str) -> Option<String> {
-    let authority = match url.split_once("://") {
-        Some((_, rest)) => rest.split('/').next()?,
-        None => url.split_once(':')?.0,
-    };
+    let authority = authority(url)?;
     let host = authority.rsplit_once('@').map_or(authority, |(_, host)| host);
     let host = match host.strip_prefix('[') {
         Some(ip) => ip.split(']').next()?,
@@ -431,17 +480,17 @@ fn url_port(url: &str) -> Option<String> {
 fn parse_g(text: &str) -> Option<(String, String)> {
     let field = |key: &str| text.lines().find_map(|line| line.strip_prefix(key)?.strip_prefix(' '));
     let name = field("hostname")?.trim().to_ascii_lowercase();
-    let port = field("port").map_or("22", str::trim);
+    let port = field("port").map_or(SSH_PORT, str::trim);
     Some((name, port.to_owned()))
 }
 
-/// `parse_g` of `ssh -G HOST` on this machine.
-fn ssh_target(host: &str) -> Option<(String, String)> {
-    if !crate::ssh::host_name(host) {
+/// `parse_g` of `ssh -G TARGET` on this machine, TARGET being `host` or `user@host`.
+fn ssh_target(target: &str) -> Option<(String, String)> {
+    if !crate::ssh::host_name(target) {
         return None;
     }
     let output = std::process::Command::new("ssh")
-        .args(["-G", "--", host])
+        .args(["-G", "--", target])
         .stdin(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .output()

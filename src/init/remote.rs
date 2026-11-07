@@ -34,23 +34,28 @@ const TRUST_HERE: Duration = Duration::from_secs(60);
 
 /// What box's `$d` holds: `kit:origin URL` for a repository, `kit:unborn` for one without
 /// commits, such as the one a failed handoff leaves, `kit:absent` for no folder or an empty one,
-/// which git clones into, `kit:other` for anything else. For an scp-like or ssh:// origin it
-/// also prints the `hostname` and `port` lines of `ssh -G` for the origin's host as
+/// which git clones into, `kit:other` for anything else. For an origin that speaks ssh
+/// (scp-like, ssh://, git+ssh://, ssh+git://, in any case) it also prints `kit:g for TARGET`,
+/// the `user@host` or `host` it gave `ssh -G`, and that command's `hostname` and `port` lines as
 /// `kit:g LINE`: the clone uses box's ssh config, which an alias of the origin needs.
 const CHECK_SCRIPT: &str = r#"if [ -e "$d/.git" ]; then
   if git -C "$d" rev-parse -q --verify HEAD >/dev/null; then
     o=$(git -C "$d" remote get-url origin 2>/dev/null)
     printf 'kit:origin %s\n' "$o"
-    case $o in
-      ssh://*) a=${o#ssh://}; a=${a%%/*} ;;
+    l=$(printf '%s' "$o" | tr 'A-Z' 'a-z')
+    case $l in
+      ssh://*|git+ssh://*|ssh+git://*) a=${o#*://}; a=${a%%/*} ;;
       *://*) a= ;;
       *:*) a=${o%%:*} ;;
       *) a= ;;
     esac
     h=${a##*@}; h=${h%%:*}
-    case $h in
-      ''|-*|*[!A-Za-z0-9._-]*) ;;
-      *) ssh -G -- "$h" 2>/dev/null | grep -E '^(hostname|port) ' | sed 's/^/kit:g /' ;;
+    case $a in *@*) t=${a%@*}@$h ;; *) t=$h ;; esac
+    case $t in
+      ''|-*|*[[:space:]]*) ;;
+      *)
+        printf 'kit:g for %s\n' "$t"
+        ssh -G -- "$t" 2>/dev/null | grep -E '^(hostname|port) ' | sed 's/^/kit:g /' ;;
     esac
   else
     echo kit:unborn
@@ -155,8 +160,13 @@ impl OnBox {
         let origin = origin.trim();
         // The clone's origin is read by box's ssh config, so an alias is resolved there.
         let config: Vec<&str> = lines.iter().filter_map(|l| l.strip_prefix("kit:g ")).collect();
-        let resolved = parse_g(&config.join("\n"));
-        if remote.is_some_and(|remote| same_repo(origin, slug, remote, |_| resolved.clone())) {
+        let answer = config.iter().find_map(|line| line.strip_prefix("for "));
+        let parsed = parse_g(&config.join("\n"));
+        // Box's answer counts only for the target kit asked about.
+        let resolve = |target: &str| {
+            answer.filter(|asked| asked.eq_ignore_ascii_case(target)).and(parsed.clone())
+        };
+        if remote.is_some_and(|remote| same_repo(origin, slug, remote, resolve)) {
             return Ok(());
         }
         let what = match origin {
