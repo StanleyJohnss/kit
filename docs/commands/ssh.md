@@ -369,9 +369,11 @@ files from a host to here and writes nothing on the host, so auto mode can take 
   quote or newline comes through. Then each file goes in an ssh call of its own, all of them
   over one connection (ssh's ControlMaster, a socket in `/tmp/kit-UID-ssh` that kit closes at
   the end of the run, also after an error or a signal), so a thousand small files need one
-  login through the proxy. A file that vanishes between the listing and its fetch, or while
-  `find` walks, is skipped with a `warning:` line on stderr naming it; any other listing
-  error fails the run. The host
+  login through the proxy. A file that a glob or a directory found and that vanishes before
+  its fetch, or while `find` walks, is skipped with a `warning:` line on stderr naming it; a
+  file REMOTE names that is gone at its fetch, and any other listing error, fails the run
+  with the host's message. Both scripts run with `LC_MESSAGES=C`, so kit reads the host's
+  messages whatever its locale. The host
   hashes the file with `sha256sum` and sends the hash on stderr before the content on stdout;
   kit writes the content to a temporary file `.kit-PID-N.tmp` in the target's directory,
   hashes it, and renames it into place only when the hashes match. A transfer cut short, or a
@@ -386,8 +388,8 @@ files from a host to here and writes nothing on the host, so auto mode can take 
   means a directory, however many files it matches. Without `--out` kit writes nothing under
   git. Two files for one local path, such as `/a/x.log` and `/b/x.log`, and a file and a
   directory for one place exit 2 before anything is copied; the same file named twice is
-  copied once. Places are compared without regard to case, so `README` and `readme` of one
-  host directory exit 2 too: on a Mac's file system they are one file.
+  copied once. On a Mac places are compared without regard to case, so `README` and `readme`
+  of one host directory exit 2 too: on that file system they are one file.
 - A local file with the host's content stays and is reported `unchanged`: the host gets its
   hash and sends no content. Another content replaces the file whole, which keeps its
   permissions; a new file gets the host's mode without setuid and setgid and with owner read
@@ -407,11 +409,13 @@ files from a host to here and writes nothing on the host, so auto mode can take 
   kit prints ssh's own error lines before `no connection or login`. `--json` prints an array
   of `host`, `remote`, `local` (absolute, also for a relative `--out`), `result` (`new`,
   `written`, `unchanged`), `bytes`, `was_bytes` (the size of the file replaced), `sha256` and
-  `seconds`, with the files done before a failure, and after an ssh 255 an entry of `host`,
-  `remote`, `local`, `result` `failed` and `errors` (ssh's lines), as `put` gives. `--timeout`
-  bounds the whole run, the listing and every file together; a timeout or a signal kills the
-  ssh of that call alone (the shared connection stays until the run closes it), and the
-  call has the pidfile of an `ssh read`. The host needs a POSIX sh, `find`, `stat -c` and `sha256sum`, as `put`
+  `seconds`, with the files done before a failure, and after an ssh 255, also at the listing,
+  an entry of `host`, `remote` (the REMOTE words at the listing), `local`, `result` `failed`
+  and `errors` (ssh's lines), as `put` gives. `--timeout` bounds each ssh call, the listing
+  and every file, as `put` does; a timeout or a signal kills the ssh of that call alone (the
+  shared connection stays until the run closes it; without a socket directory every call has
+  a connection of its own and its group is killed). The calls have no pidfile: kit stops the
+  ssh of a killed `ssh read` once at the start. The host needs a POSIX sh, `find`, `stat -c` and `sha256sum`, as `put`
   does; BusyBox's `find` and `stat` do.
 
 ```
