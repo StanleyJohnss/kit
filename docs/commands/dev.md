@@ -107,6 +107,26 @@ after that, or, for a server a kit older than this started without a keeper, SIG
 SIGKILL after 5 seconds. It removes the pidfile when it still names that server (same pid and
 start time), so a server started meanwhile keeps its own. It never matches processes by name.
 
+**`kit dev stop --port PORT [--force]`** stops what listens on TCP port PORT at an address
+loopback reaches (the listeners `ls --all` lists), for the servers `pkill -f` used to stop. kit
+finds the process by its socket, never by name (on Linux the inode in `/proc/net/tcp{,6}` and
+the `/proc/PID/fd` links; on the Mac `lsof`, unverified there), and prints a line per process
+group: port, pid, command, folder and how many processes ended, or `--json` an array with
+`port`, `pid`, `command`, `folder`, `stopped`, `kit` and `descendants_only`. A dev server of
+kit stops as `kit dev stop NAME` stops it; any other group gets SIGTERM and SIGKILL to what is
+left after 5 seconds. It never signals its caller: when the listener's group holds kit or one
+of its ancestors, as a server started with `&` from the agent's shell does, only the listener
+and its descendants stop and the line says so. A listener whose folder is under a git worktree
+other than the current project's repository root belongs to another agent: kit names it and
+exits 1 until `--force`; a folder outside any git tree, or a removed one, counts as no other
+worktree, and outside a project every git tree is another. It exits 1 and names what it found
+when nothing listens on PORT, when the listener is another user's (its pid is unreadable), when
+the listener is an ancestor of kit, and when a docker proxy (`rootlessport`, `docker-proxy`,
+`rootlesskit`) holds the port: it then names the container from `docker ps --filter
+publish=PORT` and says to stop it with `docker stop`, or with `kit db scratch stop NAME` for a
+container labelled `kit.scratch=NAME`. All checks run before the first signal, so a refusal
+stops nothing. NAME and `--port` exclude each other.
+
 **`kit dev ls`** (`kit dev list`) lists the servers of every worktree on the machine, one line each: name,
 worktree, URL, pid, uptime, how long a warm server has been idle and when it stops (`idle 2m,
 stops in 8m`, `in use` while a command uses it, or `idle unknown, kept until its next use`

@@ -19,6 +19,10 @@ pub struct Listener {
     pub address: IpAddr,
     /// None for a socket of another user's process, whose descriptors kit may not read.
     pub pid: Option<i32>,
+    /// Every pid that holds the socket, such as the workers that share it; empty for another
+    /// user's. `dev stop --port` stops them by their groups.
+    #[serde(skip)]
+    pub pids: Vec<i32>,
     pub command: Option<String>,
     /// The nearest folder above the process's directory with `.git`, else that directory; a
     /// removed directory as `/path (deleted)`.
@@ -87,6 +91,7 @@ pub fn listeners(dev: &BTreeMap<i32, String>) -> Result<Vec<Listener>> {
             port: socket.port,
             address: socket.address,
             pid,
+            pids: socket.pids,
             command: process.command,
             worktree: process.cwd.map(|cwd| worktree(&cwd)),
             kit: started.or_else(port),

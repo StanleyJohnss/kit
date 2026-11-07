@@ -38,7 +38,7 @@ rule = [
   { section = "docs/commands/pr.md", paths = ["src/pr.rs", "src/issue.rs", "src/gitea.rs", "src/checks.rs", "src/merge.rs", "src/journal.rs"] },
   { section = "docs/commands/task.md", paths = ["src/task.rs"] },
   { section = "docs/commands/init.md", paths = ["src/init.rs"] },
-  { section = "docs/commands/dev.md", paths = ["src/dev.rs", "src/serve.rs", "src/listen.rs", "src/wait.rs", "src/wait/**", "src/slots.rs"] },
+  { section = "docs/commands/dev.md", paths = ["src/dev.rs", "src/dev/**", "src/serve.rs", "src/listen.rs", "src/wait.rs", "src/wait/**", "src/slots.rs"] },
   { section = "docs/commands/site.md", paths = ["src/site.rs", "src/site.js", "src/site/**", "src/sronly.js", "src/name.js", "src/origin.rs"] },
   { section = "docs/commands/run.md", paths = ["src/run.rs", "src/capture.rs"] },
   { section = "docs/commands/test.md", paths = ["src/test.rs", "src/test/**"] },
