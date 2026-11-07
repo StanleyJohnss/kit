@@ -70,10 +70,11 @@ of the heading it replaces, or else of the template's last line; the template's 
 or the one `--base` names.
 
 The `## Checks` section lists, from the runs `kit test` recorded on this machine for the
-repository, each stage that passed, failed or was cut short by an error in kit (`error`) on the
-head's code (the head SHA with a clean tree, or a run whose code is the head's tree, below), its
-newest result, with the seconds, the UTC time and the machine, and each stage the PR needs without such a result, with the status it last had there
-(`skipped`, `interrupted` or `not run`, also when no run lists it). The stages a PR needs are
+repository, each stage that passed, failed or was decided on the head's code (the head SHA
+with a clean tree, or a run whose code is the head's tree, below), the result that decides it,
+with the seconds, the UTC time and the machine, and each stage the PR needs without such a
+result, with the status it last had there (`skipped`, `interrupted` or `not run`, also when no
+run lists it). The stages a PR needs are
 those `kit test --all` runs, by the kit.toml of those runs, that `kit test --changed` picks
 for the files the PR changes (`git diff --name-only` from the merge base of `origin/BASE` and
 the head, both names of a rename, a sub-project's files taken below its folder): those whose
@@ -97,11 +98,15 @@ enough: only the export serializer changed`, and `--unaffected`, `- docs unaffec
 …` from older code). A pass on targets without `--enough` is no result: `- backend passed only
 its targets, with no --enough`. kit weighs a stage's records in time order, those on the head's
 code first: a failure there undoes the passes and decisions before it, a full pass counts and
-clears it, a decision counts while no failure stands since the last full pass, and an `error`,
-kit's own, leaves the stage not run without failing it. A record carried from older code never
-overrides a full pass on the head's code, and a carried failure with no full pass on the head's
-code after it stands over a decision there, which shows as that failure. Without a record on the
-head's code, the carried ones decide by the same rule, and a carried `error` says nothing. Each
+clears it, and a decision counts while no failure stands since the last full pass. A record
+carried from older code never overrides a full pass on the head's code, and a carried failure
+with no full pass on the head's code after it stands over a decision there, which shows as that
+failure. Without a pass, failure or decision on the head's code, the carried ones decide by the
+same rule; they speak only for the stages `--all` runs, so another stage keeps the line its
+records on the head's code give it. An `error`, a stage an error in kit cut short, says nothing
+of the code: kit leaves it out of all this, and when the head's code has no other record of the
+stage, adds a note, `- unit: kit error at 14:02 UTC, rerun; log PATH`, which stands for the
+stage's line when nothing else decides it. Each
 line ends with the log of the run it names, ` (log PATH)`, where there is one. The others that
 have no result go on one line,
 `Not needed by the diff: fmt, clippy, test.` A `--changed` run that matched no stage records
@@ -271,7 +276,8 @@ poster. It exits 2 too when it cannot read that user (`GET user`, which a token 
   on FULLSHA's code, with passes and decisions carried to it (above), checks every stage the
   PR needs (above, with the files FULLSHA changes against the fetched base): its newest result
   is a pass (full, reused or carried), a pass on targets with `--enough`, or `--unaffected`, no
-  stage's newest result is a failure or an `error`, and every project with stages the PR
+  stage's deciding result is a failure (an `error` counts for nothing: a stage with only one is
+  unchecked, `test error: kit test --stage test`), and every project with stages the PR
   touches has a run on its code or one that carries to it. The refusal names each with the
   command that settles it, to run at the repository root, and the two decisions:
 

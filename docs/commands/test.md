@@ -237,11 +237,11 @@ e2e ok 95.4s runtime/kit/test/20261029-200418/e2e.log
   only for `kit pr merge` and `--checks`: `kit test` still runs the stage, and `--plan` shows
   its runs only. The merge weighs a stage's records in time order, those on this code first: a
   failure there undoes the passes and decisions before it, a full pass counts and clears it, a
-  decision counts while no failure stands since the last full pass, and an `error`, kit's own,
-  leaves the stage not run without failing it. A record carried from older code never overrides
-  a full pass on this code, and a carried failure with no full pass on this code after it
-  stands over a decision here. Without a record on this code, the carried ones decide by the
-  same rule, and a carried `error` says nothing.
+  decision counts while no failure stands since the last full pass. An `error`, kit's own, says
+  nothing of the code, on this code or older, and the merge leaves it out. A record carried
+  from older code never overrides a full pass on this code, and a carried failure with no full
+  pass on this code after it stands over a decision here. Without a pass, failure or decision
+  on this code, the carried ones decide by the same rule.
 - The flow for a change: `kit test --plan` shows the touched stages, what each costs and takes.
   For each touched stage decide: targets that cover the change, a full run, or `--unaffected`
   with a reason. While fixing, rerun only the targets that failed (`--stage NAME --target T`),
@@ -373,7 +373,8 @@ e2e ok 95.4s runtime/kit/test/20261029-200418/e2e.log
   The status is `ok`, `failed` or `skipped` as printed, except that a stage a signal cut short
   is `interrupted` and one whose slots stayed busy or that did not start before the run ended
   is `not run`, neither of which counts as a result of the code; one an error in kit cut short
-  is `error`, which leaves the stage unproven, so it undoes an earlier `ok` on the SHA. A
+  is `error`, which says nothing of the code either: the merge leaves it out, and the Checks
+  section notes it for a rerun. A
   stage belongs to its `project`: `lint` in `web` and `lint` in `api` are two stages, and a
   merge needs the required stages of every project that ran on the SHA that the PR's files
   pick, with what they need (see `kit pr`). Past 1 MiB the next run drops the file's older
