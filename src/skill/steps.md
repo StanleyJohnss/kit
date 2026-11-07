@@ -33,6 +33,7 @@ with `expect-text = "..."`, narrowed with `in = "CSS"`.
 - `pinch = "CSS"` with `scale = F`: zooms the page by F (2 in, 0.5 out); Chromium only.
 - `upload = "CSS"` with `files = ["PATH", ...]`: sets a file input's files, relative to the steps file.
 - `clipboard = "..."`: writes the clipboard, which `press = "Control+V"` (`Meta+V` on the Mac) pastes.
+- `save-auth = "FILE"`: saves the tab's cookies (HttpOnly too) and the page's localStorage, relative to the steps file and mode 0600, for `--auth FILE` on later calls; sign in through the form (`fill`, `click`, `wait = "CSS"` for the signed-in page), then `save-auth`. Only the first view writes; FILE must be where git ignores it, and no value prints.
 - `scroll = "top"` or `"bottom"`: scrolls the page and every scroller; `scroll = "CSS"` brings an element to the middle.
 - `reload = true`, `back = true`, `forward = true`: reloads or moves in the history; `on-open` runs.
 - `viewport = "390x844"`: resizes the view for the rest of the run.

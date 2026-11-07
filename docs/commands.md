@@ -213,7 +213,9 @@ transcript study AGENTS.md describes.
   A malformed file exits 2 naming its line or key, and so does a target that is a file: a
   session needs an http or https page. Session files hold secrets: kit prints none of their
   values, in text, `--json`, errors or warnings, and a FILE inside a git repository that git
-  does not ignore exits 2; keep it in `runtime/` or the job's tmp folder.
+  does not ignore exits 2; keep it in `runtime/` or the job's tmp folder. A `save-auth` step
+  of `kit shot --steps` writes the storage state of a sign-in through a form
+  (docs/commands/steps.md).
 - The browser commands share one Chromium per machine, one per executable, switches (the proxy
   among them) and rendering environment: `TZ`, `LANG`, `LANGUAGE`, `LC_*` and `FONTCONFIG_*`,
   which Chromium takes from the command that starts it, so a command with other values gets a

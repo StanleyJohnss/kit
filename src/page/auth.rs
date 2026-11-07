@@ -136,6 +136,11 @@ fn ignored(path: &Path) -> Result<(), String> {
     else {
         return Ok(());
     };
+    ignored_in(dir, name)
+}
+
+/// `ignored` for the file `name` in `dir`, which need not exist yet.
+fn ignored_in(dir: &Path, name: &str) -> Result<(), String> {
     let dir = if dir.as_os_str().is_empty() { Path::new(".") } else { dir };
     if crate::gitea::git(dir, &["rev-parse", "--show-toplevel"]).is_err()
         || crate::gitea::git(dir, &["check-ignore", "-q", "--", name]).is_ok()
@@ -295,6 +300,154 @@ fn netscape(
         keep(stored, &format!("{at} ({name})"))?;
     }
     Ok(())
+}
+
+/// Where a `save-auth` step writes `path`: the file in its folder, the folder's links resolved.
+/// The rename that writes it replaces a link at `path` rather than follow it, so that place is
+/// the one checked. A missing folder, or a repository that does not ignore the file, is refused.
+pub fn save_target(path: &Path) -> Result<PathBuf, String> {
+    let name = path.file_name().and_then(|name| name.to_str()).ok_or("not a file name")?;
+    let dir = path.parent().filter(|dir| !dir.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    let dir = std::fs::canonicalize(dir).map_err(|error| format!("{}: {error}", dir.display()))?;
+    ignored_in(&dir, name)?;
+    Ok(dir.join(name))
+}
+
+/// The localStorage items of the top document's origin, as the page read them.
+pub struct Local {
+    pub origin: String,
+    pub items: Vec<(String, String)>,
+}
+
+/// The cookies a browser lists for a tab's context: Chromium's `Storage.getCookies`, expiry in
+/// seconds, or WebKit's `Playwright.getAllCookies`, in milliseconds; -1 or `session` for a
+/// session cookie. Chromium's partitioned cookies, which belong to a page embedded in another
+/// site, are left out. Messages name a cookie's place, never its value.
+pub fn listed(cookies: &Value, engine: Engine) -> Result<Vec<Cookie>> {
+    let Some(cookies) = cookies.as_array() else {
+        return Err(anyhow!("{} listed no cookies", engine.name()));
+    };
+    let mut kept = Vec::new();
+    for (index, cookie) in cookies.iter().enumerate() {
+        if cookie.get("partitionKey").is_some_and(|key| !key.is_null()) {
+            continue;
+        }
+        let text = |key: &str| cookie.get(key).and_then(Value::as_str).map(str::to_owned);
+        let flag = |key: &str| cookie.get(key).and_then(Value::as_bool).unwrap_or(false);
+        let (Some(name), Some(value), Some(domain)) = (text("name"), text("value"), text("domain"))
+        else {
+            return Err(anyhow!(
+                "{} listed cookie {index} without a name, value or domain",
+                engine.name()
+            ));
+        };
+        let scale = match engine {
+            Engine::Chromium => 1.0,
+            Engine::Webkit => 1000.0,
+        };
+        let expires =
+            cookie.get("expires").and_then(Value::as_f64).filter(|expires| *expires > 0.0);
+        // WebKit may list a plain cookie as SameSite None, which `--auth` takes only as Secure.
+        let same_site = match cookie.get("sameSite").and_then(Value::as_str) {
+            Some("Strict") => Some("Strict"),
+            Some("None") if flag("secure") => Some("None"),
+            Some("Lax") => Some("Lax"),
+            _ => None,
+        };
+        kept.push(Cookie {
+            url: String::new(),
+            domain: Some(domain),
+            path: text("path").unwrap_or_else(|| "/".into()),
+            name,
+            value,
+            secure: flag("secure"),
+            http_only: flag("httpOnly"),
+            expires: expires.filter(|_| !flag("session")).map(|expires| expires / scale),
+            same_site,
+        });
+    }
+    Ok(kept)
+}
+
+/// Writes `cookies` and `local` as Playwright's storage state to `path`, mode 0600: a file in
+/// the same folder renamed over it, so a failed run leaves neither a half-written file nor a
+/// readable one. Returns what it saved, without a value: `4 cookies for a.test, localStorage of
+/// https://a.test`. A tab with nothing to save fails, since `--auth` would refuse the file.
+pub fn save(path: &Path, cookies: &[Cookie], local: Option<&Local>) -> Result<String> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let local = local.filter(|local| !local.items.is_empty());
+    if cookies.is_empty() && local.is_none() {
+        return Err(anyhow!(
+            "the tab has no cookies or localStorage to save: wait for the signed-in page first"
+        ));
+    }
+    let listed: Vec<Value> = (cookies.iter())
+        .map(|cookie| {
+            serde_json::json!({
+                "name": cookie.name,
+                "value": cookie.value,
+                "domain": cookie.domain.clone().unwrap_or_default(),
+                "path": cookie.path,
+                "expires": cookie.expires.unwrap_or(-1.0),
+                "httpOnly": cookie.http_only,
+                "secure": cookie.secure,
+                "sameSite": cookie.same_site.unwrap_or("Lax"),
+            })
+        })
+        .collect();
+    let origins: Vec<Value> = (local.iter())
+        .map(|local| {
+            let items = local.items.iter();
+            let items: Vec<Value> = items
+                .map(|(name, value)| serde_json::json!({ "name": name, "value": value }))
+                .collect();
+            serde_json::json!({ "origin": local.origin, "localStorage": items })
+        })
+        .collect();
+    let state = serde_json::json!({ "cookies": listed, "origins": origins });
+    let mut bytes = serde_json::to_vec_pretty(&state)?;
+    bytes.push(b'\n');
+    let dir = path.parent().unwrap_or(Path::new("."));
+    let name = path.file_name().map(|name| name.to_string_lossy()).unwrap_or_default();
+    let next = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let temp = dir.join(format!(".{name}.{}-{next}.kit-tmp", std::process::id()));
+    let written = (|| {
+        let mut file =
+            std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&temp)?;
+        file.write_all(&bytes)?;
+        file.sync_all()?;
+        std::fs::rename(&temp, path)
+    })();
+    if let Err(error) = written {
+        let _ = std::fs::remove_file(&temp);
+        return Err(anyhow!("{}: {error}", path.display()));
+    }
+    let mut hosts: Vec<&str> = Vec::new();
+    for cookie in cookies {
+        let host = cookie.domain.as_deref().unwrap_or_default().trim_start_matches('.');
+        if !hosts.contains(&host) {
+            hosts.push(host);
+        }
+    }
+    let mut saved = match cookies.len() {
+        0 => "no cookies".to_owned(),
+        1 => format!("1 cookie for {}", hosts.join(", ")),
+        count if hosts.len() > 3 => {
+            format!(
+                "{count} cookies for {} and {} more hosts",
+                hosts[..3].join(", "),
+                hosts.len() - 3
+            )
+        }
+        count => format!("{count} cookies for {}", hosts.join(", ")),
+    };
+    match local {
+        Some(local) => saved.push_str(&format!(", localStorage of {}", local.origin)),
+        None => saved.push_str(", no localStorage"),
+    }
+    Ok(saved)
 }
 
 impl Auth {
@@ -471,6 +624,47 @@ mod tests {
         let error = auth.bind(["file:///tmp/a.html"], &[Engine::Chromium]).err().unwrap();
         assert!(!format!("{error:#}").contains(SECRET));
         assert!(!format!("{:#}", auth.refused(Engine::Webkit)).contains(SECRET));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn save_auth_refuses_a_file_git_does_not_ignore() {
+        let dir = folder("save-git");
+        crate::gitea::git(&dir, &["init", "-q"]).unwrap();
+        let error = save_target(&dir.join("session.json")).err().unwrap();
+        assert!(error.contains("runtime/"), "{error}");
+        std::fs::write(dir.join(".gitignore"), "session.json\n").unwrap();
+        assert!(save_target(&dir.join("session.json")).is_ok());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_saved_session_is_0600_and_its_line_holds_no_value() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = folder("save");
+        let path = dir.join("session.json");
+        std::fs::write(&path, "old").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let cookie = Cookie {
+            url: String::new(),
+            domain: Some(".a.test".into()),
+            path: "/".into(),
+            name: "sid".into(),
+            value: SECRET.into(),
+            secure: true,
+            http_only: true,
+            expires: None,
+            same_site: None,
+        };
+        let items = vec![("token".to_owned(), SECRET.to_owned())];
+        let local = Local { origin: "https://a.test".into(), items };
+        let line = save(&path, &[cookie], Some(&local)).unwrap();
+        assert_eq!(line, "1 cookie for a.test, localStorage of https://a.test");
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+        let saved = read(&Flag { auth: Some(path) }).unwrap().unwrap();
+        assert_eq!(saved.stored.len() + saved.storage.len(), 2);
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

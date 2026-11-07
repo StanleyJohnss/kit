@@ -694,6 +694,15 @@ impl Tab {
         Ok(())
     }
 
+    /// The cookies of the tab's browser context, HttpOnly ones included. The answer is read as
+    /// plain JSON, so a field a later Chromium adds fails nothing.
+    pub async fn context_cookies(&self) -> Result<Vec<Cookie>> {
+        let params = ContextCookies {};
+        let answer = self.execute(params).await;
+        let answer = answer.map_err(|error| anyhow!("reading the tab's cookies: {error}"))?;
+        super::auth::listed(&answer.result["cookies"], Engine::Chromium)
+    }
+
     /// Adds a script that runs before the page's own in every later document of the tab, and
     /// returns its id for `remove_script`.
     pub async fn add_script(&self, source: String) -> Result<String> {
@@ -1013,6 +1022,22 @@ impl chromiumoxide::Method for TouchEnd {
 }
 
 impl chromiumoxide::Command for TouchEnd {
+    type Response = serde_json::Value;
+}
+
+/// Network.getAllCookies sent to a tab, which lists the cookies of the tab's own browser
+/// context: Storage.getCookies takes `browserContextId` only from the browser's session, and
+/// from a tab's lists the default context's. kit reads the answer as plain JSON.
+#[derive(serde::Serialize, Debug)]
+struct ContextCookies {}
+
+impl chromiumoxide::Method for ContextCookies {
+    fn identifier(&self) -> chromiumoxide::types::MethodId {
+        "Network.getAllCookies".into()
+    }
+}
+
+impl chromiumoxide::Command for ContextCookies {
     type Response = serde_json::Value;
 }
 

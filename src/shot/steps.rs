@@ -19,6 +19,7 @@ pub use hint::not_a_command;
 use super::{Plan, engine_tag, hide_caret, screenshot, write_capture};
 use crate::browser::View;
 use crate::output::{self, Fail, FileResult, file_line, print_json, short, usage};
+use crate::page::auth;
 use crate::page::input::Combo;
 use crate::page::route::{Reply, Route, Tally};
 use crate::page::{self, Browser, DEEP, Engine, Load, Page, SHOWN, Stop, Watch, evaluate};
@@ -64,6 +65,7 @@ struct Fields {
     files: Option<Vec<PathBuf>>,
     clipboard: Option<String>,
     expect_clipboard: Option<String>,
+    save_auth: Option<PathBuf>,
     reload: Option<bool>,
     back: Option<bool>,
     forward: Option<bool>,
@@ -144,6 +146,8 @@ enum Action {
     Upload(Target, Vec<String>),
     /// Writes the text to the clipboard.
     Clipboard(String),
+    /// Saves the tab's session to the file, its folder resolved, named as written.
+    SaveAuth(PathBuf, String),
     /// Moves by the offset in the history; 0 reloads.
     Navigate(i64),
     Viewport(u32, u32),
@@ -456,6 +460,7 @@ pub fn read(path: &Path, flag: &str, target: &str, slice: bool, mobile: bool) ->
             | Action::Clock(_)
             | Action::Route(_)
             | Action::Clipboard(_)
+            | Action::SaveAuth(..)
                 if timeout.is_some() =>
             {
                 return Err(fail(format!(
@@ -554,6 +559,7 @@ fn parse(
         files,
         clipboard,
         expect_clipboard,
+        save_auth,
         reload,
         back,
         forward,
@@ -744,6 +750,12 @@ fn parse(
     if let Some(text) = clipboard {
         actions.push(("clipboard", quoted(&text), Action::Clipboard(text)));
     }
+    if let Some(file) = save_auth {
+        let shown = file.display().to_string();
+        let path = auth::save_target(&dir.join(&file))
+            .map_err(|error| format!("save-auth {shown}: {error}"))?;
+        actions.push(("save-auth", quoted(&shown), Action::SaveAuth(path, shown)));
+    }
     for (key, given, offset) in [("reload", reload, 0), ("back", back, -1), ("forward", forward, 1)]
     {
         match given {
@@ -854,8 +866,8 @@ fn parse(
         1 => Ok(actions.pop().unwrap()),
         0 => Err("no action: use open, wait, js, click, click-text, hover, fill, press, \
                   dispatch, select, check, uncheck, swipe, drag, pinch, upload, clipboard, \
-                  reload, back, forward, viewport, scroll, shot, clock, route, wait-response or \
-                  an expect- check"
+                  save-auth, reload, back, forward, viewport, scroll, shot, clock, route, \
+                  wait-response or an expect- check"
             .to_owned()
             + "\n"
             + hint::ONE_ACTION),
@@ -986,7 +998,7 @@ pub enum Entry {
 
 #[derive(Serialize)]
 pub struct Line {
-    /// `ok`, `fail`, `value` or `warning`.
+    /// `ok`, `fail`, `value`, `warning` or `saved`.
     result: &'static str,
     /// None for a line of the whole run, as the unused-route warning.
     view: Option<String>,
@@ -1076,6 +1088,8 @@ struct Run<'a> {
     captures: RefCell<Vec<(usize, PathBuf)>>,
     /// Whether the step that runs changed the page yet.
     acted: Cell<bool>,
+    /// Whether `save-auth` steps write their file: in the first view of the first engine only.
+    saves: bool,
     /// The last navigation kit followed in the stage, `the page navigated to URL during step N
     /// (...)`, which the failures after it name.
     navigated: RefCell<Option<String>>,
@@ -1166,6 +1180,7 @@ pub async fn run(
             out: &out,
             captures: RefCell::new(Vec::new()),
             acted: Cell::new(false),
+            saves: index == 0 && plan.browsers.first().is_some_and(|(first, _)| *first == engine),
             navigated: RefCell::new(None),
             clock: RefCell::new(None),
         };
@@ -1874,6 +1889,11 @@ impl Run<'_> {
                 let script = format!("navigator.clipboard.writeText({text}).then(() => true)");
                 let _: bool = page::evaluate_as_user(page, script).await?;
             }
+            Action::SaveAuth(path, shown) if self.saves => {
+                let saved = save_auth(page, path).await?;
+                self.line("saved", Some(step), format!("saved session to {shown}: {saved}"));
+            }
+            Action::SaveAuth(..) => {}
             Action::Navigate(offset) => navigate(page, watch, *offset, deadline).await?,
             Action::Viewport(width, height) => {
                 let view = View { width: *width, height: *height, ..self.view.get() };
@@ -2101,6 +2121,34 @@ async fn tick(
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
+}
+
+/// Writes the tab's cookies and the top document's localStorage to `path` for `--auth`, and
+/// returns what it saved; no value reaches a message.
+async fn save_auth(page: &Page, path: &Path) -> Result<String, Stop> {
+    let cookies = page.context_cookies().await.map_err(Stop::Failed)?;
+    // The page's own scripts may have replaced JSON or localStorage, so the answer is a string
+    // kit parses, and a failure names no value.
+    let script = "(() => { try { const origin = location.origin; \
+                  if (!/^https?:/.test(origin)) return JSON.stringify({ origin, items: [] }); \
+                  const items = []; \
+                  for (let i = 0; i < localStorage.length; i++) { const name = localStorage.key(i); \
+                  items.push([name, localStorage.getItem(name)]); } \
+                  return JSON.stringify({ origin, items }); } catch { return ''; } })()";
+    let read: String = evaluate(page, script.into()).await.map_err(|stop| match stop {
+        Stop::Failed(_) => Stop::Failed(anyhow!("the page's localStorage could not be read")),
+        stop => stop,
+    })?;
+    let local = serde_json::from_str::<serde_json::Value>(&read).ok().and_then(|read| {
+        let origin = read["origin"].as_str()?.to_owned();
+        let items = read["items"]
+            .as_array()?
+            .iter()
+            .map(|item| Some((item[0].as_str()?.to_owned(), item[1].as_str()?.to_owned())));
+        Some(auth::Local { origin, items: items.collect::<Option<Vec<_>>>()? })
+    });
+    let local = local.filter(|local| local.origin.starts_with("http"));
+    auth::save(path, &cookies, local.as_ref()).map_err(Stop::Failed)
 }
 
 /// Reloads the page or moves in its history, and waits until the navigation starts, or for a

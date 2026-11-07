@@ -168,6 +168,40 @@ The actions:
   `expect-clipboard` and a `js` step or `on-open` whose script contains `clipboard` run as
   from one. A `dispatch` whose handler uses the clipboard does not; the page's own script can
   use it in the handler of a click.
+- `save-auth = "FILE"`, relative to the steps file, saves the tab's session for `--auth` on
+  later calls: every cookie of the tab, HttpOnly ones included, and the localStorage of the
+  current page's origin, as Playwright's storage state. kit writes a file of mode 0600 beside
+  FILE and renames it over FILE, so a failed run leaves neither a half-written file nor a
+  readable one, and prints `1440px step 5 (save-auth "session.json"): saved session to
+  session.json: 4 cookies for panel.example.com, localStorage of https://panel.example.com`,
+  with no name or value. As with `--auth`, a FILE inside a git repository that does not ignore
+  it exits 2; a steps file that types a password belongs where git ignores it too. With
+  several views or engines only the first view of the first engine writes, and the others skip
+  the step without a line. A tab with no cookie or localStorage item fails the step: wait for
+  the signed-in page before it. A sign-in through a form, then a capture behind it:
+
+  ```toml
+  # kit shot https://panel.example.com/login --steps runtime/signin.toml
+  [[steps]]
+  fill = "#email"
+  text = "agent@example.com"
+
+  [[steps]]
+  fill = "#password"
+  text = "..."
+
+  [[steps]]
+  click = "button[type=submit]"
+
+  [[steps]]
+  wait = "#dashboard"
+
+  [[steps]]
+  save-auth = "session.json"
+  # kit shot https://panel.example.com/settings --auth runtime/session.json
+  ```
+
+  A session an API sign-in returns as `{name: value}` goes to `--auth` as it is.
 - `reload = true`, `back = true` and `forward = true` reload the page or move in its history;
   the new page is ready as after `open`, and `on-open` runs. A move within the document, such
   as back to a `#fragment`, waits for no load.
@@ -248,10 +282,10 @@ step, `miniapp.toml: step 4: one action per step, not click and shot`, or for a 
 not know its line; so do a key or combo `press` does not know, a blank `click-text` or
 `expect-text`, a `clock` that is not such a date or time, a `timeout` on `open`, `wait = MS`,
 `js`, `shot` without `selector`, `reload`, `back`, `forward`, `viewport`, `clock`, `route`,
-`clipboard`,
+`clipboard`, `save-auth`,
 `scroll = "top"`/`"bottom"` or a `press` without `on`, two captures that write one file, a
 `swipe` without `--mobile` or with another `to`, a `distance` or `scale` not above 0, an
-`upload` file kit cannot find, a blank `expect-clipboard` without `exact = true`, a
+`upload` file kit cannot find, a `save-auth` FILE in a missing folder or one git would commit, a blank `expect-clipboard` without `exact = true`, a
 `route` GLOB that `expect-url` would refuse, a `route` with no answer, `abort` with a response
 key, `body` with `body-file`, a `body-file` kit cannot read, a status outside 200 to 599, a
 header name that is not a token, a control character other than tab in a header value or
@@ -402,7 +436,7 @@ The lines come in the order of the run, captures among them; page errors and con
 of a view follow its lines once each as `warning 1440px: page error: ...`. The last line counts
 the checks, `4 OK, 1 FAIL`, and any FAIL makes kit exit with 1 after every view ran. `--json`
 prints the captures and a `{result, view, step, action, text}` object per line, with `result`
-`ok`, `fail`, `value` or `warning`, and `view` null for the unused-route warnings, which
+`ok`, `fail`, `value`, `warning` or `saved` (a `save-auth` line), and `view` null for the unused-route warnings, which
 follow every view's lines.
 
 ## Errors that name the form that works

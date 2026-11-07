@@ -798,6 +798,14 @@ impl Page {
         }
     }
 
+    /// The cookies of the tab's browser context, HttpOnly ones included, for `save-auth`.
+    pub async fn context_cookies(&self) -> Result<Vec<Cookie>> {
+        match &self.driver {
+            Driver::Chromium(tab) => tab.context_cookies().await,
+            Driver::Webkit(tab) => tab.context_cookies().await,
+        }
+    }
+
     /// Opens `url`, and gives up waiting for its load at `deadline` without an error: the
     /// network-idle wait after it decides.
     pub async fn goto(&self, url: &str, deadline: Instant) -> Result<()> {
