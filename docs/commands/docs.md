@@ -152,6 +152,8 @@ heading scan and a guessed `sed -n` range.
 
 ## kit docs find QUERY
 
+`kit docs search` is the same command.
+
 **`kit docs find QUERY... [--show [N]] [--limit 5] [--in PATH]... [--at REF] [--max-bytes N]`**
 answers "where is this described" in one call, instead of `rg` over the docs followed by reads.
 40-46% of agents' searches swept all of docs/, most often with

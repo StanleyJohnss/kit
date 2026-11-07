@@ -63,6 +63,55 @@ candidate and prints what it skipped, and without `runtime/NAME/` either it exit
 when no base exists it drops only a branch kit started. An `origin/X` for `--from` or `--onto`
 exits 2. `kit pr` and `kit issue` still exit 2 without an origin.
 
+**`kit task ls [--all] [--timeout SECONDS]`** (`kit task list`) shows the repository's task
+worktrees, the paths `[task] worktrees` (`.claude/worktrees/NAME` by default) would give a task,
+in place of a loop of `git -C .claude/worktrees/X log` and `status`. It only reads: it runs no
+`git fetch` or `ls-remote`. `--all` adds the other worktrees of the repository, the main
+checkout first. A line each:
+
+```
+NAME  BRANCH  +AHEAD -BEHIND  clean|N uncommitted  2026-11-07 12:24 SUBJECT  #12 open mergeable
+```
+
+- NAME is the task's name, taken from the worktree's path by the shape of `[task] worktrees`
+  (`NAME` for `.claude/worktrees/NAME`, `NAME-wt` for `../{name}-wt`, `NAME/app` for
+  `wt/{name}/app`); a worktree whose path does not have that shape is no task's and is listed
+  only with `--all`, under its folder's name. The main checkout carries `(main checkout)`.
+  BRANCH is `(detached)` on a detached HEAD.
+- `+AHEAD -BEHIND` counts the commits of HEAD that origin's default branch lacks, and those it
+  has that HEAD lacks, against the ref the last fetch left: `origin/HEAD`, else origin's
+  `[task] base`, `main` or `master`. Without an origin the base is the local one (`[task] base`,
+  `main`, `master`). With no such ref the line above the worktrees says so and the counts are
+  left out; run `git fetch` (or any `kit task` command that fetches) to get them.
+- `N uncommitted` is the number of files `git status` lists: modified, staged and untracked.
+- The time is the last commit's, in UTC, then its subject cut to 72 characters.
+- The PR is the branch's PR from this repository (not a fork's): the open one, else the most
+  recently updated: `#N open mergeable`, `#N open not mergeable`, `#N merged` or `#N closed`.
+  kit asks for one page of 50 open PRs and, only when a branch has no open PR there, one page
+  of the 50 most recently updated closed and merged ones, so a branch whose PR closed long ago
+  and fell off that page shows `no recent PR`, not a certain "none" (`git log` or `kit pr show`
+  finds the older one). With 50 open PRs the page is full: kit warns once on stderr, `50 or more
+  open PRs: only the newest 50 read`, and a branch with no PR in what it read shows `PR unknown`,
+  since its open PR may lie beyond the page. The base branch (origin's default branch and the
+  configured `[task] base`; `main` and `master` only when neither is known) is not looked up and
+  shows nothing in that column; a detached HEAD and a repository without an origin show nothing
+  either, and when no branch needs a lookup kit asks Gitea nothing (and needs no tea).
+  `--timeout` (30 s) is checked before each request, so a run can take longer: a request ends
+  after 60 s, and a stalled GET is tried once more, up to 120 s. If the time runs out or Gitea
+  cannot be asked, kit warns on stderr and shows the PRs it has; a branch the failed request
+  could have answered for shows `PR unknown`, while one matched by an open PR keeps it.
+- A worktree git still lists whose folder is gone shows `stale: the folder is gone` and its PR;
+  `git worktree prune` removes it.
+- No worktree to list prints `no task worktrees in DIR` (`[]` in `--json`).
+
+`--json` prints a list of `{name, path, branch, main, stale, ahead, behind, uncommitted,
+committed, subject, pr, pr_looked_up, pr_recent_only, pr_unknown}`, where `pr` is
+`{number, state, mergeable}` or null. `pr_looked_up` is false where Gitea was not asked about
+the branch (see above), `pr_recent_only` is true where the branch was looked up and has no PR in
+the pages read, so an older closed one may exist, and `pr_unknown` is true where a request
+failed or the open page was full and a null `pr` may be wrong. The counts, `committed` and `subject` are null
+where they could not be read.
+
 **`kit task start NAME [--from REF] [--sparse PATTERN]...`**
 
 - refuses with exit 2 when the worktree lies inside the main checkout and git does not ignore

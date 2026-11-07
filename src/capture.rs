@@ -14,7 +14,7 @@ use serde::Serialize;
 
 use crate::output::{short, usage};
 use crate::process::{self, End};
-use crate::project::{Project, default_out, new_log};
+use crate::project::{Project, default_out, new_log, next_free};
 
 /// The output file: `--out`, which must not exist yet, or a new log `STEM.log` in the directory
 /// of `command` in kit's output directory. An `--out` that exists, also as a symbolic link or a
@@ -41,7 +41,10 @@ pub fn open_out(
             // not.
             let file = File::options().write(true).create_new(true).open(path).map_err(
                 |error| match error.raw_os_error() {
-                    Some(libc::EEXIST) => bad("exists; kit writes only a new file"),
+                    Some(libc::EEXIST) => bad(&format!(
+                        "exists; kit writes only a new file, try {}",
+                        next_free(path).display()
+                    )),
                     Some(libc::ENOTDIR) => bad(FILE_IN_PATH),
                     Some(libc::EISDIR) => bad("ends in /; kit writes a file"),
                     _ => anyhow::Error::new(error).context(format!("writing {}", path.display())),
