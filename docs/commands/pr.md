@@ -126,9 +126,9 @@ too long or too multi-line for an argument. Each of the two files needs the othe
 forms refuse with exit 2 an `OLD` that is empty, not in the body, or in it more than once, and a
 second `--replace`; the message quotes only the first non-blank line of `OLD`, cut to 60
 characters, says when `OLD` starts with blank lines, and for a miss on a multi-line `OLD` says on
-which line of the body its first line stands. Line endings are handled as `kit replace` handles
-them: the body is CRLF when it holds a `\r\n` (one edited in the web editor) and LF otherwise,
-`OLD` and `NEW` get that ending, and only the matched bytes change. The files lose all their
+which line of the body its first line stands. The body's line ending is CRLF when it holds a
+`\r\n` (one edited in the web editor) and LF otherwise; `OLD` and `NEW` are given that ending, and
+only the matched bytes change. A body with mixed endings may not match a multi-line `OLD`. The files lose all their
 trailing newlines and carriage returns, as `$(cat FILE)` loses them. `OLD` and `NEW` of
 `--replace` may start with `-`, as a checklist item does (`--replace '- [ ] tests' '- [x]
 tests'`), so an `OLD` or `NEW` that is one of the command's options (`--base`, `--body-file`,

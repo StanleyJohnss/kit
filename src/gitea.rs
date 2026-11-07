@@ -642,10 +642,10 @@ fn glimpse(text: &str) -> String {
     format!("{cut:?}{dots}{blanks}")
 }
 
-/// `body` with the one occurrence of `old` replaced by `new`, as `kit replace` does it: the line
-/// ending of the body (CRLF when it holds one, else LF) is given to `old` and `new`, so a body
-/// Gitea keeps with CRLF (one edited in the web editor) is found by an `old` with LF, and the
-/// reverse. Only the matched bytes change.
+/// `body` with the one occurrence of `old` replaced by `new`: the line ending of the body (CRLF
+/// when it holds `\r\n`, else LF) is given to `old` and `new`, so a body Gitea keeps with CRLF
+/// (one edited in the web editor) is found by an `old` with LF, and the reverse. Only the matched
+/// bytes change. A body with mixed endings may not match a multi-line `old`.
 fn replace_in(body: &str, old: &str, new: &str, number: u64, flag: &str) -> Result<String> {
     if old.is_empty() {
         return Err(usage(format!("{flag}: OLD is empty")));
