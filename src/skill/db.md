@@ -7,11 +7,11 @@
 - The output is unaligned rows with tabs between fields and no row count. It is saved to `--out FILE`, else `db/HOST-TIME.log`, `db/CONTAINER-TIME.log` or `db/local-TIME.log` in kit's output directory; `--lines N` prints the first and last half (80 by default); `--timeout S` (60) bounds the run and each statement.
 - kit refuses with exit 2 anything that could leave the read-only transaction or the role: `\` commands, `BEGIN`, `COMMIT`, `SET ROLE`, `DO`, `CALL`, `VACUUM`, `COPY` to anything but `STDOUT`, `READ WRITE`, and the words `role`, `reset`, `discard` anywhere, so a column named `role` is refused too.
 - `kit db query --scratch NAME --sql SQL`: the same read of a scratch base of this worktree, with its role and database.
-- `kit db scratch start [NAME] [--image IMAGE] [--user ROLE] [--database D] [--keep 4h] [--fresh] [--timeout 60]`: an empty PostgreSQL in docker for this worktree (NAME `db` by default), on a free 127.0.0.1 port, trust auth, data on tmpfs; prints `scratch db: postgresql://postgres@127.0.0.1:PORT/postgres ready after 1.2s, goes at 16:40`. Ready means the final server took a session over TCP, so no `pg_isready` loop or `sleep`. Starting it again keeps its data and renews `--keep`; `--fresh` replaces it with an empty one.
+- `kit db scratch start [NAME] [--image IMAGE] [--user ROLE] [--database D] [--keep 4h] [--fresh] [--timeout 60]`: an empty PostgreSQL in docker for this worktree (NAME `db` by default), on a free 127.0.0.1 port, trust auth, data on tmpfs (2 GB); prints `scratch db: postgresql://postgres@127.0.0.1:PORT/postgres ready after 1.2s, goes at 16:40`. Ready means the final server took a session over TCP, so no `pg_isready` loop or `sleep`. Starting it again keeps its data and renews `--keep`; `--fresh` replaces it with an empty one.
 - `kit db scratch sql [NAME] --sql SQL | --file F [--out F] [--lines N] [--timeout S]`: SQL with full rights, as `psql -v ON_ERROR_STOP=1` (psql's `\d` works, the first error stops it), output saved, head and tail printed. Only a base kit started in this worktree; anything else exits 2.
 - `kit db scratch ls`: the machine's bases with worktree, URL, age and end.
-- `kit db scratch stop [NAME]`: removes the base and its data.
-- Expired bases go at the next `kit db scratch` call; `kit task land` removes the worktree's bases. kit removes only containers it labelled `kit.scratch`, by id.
+- `kit db scratch stop [NAME] [--timeout S]`: removes the base and its data, waiting up to S (60) for another start or stop of it.
+- Expired bases go at the next `start`, `sql` or `stop` (`ls` shows `goes: expired`, `kit db query --scratch` treats one as missing); `kit task land` removes the worktree's bases. kit removes only containers it labelled `kit.scratch`, by id.
 
 kit.toml:
 

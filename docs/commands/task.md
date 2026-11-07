@@ -276,9 +276,12 @@ recently updated one in any state, and
   worktree's project root), gets a `kept` line saying how to stop it, and keeps the worktree;
   a worktree that stays for any reason keeps its servers;
 - removes, once those servers stopped, the worktree's scratch dbs (`kit db scratch`), found by
-  the labels kit marked them with, with a line `stopped scratch db NAME` each; one docker
-  cannot remove gets a `kept` line and does not keep the worktree, its `--keep` ends it later,
-  and without docker or an answering daemon there are none;
+  the labels kit marked them with, each under its lock (waiting up to 60 s for a start or stop
+  of it), with a line `stopped scratch db NAME` each; one docker cannot remove gets a line
+  `kit: warning: scratch db NAME stays: MESSAGE; finish with docker rm -f -v ID` on stderr,
+  which neither keeps the worktree nor makes the command fail, and its `--keep` ends it later.
+  docker is asked only when kit's state directory holds a lock a start left for a base of the
+  worktree; without docker or an answering daemon there are none;
 - keeps any other worktree with the branch checked out, at whatever path, with a `kept` line
   naming it, and then keeps the local branch and `runtime/NAME/` too;
 - deletes the local branch only after `git merge-base --is-ancestor` finds it in

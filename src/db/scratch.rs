@@ -12,18 +12,17 @@ use std::net::{Ipv4Addr, SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Command as Process, Stdio};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::{Context, Result, bail};
 use serde::Serialize;
 
 use crate::Ctx;
-use crate::capture::{ended, open_out, read_capped, settle, signalled};
+use crate::capture::signalled;
 use crate::doctor::install_hint;
-use crate::output::{deadline, missing, print_json, size, usage};
+use crate::output::{deadline, missing, print_json, usage};
 use crate::process::{self, Stop};
 use crate::project::{root_hash, stamp, state_dir};
-use crate::run::Program;
 use crate::slot::{self, now};
 use crate::tools;
 
@@ -35,6 +34,9 @@ const LABEL: &str = "kit.scratch";
 
 /// The longest `--keep`.
 const LONGEST_KEEP: u64 = 7 * 86_400;
+
+/// The size of a base's tmpfs, which docker otherwise sets to half the machine's memory.
+const TMPFS_SIZE: &str = "2g";
 
 /// How long a quick docker call (ps, rm, inspect, logs) may take.
 const QUICK: Duration = Duration::from_secs(30);
@@ -107,6 +109,9 @@ pub struct StopArgs {
     /// The base's name in this worktree.
     #[arg(default_value = "db")]
     name: String,
+    /// Seconds to wait for another kit db scratch command that holds the base.
+    #[arg(long, default_value_t = 60, value_parser = clap::value_parser!(u64).range(1..=3_600))]
+    timeout: u64,
 }
 
 /// A scratch base as docker lists it.
@@ -260,6 +265,7 @@ fn labels(
     port: u16,
     user: &str,
     database: &str,
+    image: &str,
 ) -> Vec<String> {
     let root = root.to_string_lossy();
     let pairs = [
@@ -270,6 +276,8 @@ fn labels(
         ("kit.port", port.to_string()),
         ("kit.user", user.to_owned()),
         ("kit.database", database.to_owned()),
+        // docker's `.Image` turns into an id once the tag moves to another image.
+        ("kit.image", image.to_owned()),
     ];
     pairs
         .into_iter()
@@ -281,7 +289,8 @@ fn labels(
 const FORMAT: &str = "{{.ID}}\t{{.Names}}\t{{.Image}}\t{{.State}}\t{{.Label \"kit.scratch\"}}\t\
                       {{.Label \"kit.worktree\"}}\t{{.Label \"kit.expires\"}}\t\
                       {{.Label \"kit.created\"}}\t{{.Label \"kit.port\"}}\t\
-                      {{.Label \"kit.user\"}}\t{{.Label \"kit.database\"}}";
+                      {{.Label \"kit.user\"}}\t{{.Label \"kit.database\"}}\t\
+                      {{.Label \"kit.image\"}}";
 
 /// The machine's containers that kit marked as scratch bases; a container with the label but
 /// without the rest of kit's marks is not kit's and is left out.
@@ -289,13 +298,17 @@ fn list(docker: &Path) -> Result<Vec<Base>> {
     let filter = format!("label={LABEL}");
     let out =
         call(docker, &["ps", "-a", "--no-trunc", "--filter", &filter, "--format", FORMAT], QUICK)?;
-    Ok(out.lines().filter_map(parse).collect())
+    let bases = out.lines().filter_map(parse);
+    #[cfg(test)]
+    let bases = bases
+        .filter(|base| tests::isolated_root().is_none_or(|root| same_dir(&base.worktree, &root)));
+    Ok(bases.collect())
 }
 
 /// One line of `list`'s output.
 fn parse(line: &str) -> Option<Base> {
     let fields: Vec<&str> = line.split('\t').collect();
-    let [id, container, image, state, name, worktree, expires, created, port, user, database] =
+    let [id, container, image, state, name, worktree, expires, created, port, user, database, tag] =
         fields[..]
     else {
         return None;
@@ -316,7 +329,7 @@ fn parse(line: &str) -> Option<Base> {
         port,
         user: user.to_owned(),
         database: database.to_owned(),
-        image: image.to_owned(),
+        image: if tag.is_empty() { image } else { tag }.to_owned(),
         ready_after: None,
         reused: false,
         running: state == "running",
@@ -325,9 +338,18 @@ fn parse(line: &str) -> Option<Base> {
     })
 }
 
+/// kit's folder of the bases' locks and renewals: `<state>/scratch`.
+fn state() -> Result<PathBuf> {
+    #[cfg(test)]
+    if let Some(dir) = tests::isolated_state() {
+        return Ok(dir);
+    }
+    Ok(state_dir()?.join("scratch"))
+}
+
 /// The file that holds a base's renewed end: `<state>/scratch/ID`.
 fn renewal(id: &str) -> Result<PathBuf> {
-    Ok(state_dir()?.join("scratch").join(id))
+    Ok(state()?.join(id))
 }
 
 /// The end a renewal set for the container `id`.
@@ -345,50 +367,82 @@ fn renew(id: &str, expires: u64) -> Result<()> {
     fs::rename(&temp, &path).with_context(|| format!("writing {}", path.display()))
 }
 
-/// Removes `base`'s container, by its id, with its anonymous volumes, and its renewal.
+/// Removes `base`'s container, by its id, with its anonymous volumes, its renewal and its
+/// port's lease.
 fn remove(docker: &Path, base: &Base) -> Result<()> {
-    call(docker, &["rm", "-f", "-v", &base.id], QUICK)?;
-    if let Ok(path) = renewal(&base.id) {
+    discard(docker, &base.id, base.port)
+}
+
+/// Removes the container `id` with its anonymous volumes and its renewal, then ends the lease
+/// of its `port`.
+fn discard(docker: &Path, id: &str, port: u16) -> Result<()> {
+    call(docker, &["rm", "-f", "-v", id], QUICK)?;
+    if let Ok(path) = renewal(id) {
         let _ = fs::remove_file(path);
     }
+    // A lease that ended, or one `kit port --release` ended, needs nothing.
+    let _ = slot::release(port);
     Ok(())
 }
 
-/// Removes the bases whose time is up, a line each on stderr, and the renewals of containers
-/// that are gone; returns the rest.
-fn sweep(docker: &Path, bases: Vec<Base>) -> Result<Vec<Base>> {
+/// Lists the machine's bases and removes those whose time is up, each under its lock, a line
+/// each on stderr: a base another kit command holds stays, and one docker cannot remove gets a
+/// warning. Then the renewals and locks of containers that are gone, none written since the
+/// listing. Returns the bases left.
+fn sweep(docker: &Path) -> Result<Vec<Base>> {
+    let dir = state()?;
+    fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
+    let listed = SystemTime::now();
+    let bases = list(docker)?;
+    let ids: Vec<String> = bases.iter().map(|base| base.id.clone()).collect();
     let now = now();
     let mut kept = Vec::new();
-    for base in bases {
+    for mut base in bases {
         if base.expires > now {
             kept.push(base);
             continue;
         }
-        remove(docker, &base)?;
-        eprintln!("kit: removed expired scratch db {} of {}", base.name, base.worktree.display());
+        let Ok(Some(_lock)) = try_lock(&dir.join(format!("{}.lock", base.container))) else {
+            kept.push(base);
+            continue;
+        };
+        // A start may have renewed it since the listing.
+        if let Some(end) = renewed(&base.id).filter(|&end| end > now) {
+            base.expires = end;
+            kept.push(base);
+            continue;
+        }
+        let (name, worktree) = (&base.name, base.worktree.display());
+        match remove(docker, &base) {
+            Ok(()) => eprintln!("kit: removed expired scratch db {name} of {worktree}"),
+            Err(error) => eprintln!(
+                "kit: warning: expired scratch db {name} of {worktree} stays: {error:#}; \
+                 finish with docker rm -f -v {}",
+                base.id
+            ),
+        }
     }
-    if let Ok(dir) = state_dir().map(|dir| dir.join("scratch")) {
-        let ids: Vec<&str> = kept.iter().map(|base| base.id.as_str()).collect();
-        let names: Vec<String> =
-            kept.iter().map(|base| format!("{}.lock", base.container)).collect();
-        for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
-            let name = entry.file_name();
-            let name = name.to_string_lossy();
-            let path = entry.path();
-            // A renewal's name is a container's id, 64 hex digits.
-            let id = name.len() == 64 && name.bytes().all(|b| b.is_ascii_hexdigit());
-            if id && !ids.contains(&name.as_ref()) {
-                let _ = fs::remove_file(&path);
-            }
-            // The lock of a base that is gone, removed only under the lock, which no start holds.
-            if name.starts_with("kit-scratch-")
-                && name.ends_with(".lock")
-                && !names.contains(&name.to_string())
-                && let Ok(Some(lock)) = slot::try_lock(&path)
-                && slot::still_at(&lock, &path)
-            {
-                let _ = fs::remove_file(&path);
-            }
+    let names: Vec<String> = kept.iter().map(|base| format!("{}.lock", base.container)).collect();
+    let before = |path: &Path| fs::metadata(path).and_then(|meta| meta.modified());
+    let before = |path: &Path| before(path).is_ok_and(|modified| modified < listed);
+    for entry in fs::read_dir(&dir).into_iter().flatten().flatten() {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        let path = entry.path();
+        // A renewal's name is a container's id, 64 hex digits.
+        let id = name.len() == 64 && name.bytes().all(|b| b.is_ascii_hexdigit());
+        if id && !ids.iter().any(|id| *id == name) && before(&path) {
+            let _ = fs::remove_file(&path);
+        }
+        // The lock of a base that is gone, removed only under the lock; a start, stop or land
+        // touches it when it takes it.
+        if name.starts_with("kit-scratch-")
+            && name.ends_with(".lock")
+            && !names.contains(&name.to_string())
+            && let Ok(Some(_lock)) = try_lock(&path)
+            && before(&path)
+        {
+            let _ = fs::remove_file(&path);
         }
     }
     Ok(kept)
@@ -399,13 +453,15 @@ fn mine(bases: Vec<Base>, root: &Path, name: &str) -> Option<Base> {
     bases.into_iter().find(|base| base.name == name && same_dir(&base.worktree, root))
 }
 
-/// The base `name` of this worktree for `kit db query --scratch` and `sql`, after the sweep of
-/// expired ones, or exit 2.
-pub fn find(ctx: &Ctx, name: &str) -> Result<Base> {
+/// The running base `name` of this worktree, once its server takes a session (by `until`), with
+/// docker's file: for `sql`, after a sweep, and for `kit db query --scratch`, which reads and
+/// so sweeps nothing. A base whose time is up counts as gone; none exits 2.
+pub fn find(ctx: &Ctx, name: &str, swept: bool, until: Instant) -> Result<(PathBuf, Base)> {
+    let name = checked_name(name)?;
     let docker = docker()?;
     let root = worktree(ctx)?;
-    let name = checked_name(name)?;
-    let base = mine(sweep(&docker, list(&docker)?)?, &root, name);
+    let bases = if swept { sweep(&docker)? } else { list(&docker)? };
+    let base = mine(bases, &root, name).filter(|base| base.expires > now());
     let base = base.ok_or_else(|| {
         usage(format!(
             "no scratch db {name} in {}: start one with kit db scratch start {name}",
@@ -414,26 +470,40 @@ pub fn find(ctx: &Ctx, name: &str) -> Result<Base> {
     })?;
     if !base.running {
         return Err(usage(format!(
-            "scratch db {name} is not running: kit db scratch start --fresh {name}"
+            "scratch db {name} is not running: kit db scratch start {name} replaces it"
         )));
     }
-    Ok(base)
+    wait_ready(&docker, &base, until)?;
+    Ok((docker, base))
 }
 
-/// The lock that keeps two starts of one base from racing, taken until `until`.
-fn lock(root: &Path, name: &str, until: Instant) -> Result<fs::File> {
-    let dir = state_dir()?.join("scratch");
-    fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
-    let path = dir.join(format!("{}.lock", container_name(root, name)));
+/// The lock at `path`, when nobody holds it, as the file now at that path: a sweep may remove
+/// the file between its opening and its lock.
+fn try_lock(path: &Path) -> Result<Option<fs::File>> {
     loop {
-        // A sweep may remove the file between its opening and its lock: then it takes another.
-        match slot::try_lock(&path)? {
-            Some(lock) if slot::still_at(&lock, &path) => return Ok(lock),
+        match slot::try_lock(path)? {
+            Some(lock) if slot::still_at(&lock, path) => return Ok(Some(lock)),
             Some(_) => continue,
-            None => {}
+            None => return Ok(None),
+        }
+    }
+}
+
+/// The lock of the base `name` in the container `container`, which a start, a stop and a land
+/// hold while they change the base and a sweep tries, taken by `until` and touched, so a sweep
+/// listing from before keeps the file.
+fn lock(container: &str, name: &str, until: Instant) -> Result<fs::File> {
+    let dir = state()?;
+    fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
+    let path = dir.join(format!("{container}.lock"));
+    loop {
+        if let Some(lock) = try_lock(&path)? {
+            lock.set_modified(SystemTime::now())
+                .with_context(|| format!("touching {}", path.display()))?;
+            return Ok(lock);
         }
         if Instant::now() >= until || process::interrupted() != 0 {
-            bail!("scratch db {name}: another kit db scratch start holds it");
+            bail!("scratch db {name}: another kit db scratch command holds it");
         }
         thread::sleep(Duration::from_millis(100));
     }
@@ -459,11 +529,12 @@ fn start(ctx: &Ctx, args: StartArgs) -> Result<()> {
     let root = worktree(ctx)?;
     let until = deadline(Duration::from_secs(args.timeout))?;
     let _signals = process::Signals::catch();
-    let _lock = lock(&root, name, until)?;
+    let _lock = lock(&container_name(&root, name), name, until)?;
     let expires = now() + keep;
-    let found = mine(sweep(&docker, list(&docker)?)?, &root, name);
+    // The sweep passes over this base, whose lock this start holds: one whose time is up goes.
+    let found = mine(sweep(&docker)?, &root, name);
     let base = match found {
-        Some(mut base) if base.running && !args.fresh => {
+        Some(mut base) if base.running && !args.fresh && base.expires > now() => {
             let differs = [
                 (args.image.as_deref(), base.image.as_str(), "--image"),
                 (args.user.as_deref(), base.user.as_str(), "--user"),
@@ -506,8 +577,9 @@ fn start(ctx: &Ctx, args: StartArgs) -> Result<()> {
     Ok(())
 }
 
-/// Runs a new base's container and waits until its server takes connections; one that does not
-/// by `until` is removed, after its last log lines on stderr.
+/// Runs a new base's container on a port leased for the base's life and waits until its server
+/// takes connections; one that does not by `until` is removed, after its last log lines on
+/// stderr, and so is one a later step fails for.
 #[allow(clippy::too_many_arguments, reason = "the settings of one container")]
 fn create(
     docker: &Path,
@@ -520,15 +592,17 @@ fn create(
     until: Instant,
 ) -> Result<Base> {
     let tmpfs = data_dirs(docker, image, until)?;
-    // The port's lock is held until docker publishes it, after which no free-port check passes.
-    let (port, _slot) = slot::port()?;
+    // Leased for the longest --keep, since a renewal cannot lengthen it; removing the base ends
+    // it.
+    let (port, _) = slot::lease(LONGEST_KEEP)?;
     let container = container_name(root, name);
     let publish = format!("127.0.0.1:{port}:5432");
     let words = ["run", "-d", "--pull", "never", "--name", &container, "-p", &publish];
     let mut words: Vec<String> = words.into_iter().map(str::to_owned).collect();
-    words.extend(labels(name, root, expires, port, user, database));
+    words.extend(labels(name, root, expires, port, user, database, image));
+    // A full base fails with `No space left on device` instead of taking the machine's memory.
     for dir in tmpfs {
-        words.extend(["--tmpfs".to_owned(), dir]);
+        words.extend(["--tmpfs".to_owned(), format!("{dir}:size={TMPFS_SIZE}")]);
     }
     let trust = "POSTGRES_HOST_AUTH_METHOD=trust".to_owned();
     for env in [trust, format!("POSTGRES_USER={user}"), format!("POSTGRES_DB={database}")] {
@@ -538,32 +612,43 @@ fn create(
     let begin = Instant::now();
     let left = until.saturating_duration_since(begin).max(Duration::from_secs(1));
     let words: Vec<&str> = words.iter().map(String::as_str).collect();
-    let ran = call(docker, &words, left);
-    // A docker run that failed or did not answer may still have made the container.
-    let base = mine(list(docker)?, root, name);
-    let mut base = match (ran, base) {
-        (Ok(_), Some(base)) => base,
-        (ran, base) => {
-            if let Some(base) = base {
-                remove(docker, &base)?;
+    let id = match call(docker, &words, left) {
+        Ok(out) => out.trim().to_owned(),
+        Err(error) => {
+            // A docker run that failed or did not answer may still have made the container.
+            match list(docker).map(|bases| mine(bases, root, name)) {
+                Ok(Some(base)) => remove(docker, &base)?,
+                Ok(None) => {
+                    let _ = slot::release(port);
+                }
+                Err(_) => {}
             }
-            ran?;
-            bail!("docker run made no container {container}");
+            return Err(error);
         }
     };
-    if let Err(error) = wait_ready(docker, &base, until) {
-        let logs = logs(docker, &base.id);
-        if !logs.is_empty() {
-            eprintln!("kit: the last log lines of {container}:");
-            for line in logs {
-                eprintln!("  {line}");
+    let ready = || -> Result<Base> {
+        let base = list(docker)?.into_iter().find(|base| base.id == id);
+        let mut base = base.with_context(|| format!("docker lists no container {id}"))?;
+        if let Err(error) = wait_ready(docker, &base, until) {
+            let logs = logs(docker, &id);
+            if !logs.is_empty() {
+                eprintln!("kit: the last log lines of {container}:");
+                for line in logs {
+                    eprintln!("  {line}");
+                }
             }
+            return Err(error);
         }
-        remove(docker, &base)?;
-        return Err(error);
-    }
-    base.ready_after = Some(begin.elapsed().as_secs_f64());
-    Ok(base)
+        base.ready_after = Some(begin.elapsed().as_secs_f64());
+        Ok(base)
+    };
+    ready().inspect_err(|_| {
+        if let Err(error) = discard(docker, &id, port) {
+            eprintln!(
+                "kit: warning: {container} stays: {error:#}; finish with docker rm -f -v {id}"
+            );
+        }
+    })
 }
 
 /// The folders of `image` that go on tmpfs, after a pull of a missing image: its volumes
@@ -611,7 +696,8 @@ fn logs(docker: &Path, id: &str) -> Vec<String> {
 enum Answer {
     Ready,
     NotYet,
-    /// The server answered with something no wait changes, such as a password request.
+    /// The server answered with something no wait changes, such as a password request or an
+    /// error other than starting up.
     Refused(String),
 }
 
@@ -624,7 +710,9 @@ fn wait_ready(docker: &Path, base: &Base, until: Instant) -> Result<()> {
     for attempt in 0u64.. {
         match connect(base.port, &base.user, &base.database) {
             Answer::Ready => return Ok(()),
-            Answer::Refused(why) => bail!("scratch db {name}: the server refused kit: {why}"),
+            Answer::Refused(why) => {
+                bail!("scratch db {name}: the server refused the session: {why}")
+            }
             Answer::NotYet => {}
         }
         if process::interrupted() != 0 {
@@ -683,8 +771,18 @@ fn connect(port: u16, user: &str, database: &str) -> Answer {
                 let _ = stream.write_all(&[b'X', 0, 0, 0, 4]);
                 return Answer::Ready;
             }
-            // An error, such as `the database system is starting up`.
-            b'E' => return Answer::NotYet,
+            // Only `the database system is starting up` (57P03) passes with time; any other
+            // error, such as a database the SQL dropped, stays.
+            b'E' => {
+                let field = |kind: u8| {
+                    let field = body.split(|&byte| byte == 0).find(|f| f.first() == Some(&kind));
+                    field.map(|field| String::from_utf8_lossy(&field[1..]).into_owned())
+                };
+                if field(b'C').as_deref() == Some("57P03") {
+                    return Answer::NotYet;
+                }
+                return Answer::Refused(field(b'M').unwrap_or_else(|| "an error".into()));
+            }
             b'R' if body.get(..4) != Some(&[0, 0, 0, 0]) => {
                 return Answer::Refused("it asks for a password".into());
             }
@@ -708,70 +806,46 @@ fn sql(ctx: &Ctx, args: SqlArgs) -> Result<()> {
         }
         (None, None) => unreachable!("clap requires --sql or --file"),
     };
-    let docker = docker()?;
-    let name = checked_name(&args.name)?;
-    let base = find(ctx, name)?;
-    let stop_at = deadline(Duration::from_secs(args.timeout + super::REMOTE_GRACE))?;
-    let seconds = args.timeout.to_string();
+    // One --timeout for the wait for the server and the run.
+    let end = deadline(Duration::from_secs(args.timeout))?;
+    let signals = process::Signals::catch();
+    let name = args.name.as_str();
+    let (docker, base) = find(ctx, name, true, end)?;
+    let seconds = super::seconds_left(end).to_string();
     let words = ["docker", "exec", "-i", &base.id, "timeout", "-s", "INT", "-k", "2", &seconds];
     let words = words.into_iter().chain(["psql", "-X", "-w", "-v", "ON_ERROR_STOP=1"]);
     let words = words.chain(["-U", &base.user, "-d", &base.database]);
     let all: Vec<String> = words.map(str::to_owned).collect();
-    let cwd = std::env::current_dir().context("reading the current directory")?;
-    let signals = process::Signals::catch();
-    let stem = format!("scratch-{name}-{}", stamp(false));
-    let (path, log, unstarted) = open_out(ctx.project.as_ref(), args.out.as_deref(), "db", &stem)?;
-    process::stop_orphans(super::PREFIX)?;
-    if process::interrupted() != 0 {
-        bail!("interrupted");
-    }
-    let mut command = Process::new(&docker);
-    command.args(&all[1..]).stdin(Stdio::from(input)).stdout(log.try_clone()?).stderr(log);
-    let runner =
-        Program { file: &docker, words: &all, cwd: &cwd, log: &path, prefix: super::PREFIX };
-    let mut child = runner.start(&mut command)?;
-    unstarted.keep();
-    let (finished, forgotten) = runner.watch(&mut child, stop_at, Stop::Prompt)?;
-    let (status, took) = settle(&path, signals, finished)?;
-    forgotten?;
-    let capped = read_capped(&path, args.lines, None, false)?;
-    let exit = status.and_then(|status| status.code());
-    // `timeout` in the container exits 124, busybox's passes psql's exit on: a failure at the
-    // limit counts.
-    let at_limit = took >= args.timeout as f64;
-    let timed_out = status.is_none() || exit == Some(124) || (exit != Some(0) && at_limit);
-    let bytes = fs::metadata(&path).map_or(0, |meta| meta.len());
+    let psql = super::Psql {
+        file: &docker,
+        all: &all,
+        input: Stdio::from(input),
+        out: args.out.as_deref(),
+        stem: format!("scratch-{name}-{}", stamp(false)),
+        prefix: super::PREFIX,
+        stop: Stop::Prompt,
+        until: end + Duration::from_secs(super::REMOTE_GRACE),
+        end,
+        remote: true,
+        lines: args.lines,
+    };
+    let ran = psql.run(ctx, signals)?;
     if ctx.json {
-        print_json(&serde_json::json!({
-            "name": name,
-            "container": base.container,
-            "url": base.url,
-            "exit": exit,
-            "timed_out": timed_out,
-            "seconds": took,
-            "output": path,
-            "lines": capped.lines,
-            "bytes": bytes,
-            "shown": capped.shown(),
-        }))?;
-    } else {
-        for line in capped.shown() {
-            println!("{line}");
+        #[derive(Serialize)]
+        struct Sql<'a> {
+            name: &'a str,
+            container: &'a str,
+            url: &'a str,
+            #[serde(flatten)]
+            ran: &'a super::Ran,
         }
-        let ended = if timed_out {
-            format!("stopped after {}s", args.timeout)
-        } else {
-            ended(status, took, args.timeout)
-        };
-        println!(
-            "scratch db {name} {ended}: {} lines, {} in {}",
-            capped.lines,
-            size(bytes),
-            path.display()
-        );
+        let (container, url) = (&base.container, &base.url);
+        print_json(&Sql { name, container, url, ran: &ran })?;
+    } else {
+        ran.print(&format!("scratch db {name}"), args.timeout);
     }
-    match (status, exit) {
-        _ if timed_out => bail!("{name}: psql stopped after {}s", args.timeout),
+    match (ran.status, ran.exit) {
+        _ if ran.timed_out => bail!("{name}: psql stopped after {}s", args.timeout),
         (_, Some(0)) => Ok(()),
         (_, Some(code)) => bail!("{name}: psql exited with {code}"),
         (Some(status), None) => bail!("{name}: docker {}", signalled(status)),
@@ -780,8 +854,8 @@ fn sql(ctx: &Ctx, args: SqlArgs) -> Result<()> {
 }
 
 fn ls(ctx: &Ctx) -> Result<()> {
-    let docker = docker()?;
-    let bases = sweep(&docker, list(&docker)?)?;
+    // A read: an expired base shows as such and goes at the next start, sql or stop.
+    let bases = list(&docker()?)?;
     if ctx.json {
         return print_json(&bases);
     }
@@ -791,13 +865,16 @@ fn ls(ctx: &Ctx) -> Result<()> {
     let now = now();
     for base in &bases {
         let state = if base.running { String::new() } else { " (not running)".into() };
+        let goes = match base.expires > now {
+            true => format!("goes at {}", goes(base.expires)),
+            false => "goes: expired".to_owned(),
+        };
         println!(
-            "{} {} {} age {}, goes at {}{state}",
+            "{} {} {} age {}, {goes}{state}",
             base.name,
             base.worktree.display(),
             base.url,
             crate::dev::age(now.saturating_sub(base.created)),
-            goes(base.expires)
         );
     }
     Ok(())
@@ -807,7 +884,10 @@ fn stop(ctx: &Ctx, args: StopArgs) -> Result<()> {
     let name = checked_name(&args.name)?;
     let docker = docker()?;
     let root = worktree(ctx)?;
-    let bases = sweep(&docker, list(&docker)?)?;
+    let until = deadline(Duration::from_secs(args.timeout))?;
+    let _signals = process::Signals::catch();
+    let _lock = lock(&container_name(&root, name), name, until)?;
+    let bases = sweep(&docker)?;
     let Some(base) = mine(bases, &root, name) else {
         if ctx.json {
             return print_json(&serde_json::json!({ "name": name, "removed": false }));
@@ -825,58 +905,141 @@ fn stop(ctx: &Ctx, args: StopArgs) -> Result<()> {
     Ok(())
 }
 
-/// Removes the scratch bases of the worktree at `path`, for `kit task land`: each base's name and
-/// whether it went. Without docker, or with a daemon that does not answer, there are none.
-pub fn remove_under(path: &Path) -> Vec<(String, Result<(), String>)> {
-    let Some(docker) = tools::on_path("docker") else { return Vec::new() };
-    let Ok(bases) = list(&docker) else { return Vec::new() };
-    let bases = bases.into_iter().filter(|base| same_dir(&base.worktree, path));
-    bases
-        .map(|base| (base.name.clone(), remove(&docker, &base).map_err(|error| error.to_string())))
-        .collect()
+/// What `remove_under` did to one base.
+pub struct Removal {
+    pub name: String,
+    /// The container's id, by which a removal that failed is finished by hand.
+    pub id: String,
+    /// docker's message for a base that stays.
+    pub error: Option<String>,
+}
+
+/// How long `kit task land` waits for a start or stop of one of the worktree's bases.
+const LAND_WAIT: Duration = Duration::from_secs(60);
+
+/// Removes the scratch bases of the worktree at `path`, for `kit task land`, each under its
+/// lock. docker is asked only when kit's state holds a lock of a base of the worktree, which
+/// every start leaves; without docker, or with a daemon that does not answer, there are none.
+pub fn remove_under(path: &Path) -> Vec<Removal> {
+    let root = fs::canonicalize(path).unwrap_or(path.to_path_buf());
+    let Ok(dir) = state() else { return Vec::new() };
+    let prefix = container_name(&root, "");
+    let mut held = Vec::new();
+    let mut removals = Vec::new();
+    for entry in fs::read_dir(&dir).into_iter().flatten().flatten() {
+        let file = entry.file_name();
+        let file = file.to_string_lossy();
+        let Some(name) = file.strip_prefix(&prefix).and_then(|rest| rest.strip_suffix(".lock"))
+        else {
+            continue;
+        };
+        // Held until the bases are gone, so no start makes one meanwhile.
+        match lock(&format!("{prefix}{name}"), name, Instant::now() + LAND_WAIT) {
+            Ok(lock) => held.push(lock),
+            Err(error) => {
+                let error = Some(format!("{error:#}"));
+                removals.push(Removal { name: name.to_owned(), id: String::new(), error });
+            }
+        }
+    }
+    if held.is_empty() && removals.is_empty() {
+        return removals;
+    }
+    let Some(docker) = tools::on_path("docker") else { return removals };
+    let Ok(bases) = list(&docker) else { return removals };
+    let busy: Vec<String> = removals.iter().map(|removal| removal.name.clone()).collect();
+    let bases = bases.into_iter().filter(|base| same_dir(&base.worktree, &root));
+    for base in bases.filter(|base| !busy.contains(&base.name)) {
+        let error = remove(&docker, &base).err().map(|error| format!("{error:#}"));
+        removals.push(Removal { name: base.name, id: base.id, error });
+    }
+    removals
 }
 
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use std::cell::RefCell;
 
-    /// docker and a local image to create containers from, or None, with a line saying the test
-    /// is skipped.
-    fn docker_and_image() -> Option<(PathBuf, String)> {
-        let Some(docker) = tools::on_path("docker") else {
-            eprintln!("skipped: no docker on PATH");
-            return None;
-        };
-        let images = call(&docker, &["image", "ls", "--format", "{{.ID}}"], QUICK);
-        let Some(image) = images.ok().and_then(|out| out.lines().next().map(str::to_owned)) else {
-            eprintln!("skipped: docker does not answer or has no image");
-            return None;
-        };
-        Some((docker, image))
+    thread_local! {
+        /// The state folder and the worktree a test keeps kit's scratch bases to, so it never
+        /// sees or sweeps the machine's own.
+        static ISOLATED: RefCell<Option<(PathBuf, PathBuf)>> = const { RefCell::new(None) };
     }
 
-    /// A container created, not started, with `labels`, named `name`.
-    pub(crate) fn created(docker: &Path, image: &str, name: &str, labels: &[String]) -> String {
-        let mut words = vec!["create", "--name", name];
-        words.extend(labels.iter().map(String::as_str));
-        words.push(image);
-        call(docker, &words, QUICK).unwrap().trim().to_owned()
+    pub(super) fn isolated_state() -> Option<PathBuf> {
+        ISOLATED.with(|isolated| isolated.borrow().as_ref().map(|(state, _)| state.clone()))
     }
 
-    pub(crate) fn exists(docker: &Path, id: &str) -> bool {
-        call(docker, &["inspect", "--format", ".", id], QUICK).is_ok()
+    pub(super) fn isolated_root() -> Option<PathBuf> {
+        ISOLATED.with(|isolated| isolated.borrow().as_ref().map(|(_, root)| root.clone()))
     }
 
-    /// A base marked as kit marks one, created from a local image, without a server.
-    pub(crate) fn marked(
-        root: &Path,
-        name: &str,
-        expires: u64,
-    ) -> Option<(PathBuf, String, String)> {
-        let (docker, image) = docker_and_image()?;
-        let labels = labels(name, root, expires, 1, "postgres", "postgres");
-        let id = created(&docker, &image, &container_name(root, name), &labels);
-        Some((docker, image, id))
+    /// Small images a test creates containers from, when one is here: a test pulls nothing.
+    const IMAGES: [&str; 3] = [DEFAULT_IMAGE, "alpine:latest", "busybox:latest"];
+
+    /// docker for a test of the bases of one worktree, with a state folder of the test's own;
+    /// the containers it made and the folder go when it is dropped.
+    pub(crate) struct Docker {
+        pub(crate) file: PathBuf,
+        image: String,
+        root: PathBuf,
+        state: PathBuf,
+        made: RefCell<Vec<String>>,
+    }
+
+    impl Docker {
+        /// For the worktree at `root`, or None, with a line saying the test is skipped.
+        pub(crate) fn new(root: &Path) -> Option<Docker> {
+            let Some(file) = tools::on_path("docker") else {
+                eprintln!("skipped: no docker on PATH");
+                return None;
+            };
+            let here = |image: &&str| call(&file, &["image", "inspect", image], QUICK).is_ok();
+            let Some(image) = IMAGES.into_iter().find(here) else {
+                eprintln!("skipped: docker does not answer or has none of {}", IMAGES.join(", "));
+                return None;
+            };
+            let hash = &root_hash(root)[..8];
+            let state = std::env::temp_dir().join(format!("kit-scratch-state-{hash}"));
+            fs::create_dir_all(&state).unwrap();
+            let isolated = Some((state.clone(), root.to_path_buf()));
+            ISOLATED.with(|cell| *cell.borrow_mut() = isolated);
+            let (image, root, made) = (image.to_owned(), root.to_path_buf(), RefCell::default());
+            Some(Docker { file, image, root, state, made })
+        }
+
+        /// A container created, not started, with `labels`, named `name`.
+        pub(crate) fn created(&self, name: &str, labels: &[String]) -> String {
+            let mut words = vec!["create", "--name", name];
+            words.extend(labels.iter().map(String::as_str));
+            words.push(&self.image);
+            let id = call(&self.file, &words, QUICK).unwrap().trim().to_owned();
+            self.made.borrow_mut().push(id.clone());
+            id
+        }
+
+        /// A base `name` marked as kit marks one, with the lock a start leaves, and no server.
+        pub(crate) fn marked(&self, name: &str, expires: u64) -> String {
+            let container = container_name(&self.root, name);
+            let labels = labels(name, &self.root, expires, 1, "postgres", "postgres", &self.image);
+            fs::write(self.state.join(format!("{container}.lock")), "").unwrap();
+            self.created(&container, &labels)
+        }
+
+        pub(crate) fn exists(&self, id: &str) -> bool {
+            call(&self.file, &["inspect", "--format", ".", id], QUICK).is_ok()
+        }
+    }
+
+    impl Drop for Docker {
+        fn drop(&mut self) {
+            for id in self.made.borrow().iter() {
+                let _ = call(&self.file, &["rm", "-f", "-v", id], QUICK);
+            }
+            ISOLATED.with(|cell| *cell.borrow_mut() = None);
+            let _ = fs::remove_dir_all(&self.state);
+        }
     }
 
     /// Stop and expiry remove kit's marked containers, by their labels, and leave a container
@@ -886,17 +1049,17 @@ pub(crate) mod tests {
         let dir = std::env::temp_dir().join(format!("kit-scratch-{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
         let root = fs::canonicalize(&dir).unwrap();
-        let Some((docker, image, live)) = marked(&root, "live", now() + 3_600) else { return };
-        let (_, _, old) = marked(&root, "old", now() - 1).unwrap();
-        let foreign = created(&docker, &image, &container_name(&root, "foreign"), &[]);
-        let bases = list(&docker).unwrap();
-        assert!(mine(bases.clone(), &root, "foreign").is_none());
-        let kept = sweep(&docker, bases).unwrap();
-        assert!(!exists(&docker, &old) && exists(&docker, &live) && exists(&docker, &foreign));
+        let Some(docker) = Docker::new(&root) else { return };
+        let live = docker.marked("live", now() + 3_600);
+        let old = docker.marked("old", now() - 1);
+        let foreign = docker.created(&container_name(&root, "foreign"), &[]);
+        assert!(mine(list(&docker.file).unwrap(), &root, "foreign").is_none());
+        let kept = sweep(&docker.file).unwrap();
+        assert!(!docker.exists(&old) && docker.exists(&live) && docker.exists(&foreign));
         let base = mine(kept, &root, "live").unwrap();
-        remove(&docker, &base).unwrap();
-        assert!(!exists(&docker, &live) && exists(&docker, &foreign));
-        call(&docker, &["rm", "-f", "-v", &foreign], QUICK).unwrap();
+        remove(&docker.file, &base).unwrap();
+        assert!(!docker.exists(&live) && docker.exists(&foreign));
+        drop(docker);
         let _ = fs::remove_dir_all(&dir);
     }
 }

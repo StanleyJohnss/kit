@@ -200,26 +200,36 @@ scratch db: postgresql://acme@127.0.0.1:40575/acme ready after 1.5s, goes at 14:
   `kit-scratch-HASH-NAME`, HASH that of the worktree's path. Starting a running base again
   keeps it and its data, renews its lifetime from now and prints `running, renewed`; an
   `--image`, `--user` or `--database` it does not run with exits 2 asking for `--fresh`, which
-  replaces the base with an empty one. A base whose container no longer runs is replaced.
+  replaces the base with an empty one. A base whose container no longer runs, or whose time is
+  up, is replaced. A start, a stop and `kit task land` hold the base's lock
+  (`scratch/CONTAINER.lock` in kit's state directory) while they change it, so two of them
+  never race on one base; one that waits longer than its `--timeout` for another exits 1.
 - The image is `--image`, else `scratch_image` in `[db]`, else `postgres:18-alpine`. A missing
   image is pulled (`docker pull`); a failed pull exits 1 with docker's message.
-- The port is a free loopback port taken under kit's port lock, as `kit dev` takes one, and
-  published on 127.0.0.1 only. The server trusts every connection
+- The port is a free loopback port leased under kit's port lock, as `kit port` leases one, for
+  7 days (the longest `--keep`), and published on 127.0.0.1 only; removing the base ends the
+  lease. The server trusts every connection
   (`POSTGRES_HOST_AUTH_METHOD=trust`), so the URL carries no password. `--user` and
   `--database` (`postgres` and `postgres` by default; letters, digits and `_`, not starting with
   a digit) are the superuser role and the database the image creates. The image's data volumes
   (`/var/lib/postgresql` from PostgreSQL 18 on, `/var/lib/postgresql/data` before; else its
-  `PGDATA`) are tmpfs, so nothing of the data reaches the disk.
+  `PGDATA`) are tmpfs of 2 GB each, so nothing of the data reaches the disk and a base that
+  fills it fails with `No space left on device` instead of taking the machine's memory.
 - Ready means a session over TCP on the published port reaches ReadyForQuery: the image's
   first-start server, which creates the role and the database, listens only on its unix
   socket, so it never counts. kit tries every 0.1 s and checks every second that the container
-  still runs; `--timeout` bounds the whole start, a pull included. A container that exits, or a
-  server that takes no connection in time, exits 1 after the container's last 20 log lines on
-  stderr, and the container is removed.
-- A base goes `--keep` after its last start (`30m`, `4h`, `1d`, `1h30m`; 1m to 7d). Every
-  `kit db scratch` command, and `kit db query --scratch`, first removes the machine's bases whose
-  time is up, with a line `kit: removed expired scratch db NAME of WORKTREE` each on stderr;
-  `kit task land` and `--drop` remove the bases of the worktree they remove.
+  still runs; `--timeout` bounds the whole start, a pull included. Only `the database system is
+  starting up` (SQLSTATE 57P03) and a refused or dropped connection count as not yet; any other
+  error from the server exits 1 at once with its message. A container that exits, a server that
+  refuses the session or takes none in time, or a later step that fails, exits 1 after the
+  container's last 20 log lines on stderr, and the container is removed.
+- A base goes `--keep` after its last start (`30m`, `4h`, `1d`, `1h30m`; 1m to 7d). `start`,
+  `sql` and `stop` first remove the machine's bases whose time is up, with a line
+  `kit: removed expired scratch db NAME of WORKTREE` each on stderr; a base another command
+  holds the lock of stays, and one docker cannot remove gets a line `kit: warning: expired
+  scratch db NAME of WORKTREE stays: MESSAGE; finish with docker rm -f -v ID` and the command
+  goes on. `ls` and `kit db query --scratch` read and remove nothing. `kit task land` and
+  `--drop` remove the bases of the worktree they remove.
 
 **`db scratch sql [NAME] (--sql SQL | --file F) [--out F] [--timeout 60] [--lines 80]`** runs SQL
 in the base as its superuser, through `docker exec -i ... psql -X -w -v ON_ERROR_STOP=1`, the
@@ -229,22 +239,27 @@ tags, goes to `--out F`, else `db/scratch-NAME-TIME.log` in kit's output directo
 prints its first and last lines and `scratch db NAME exit 0 after 0.1s: 25 lines, 832 B in
 PATH`. `timeout` in the container stops psql at `--timeout` with SIGINT, which cancels the
 statement, and kit stops docker 4 s later. A psql that fails exits 1 with
-`kit: NAME: psql exited with 3`. Only a running base kit started as scratch in this worktree is
-taken; any other NAME exits 2 (`no scratch db NAME in WORKTREE: start one with kit db scratch
-start NAME`), so this write path never reaches another database.
+`kit: NAME: psql exited with 3`. Only a running base kit started as scratch in this worktree,
+whose time is not up, is taken; any other NAME exits 2 (`no scratch db NAME in WORKTREE: start
+one with kit db scratch start NAME`), so this write path never reaches another database. A
+base another agent's start is still bringing up is waited for, within the same `--timeout`.
 
 **`db query --scratch NAME`** reads the base through `db query`'s read-only path, as
 `--container` with the base's role and database (`--database` and `--user` still override
-them); `[db]` is not read, and `--container`, `--host` and `--os-user` conflict with it.
+them); `[db]` is not read, and `--container`, `--host` and `--os-user` conflict with it. A base
+whose time is up counts as missing.
 
 **`db scratch ls`** lists the machine's bases, `NAME WORKTREE URL age 12m, goes at 16:40`, with
-`(not running)` after one whose container stopped, or `no scratch dbs`. **`db scratch stop
-[NAME]`** removes the worktree's base, its container and its data, `removed scratch db NAME`; a
-NAME with no base prints `no scratch db NAME in WORKTREE` and exits 0.
+`goes: expired` in place of the time for one whose time is up, `(not running)` after one whose
+container stopped, or `no scratch dbs`. **`db scratch stop [NAME] [--timeout 60]`** removes the
+worktree's base, its container and its data, `removed scratch db NAME`; a NAME with no base
+prints `no scratch db NAME in WORKTREE` and exits 0. `--timeout` bounds the wait for another
+command that holds the base.
 
 - kit marks each container with the labels `kit.scratch=NAME`, `kit.worktree=PATH`,
-  `kit.expires`, `kit.created` (seconds since the epoch), `kit.port`, `kit.user` and
-  `kit.database`, finds bases by them and removes a container by its id (`docker rm -f -v`),
+  `kit.expires`, `kit.created` (seconds since the epoch), `kit.port`, `kit.user`,
+  `kit.database` and `kit.image` (the image as given, which `--image` is checked against once
+  its tag has moved), finds bases by them and removes a container by its id (`docker rm -f -v`),
   never one by its name: a container named like a base that kit did not mark stays, and a start
   that collides with its name exits 1 with docker's `Conflict` message. Labels are fixed when a
   container is created, so a renewed end goes to `scratch/ID` in kit's state directory, which
