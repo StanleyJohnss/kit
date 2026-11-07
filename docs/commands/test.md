@@ -119,11 +119,12 @@ e2e ok 95.4s runtime/kit/test/20261029-200418/e2e.log
 - When another kit runs the same stage on the same code, in this worktree or another, kit
   prints `kit: unit: another kit test runs it on this code; waiting for its result`, waits for
   it within the stage's timeout, before its slots, and reports its result: a pass as `reused`,
-  a failure as `FAILED` with that run's log. A run that left no result, cut short by a signal
-  or with its slots busy, leaves the stage to this one, which then gets the stage's whole
-  timeout; a wait that runs out fails the stage as busy slots do. The runs meet in
-  `<state>/test/turns/`, a lock and a small result file per stage and code; files older than a
-  week go, a lock only when no run holds it.
+  a failure as `FAILED` with that run's log, and a run that could not start it in time, as
+  with busy slots, as `not run`. A run cut short by a signal or an error in kit leaves the
+  stage to this one, which gets what is left of the timeout after its wait; if that runs out,
+  the stage is `not run`, which says nothing of the code, and so is a wait that runs out. The
+  runs meet in `<state>/test/turns/`, a lock and a small result file per stage and code; files
+  older than a week go, a lock only when no run holds it.
 - `--jobs N` runs up to N stages at once, 1 by default. A stage starts when a job is free and
   the stages it needs have passed, the first such in run order; it still waits for its weight
   of test slots, so the slots bound the run as they bound runs in other worktrees. Lines print

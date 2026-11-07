@@ -142,7 +142,10 @@ fn code(root: &Path) -> Result<String> {
             .context("running git")?;
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
-            let why = stderr.lines().next().map(str::trim).filter(|line| !line.is_empty());
+            // git warns before it fails, as with CRLF in a file: the error is the line to show.
+            let lines = || stderr.lines().map(str::trim).filter(|line| !line.is_empty());
+            let error = |line: &&str| line.starts_with("error:") || line.starts_with("fatal:");
+            let why = lines().find(error).or_else(|| lines().next());
             let why = why.map_or(String::new(), |why| format!(": {why}"));
             bail!("git {}: {}{why}", args.join(" "), output.status);
         }
@@ -343,7 +346,7 @@ pub fn load(root: &Path) -> Result<Vec<Run>> {
 struct Newest<'a> {
     results: Vec<Found<'a>>,
     /// The project, the stage and its last status.
-    missing: Vec<(&'a str, &'a str, &'a str)>,
+    missing: Vec<(&'a str, &'a str, String)>,
     /// The required stages the PR's files do not need, as project and stage.
     not_needed: Vec<(&'a str, &'a str)>,
     /// The folders of the projects with stages that the PR's files touch and no run covers.
@@ -430,7 +433,7 @@ fn newest<'a>(runs: &'a [Run], sha: &str, code: &Code, diff: Option<&'a Diff>) -
         })
         .collect();
     let mut results: Vec<Found> = Vec::new();
-    let mut last: BTreeMap<(&str, &str), &str> = BTreeMap::new();
+    let mut last: BTreeMap<(&str, &str), String> = BTreeMap::new();
     let mut required: Vec<(&str, &str)> = Vec::new();
     let mut rules: BTreeMap<(&str, &str), &Rule> = BTreeMap::new();
     let head_runs = runs.iter().filter(|run| on_head(run));
@@ -449,7 +452,7 @@ fn newest<'a>(runs: &'a [Run], sha: &str, code: &Code, diff: Option<&'a Diff>) -
             continue;
         }
         for stage in &run.stages {
-            last.insert(key(run, &stage.name), &stage.status);
+            last.insert(key(run, &stage.name), stage.status.clone());
             if !["ok", "failed", "error"].contains(&&*stage.status) {
                 continue;
             }
@@ -484,9 +487,12 @@ fn newest<'a>(runs: &'a [Run], sha: &str, code: &Code, diff: Option<&'a Diff>) -
             Some((stage, run)) if stage.status == "ok" => {
                 results.push((stage, run, Some(via("carried", stage, run))));
             }
-            // Still failing as far as its paths tell: the merge names the failure.
-            Some((stage, _)) => {
-                last.insert(want, status(stage));
+            // Still failing as far as its paths tell: the merge names the failure and where it
+            // came from, unless the head has a status of its own.
+            Some((stage, run)) => {
+                let head = run.head.get(..7).unwrap_or(&run.head);
+                let failed = format!("{} on {head}, {}", status(stage), time(&run.time));
+                last.entry(want).or_insert(failed);
             }
             None => {}
         }
@@ -500,7 +506,7 @@ fn newest<'a>(runs: &'a [Run], sha: &str, code: &Code, diff: Option<&'a Diff>) -
     let missing = needed
         .into_iter()
         .filter(|&want| !results.iter().any(|(stage, run, _)| key(run, &stage.name) == want))
-        .map(|want| (want.0, want.1, last.get(&want).copied().unwrap_or("not run")))
+        .map(|want| (want.0, want.1, last.remove(&want).unwrap_or_else(|| "not run".to_owned())))
         .collect();
     let ran = |run: &Run| on_head(run) || sources.iter().any(|source| std::ptr::eq(*source, run));
     let unrun = diff.map_or_else(Vec::new, |diff| unrun(runs, ran, diff));
@@ -577,8 +583,8 @@ pub fn lacking(
         return Err(format!("no kit test run on {sha}'s code"));
     }
     let failed = newest.results.iter().filter(|(stage, ..)| stage.status != "ok");
-    let failed =
-        failed.map(|(stage, run, _)| (run.project.as_str(), stage.name.as_str(), status(stage)));
+    let failed = failed
+        .map(|(stage, run, _)| (run.project.as_str(), stage.name.as_str(), status(stage).into()));
     let missing = newest.missing.into_iter();
     let stages = failed
         .chain(missing)
@@ -900,7 +906,8 @@ mod tests {
         let mut failed = run(B, "dirty 0123456789ab", &[("unit", "failed")]);
         failed.code = Some("old-tree".into());
         failed.rules = BTreeMap::from([("unit".into(), rule(Some("src/**")))]);
-        assert_eq!(lacking(&[failed], A, &readme, None).unwrap(), ["unit FAILED"]);
+        let failure = "unit FAILED on 89abcde, 2026-10-29 20:13 UTC";
+        assert_eq!(lacking(&[failed], A, &readme, None).unwrap(), [failure]);
     }
 
     #[test]

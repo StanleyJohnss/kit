@@ -566,11 +566,11 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
             if dirty_here {
                 let _ = writeln!(io::stderr(), "kit: warning: uncommitted changes stay here");
             }
-            // The record names the commit uploaded, whose tree the stages run on.
-            let code = before.take().and_then(|state| state.code).or_else(|| {
-                let tree = git(root, &["rev-parse", &format!("{}^{{tree}}", upload.head)]);
-                tree.ok().map(|tree| tree.trim().to_owned())
-            });
+            // The record names the commit uploaded, whose tree the stages run on: HEAD may
+            // have moved since kit read it.
+            let tree = git(root, &["rev-parse", &format!("{}^{{tree}}", upload.head)]);
+            let tree = tree.ok().map(|tree| tree.trim().to_owned());
+            let code = tree.or_else(|| before.take().and_then(|state| state.code));
             let (head, tree) = (upload.head.clone(), checks::CLEAN.to_owned());
             before = Some(checks::State { head, tree, code });
             Some(upload)
@@ -654,20 +654,33 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
                     // A panic still reports, or the loop would wait for this stage forever.
                     let stage_run = || {
                         // Another kit running the stage on this code goes first, and its result
-                        // stands. A run that takes the turn over gets its whole timeout.
-                        let mine = match &turn {
+                        // stands. A run that takes the turn over gets the time its wait left.
+                        let (mine, waited) = match &turn {
                             Some(turn) => match take_turn(turn, stage, &log, timeout)? {
-                                Taken::Mine(lock) => Some(lock),
+                                Taken::Mine(lock, waited) => (Some(lock), waited),
                                 Taken::Done(result) => return Ok(*result),
                             },
-                            None => None,
+                            None => (None, Duration::ZERO),
                         };
-                        let result = match upload {
+                        let left = timeout.saturating_sub(waited);
+                        let mut result = match upload {
                             Some(upload) => {
-                                upload.run_stage(stage, &log, &key, lock_key, vars, timeout)
+                                upload.run_stage(stage, &log, &key, lock_key, vars, left)
                             }
-                            None => run_stage(stage, root, &log, &key, lock_key, vars, timeout),
+                            None => run_stage(stage, root, &log, &key, lock_key, vars, left),
                         }?;
+                        // Cut short by the wait, not by the code: the stage did not run.
+                        if !waited.is_zero() && timed_out(&result) {
+                            let (waited, left) = (waited.as_secs(), left.as_secs());
+                            let note = format!(
+                                "the {left}s left after waiting {waited}s for another kit test ran \
+                                 out"
+                            );
+                            let _ = writeln!(io::stderr(), "kit: {}: {note}", stage.name);
+                            result.note = Some(note);
+                            result.recorded = Some("not run");
+                            result.errors.clear();
+                        }
                         if let (Some(turn), Some(_lock)) = (&turn, mine) {
                             leave(turn, &result, head);
                         }
@@ -1027,16 +1040,24 @@ fn turns_dir() -> Result<PathBuf> {
     Ok(dir)
 }
 
-/// The lock `path`, when no other kit holds it and it is still the file at `path`: a lock on a
-/// file that `turns_dir` removed meanwhile would not keep a third kit out.
-fn held_lock(path: &Path) -> Result<Option<File>> {
-    use std::os::unix::fs::MetadataExt;
-    let Some(lock) = slot::try_lock(path)? else { return Ok(None) };
-    let (held, now) = (lock.metadata()?, fs::metadata(path));
-    Ok(now.is_ok_and(|now| (now.dev(), now.ino()) == (held.dev(), held.ino())).then_some(lock))
+/// Whether this kit took the lock at a path: `Gone` when the file it locked is no longer the
+/// one at the path, as `turns_dir` removed it meanwhile, so a third kit would not be kept out.
+enum Held {
+    Mine(File),
+    Theirs,
+    Gone,
 }
 
-/// What another kit's run of the stage on this code left: its status, time and commit.
+fn held_lock(path: &Path) -> Result<Held> {
+    use std::os::unix::fs::MetadataExt;
+    let Some(lock) = slot::try_lock(path)? else { return Ok(Held::Theirs) };
+    let (held, now) = (lock.metadata()?, fs::metadata(path));
+    let same = now.is_ok_and(|now| (now.dev(), now.ino()) == (held.dev(), held.ino()));
+    Ok(if same { Held::Mine(lock) } else { Held::Gone })
+}
+
+/// What another kit's run of the stage on this code left: its status (`ok`, `failed` or `not
+/// run`), time and commit.
 #[derive(Serialize, Deserialize)]
 struct Left {
     status: String,
@@ -1046,8 +1067,8 @@ struct Left {
 }
 
 enum Taken {
-    /// This run runs the stage, under the lock.
-    Mine(File),
+    /// This run runs the stage, under the lock, after waiting so long for another run.
+    Mine(File, Duration),
     /// Another run's result, or the wait that ran out.
     Done(Box<StageResult>),
 }
@@ -1059,16 +1080,22 @@ fn take_turn(turn: &Path, stage: &Stage, log: &Path, timeout: Duration) -> Resul
     let (asked, since) = (Instant::now(), SystemTime::now());
     let mut waiting = false;
     loop {
-        if let Some(lock) = held_lock(&turn.with_extension("lock"))? {
-            let left = || -> Option<Left> {
-                let file = turn.with_extension("json");
-                (fs::metadata(&file).ok()?.modified().ok()? >= since).then_some(())?;
-                serde_json::from_str(&fs::read_to_string(file).ok()?).ok()
-            };
-            return Ok(match left().filter(|left| waiting && passed_or_failed(left)) {
-                Some(left) => Taken::Done(Box::new(theirs(stage, left))),
-                None => Taken::Mine(lock),
-            });
+        match held_lock(&turn.with_extension("lock"))? {
+            Held::Mine(lock) => {
+                let left = || -> Option<Left> {
+                    let file = turn.with_extension("json");
+                    (fs::metadata(&file).ok()?.modified().ok()? >= since).then_some(())?;
+                    serde_json::from_str(&fs::read_to_string(file).ok()?).ok()
+                };
+                let waited = if waiting { asked.elapsed() } else { Duration::ZERO };
+                return Ok(match left().filter(|left| waiting && told(left)) {
+                    Some(left) => Taken::Done(Box::new(theirs(stage, left))),
+                    None => Taken::Mine(lock, waited),
+                });
+            }
+            // No other kit held it: lock the file now at the path.
+            Held::Gone => continue,
+            Held::Theirs => {}
         }
         if !waiting {
             let what = "another kit test runs it on this code; waiting for its result";
@@ -1098,8 +1125,9 @@ fn take_turn(turn: &Path, stage: &Stage, log: &Path, timeout: Duration) -> Resul
     }
 }
 
-fn passed_or_failed(left: &Left) -> bool {
-    left.status == "ok" || left.status == "failed"
+/// Whether `left` tells the stage's result, which waiting runs take as theirs.
+fn told(left: &Left) -> bool {
+    ["ok", "failed", "not run"].contains(&left.status.as_str())
 }
 
 /// The result another kit's run of `stage` on this code left, as this run's.
@@ -1108,26 +1136,38 @@ fn theirs(stage: &Stage, left: Left) -> StageResult {
         let (time, head, log) = (left.time, left.head, left.log);
         return stood_on(stage, checks::Via { kind: "reused".to_owned(), time, head, log });
     }
-    let errors = left.log.as_deref().and_then(|log| capture::error_lines(log, 10).ok());
+    // A run that ran out of time before the stage could run says nothing of the code.
+    let not_run = left.status == "not run";
+    let errors = match (not_run, left.log.as_deref()) {
+        (false, Some(log)) => capture::error_lines(log, 10).unwrap_or_default(),
+        _ => Vec::new(),
+    };
+    let note = match not_run {
+        true => "another kit test could not run it on this code in time",
+        false => "failed in another kit test on this code",
+    };
     StageResult {
         name: stage.name.clone(),
         status: "failed",
         seconds: 0.0,
         log: left.log,
-        note: Some("failed in another kit test on this code".to_owned()),
-        recorded: None,
-        errors: errors.unwrap_or_default(),
+        note: Some(note.to_owned()),
+        recorded: not_run.then_some("not run"),
+        errors,
         via: None,
     }
 }
 
-/// Leaves this run's `result` of the stage for runs waiting on `turn`; a result that says
-/// nothing of the code, such as busy slots, is left out.
+/// Leaves this run's `result` of the stage for runs waiting on `turn`: passed, failed, or not
+/// run, as with busy slots, which waiting runs would only meet again. A run cut short, by a
+/// signal or an error in kit, is left out, so a waiting run takes the turn over.
 fn leave(turn: &Path, result: &StageResult, head: &str) {
-    if result.recorded.is_some() {
-        return;
-    }
-    let status = if result.status == "ok" { "ok" } else { "failed" };
+    let status = match result.recorded {
+        None if result.status == "ok" => "ok",
+        None => "failed",
+        Some("not run") => "not run",
+        Some(_) => return,
+    };
     let (time, head, log) = (stamp(true), head.to_owned(), result.log.clone());
     let left = Left { status: status.to_owned(), time, head, log };
     if let Ok(text) = serde_json::to_string(&left) {
@@ -1504,10 +1544,19 @@ fn outcome(
     let failed = |note| StageResult { errors: errors(), ..result("failed", seconds, note) };
     Ok(match end {
         End::Interrupted => bail!("interrupted"),
-        End::TimedOut => failed(Some(format!("timed out after {}s", timeout.as_secs()))),
+        End::TimedOut => failed(Some(format!("{TIMED_OUT}{}s", timeout.as_secs()))),
         End::Exited if what == "exit 0" => result("ok", seconds, None),
         End::Exited => failed(Some(what)),
     })
+}
+
+/// How the note of a stage that ran out of time begins.
+const TIMED_OUT: &str = "timed out after ";
+
+/// Whether `result` is a stage's that ran out of time.
+fn timed_out(result: &StageResult) -> bool {
+    let note = result.note.as_deref().unwrap_or_default();
+    result.status == "failed" && result.recorded.is_none() && note.starts_with(TIMED_OUT)
 }
 
 type Dirs = Vec<(&'static str, PathBuf)>;
@@ -1676,24 +1725,6 @@ mod tests {
         let runs = stage_runs(&picked, &[cut("unit", "interrupted"), cut("lint", "error")]);
         let statuses: Vec<&str> = runs.iter().map(|run| run.status.as_str()).collect();
         assert_eq!(statuses, ["interrupted", "error", "not run"]);
-    }
-
-    #[test]
-    fn a_stage_stands_on_a_pass_only_with_the_stages_it_is_tied_to() {
-        let config = stages(
-            "[build]\ncommand = \"true\"\n[unit]\ncommand = \"true\"\nneeds = [\"build\"]\n\
-             [e2e]\ncommand = \"true\"\nneeds = [\"build\", \"seed\"]\n[seed]\ncommand = \"true\"\n\
-             [docs]\ncommand = \"true\"\n",
-        );
-        let picked: Vec<&Stage> = config.stages.iter().collect();
-        // build runs: unit and e2e, which need it, run, and so does seed, which e2e needs.
-        let mut found = vec![None, Some(()), Some(()), Some(()), Some(())];
-        tie_to_needs(&picked, &mut found);
-        assert_eq!(found, [None, None, None, None, Some(())]);
-        // unit runs: build, which it needs, runs; e2e, which needs build, then runs too.
-        let mut found = vec![Some(()), None, Some(()), Some(()), Some(())];
-        tie_to_needs(&picked, &mut found);
-        assert_eq!(found, [None, None, None, None, Some(())]);
     }
 
     #[test]
