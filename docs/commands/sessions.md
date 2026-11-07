@@ -280,22 +280,22 @@ folder reached through symlinks read once (box's `~/.claude-2/projects` is a sym
 (box has no `.zst` files, the Mac has), and OpenCode's database,
 `$XDG_DATA_HOME/opencode/opencode.db`, else `~/.local/share/opencode/opencode.db`. kit opens
 the database read-only with the SQLite built into it, while OpenCode's service keeps writing to
-it in WAL mode, where a reader does not wait for the writer and sees what was committed when its
-query starts; a database locked for longer than 2 s skips OpenCode with one note on stderr. When
-OpenCode is not running, SQLite may leave its empty `-wal` and `-shm` files next to the
-database, which do no harm. Each session updated within `--since` is a
-source of its own. A machine without the database (box) skips it silently; one without a table
-or column kit reads skips OpenCode with one note on stderr, and the rest of the command runs.
-The sources are read on every core, largest first, and a line (an OpenCode message's `data`) is parsed only when it
-holds the longest piece of the pattern without `"`, `\` and control
-characters, which JSON escapes, as is or with each character outside ASCII as a `\uXXXX`
-escape. With a project, a Claude line is parsed only when it also holds the project's name,
-which its `cwd` does when it is the project's: its top-level `cwd` is read until an entry of the
-project is found, and its other fields only when the pattern is there too. A Codex file is read
-to its `session_meta` line, and further only when that names the project, and an OpenCode
-session of another project is not read. The Mac holds 9.6 GB of Claude transcripts and 1 GB of Codex,
-box 7.5 GB and 153 MB. Token usage is left out: box has it (`claude-usage`, usage in
-`box-info`), design rule 14.
+it in WAL mode, where a reader does not wait for the writer. It reads the sessions and the
+messages of those updated within `--since` in one transaction, so both come from one snapshot
+of what was committed, and keeps the messages in memory; each session is a source of its own.
+A machine without the database (box) skips it silently; one without a table or column kit
+reads, or locked for longer than 2 s, skips OpenCode with one note on stderr, and the rest of
+the command runs. When OpenCode is not running, SQLite may leave its empty `-wal` and `-shm`
+files next to the database, which do no harm. The sources are read on every core, largest
+first, and a line (an OpenCode message's `data`) is parsed only when it holds the longest piece
+of the pattern without `"`, `\` and control characters, which JSON escapes, as is or with each
+character outside ASCII as a `\uXXXX` escape. With a project, a Claude line is parsed only when
+it also holds the project's name, which its `cwd` does when it is the project's: its top-level
+`cwd` is read until an entry of the project is found, and its other fields only when the
+pattern is there too. A Codex file is read to its `session_meta` line, and further only when
+that names the project, and an OpenCode session of another project is not parsed. The Mac holds
+9.6 GB of Claude transcripts and 1 GB of Codex, box 7.5 GB and 153 MB. Token usage is left out:
+box has it (`claude-usage`, usage in `box-info`), design rule 14.
 
 The formats, as of October 2026:
 
