@@ -27,7 +27,7 @@ max_file = { "AGENTS.md" = 10000, "**" = 40000 }
 rule = [
   { section = "docs/commands.md#common-flags-and-files", paths = ["src/main.rs", "src/project.rs", "src/output.rs", "src/browser.rs", "src/page.rs", "src/page/**", "src/webkit/**", "src/process.rs", "src/slot.rs", "src/tools.rs"], note = "what the commands share" },
   { section = "docs/commands/doctor.md", paths = ["src/doctor.rs"] },
-  { section = "docs/commands/skill.md", paths = ["src/skill.rs", "src/skill.md"] },
+  { section = "docs/commands/skill.md", paths = ["src/skill.rs", "src/skill.md", "src/skill/**"] },
   { section = "docs/commands/shot.md", paths = ["src/shot.rs", "src/shot/compare.rs", "src/css.rs"] },
   { section = "docs/commands/steps.md", paths = ["src/shot/steps.rs", "src/page/input.rs", "src/page/route.rs"] },
   { section = "docs/commands/probe.md", paths = ["src/probe.rs", "src/probe.js", "src/probe/**"] },
