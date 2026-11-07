@@ -62,3 +62,16 @@ go on, and kit exits 1. kit follows every navigation: a step that already acted 
 cut short before it acted runs again on the new page, and `on-open` runs there. A dev server's
 reload shows as a later FAIL that names the navigation, so before a `shot` of a new page wait
 with `wait = "CSS"` or `expect-url`. A file without `shot` steps writes no images.
+
+## Mistakes and the form that works
+
+kit does not translate Playwright's selectors or keys; an error names the form below, and its pointer is `kit skill steps`.
+`kit shot --help-steps` prints this sheet.
+
+- `click = "button:has-text('Save')"`, `text=Save`: write `click-text = "Save"`. Check text with `expect-text = "Saved"`, and `in = "#toast"` looks in one element. `click-text` takes no `in`: for one of several matches click a more specific CSS selector.
+- `li >> nth=1`, `:nth-match(`: use `li:nth-child(2)` or a more specific selector such as `[data-id=second] button`.
+- `:visible`: drop it, a step waits up to `--timeout` for its element to be visible.
+- `role=button`, `xpath=`, `css=`, `internal:`, `>>`: use `[role=button]`, `#id`, `[data-testid=x]`, and `a b` for a descendant.
+- `wait-text`, `contains`, `equals`: `expect-text = "..."`, with `exact = true` for equals; `wait-for` is `wait = "CSS"`.
+- `pad`, `full`, `width`, `scheme`: options of the `kit shot` call (`--pad`, `--full`, `--scheme light,dark`), not keys of a step.
+- `text` without `fill`, `value` without `expect-attr` or `expect-value`, two actions in one step: one action per step, so split it into steps.

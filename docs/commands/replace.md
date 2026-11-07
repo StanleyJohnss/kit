@@ -13,8 +13,10 @@ name, and box's worktree isolation refused `sed` with a computed value 76 times.
   the group `1_x`: write `${1}_x`. An empty old text, and a `$` reference to a group the regex
   does not have, `${}` included, exit 2.
 - **Several pairs.** Repeat the pair: `--old A --new B --old C --new D`. The n-th old text goes
-  with the n-th new text, and unequal numbers of them exit 2. Each side takes one form in a
-  call, all `--old` or all `--old-file`, all `--new` or all `--new-file`; a mix exits 2.
+  with the n-th new text, and unequal numbers of them exit 2. `--old` and `--old-file` mix, as
+  do `--new` and `--new-file`: each side counts its texts in the order they stand on the
+  command line, so `--old A --new-file n.txt --old-file o.txt --new B` pairs A with n.txt and
+  o.txt with B.
   `--regex` and `--count N` on the command line bind to every pair: each pair is a regex, and
   each must make N replacements in all files together.
 - **`kit replace PATH... --pairs FILE [--count N] [--regex]`** reads the pairs from a TOML
@@ -43,7 +45,22 @@ name, and box's worktree isolation refused `sed` with a computed value 76 times.
   backslashes as they are. A file that is not valid TOML, or has a key that is unknown,
   missing or of the wrong type, exits 2 with the file and the line where the TOML parser
   reports one; a file without `[[pair]]` exits 2 with the file. `--pairs` takes no `--old`, `--new` or their `-file`
-  forms.
+  forms. A table may also hold a span, `from` with `until` or `through` in place of `old` (see
+  the next item); a table with both kinds of key, or with `from` alone, exits 2 with the file
+  and the number of the table.
+- **`kit replace PATH... --from TEXT (--until TEXT | --through TEXT) (--new TEXT | --new-file F)
+  [--count N] [--regex]`** replaces a span, such as a whole method, in one call, with no script
+  that cuts the text between two anchors. The span starts at the first match of `--from` and
+  ends at the start of the first match of `--until` after it, which stays in the file, or, with
+  `--through`, after that match, which goes with the span. Repeat the group for several spans,
+  each `--from` before its `--until` or `--through` (`--from A --until B --from C --through D`):
+  the n-th group goes with the n-th new text, and unequal numbers or another order exit 2. A call is either spans or `--old`
+  pairs; `--pairs` tables mix both. `--regex` makes the anchors regexes, and the new text is
+  then literal, with no `$1`. The second anchor is searched from the end of the first, and the
+  next span from the end of the last, so spans do not overlap. Unless `--count N` says
+  otherwise, each file holds one span: a file with two exits 1 with its name, and a named file
+  with none exits 1. `--count N` is the number of spans in all files together, and it replaces
+  all of them. An empty anchor exits 2.
 - **`kit replace DOC.md --section '## Heading' (--new TEXT | --new-file F)`** replaces the
   section from the heading line to the last line that is not blank before the next heading of
   the same or a higher level, or the end of the file. The new text replaces the heading too,
@@ -82,19 +99,40 @@ file and each file with matches, and exits 1. The error names the file; with `--
 files with matches. With several pairs it names each pair that missed by its number and the
 first line of its old text that is not blank, trimmed (an old text of blank lines only shows
 escaped, such as `"\n  "`), as do the exit-2 errors of a pair, and each file line adds the
-replacements of each pair, in order:
+replacements of each pair, in order.
+
+A miss says what to fix. A text that is not found comes with the closest line of the file
+and its number, found in the file as kit read it, so the number fits the file on disk; for an old text of several
+lines it names the old line that fits worst and its closest line; every line the file lacks is
+compared, up to the first 30 of them. Closeness is the share of
+character pairs two lines have in common after runs of white space become one space, so a
+line that differs only in spacing or indent reads `(only the spacing differs)`, and a line
+below 40 percent is no near miss and the message says so. A wanted line shorter than a file
+line is scored against that line's best stretch of its length, so a short text that sits in a
+longer line still shows. A `--regex` old text
+or anchor gets no closest line. A span names the anchor it did not
+find: `--from`, or `--until` or `--through` after the line where the `--from` match ends,
+whose closest line is searched from that line on; an `--until` that exists only before the
+end of the `--from` match says where, and still gives the closest line after it. An old text of blank lines
+only says it has no non-blank line.
 
 ```
+$ kit replace r.rs --old 'let x = "b";' --new z
+kit: nothing written: r.rs: no match; closest line 2: "    let x = \"a\";"
+
+$ kit replace m.py --from "    def is_current" --until "    def done" --new-file m.txt
+kit: nothing written: m.py: --until 'def done' not found after --from at line 2; closest line 5: "    def complete(self):"
+
 $ kit replace a.txt b.txt --old alpha --new ALPHA
 a.txt: 2
 b.txt: 0
 total: 2 in 1 file
-kit: nothing written: b.txt: no match
+kit: nothing written: b.txt: no match; no line is close to it
 
 $ kit replace a.txt --old alpha --new ALPHA --old beta --new BETA --count 1
 a.txt: 1 (pairs: 1, 0)
 total: 1 in 1 file
-kit: nothing written: pair 2 'beta': a.txt: expected 1 matches, found 0
+kit: nothing written: pair 2 'beta': a.txt: expected 1 matches, found 0; no line is close to it
 ```
 
 On success it prints `path: N` per file with matches, with `(pairs: …)` when the call has

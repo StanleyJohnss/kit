@@ -390,9 +390,16 @@ struct Opened {
 }
 
 /// `body` with a new "## Checks" section from `runs`, this machine's kit test runs, on `sha`,
-/// for the stages the PR's `diff` needs.
-fn with_checks(runs: &[checks::Run], body: &str, sha: &str, diff: Option<&checks::Diff>) -> String {
-    checks::put_section(body, &checks::section(runs, sha, diff))
+/// for the stages the PR's `diff` needs, with the passes on its code or carried to it.
+fn with_checks(
+    root: &Path,
+    runs: &[checks::Run],
+    body: &str,
+    sha: &str,
+    diff: Option<&checks::Diff>,
+) -> String {
+    let code = checks::Code::of(root, sha);
+    checks::put_section(body, &checks::section(runs, sha, &code, diff))
 }
 
 /// What `head` changes against `remote_base` (see `pr_files`), with the projects at `head`.
@@ -483,7 +490,7 @@ fn open(
     // Before the push, so records kit cannot read stop it before anything changes.
     if with_checks_section {
         let diff = pr_diff(root, Ok(remote_base.clone()), &head_sha);
-        body = with_checks(&checks::load(root)?, &body, &head_sha, diff.as_ref());
+        body = with_checks(root, &checks::load(root)?, &body, &head_sha, diff.as_ref());
     }
     git(root, &["push", "-q", "-u", "origin", &branch])?;
     let (pr, action) = match find_open(repo, &branch, base)? {
@@ -822,7 +829,7 @@ fn update(ctx: &Ctx, repo: &Repo, args: UpdateArgs) -> Result<()> {
         let remote_base = fetched.unwrap_or_else(|| fetch(&repo.root, base));
         let diff = pr_diff(&repo.root, remote_base, &pr.head.sha);
         let body = change["body"].as_str().or(pr.body.as_deref()).unwrap_or_default();
-        change["body"] = with_checks(&runs, body, &pr.head.sha, diff.as_ref()).into();
+        change["body"] = with_checks(&repo.root, &runs, body, &pr.head.sha, diff.as_ref()).into();
     }
     if let Some(base) = &args.base {
         change["base"] = base.as_str().into();
@@ -905,13 +912,14 @@ fn merge(ctx: &Ctx, repo: &Repo, args: MergeArgs) -> Result<()> {
     }
     // Before the head check, so the warning also shows on a refusal; the merge goes on.
     let diff = pr_diff(&repo.root, fetch(&repo.root, &pr.base.name), &typed);
+    let code = checks::Code::of(&repo.root, &typed);
     let lacking =
-        checks::load(&repo.root).map(|runs| checks::lacking(&runs, &typed, diff.as_ref()));
+        checks::load(&repo.root).map(|runs| checks::lacking(&runs, &typed, &code, diff.as_ref()));
     match lacking {
         Err(error) => eprintln!("kit: warning: no proof that kit test passed: {error:#}"),
         Ok(Err(why)) => eprintln!("kit: warning: {why}"),
         Ok(Ok(lacking)) if !lacking.is_empty() => eprintln!(
-            "kit: warning: kit test on {typed} with a clean tree has not passed: {}",
+            "kit: warning: kit test on {typed}'s code has not passed: {}",
             lacking.join(", ")
         ),
         Ok(Ok(_)) => {}

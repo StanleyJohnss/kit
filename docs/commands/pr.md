@@ -71,28 +71,40 @@ or the one `--base` names.
 
 The `## Checks` section lists, from the runs `kit test` recorded on this machine for the
 repository, each stage that passed, failed or was cut short by an error in kit (`error`) on the
-head SHA in a run with a clean tree, its newest result, with the seconds, the UTC time and the
-machine, and each stage the PR needs without such a result, with the status it last had there
+head's code (the head SHA with a clean tree, or a run whose code is the head's tree, below), its
+newest result, with the seconds, the UTC time and the machine, and each stage the PR needs without such a result, with the status it last had there
 (`skipped`, `interrupted` or `not run`, also when no run lists it). The stages a PR needs are
 those `kit test --all` runs, by the kit.toml of those runs, that `kit test --changed` picks
 for the files the PR changes (`git diff --name-only` from the merge base of `origin/BASE` and
 the head, both names of a rename, a sub-project's files taken below its folder): those whose
 `paths` match one, every stage of a project whose kit.toml changed, and the stages these
 need. Stages without `paths` and with `paths = []` are always needed, although `--changed`
-leaves the second kind to `--all`. The others that have no result go on one line,
+leaves the second kind to `--all`. Runs on other commits or with a dirty tree count as runs on
+the head when their code (see `kit test`) is the head's tree: `- unit ok, reused from 3f2a1c9,
+passed 2026-11-07 14:02 UTC on box`. A stage without a result on the head's code takes a pass
+carried from older code: the newest result of the stage in a run on code where the project's
+kit.toml is the head's, when it passed, the stage has `paths` and none of the files changed
+since matches them: `- unit ok, carried from 3f2a1c9, passed 2026-11-07 14:02 UTC on box`; when
+that result failed, the stage the PR needs shows as `- unit FAILED on 3f2a1c9, 2026-11-07 14:02
+UTC`, also when a run on the head's code skipped it or did not run it. A failure on the head's code
+from another commit reads `- unit FAILED 3.2s on 3f2a1c9, 2026-11-07 14:02 UTC on box`. Such
+runs also supply the stages a PR needs. kit compares the head with the 40 newest other codes at
+most. A pass `kit test` itself reused or carried shows the pass it stands on the same way. The
+others that have no result go on one line,
 `Not needed by the diff: fmt, clippy, test.` A `--changed` run that matched no stage records
 the stages it did not need, so a diff that needs none shows that line after
-`` `kit test` on SHA, clean tree: the diff needs no stage. `` A record from before kit wrote
+`` `kit test` on SHA's code: the diff needs no stage. `` A record from before kit wrote
 the paths needs every stage `--all` runs, and so does a PR whose files kit cannot list, after
 the warning `kit: warning: cannot list the PR's files: REASON; every stage counts` (the base
 cannot be fetched, or the head is not in the local repository). The runs know only the
 projects that ran, so kit also reads the projects at the head from its tracked kit.toml files
 (the root only with its own) and gives each file the PR changes to its deepest project: a
-project with `[test.NAME]` stages that a file falls in and that has no clean run on the SHA
-gets the line `- no kit test run in web` (`at the root` for the root). A file in no project,
+project with `[test.NAME]` stages that a file falls in and that has no run on the SHA's code,
+nor one whose passes can carry to it, gets the line `- no kit test run in web` (`at the root` for the root). A file in no project,
 or in one without stages, needs nothing more. A stage of a sub-project is
 named with its folder (`- web: lint ok …`), and a stage name in two sub-projects is two
-stages. Runs on the SHA with a dirty tree are counted in one line and nothing more; without
+stages. Runs on the SHA with uncommitted changes, on code other than the SHA's tree, are
+counted in one line and nothing more; without
 any run the section says so and names the machine (``No `kit test` run on SHA on box.``). The
 records stay on the machine that ran the tests, so the section shows this machine's runs
 only: `--checks` on the Mac replaces the section box wrote. A Checks heading already in the
@@ -107,7 +119,7 @@ else of the body's last line.
 ```
 ## Checks
 
-`kit test` on 81d9636f54c662e699a92c315b4cbb2621fa6984, clean tree:
+`kit test` on 81d9636f54c662e699a92c315b4cbb2621fa6984's code:
 
 - fmt ok 0.4s, 2026-10-29 20:13 UTC on box
 - test ok 31.0s, 2026-10-29 20:14 UTC on box
@@ -243,12 +255,12 @@ poster. It exits 2 too when it cannot read that user (`GET user`, which a token 
   up to `--timeout`; any other refusal fails at once. A head that moves, or a PR merged or
   closed, while kit waits stops it;
 - prints a warning on stderr, before the head check, and merges anyway, unless the runs
-  `kit test` recorded on FULLSHA with a clean tree add up to a pass: the newest result of every
-  stage the PR needs (above, with the files FULLSHA changes against the fetched base) is `ok`,
-  and no stage's newest result is a failure or an `error`, and every project with stages the
-  PR touches has a clean run there. The warning names what is missing, `kit: warning: kit
-  test on FULLSHA with a clean tree has not passed: test not run, fmt FAILED, no kit test run
-  in web`, or says `no kit test run on FULLSHA with a clean tree`, or, when the clean runs
+  `kit test` recorded on FULLSHA's code, with passes carried to it (above), add up to a pass:
+  the newest result of every stage the PR needs (above, with the files FULLSHA changes against
+  the fetched base) is `ok`, and no stage's newest result is a failure or an `error`, and every
+  project with stages the PR touches has a run on its code or one that passes carry from. The warning names what is missing, `kit: warning: kit
+  test on FULLSHA's code has not passed: test not run, fmt FAILED, no kit test run in web`, or
+  says `no kit test run on FULLSHA's code`, or, when the clean runs
   come from a kit that did not record the stages a merge needs, says that and to run
   `kit test` again. A subset run (`--changed`, `--profile`, `--rerun-failed`) counts with the
   others, so a docs PR whose `kit test --changed` passed the docs stage merges without a
