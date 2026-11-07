@@ -36,6 +36,12 @@ const START_TIMEOUT: u64 = 120;
 /// How long a server may take to end after SIGTERM before it gets SIGKILL.
 const GRACE: Duration = Duration::from_secs(5);
 
+/// How often kit checks whether a server answers during the first `FAST_FOR` of the wait.
+const FAST_POLL: Duration = Duration::from_millis(25);
+
+/// How long kit checks every `FAST_POLL` before it checks every `wait::POLL`.
+const FAST_FOR: Duration = Duration::from_secs(1);
+
 /// Seconds a server `--serve` started stays up after the last kit command used it, unless
 /// `KIT_DEV_IDLE` says otherwise.
 const IDLE: u64 = 600;
@@ -224,7 +230,7 @@ fn up(project: &Project, root: &Path, name: &str, timeout: u64, mut life: Life) 
                 if record.ready {
                     // A server that answered once stays up when it fails now: an agent may be
                     // using it, and a compile error can fail its page for a while.
-                    if let Err(error) = until_ready(&key, &record, &url, deadline, timeout) {
+                    if let Err(error) = until_ready(&key, &record, &url, deadline, timeout, false) {
                         if process::interrupted() == 0 {
                             note(&tail(&record.log));
                         }
@@ -994,7 +1000,7 @@ fn ready_or_stop(
     deadline: Instant,
     timeout: u64,
 ) -> Result<()> {
-    if let Err(error) = until_ready(key, record, url, deadline, timeout) {
+    if let Err(error) = until_ready(key, record, url, deadline, timeout, true) {
         if process::interrupted() == 0 {
             note(&tail(&record.log));
         }
@@ -1007,15 +1013,19 @@ fn ready_or_stop(
 }
 
 /// Waits until `url` answers 200, while the server runs. A request may take all the time left,
-/// since a page compiled on its first request can take longer than kit wait's 5 seconds.
+/// since a page compiled on its first request can take longer than kit wait's 5 seconds. A
+/// server that is `starting` is checked every `FAST_POLL` in its first `FAST_FOR`; one that
+/// answered before and fails now is not probed that often.
 fn until_ready(
     key: &str,
     record: &Record,
     url: &str,
     deadline: Instant,
     timeout: u64,
+    starting: bool,
 ) -> Result<()> {
     let target = Arc::new(wait::Target::url(url.to_owned(), Some(200), vec![])?);
+    let begun = Instant::now();
     loop {
         let left = deadline.saturating_duration_since(Instant::now());
         let checked = check(&target, left);
@@ -1040,7 +1050,11 @@ fn until_ready(
         if Instant::now() >= deadline {
             bail!("{url}: gave up after {timeout}s: {seen}");
         }
-        thread::sleep(wait::POLL.min(deadline.saturating_duration_since(Instant::now())));
+        // A fast server answers within its first second, and a check every `wait::POLL` would
+        // add up to 200 ms to its start.
+        let fast = starting && begun.elapsed() < FAST_FOR;
+        let poll = if fast { FAST_POLL } else { wait::POLL };
+        thread::sleep(poll.min(deadline.saturating_duration_since(Instant::now())));
     }
 }
 
