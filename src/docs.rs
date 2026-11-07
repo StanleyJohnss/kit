@@ -30,6 +30,7 @@ pub enum Command {
     /// line numbers.
     Show(show::ShowArgs),
     /// Find the sections that hold every word of a query, best first.
+    #[command(alias = "search")]
     Find(find::FindArgs),
     /// Print the doc sections that `[[docs.rule]]` in kit.toml ties to changed files or PATHs.
     #[command(name = "for")]

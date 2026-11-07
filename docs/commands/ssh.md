@@ -51,7 +51,8 @@ together with `--`, or neither a SCRIPT nor a word after `--`, exits 2. kit's fl
   letters, digits and `_` joined by `-` (`deploy@web.example.com` gives
   `deploy-web-example-com`) and `-2`, `-3` added when the name is taken. kit replaces no file:
   an `--out` that exists, also as a directory, a symbolic link or the script itself, exits 2
-  with `--out F: exists; kit writes only a new file` before kit does anything else, and so does
+  with `--out F: exists; kit writes only a new file, try F-2` (the next free name, `home-2.log`
+  for `home.log`) before kit does anything else, and so does
   one that ends in `/` or has a file where a directory of its path would be. When ssh fails to
   start, kit removes the file it created, so the same `--out` works again. kit prints all
   the lines when there are at most `--lines`, else the first half and the last half around a

@@ -83,8 +83,9 @@ pub const DIRTY: bool = !env!("KIT_DIRTY").is_empty();
 #[derive(Parser)]
 #[command(name = "kit", version = VERSION, about = "Development tools for Claude and Codex agents")]
 struct Cli {
-    /// Find the project from DIR instead of the current directory. `kit sessions` also takes a
-    /// project's name.
+    /// Find the project from DIR instead of the current directory, or from the project NAME, a
+    /// folder of ~/dev or ~/Documents/Codex; `kit sessions` also takes the name of a project
+    /// with no folder.
     #[arg(long, global = true, value_name = "DIR|NAME")]
     project: Option<PathBuf>,
     /// Print the results as JSON.
@@ -275,9 +276,16 @@ impl Ctx {
         let start = match &cli.project {
             // kit sessions also takes a project's name.
             Some(dir) if !dir.is_dir() && matches!(cli.command, Command::Sessions(_)) => cwd,
-            Some(dir) if !dir.is_dir() => {
-                return Err(output::usage(format!("--project {}: not a directory", dir.display())));
-            }
+            // Another command takes a name too: a folder of ~/dev or ~/Documents/Codex.
+            Some(dir) if !dir.is_dir() => match dir.to_str() {
+                Some(name) => project::named_dir(name)?,
+                None => {
+                    return Err(output::usage(format!(
+                        "--project {}: not a directory",
+                        dir.display()
+                    )));
+                }
+            },
             Some(dir) => absolute(&cwd.join(dir)),
             None => cwd,
         };

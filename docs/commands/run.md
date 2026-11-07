@@ -17,7 +17,8 @@ the agent to run the build again.
   file, else `run/PROGRAM-YYYYMMDD-HHMMSS[-N].log` in kit's output directory, named the way
   `ssh run` names its logs (`./target/debug/kit` gives `kit-…`). kit replaces no file: an
   `--out` that exists, also as a directory or a symbolic link, exits 2 with
-  `--out F: exists; kit writes only a new file` before the program starts, and so does one
+  `--out F: exists; kit writes only a new file, try F-2` (the next free name, `home-2.png` for
+  `home.png`) before the program starts, and so does one
   that ends in `/` or has a file where a directory of its path would be. When the program
   fails to start, kit removes the file it created, so the same `--out` works again. kit prints all
   the lines when there are at most `--lines`, else the first half and the last half around a

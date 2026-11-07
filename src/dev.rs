@@ -64,6 +64,7 @@ pub enum Command {
         name: Option<String>,
     },
     /// List the dev servers of every worktree.
+    #[command(alias = "list")]
     Ls {
         /// Also list every TCP listener reachable on loopback, with its pid, worktree and
         /// whether kit started it; changes nothing.

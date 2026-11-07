@@ -69,7 +69,7 @@ web http://localhost:38367/ already running, pid 274530, log /Users/me/.local/st
 **`kit dev stop [NAME]`** sends SIGTERM to the server's process group, SIGKILL after 5 seconds,
 and removes its pidfile. It never matches processes by name.
 
-**`kit dev ls`** lists the servers of every worktree on the machine, one line each: name,
+**`kit dev ls`** (`kit dev list`) lists the servers of every worktree on the machine, one line each: name,
 worktree, URL, pid, uptime and log. It removes the pidfiles of servers that have ended, under
 the flock that starts take, and leaves the pidfile of a server a start is busy with; it never
 signals a process. `--all` adds a line for every TCP listener a connection to loopback reaches
