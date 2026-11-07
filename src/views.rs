@@ -1,6 +1,5 @@
-//! Views at once: the captures of `kit shot`, `kit probe` and `kit site check`, each a target at
-//! one width, scheme and engine, run in tabs of one browser, each tab under a browser slot of
-//! its own.
+//! Views at once: the captures of `kit shot` and `kit probe`, each a target at one width,
+//! scheme and engine, run in tabs of one browser, each tab under a browser slot of its own.
 
 use std::cell::{Cell, RefCell};
 use std::io::Write;
@@ -8,9 +7,11 @@ use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use futures::StreamExt;
+use futures::future::Either;
 use futures::stream::FuturesUnordered;
 use serde::Serialize;
 
+use crate::output::Fail;
 use crate::page::{self, Setup};
 use crate::slot::{self, Slot};
 
@@ -22,14 +23,14 @@ pub const JOBS: usize = 4;
 /// middle of its capture.
 pub fn jobs(given: Option<u64>, setup: &Setup) -> usize {
     match given {
-        Some(jobs) => usize::try_from(jobs).unwrap_or(usize::MAX).max(1),
+        Some(jobs) => usize::try_from(jobs).unwrap_or(usize::MAX),
         None if setup.before.is_empty() => JOBS,
         None => 1,
     }
 }
 
 /// The browser slots of a call that runs views at once: one it waits for, then more as they are
-/// free, up to one per view it runs at once.
+/// free, up to one per view it runs at once, and back to one as fewer views remain.
 pub struct Tabs {
     slot: RefCell<Slot>,
     jobs: usize,
@@ -44,7 +45,7 @@ impl Tabs {
         let asked = Instant::now();
         let slot = slot::browser(timeout)?;
         let first = Cell::new(asked.elapsed());
-        Ok(Tabs { slot: RefCell::new(slot), jobs: jobs.max(1), first })
+        Ok(Tabs { slot: RefCell::new(slot), jobs, first })
     }
 
     /// How many views may run now, `wanted` at most: the slots held, after taking free ones up
@@ -55,6 +56,11 @@ impl Tabs {
         while slot.count() < wanted && slot::more_browsers(&mut slot).unwrap_or(false) {}
         slot.count()
     }
+
+    /// Lets go of the slots past the `needed` ones, keeping the first.
+    fn shrink(&self, needed: usize) {
+        self.slot.borrow_mut().keep(needed);
+    }
 }
 
 /// Runs `view` for each of `count` views, starting them in order, as many at once as `tabs`
@@ -62,40 +68,90 @@ impl Tabs {
 /// view's index and its slot wait: from the start of the run until the view started, after the
 /// call's wait for its first slot in its first run; the browser's start counts in neither.
 /// A failure starts no more views; those under way finish, so the results end with the
-/// failure or with views that ran beside it.
+/// failure or with views that ran beside it. The slots past those the views left need go as
+/// the views finish, and all but one by the end of the run.
 pub async fn run<T>(
     tabs: &Tabs,
     count: usize,
     view: impl AsyncFn(usize, Duration) -> Result<T>,
 ) -> Vec<Result<T>> {
+    run_then(tabs, count, view, async |_| true).await
+}
+
+/// `run`, where `then` follows each view in order, one at a time while the later views run,
+/// once the view and every view before it succeeded, as it would follow it with `--jobs 1`,
+/// which starts the next view after it. When `then` gives false, as a failure, no more views
+/// start.
+pub async fn run_then<T>(
+    tabs: &Tabs,
+    count: usize,
+    view: impl AsyncFn(usize, Duration) -> Result<T>,
+    then: impl AsyncFn(usize) -> bool,
+) -> Vec<Result<T>> {
+    enum Done<T> {
+        View(usize, Result<T>),
+        Then(bool),
+    }
     let mut results: Vec<Option<Result<T>>> = (0..count).map(|_| None).collect();
-    let (mut next, mut failed) = (0, false);
+    // The next view to start and the next to follow, the views under way, and whether `then`
+    // runs.
+    let (mut next, mut followed, mut views, mut following) = (0, 0, 0, false);
+    // Whether a view failed or `then` gave false, and whether `then` did.
+    let (mut failed, mut halted) = (false, false);
     let mut running = FuturesUnordered::new();
     let (started, first) = (Instant::now(), tabs.first.take());
     loop {
-        while !failed && next < count && running.len() < tabs.grow(running.len() + 1) {
-            let (index, waited) = (next, first + started.elapsed());
-            let view = &view;
-            running.push(async move { (index, view(index, waited).await) });
-            next += 1;
+        if !halted && !following && matches!(results.get(followed), Some(Some(Ok(_)))) {
+            let (index, then) = (followed, &then);
+            running.push(Either::Right(async move { Done::Then(then(index).await) }));
+            (followed, following) = (followed + 1, true);
         }
-        let Some((index, result)) = running.next().await else { break };
-        failed |= result.is_err();
-        results[index] = Some(result);
+        // With one view at a time, the next starts after `then`, as `--jobs 1` always ran.
+        let serial = following && tabs.jobs == 1;
+        while !failed && !serial && next < count && views < tabs.grow(views + 1) {
+            let (index, waited, view) = (next, first + started.elapsed(), &view);
+            running.push(Either::Left(async move { Done::View(index, view(index, waited).await) }));
+            (next, views) = (next + 1, views + 1);
+        }
+        tabs.shrink(views + if failed { 0 } else { count - next });
+        let Some(done) = running.next().await else { break };
+        match done {
+            Done::View(index, result) => {
+                views -= 1;
+                failed |= result.is_err();
+                results[index] = Some(result);
+            }
+            Done::Then(goes_on) => {
+                following = false;
+                halted = !goes_on;
+                failed |= halted;
+            }
+        }
     }
     results.into_iter().map_while(|result| result).collect()
 }
 
-/// The failure a run of views ends with: the first in the views' order. Those that failed beside
-/// it go to stderr, but for those with the same cause, as a bad selector fails every view.
-pub fn first_failure(failures: Vec<anyhow::Error>) -> Option<anyhow::Error> {
-    let mut failures = failures.into_iter();
-    let failure = failures.next()?;
-    let cause = failure.root_cause().to_string();
-    for other in failures.filter(|other| other.root_cause().to_string() != cause) {
-        let _ = writeln!(std::io::stderr(), "kit: {other:#}");
+/// The error a call ends with, from each engine's failures in view order, as with `--jobs 1`:
+/// of the engines' first failures, the first with an exit code of its own, such as a usage
+/// error's 2, else the first. The other engines' first failures go to stderr, and so do the
+/// failures beside each, which `--jobs 1` would not have met, but for those with the cause of
+/// their engine's first, as a bad selector fails every view.
+pub fn failure(engines: Vec<Vec<anyhow::Error>>) -> Option<anyhow::Error> {
+    let engines: Vec<_> = engines.into_iter().filter(|failures| !failures.is_empty()).collect();
+    let typed = engines.iter().position(|failures| failures[0].is::<Fail>());
+    let chosen = typed.or((!engines.is_empty()).then_some(0))?;
+    let mut failure = None;
+    for (engine, failures) in engines.into_iter().enumerate() {
+        let cause = failures[0].root_cause().to_string();
+        for (index, error) in failures.into_iter().enumerate() {
+            if index == 0 && engine == chosen {
+                failure = Some(error);
+            } else if index == 0 || error.root_cause().to_string() != cause {
+                let _ = writeln!(std::io::stderr(), "kit: {error:#}");
+            }
+        }
     }
-    Some(failure)
+    failure
 }
 
 /// How long each part of a capture took, in milliseconds, for `--json`.

@@ -35,7 +35,7 @@ transcript study AGENTS.md describes.
 - `--project DIR|NAME` finds the project from DIR instead of the current directory. A value
   that is no directory is a project name, a folder of `~/dev` or else of `~/Documents/Codex`:
   `--project toolkit` works from anywhere. A name found in neither exits 2 with the closest
-  names. `kit sessions` also takes the name of a project with no folder: its `grep`, `cmds` and `scripts` read the transcripts of that
+  names. `kit sessions` also takes the name of a project with no folder: its `grep`, `cmds`, `scripts` and `gaps` read the transcripts of that
   project, else of the project around the current directory, and with `--all` (or outside any
   project) of every project. `--json` prints the results as JSON. Both go before or after the
   command, and for `kit run` before its program.
@@ -244,9 +244,10 @@ transcript study AGENTS.md describes.
   after its `--timeout`, exiting with 1. `kit shot` and `kit probe` run up to `--jobs N` views
   at once (4 by default, 1 with `[page] setup`), each a target at one width, scheme and engine
   in a tab of its own: they take more slots only while they are free and no other command
-  waits for its turn, run on those they got and start the next view as a tab frees up, so
-  `--jobs 1` is the old order. `kit film render --jobs N` waits for one slot per tab. There
-  are `KIT_BROWSER_SLOTS` slots, by default half the cores and at least 2.
+  waits for its turn, run on those they got, start the next view as a tab frees up and let go
+  of the slots the remaining views no longer need; `--jobs 1` is the old order. `kit film
+  render --jobs N` waits for one slot per tab. There are `KIT_BROWSER_SLOTS` slots, by default
+  half the cores and at least 2.
 - `kit film render`, `film web` and `film probe` take one of the machine's video slots,
   `<state>/slots/video-N.lock`, for their x264 encode or full decoding pass, and cap ffmpeg's
   decoder, filters (`-filter_threads`) and encoder at `-threads` of the cores divided by the
