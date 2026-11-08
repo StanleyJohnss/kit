@@ -64,7 +64,7 @@ the affected tests. Fresh numbers come from `kit sessions`.
 5. **Reads and writes are separate subcommands.** Reading commands (`shot` without
    `--save-auth`, `probe`, `img`, `pr show`, `issue show`, `ssh run` without `--write`,
    `ssh read` in every mode, `--ls`, `--status`, `--disk`, `--ps` and `--grep` included,
-   `ssh diff`, `task sync --check`, `sessions grep`, `cmds`, `scripts` and `show`, `slots`,
+   `ssh diff`, `ssh get`, `task sync --check`, `sessions grep`, `cmds`, `scripts` and `show`, `slots`,
    `db query`, `docs`) must fall unambiguously under the auto-mode rule "Read-Only Inspection". On a production host the
    box rules still decide which reads need the owner's go-ahead (`ssh read --ps` and `--grep`,
    `db query --host`).

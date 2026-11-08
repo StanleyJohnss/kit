@@ -27,7 +27,7 @@ transcript study AGENTS.md describes.
 | `kit sessions`: transcripts | [sessions.md](commands/sessions.md) |
 | `kit replace`: text in files | [replace.md](commands/replace.md) |
 | `kit docs`: sections of a project's docs | [docs.md](commands/docs.md) |
-| `kit ssh run`, `read`, `put`, `diff`: servers | [ssh.md](commands/ssh.md) |
+| `kit ssh run`, `read`, `put`, `diff`, `get`: servers | [ssh.md](commands/ssh.md) |
 | `kit deploy`: releases on a host | [deploy.md](commands/deploy.md) |
 | `kit db query`, `kit db scratch`: read-only SQL, throwaway PostgreSQL | [db.md](commands/db.md) |
 

@@ -44,6 +44,58 @@
   for (const hero of document.querySelectorAll('.hero')) {
     for (const size of hero.closest('.pane').querySelectorAll('.sizes img')) size.src = hero.src;
   }
+  // A video plays while it is on screen and is paused off screen: ten looping videos at once
+  // would tire a phone, and phone browsers pause a video that left the screen anyway. An
+  // avatar's large circle and its chat-row circles are videos of their own, each played while it
+  // shows. A paused video shows its first frame until it has played and where it stopped after.
+  // WebKit will not reliably play or seek an MP4 from a data address, so the one video of an
+  // option holds its bytes in `data-src`, and every video of the option plays from the same blob
+  // address made from them.
+  const visible = new Set();
+  const sync = (video) => {
+    if (visible.has(video)) video.play().catch(() => {});
+    else video.pause();
+  };
+  const videos = [...document.querySelectorAll('video')];
+  if (videos.length) {
+    const watching = new IntersectionObserver((entries) => {
+      for (const { target, isIntersecting } of entries) {
+        if (isIntersecting) visible.add(target);
+        else visible.delete(target);
+        sync(target);
+      }
+    });
+    for (const video of videos) {
+      video.muted = true;
+      video.addEventListener('loadeddata', () => sync(video));
+      watching.observe(video);
+    }
+  }
+  for (const holder of document.querySelectorAll('video[data-src]')) {
+    (async () => {
+      let src = holder.dataset.src;
+      try {
+        src = URL.createObjectURL(await (await fetch(src)).blob());
+      } catch {
+        // Without the blob the data address plays where the browser takes it.
+      }
+      holder.removeAttribute('data-src');
+      // The time makes a browser that does not play the video yet show its first frame.
+      for (const video of (holder.closest('.avatar') || holder).querySelectorAll('video')) {
+        video.src = `${src}#t=0.001`;
+      }
+    })();
+  }
+  // An avatar's image is in its large circle once and is shown again in the small circles (an
+  // SVG in the variant for the row's background).
+  for (const avatar of document.querySelectorAll('.avatar')) {
+    const source = avatar.querySelector('.source');
+    if (source instanceof HTMLVideoElement) continue;
+    const [light, dark] = ['.ink-light', '.ink-dark'].map((ink) => avatar.querySelector(ink));
+    for (const small of avatar.querySelectorAll('.chats .pic > *')) {
+      small.src = (small.closest('.night') && dark ? dark : light || source).src;
+    }
+  }
   // An HTML option is as tall as its content: measured in a frame of no height, then shown at
   // that height. Content that grows or moves with the frame's height, as a 100vh hero or a bar
   // fixed to the bottom does, and content with a fixed box that is not hidden, as a header or an
