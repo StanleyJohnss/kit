@@ -1,7 +1,7 @@
 # kit gallery — options to choose from
 
 `kit gallery FILE|DIR... [--avatar] [--title TEXT] [--meta FILE] [--css FILE]... [--out PATH]` puts images (PNG, JPEG,
-WebP, GIF, SVG), videos (MP4, WebM) and HTML fragments, or folders of them, on one HTML page that carries everything in itself, and
+WebP, GIF, SVG), videos (MP4, M4V, WebM) and HTML fragments, or folders of them, on one HTML page that carries everything in itself, and
 prints `PATH N options SIZE`. Show it to the owner with `show PATH`. ~40 times in nine projects
 the owner asked for "10 variations… make a site with these variations, I'll look and pick". The
 models are `design/brand/tools/{assemble.py,preview.mjs}` in appdock, vaultly and folio.
@@ -55,15 +55,20 @@ models are `design/brand/tools/{assemble.py,preview.mjs}` in appdock, vaultly an
 - A GIF counts as an image, and one up to 128 px is an icon. A video goes in unchanged, as an
   image does, and plays on its own, muted and looped, inline (`playsinline`, so it plays in
   Telegram on an iPhone); until it plays, it shows its first frame. Only the videos on screen
-  play, the others stay paused on their first frame. Its card gives its size, duration and
+  play, the others are paused: on the first frame until they have played, where they stopped
+  after. The page's script plays a video from a blob address made from its bytes, since WebKit
+  does not reliably play or seek an MP4 from a data address, and its size from ffprobe keeps its
+  card from changing height as it loads. Its card gives its size, duration and
   bytes (`800×800 · 6.0 s · 1.5 MB`); the size and duration come from ffprobe, and without it
-  they are left out with a warning. A file that is not an MP4, WebM or GIF inside, or that
-  ffprobe cannot read, exits 2. The page warns when it passes 25 MB, which a phone opens slowly.
+  they are left out with a warning. A file that is not an MP4 or M4V, WebM or GIF inside, or that
+  ffprobe cannot read as a video, exits 2; an ffprobe that fails to run exits 1. The page warns when it passes 25 MB, which a phone opens slowly.
 - `--avatar` shows every option, image or video, as Telegram shows a profile picture: a large
   circle (260 px) and a dark (`#17212b`) and a light (`#fff`) chat-list row, each with the
   picture at 54 and 34 px beside the option's name (meta.json's `name`, else the file stem).
   The picture is in the page once: a video plays in the large circle and is drawn into the
-  small ones. An HTML fragment is not a picture, so with `--avatar` it exits 2.
+  small ones (while any of them is on screen), and an SVG shows its light-background ink on the
+  day row and its dark-background ink on the night row. A `wordmark` in meta.json is left out
+  with a warning. An HTML fragment is not a picture, so with `--avatar` it exits 2.
 - A card's button picks the option, and the bar at the bottom shows the choice as
   `Вариант B · L02-bitted-l/mark` with a button that copies it for the chat. The page keeps the
   choice when it reloads, for the same set of options, meta.json and `--css`, and follows the system's light or dark

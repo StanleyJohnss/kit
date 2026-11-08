@@ -166,12 +166,12 @@ fn web_size(value: &str) -> Result<(u32, u32), String> {
 /// the stream's rotation, and the duration is the video stream's, which ends before the audio
 /// when the sound runs longer.
 #[derive(Serialize)]
-struct Media {
+pub(crate) struct Media {
     path: PathBuf,
-    width: u32,
-    height: u32,
+    pub(crate) width: u32,
+    pub(crate) height: u32,
     fps: f64,
-    duration: f64,
+    pub(crate) duration: f64,
     /// When the last frame starts: a time between it and `duration` shows that frame.
     #[serde(skip)]
     last: f64,
@@ -925,6 +925,11 @@ fn write_staged(
         bail!("ffmpeg wrote nothing for {}", out.display());
     }
     staged.keep_mode()
+}
+
+/// `media` of a local file, for the commands that show a video.
+pub(crate) fn local_media(path: &Path) -> Result<Media> {
+    media(path, None)
 }
 
 /// The first video stream, the length and the first audio stream, from ffprobe. A file that is

@@ -82,6 +82,8 @@ iframe { display: block; width: 100%; height: 320px; border: 1px solid var(--lin
 @media (min-width: 760px) { .avatar { grid-template-columns: 260px minmax(0, 1fr); justify-items: stretch; align-items: center; } }
 .pic { display: block; flex: none; border-radius: 50%; overflow: hidden; background: var(--line); }
 .pic > * { display: block; width: 100%; height: 100%; object-fit: cover; }
+.pic > .ink-dark, :root[data-theme="dark"] .pic > .ink-light { display: none; }
+:root[data-theme="dark"] .pic > .ink-dark { display: block; }
 .pic.big { width: min(260px, 100%); aspect-ratio: 1; justify-self: center; }
 .pic.p54 { width: 54px; height: 54px; }
 .pic.p34 { width: 34px; height: 34px; }

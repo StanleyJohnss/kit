@@ -45,21 +45,45 @@
     for (const size of hero.closest('.pane').querySelectorAll('.sizes img')) size.src = hero.src;
   }
   // A video plays while it is on screen: ten looping videos at once would tire a phone. A video
-  // that is off screen keeps its first frame.
+  // that is off screen is paused, on its first frame until it has played and where it stopped
+  // after. An avatar's video stays on while any of its views, the large circle or the chat rows,
+  // is on screen. WebKit will not reliably play or seek an MP4 from a data address, so a video
+  // holds its bytes in `data-src` and plays from a blob address made from them.
   const videos = [...document.querySelectorAll('video')];
-  for (const video of videos) video.muted = true;
+  const onscreen = new Set();
+  const sync = (video) => {
+    if (onscreen.has(video)) video.play().catch(() => {});
+    else video.pause();
+  };
   if (videos.length) {
+    const views = new Map(videos.map((video) => [video.closest('.avatar') || video, video]));
     const watching = new IntersectionObserver((entries) => {
       for (const { target, isIntersecting } of entries) {
-        if (isIntersecting) target.play().catch(() => {});
-        else target.pause();
+        const video = views.get(target);
+        if (isIntersecting) onscreen.add(video);
+        else onscreen.delete(video);
+        sync(video);
       }
     });
-    for (const video of videos) watching.observe(video);
+    for (const view of views.keys()) watching.observe(view);
   }
-  // An avatar's media is in its large circle once. An image is shown again in the small circles; a
-  // video is drawn into them, a square from its middle, so that one video plays in all of them.
-  const drawn = [];
+  for (const video of videos) {
+    video.muted = true;
+    video.addEventListener('loadeddata', () => sync(video));
+    (async () => {
+      let src = video.dataset.src;
+      try {
+        src = URL.createObjectURL(await (await fetch(src)).blob());
+      } catch {
+        // Without the blob the data address plays where the browser takes it.
+      }
+      // The time makes a browser that does not play the video yet show its first frame.
+      video.src = `${src}#t=0.001`;
+    })();
+  }
+  // An avatar's media is in its large circle once. An image is shown again in the small circles
+  // (an SVG in the variant for the row's background); a video is drawn into them, a square from
+  // its middle, so that one video plays in all of them.
   for (const avatar of document.querySelectorAll('.avatar')) {
     const source = avatar.querySelector('.source');
     const smalls = [...avatar.querySelectorAll('.chats .pic > *')];
@@ -73,19 +97,34 @@
             0, 0, canvas.width, canvas.height);
         }
       };
-      for (const type of ['loadeddata', 'seeked', 'playing']) source.addEventListener(type, draw);
+      for (const type of ['loadeddata', 'seeked']) source.addEventListener(type, draw);
       if (source.readyState >= 2) draw();
-      drawn.push([source, draw]);
+      // Each frame the video shows is drawn, and nothing is drawn while it is paused.
+      if ('requestVideoFrameCallback' in source) {
+        const tick = () => {
+          draw();
+          source.requestVideoFrameCallback(tick);
+        };
+        source.requestVideoFrameCallback(tick);
+      } else {
+        let running = false;
+        const frame = () => {
+          running = !source.paused && !source.ended;
+          if (!running) return;
+          draw();
+          requestAnimationFrame(frame);
+        };
+        source.addEventListener('playing', () => {
+          if (!running) {
+            running = true;
+            requestAnimationFrame(frame);
+          }
+        });
+      }
     } else {
-      for (const small of smalls) small.src = source.src;
+      const [light, dark] = ['.ink-light', '.ink-dark'].map((ink) => avatar.querySelector(ink));
+      for (const small of smalls) small.src = (small.closest('.night') && dark ? dark : light || source).src;
     }
-  }
-  if (drawn.length) {
-    const frame = () => {
-      for (const [source, draw] of drawn) if (!source.paused) draw();
-      requestAnimationFrame(frame);
-    };
-    requestAnimationFrame(frame);
   }
   // An HTML option is as tall as its content: measured in a frame of no height, then shown at
   // that height. Content that grows or moves with the frame's height, as a 100vh hero or a bar
