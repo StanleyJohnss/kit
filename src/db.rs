@@ -13,7 +13,7 @@
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::{Command as Process, Stdio};
+use std::process::{Command as Process, ExitStatus, Stdio};
 use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -30,6 +30,8 @@ use crate::project::{stamp, words};
 use crate::run::Program;
 use crate::shell::quote;
 use crate::{ssh, tools};
+
+pub mod scratch;
 
 /// The pidfiles of queries: `db-<kit pid>-<pid>`.
 const PREFIX: &str = "db-";
@@ -66,6 +68,9 @@ pub enum Command {
     /// Run read-only SQL with psql, locally, in a docker container or on a host over ssh, and
     /// save its output.
     Query(QueryArgs),
+    /// Throwaway PostgreSQL bases in docker for this worktree: start, sql, ls and stop.
+    #[command(subcommand)]
+    Scratch(scratch::Command),
 }
 
 #[derive(clap::Args)]
@@ -80,6 +85,9 @@ pub struct QueryArgs {
     /// Run psql in this docker container [default: `container` in [db]].
     #[arg(long, value_name = "NAME", conflicts_with = "host")]
     container: Option<String>,
+    /// Read the scratch base NAME of this worktree (`kit db scratch start`), in place of [db].
+    #[arg(long, value_name = "NAME", conflicts_with_all = ["container", "host", "os_user"])]
+    scratch: Option<String>,
     /// Run psql on this host over ssh: an alias from ~/.ssh/config, or USER@HOST [default:
     /// `host` in [db]].
     #[arg(long, value_name = "HOST")]
@@ -115,6 +123,8 @@ pub struct DbConfig {
     pub os_user: Option<String>,
     pub database: Option<String>,
     pub user: Option<String>,
+    /// The image of `kit db scratch start`.
+    pub scratch_image: Option<String>,
 }
 
 /// Where psql runs: on a host, as `os_user` when there is one.
@@ -141,6 +151,37 @@ struct Outcome {
     os_user: Option<String>,
     /// The role the SQL ran as, `pg_read_all_data`, or null for the connecting role's own.
     role: Option<&'static str>,
+    #[serde(flatten)]
+    ran: Ran,
+}
+
+/// A psql that kit runs and watches, its output going to a log: `kit db query`'s and `kit db
+/// scratch sql`'s.
+struct Psql<'a> {
+    /// psql, docker or ssh, and its words, the first its name.
+    file: &'a Path,
+    all: &'a [String],
+    input: Stdio,
+    /// The log, else `db/STEM.log` in kit's output directory.
+    out: Option<&'a Path>,
+    stem: String,
+    prefix: &'static str,
+    stop: Stop,
+    /// When kit stops what it started.
+    until: Instant,
+    /// When `--timeout` ends: a failure from then on counts as a timeout.
+    end: Instant,
+    /// Whether psql runs under GNU `timeout`, whose exit 124 is a timeout: in a container or on
+    /// a host.
+    remote: bool,
+    lines: u64,
+}
+
+/// What a `Psql` left.
+#[derive(Serialize)]
+struct Ran {
+    #[serde(skip)]
+    status: Option<ExitStatus>,
     /// psql's exit code, or docker's or ssh's.
     exit: Option<i32>,
     timed_out: bool,
@@ -152,14 +193,106 @@ struct Outcome {
     shown: Vec<String>,
 }
 
-pub fn run(ctx: &Ctx, command: Command) -> Result<()> {
-    match command {
-        Command::Query(args) => query(ctx, args),
+impl Psql<'_> {
+    /// Runs psql with `signals` caught since before the first program kit started for it, so
+    /// Ctrl-C stops each one, and until then no empty log is left.
+    fn run(self, ctx: &Ctx, signals: process::Signals) -> Result<Ran> {
+        let cwd = std::env::current_dir().context("reading the current directory")?;
+        let (path, log, unstarted) = open_out(ctx.project.as_ref(), self.out, "db", &self.stem)?;
+        process::stop_orphans(PREFIX)?;
+        // A killed kit's ssh is stopped by its pid alone, as `kit ssh read` stops its own: on
+        // Linux it died with kit, and its ProxyCommand with it.
+        process::stop_orphan_leaders(HOST_PREFIX)?;
+        if process::interrupted() != 0 {
+            bail!("interrupted");
+        }
+        let mut command = Process::new(self.file);
+        command.args(&self.all[1..]).stdin(self.input).stdout(log.try_clone()?).stderr(log);
+        let (file, words, prefix) = (self.file, self.all, self.prefix);
+        let runner = Program { file, words, cwd: &cwd, log: &path, prefix };
+        let mut child = runner.start(&mut command)?;
+        unstarted.keep();
+        let ran = Instant::now();
+        let (finished, forgotten) = runner.watch(&mut child, self.until, self.stop)?;
+        let (status, seconds) = settle(&path, signals, finished)?;
+        forgotten?;
+        let capped = read_capped(&path, self.lines, None, false)?;
+        let exit = status.and_then(|status| status.code());
+        // GNU timeout exits 124, or 137 after its SIGKILL at the limit; busybox's, in Alpine
+        // images, passes on psql's exit. A failure at the limit counts: `timeout`, the server's
+        // statement_timeout and kit's own stop all come there.
+        let at_limit = ran + Duration::from_secs_f64(seconds) >= self.end;
+        let gnu = self.remote && exit == Some(124);
+        let timed_out = status.is_none() || gnu || (exit != Some(0) && at_limit);
+        Ok(Ran {
+            status,
+            exit,
+            timed_out,
+            seconds,
+            bytes: fs::metadata(&path).map_or(0, |meta| meta.len()),
+            output: path,
+            lines: capped.lines,
+            shown: capped.shown(),
+        })
     }
 }
 
-fn query(ctx: &Ctx, args: QueryArgs) -> Result<()> {
+impl Ran {
+    /// Prints the lines shown, then `WHAT exit 0 after 0.1s: 25 lines, 832 B in PATH`.
+    fn print(&self, what: &str, timeout: u64) {
+        for line in &self.shown {
+            println!("{line}");
+        }
+        let ended = match self.timed_out {
+            true => format!("stopped after {timeout}s"),
+            false => ended(self.status, self.seconds, timeout),
+        };
+        println!(
+            "{what} {ended}: {} lines, {} in {}",
+            self.lines,
+            size(self.bytes),
+            self.output.display()
+        );
+    }
+}
+
+pub fn run(ctx: &Ctx, command: Command) -> Result<()> {
+    match command {
+        Command::Query(args) => query(ctx, args),
+        Command::Scratch(command) => scratch::run(ctx, command),
+    }
+}
+
+fn query(ctx: &Ctx, mut args: QueryArgs) -> Result<()> {
+    // One --timeout for the wait for a scratch base's server and the run.
+    let end = deadline(Duration::from_secs(args.timeout))?;
+    let sql = match (args.sql, &args.file) {
+        (Some(sql), _) => sql,
+        (None, Some(file)) => fs::read_to_string(file)
+            .map_err(|error| usage(format!("{}: {error}", file.display())))?,
+        (None, None) => unreachable!("clap requires --sql or --file"),
+    };
+    let statements =
+        guard(&sql).map_err(|problem| usage(format!("kit runs only reads: {problem}")))?;
+    if statements.is_empty() {
+        return Err(usage("the SQL is empty"));
+    }
+    if let Some(long) = statements.iter().find(|statement| statement.len() > LONGEST_STATEMENT) {
+        return Err(usage(format!(
+            "a statement has {} bytes; psql takes each as one argument, of {LONGEST_STATEMENT} \
+             bytes at most",
+            long.len()
+        )));
+    }
+    // A scratch base is a container with its own role and database, and [db] names another.
+    if let Some(name) = &args.scratch {
+        let (_, base) = scratch::find(ctx, name, end)?;
+        args.container = Some(base.container);
+        args.database = args.database.or(Some(base.database));
+        args.user = args.user.or(Some(base.user));
+    }
     let config = ctx.project.as_ref().map(|project| &project.config.db);
+    let config = config.filter(|_| args.scratch.is_none());
     if let Some(db) = config {
         if db.container.is_some() && db.host.is_some() {
             return Err(usage("kit.toml: [db] has both host and container: keep one"));
@@ -187,24 +320,6 @@ fn query(ctx: &Ctx, args: QueryArgs) -> Result<()> {
              kit.toml",
         ));
     }
-    let sql = match (args.sql, &args.file) {
-        (Some(sql), _) => sql,
-        (None, Some(file)) => fs::read_to_string(file)
-            .map_err(|error| usage(format!("{}: {error}", file.display())))?,
-        (None, None) => unreachable!("clap requires --sql or --file"),
-    };
-    let statements =
-        guard(&sql).map_err(|problem| usage(format!("kit runs only reads: {problem}")))?;
-    if statements.is_empty() {
-        return Err(usage("the SQL is empty"));
-    }
-    if let Some(long) = statements.iter().find(|statement| statement.len() > LONGEST_STATEMENT) {
-        return Err(usage(format!(
-            "a statement has {} bytes; psql takes each as one argument, of {LONGEST_STATEMENT} \
-             bytes at most",
-            long.len()
-        )));
-    }
     let target = match (container.clone(), host.clone()) {
         (Some(name), _) => Target::Container(name),
         (None, Some(host)) => Target::Host { host, os_user: os_user.clone() },
@@ -218,11 +333,7 @@ fn query(ctx: &Ctx, args: QueryArgs) -> Result<()> {
         Target::Local => 0,
         Target::Container(_) | Target::Host { .. } => REMOTE_GRACE,
     };
-    let limit = Limit {
-        seconds: args.timeout,
-        end: deadline(Duration::from_secs(args.timeout))?,
-        stop: deadline(Duration::from_secs(args.timeout + grace))?,
-    };
+    let limit = Limit { seconds: args.timeout, end, stop: end + Duration::from_secs(grace) };
     let program = match target {
         Target::Local => "psql",
         Target::Container(_) => "docker",
@@ -230,7 +341,6 @@ fn query(ctx: &Ctx, args: QueryArgs) -> Result<()> {
     };
     let file = tools::on_path(program)
         .ok_or_else(|| missing(format!("{program} is not on PATH: {}", install_hint(program))))?;
-    let cwd = std::env::current_dir().context("reading the current directory")?;
     // Caught from before the first psql, so Ctrl-C stops each one kit starts, and from before
     // open_out, so one until psql starts leaves no empty --out.
     let signals = process::Signals::catch();
@@ -267,17 +377,7 @@ fn query(ctx: &Ctx, args: QueryArgs) -> Result<()> {
         }
     };
     let stem = format!("{stem}-{}", stamp(false));
-    let (path, log, unstarted) = open_out(ctx.project.as_ref(), args.out.as_deref(), "db", &stem)?;
-    process::stop_orphans(PREFIX)?;
-    // A killed kit's ssh is stopped by its pid alone, as `kit ssh read` stops its own: on Linux
-    // it died with kit, and its ProxyCommand with it.
-    process::stop_orphan_leaders(HOST_PREFIX)?;
-    if process::interrupted() != 0 {
-        bail!("interrupted");
-    }
     let (all, input) = started(&target, wrapped(&target, seconds_left(limit.end), psql))?;
-    let mut command = Process::new(&file);
-    command.args(&all[1..]).stdin(input).stdout(log.try_clone()?).stderr(log);
     // On kit's timeout or a signal SIGINT first, on which local psql cancels its query, then
     // SIGTERM, since psql lets a SIGINT pass between its `-c`s. ssh's whole group gets SIGKILL,
     // a ProxyCommand with it, as `kit ssh read` kills it, after the `timeout`s on the host had
@@ -288,59 +388,34 @@ fn query(ctx: &Ctx, args: QueryArgs) -> Result<()> {
         }
         Target::Local | Target::Container(_) => (PREFIX, Stop::Prompt, limit.stop),
     };
-    let runner = Program { file: &file, words: &all, cwd: &cwd, log: &path, prefix };
-    let mut child = runner.start(&mut command)?;
-    unstarted.keep();
-    let ran = Instant::now();
-    let (finished, forgotten) = runner.watch(&mut child, until, stop)?;
-    let (status, seconds) = settle(&path, signals, finished)?;
-    forgotten?;
-    let capped = read_capped(&path, args.lines, None, false)?;
-    let exit = status.and_then(|status| status.code());
-    // GNU timeout exits 124, or 137 after its SIGKILL at the limit; busybox's, in Alpine
-    // images, passes on psql's exit. A failure at the limit counts: `timeout`, the server's
-    // statement_timeout and kit's own stop all come there.
-    let at_limit = ran + Duration::from_secs_f64(seconds) >= limit.end;
-    let gnu = !matches!(target, Target::Local) && exit == Some(124);
-    let timed_out = status.is_none() || gnu || (exit != Some(0) && at_limit);
-    let outcome = Outcome {
-        database,
-        user,
-        container,
-        host,
-        os_user,
-        role,
-        exit,
-        timed_out,
-        seconds,
-        bytes: fs::metadata(&path).map_or(0, |meta| meta.len()),
-        output: path,
-        lines: capped.lines,
-        shown: capped.shown(),
+    let remote = !matches!(target, Target::Local);
+    let (out, lines) = (args.out.as_deref(), args.lines);
+    let psql = Psql {
+        file: &file,
+        all: &all,
+        input,
+        out,
+        stem,
+        prefix,
+        stop,
+        until,
+        end: limit.end,
+        remote,
+        lines,
     };
+    let ran = psql.run(ctx, signals)?;
+    let (status, exit, timed_out) = (ran.status, ran.exit, ran.timed_out);
+    let outcome = Outcome { database, user, container, host, os_user, role, ran };
     if ctx.json {
         print_json(&outcome)?;
     } else {
-        for line in &outcome.shown {
-            println!("{line}");
-        }
-        let ended = if timed_out {
-            format!("stopped after {}s", args.timeout)
-        } else {
-            ended(status, seconds, args.timeout)
-        };
         let role = role.map(|role| format!(" as {role}")).unwrap_or_default();
-        println!(
-            "{label} read{role} {ended}: {} lines, {} in {}",
-            outcome.lines,
-            size(outcome.bytes),
-            outcome.output.display()
-        );
+        outcome.ran.print(&format!("{label} read{role}"), args.timeout);
     }
     // A failed check quotes the marker, which the SQL cannot know beforehand, and its tag.
     let failed = |tag: &str| -> Result<bool> {
         let quoted = format!("{marker}{tag}");
-        Ok(exit != Some(0) && mentions(&outcome.output, quoted.as_bytes())?)
+        Ok(exit != Some(0) && mentions(&outcome.ran.output, quoted.as_bytes())?)
     };
     match (status, exit) {
         _ if failed(CONNECTED)? => bail!(
@@ -356,7 +431,7 @@ fn query(ctx: &Ctx, args: QueryArgs) -> Result<()> {
         (_, Some(0)) => Ok(()),
         (_, Some(code)) => match &target {
             Target::Host { host, .. } => {
-                let last = outcome.shown.last().map_or("", |line| line.trim());
+                let last = outcome.ran.shown.last().map_or("", |line| line.trim());
                 match code {
                     255 => bail!("{label}: ssh exited with 255: no connection or login to {host}"),
                     _ => match not_found(code, last, host) {
