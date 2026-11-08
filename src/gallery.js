@@ -44,6 +44,49 @@
   for (const hero of document.querySelectorAll('.hero')) {
     for (const size of hero.closest('.pane').querySelectorAll('.sizes img')) size.src = hero.src;
   }
+  // A video plays while it is on screen: ten looping videos at once would tire a phone. A video
+  // that is off screen keeps its first frame.
+  const videos = [...document.querySelectorAll('video')];
+  for (const video of videos) video.muted = true;
+  if (videos.length) {
+    const watching = new IntersectionObserver((entries) => {
+      for (const { target, isIntersecting } of entries) {
+        if (isIntersecting) target.play().catch(() => {});
+        else target.pause();
+      }
+    });
+    for (const video of videos) watching.observe(video);
+  }
+  // An avatar's media is in its large circle once. An image is shown again in the small circles; a
+  // video is drawn into them, a square from its middle, so that one video plays in all of them.
+  const drawn = [];
+  for (const avatar of document.querySelectorAll('.avatar')) {
+    const source = avatar.querySelector('.source');
+    const smalls = [...avatar.querySelectorAll('.chats .pic > *')];
+    if (source instanceof HTMLVideoElement) {
+      const draw = () => {
+        const [width, height] = [source.videoWidth, source.videoHeight];
+        const side = Math.min(width, height);
+        if (!side) return;
+        for (const canvas of smalls) {
+          canvas.getContext('2d').drawImage(source, (width - side) / 2, (height - side) / 2, side, side,
+            0, 0, canvas.width, canvas.height);
+        }
+      };
+      for (const type of ['loadeddata', 'seeked', 'playing']) source.addEventListener(type, draw);
+      if (source.readyState >= 2) draw();
+      drawn.push([source, draw]);
+    } else {
+      for (const small of smalls) small.src = source.src;
+    }
+  }
+  if (drawn.length) {
+    const frame = () => {
+      for (const [source, draw] of drawn) if (!source.paused) draw();
+      requestAnimationFrame(frame);
+    };
+    requestAnimationFrame(frame);
+  }
   // An HTML option is as tall as its content: measured in a frame of no height, then shown at
   // that height. Content that grows or moves with the frame's height, as a 100vh hero or a bar
   // fixed to the bottom does, and content with a fixed box that is not hidden, as a header or an
