@@ -6,8 +6,10 @@
 //! containers, with a remote command kit builds and quotes itself.
 //! `kit ssh put`: copies local files to a host, each replaced in one rename.
 //! `kit ssh diff`: compares files on a host with the working tree or a commit by their hashes.
+//! `kit ssh get`: copies files from a host, each checked against the host's hash.
 
 mod diff;
+mod get;
 mod put;
 
 use std::ffi::OsString;
@@ -49,6 +51,9 @@ pub enum Command {
     /// Compare a file or directory on a host with the working tree or a commit, by SHA-256;
     /// a read.
     Diff(diff::DiffArgs),
+    /// Copy files, globs and directories from a host to here, each arriving whole or not at
+    /// all; a read.
+    Get(get::GetArgs),
 }
 
 #[derive(clap::Args)]
@@ -275,6 +280,7 @@ pub fn run(ctx: &Ctx, command: Command) -> Result<()> {
         Command::Read(args) => read(ctx, args),
         Command::Put(args) => put::run(ctx, args),
         Command::Diff(args) => diff::run(ctx, args),
+        Command::Get(args) => get::run(ctx, args),
     }
 }
 
