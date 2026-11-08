@@ -61,14 +61,23 @@ pub enum Command {
 pub struct CropArgs {
     #[arg(required = true)]
     files: Vec<PathBuf>,
-    /// The box in pixels.
+    /// A box in pixels; repeat for more, which take NAME-crop-1, NAME-crop-2 … of each file.
     #[arg(long = "box", value_name = "X,Y,W,H", value_parser = four::<u32>)]
-    #[arg(required_unless_present = "frac", conflicts_with = "frac")]
-    area: Option<[u32; 4]>,
-    /// The box in fractions of the image, from 0 to 1.
+    #[arg(required_unless_present = "frac")]
+    area: Vec<[u32; 4]>,
+    /// A box in fractions of the image, from 0 to 1; repeat for more, after the --box ones.
     #[arg(long, value_name = "X,Y,W,H", value_parser = four::<f64>)]
-    frac: Option<[f64; 4]>,
-    /// Also lay the crops out on crop-sheet.png, each under its file's name.
+    frac: Vec<[f64; 4]>,
+    /// Enlarge each crop this many times, with the filter of zoom.
+    #[arg(long, value_name = "N")]
+    zoom: Option<f64>,
+    /// nearest or smooth (Lanczos) for --zoom [default: nearest for a crop up to 64 px].
+    #[arg(long, requires = "zoom")]
+    filter: Option<Filter>,
+    /// Flatten onto this colour: #rgb, #rrggbb, #rrggbbaa, white or black.
+    #[arg(long, value_parser = color)]
+    bg: Option<Rgba<u8>>,
+    /// Also lay the crops out on crop-sheet.png, a row for each file, each crop under its name.
     #[arg(long)]
     sheet: bool,
     /// The output file or directory [default: kit's output directory].
@@ -333,8 +342,19 @@ fn info(ctx: &Ctx, files: &[PathBuf]) -> Result<()> {
 const CROP_SHEET_WIDTH: u32 = 720;
 
 fn crop(ctx: &Ctx, args: CropArgs) -> Result<()> {
+    let zoom = match args.zoom {
+        Some(zoom) if zoom.is_finite() && zoom > 0.0 => zoom,
+        Some(_) => return Err(usage("--zoom must be above 0")),
+        None => 1.0,
+    };
+    let specs: Vec<Area> = (args.area.iter().map(|&area| Area::Pixels(area)))
+        .chain(args.frac.iter().map(|&frac| Area::Fraction(frac)))
+        .collect();
     let out = args.out.as_deref();
     let (mut jobs, exact) = name_results(ctx, &args.files, out, "-crop", None, None)?;
+    if exact && specs.len() > 1 {
+        return Err(usage("with several boxes, --out must be a directory"));
+    }
     let names = distinct_names(&args.files)?;
     if jobs.len() > 1 {
         for (job, name) in jobs.iter_mut().zip(&names) {
@@ -342,31 +362,65 @@ fn crop(ctx: &Ctx, args: CropArgs) -> Result<()> {
             job.path = parent(&job.path).join(file);
         }
     }
-    check_paths(&jobs, &[], exact)?;
-    // Every box and the sheet are checked and sized before anything is written.
-    let boxes = jobs.iter().map(|job| crop_box(&args, job, jobs.len() > 1));
-    let boxes = boxes.collect::<Result<Vec<_>>>()?;
-    let sheet = parent(&jobs[0].path).join("crop-sheet.png");
+    // Every box and the sheet are checked and sized before anything is written. The jobs of a
+    // file's boxes follow each other, so the file is decoded once.
+    let mut crops = Vec::new();
+    let mut labels = Vec::new();
+    for (job, name) in jobs.into_iter().zip(&names) {
+        for (number, &spec) in specs.iter().enumerate() {
+            let several = args.files.len() > 1;
+            let area = region(spec, &job.input, several)?;
+            let side = |side: u32| scale_side(f64::from(side), zoom);
+            let to = (side(area[2]), side(area[3]));
+            check_size(to.0, to.1, job.format)?;
+            let path = match specs.len() {
+                1 => job.path.clone(),
+                _ => numbered(&job.path, number + 1, job.format),
+            };
+            let mut crop = Job::new(job.input.clone(), path, job.format);
+            crop.to = to;
+            crop.area = Some(area);
+            crops.push(crop);
+            labels.push(match specs.len() {
+                1 => name.clone(),
+                _ => format!("{name} #{}", number + 1),
+            });
+        }
+        // Crops of an earlier run that this one does not replace pass for its results.
+        let next = match specs.len() {
+            1 => numbered(&job.path, 1, job.format),
+            count => numbered(&job.path, count + 1, job.format),
+        };
+        if !exact {
+            // The single `NAME-crop` of an earlier one-box run passes for a result too.
+            let single = (specs.len() > 1).then(|| stale_after(&job.path, "crops")).flatten();
+            let last = crops.last_mut().expect("a file has a box");
+            last.warnings.extend(stale_after(&next, "crops").into_iter().chain(single));
+        }
+    }
+    check_paths(&crops, &[], exact)?;
+    let sheet = parent(&crops[0].path).join("crop-sheet.png");
     let key = |path: &Path| {
         let name = path.to_string_lossy();
         if cfg!(target_os = "macos") { name.to_lowercase() } else { name.into_owned() }
     };
     let replaced = |path: &&PathBuf| key(path) == key(&sheet) || same_file(path, &sheet);
-    let paths = jobs.iter().flat_map(|job| [&job.input.path, &job.path]);
+    let paths = crops.iter().flat_map(|job| [&job.input.path, &job.path]);
     if let Some(path) = paths.filter(|_| args.sheet).find(replaced) {
         let path = path.display();
         return Err(usage(format!("{path}: the sheet would replace it; pass another --out")));
     }
-    let layout = args.sheet.then(|| crop_layout(&boxes, &sheet)).flatten();
-    let mut next = boxes.iter();
-    let (mut files, mut failure) = write_all(&jobs, None, |_, image| {
-        let &[x, y, w, h] = next.next().expect("write_all makes each job once, in order");
-        Some(image.crop_imm(x, y, w, h))
+    let layout = args.sheet.then(|| crop_layout(&crops, specs.len(), &sheet)).flatten();
+    let (filter, bg) = (args.filter, args.bg);
+    let (mut files, mut failure) = write_all(&crops, None, |job, image| {
+        let [x, y, w, h] = job.area.expect("crop gives each job its box");
+        let cut = image.crop_imm(x, y, w, h);
+        Some(remake(job, &cut, filter, bg).unwrap_or(cut))
     });
     if let Some((sizes, layout)) = layout.filter(|_| failure.is_none()) {
         let inputs = files.iter().map(|file| Input::open(&file.path)).collect::<Result<_>>();
         let drawn = inputs.and_then(|inputs| {
-            sheet::draw(inputs, &names, &sizes, None, &layout, false, &sheet, Format::Png)
+            sheet::draw(inputs, &labels, &sizes, None, &layout, false, &sheet, Format::Png)
         });
         match drawn {
             Ok(file) => files.push(file),
@@ -376,18 +430,29 @@ fn crop(ctx: &Ctx, args: CropArgs) -> Result<()> {
     finish(ctx, (files, failure))
 }
 
-/// The sizes of the crops of `boxes` on the sheet at `path` and its layout: crops wider than
-/// `CROP_SHEET_WIDTH` scaled down to it, and all narrower until the sheet fits the pixel limit,
-/// as on the sheet of `diff DIR_A DIR_B`. `None`, with a warning, when it fits at no width.
-fn crop_layout(boxes: &[[u32; 4]], path: &Path) -> Option<(Vec<(u32, u32)>, sheet::Layout)> {
+/// `path` with `-N` before its extension: `home-crop.png` is `home-crop-2.png`.
+fn numbered(path: &Path, number: usize, format: Format) -> PathBuf {
+    parent(path).join(format!("{}-{number}.{}", stem(path), format.extension()))
+}
+
+/// The sizes of the crops of `jobs` on the sheet at `path` and its layout: a row for each file
+/// of `per_file` crops, or four across when each file has one. Crops wider than
+/// `CROP_SHEET_WIDTH` are scaled down to it, and all narrower until the sheet fits the pixel
+/// limit, as on the sheet of `diff DIR_A DIR_B`. `None`, with a warning, when it fits at no width.
+fn crop_layout(
+    jobs: &[Job],
+    per_file: usize,
+    path: &Path,
+) -> Option<(Vec<(u32, u32)>, sheet::Layout)> {
     let mut widest = CROP_SHEET_WIDTH;
+    let cols = if per_file > 1 { per_file as u32 } else { 4 };
     loop {
-        let size = |&[_, _, w, h]: &[u32; 4]| match w > widest {
+        let size = |&(w, h): &(u32, u32)| match w > widest {
             true => (widest, scale_side(f64::from(h), f64::from(widest) / f64::from(w))),
             false => (w, h),
         };
-        let sizes: Vec<_> = boxes.iter().map(size).collect();
-        let layout = sheet::Layout::new(&sizes, 4);
+        let sizes: Vec<_> = jobs.iter().map(|job| size(&job.to)).collect();
+        let layout = sheet::Layout::new(&sizes, cols);
         if !too_many_pixels(layout.width, layout.height) || widest <= 16 {
             if let Err(error) = check_size(layout.width, layout.height, Format::Png) {
                 eprintln!("kit: {} is not written: {error}", path.display());
@@ -429,13 +494,21 @@ fn distinct_names(files: &[PathBuf]) -> Result<Vec<String>> {
     Ok(parts.iter().map(name).collect())
 }
 
-/// The box `args` asks for in the input of `job`, refused when it is not inside it. With
-/// `several` inputs the error names the input.
-fn crop_box(args: &CropArgs, job: &Job, several: bool) -> Result<[u32; 4]> {
-    let (width, height, format) = (job.input.width, job.input.height, job.format);
-    let [x, y, w, h] = match (args.area, args.frac) {
-        (Some(area), _) => area,
-        (None, Some(frac)) => {
+/// A box as the user wrote it.
+#[derive(Clone, Copy)]
+enum Area {
+    Pixels([u32; 4]),
+    /// Fractions of the image, from 0 to 1.
+    Fraction([f64; 4]),
+}
+
+/// The box `spec` asks for in `input`, refused when it is not inside it. With `several` inputs
+/// the error names the input.
+fn region(spec: Area, input: &Input, several: bool) -> Result<[u32; 4]> {
+    let (width, height) = (input.width, input.height);
+    let [x, y, w, h] = match spec {
+        Area::Pixels(area) => area,
+        Area::Fraction(frac) => {
             if frac.iter().any(|part| !(0.0..=1.0).contains(part)) {
                 return Err(usage("--frac takes fractions from 0 to 1"));
             }
@@ -446,17 +519,15 @@ fn crop_box(args: &CropArgs, job: &Job, several: bool) -> Result<[u32; 4]> {
             let (right, bottom) = (edge(fx + fw, width), edge(fy + fh, height));
             [left, top, right.saturating_sub(left), bottom.saturating_sub(top)]
         }
-        (None, None) => unreachable!("clap requires --box or --frac"),
     };
     let inside = u64::from(x) + u64::from(w) <= u64::from(width)
         && u64::from(y) + u64::from(h) <= u64::from(height);
     if w == 0 || h == 0 || !inside {
-        let input = if several { format!("{}: ", job.input.path.display()) } else { String::new() };
+        let input = if several { format!("{}: ", input.path.display()) } else { String::new() };
         return Err(usage(format!(
             "{input}the box {x},{y} {w}x{h} is not inside the {width}x{height} image"
         )));
     }
-    check_size(w, h, format)?;
     Ok([x, y, w, h])
 }
 
@@ -811,9 +882,14 @@ fn part_path(base: &Path, index: usize, format: Format) -> PathBuf {
 /// A warning when a strip after the last `count` of `base` exists: a longer image sliced there
 /// before left strips that would pass for this one's.
 fn stale_parts(base: &Path, count: usize, format: Format) -> Option<String> {
-    let next = part_path(base, count + 1, format);
+    stale_after(&part_path(base, count + 1, format), "parts")
+}
+
+/// A warning when `next`, the file a run would write after its last, exists: an earlier run
+/// left it, with the `what` after it.
+fn stale_after(next: &Path, what: &str) -> Option<String> {
     let name = next.file_name().unwrap_or_default().to_string_lossy().into_owned();
-    next.exists().then(|| format!("{name} and later parts are from an earlier run"))
+    next.exists().then(|| format!("{name} and later {what} are from an earlier run"))
 }
 
 /// Cuts the strip of `job` out of `image`, scaled by `scale`.
@@ -1114,6 +1190,8 @@ struct Job {
     format: Format,
     /// For a strip: its top row and height in the input.
     rows: Option<(u32, u32)>,
+    /// For a crop: its box in the image `load` returns.
+    area: Option<[u32; 4]>,
     /// The size of the result of `zoom` and `convert`.
     to: (u32, u32),
     /// Whether a result that is not older than the input is kept.
@@ -1125,7 +1203,7 @@ struct Job {
 impl Job {
     fn new(input: Input, path: PathBuf, format: Format) -> Job {
         let to = (input.width, input.height);
-        Job { input, path, format, rows: None, to, fresh: false, warnings: Vec::new() }
+        Job { input, path, format, rows: None, area: None, to, fresh: false, warnings: Vec::new() }
     }
 }
 

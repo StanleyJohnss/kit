@@ -17,6 +17,7 @@ macro_rules! kit_repo {
     };
 }
 
+mod body;
 mod browser;
 mod capture;
 mod checks;
@@ -145,7 +146,8 @@ enum Command {
     /// disks there, or copy files to it.
     #[command(subcommand)]
     Ssh(ssh::Command),
-    /// Run read-only SQL with psql, locally or in a docker container.
+    /// Run read-only SQL with psql, locally, in a docker container or on a host; throwaway
+    /// PostgreSQL bases in docker.
     #[command(subcommand)]
     Db(db::Command),
     /// Site checks: every page's response, errors, sideways overflow and text; a status sweep

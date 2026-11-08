@@ -49,6 +49,7 @@ When a command falls a little short, use its hatch instead of a scratch script (
 - `kit replace PATH... --old TEXT --new TEXT`: all-or-nothing replacement instead of `sed -i`; also `--old-file`/`--new-file`, `--from`/`--until`/`--through` for a span, `--regex`, `--pairs F.toml`, `--section`.
 - `kit docs show|find|toc|for|check`: Markdown doc sections by ref, heading or search.
 - `kit db query --sql SQL`: read-only SQL through psql, locally, in a container or on a host.
+- `kit db scratch start|sql|ls|stop`: a throwaway PostgreSQL in docker per worktree, instead of `docker run postgres` and `pg_isready` loops.
 - `kit init NAME`: a new project with a Gitea origin.
 - `kit doctor`: the programs, project and output directory kit finds.
 - `kit skill [NAME]`: this text, or a command's sheet.

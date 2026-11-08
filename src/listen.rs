@@ -19,6 +19,10 @@ pub struct Listener {
     pub address: IpAddr,
     /// None for a socket of another user's process, whose descriptors kit may not read.
     pub pid: Option<i32>,
+    /// Every pid that holds the socket, such as the workers that share it; empty for another
+    /// user's. `dev stop --port` stops them by their groups.
+    #[serde(skip)]
+    pub pids: Vec<i32>,
     pub command: Option<String>,
     /// The nearest folder above the process's directory with `.git`, else that directory; a
     /// removed directory as `/path (deleted)`.
@@ -87,6 +91,7 @@ pub fn listeners(dev: &BTreeMap<i32, String>) -> Result<Vec<Listener>> {
             port: socket.port,
             address: socket.address,
             pid,
+            pids: socket.pids,
             command: process.command,
             worktree: process.cwd.map(|cwd| worktree(&cwd)),
             kit: started.or_else(port),
@@ -139,7 +144,7 @@ pub fn line(listener: &Listener) -> String {
 
 /// The repository of `cwd`, or `cwd` when it is in none. Linux reads a removed directory as
 /// `/path (deleted)`, which stays as it is rather than taking the repository of its parents.
-fn worktree(cwd: &Path) -> PathBuf {
+pub fn worktree(cwd: &Path) -> PathBuf {
     let removed = cwd.to_str().is_some_and(|cwd| cwd.ends_with(" (deleted)"));
     if removed && !cwd.exists() {
         return cwd.to_owned();
@@ -214,7 +219,7 @@ fn parse_tcp(line: &str) -> Option<(u64, Socket)> {
 
 /// The command lines and directories of processes `pids`.
 #[cfg(target_os = "linux")]
-fn described(pids: &[i32]) -> BTreeMap<i32, Process> {
+pub fn described(pids: &[i32]) -> BTreeMap<i32, Process> {
     pids.iter().map(|&pid| (pid, crate::slots::process(pid))).collect()
 }
 
@@ -277,7 +282,7 @@ fn lsof(args: &[&str]) -> Result<String> {
 /// The command lines of processes `pids` from ps, and their directories from one lsof.
 /// Unverified on a Mac.
 #[cfg(target_os = "macos")]
-fn described(pids: &[i32]) -> BTreeMap<i32, Process> {
+pub fn described(pids: &[i32]) -> BTreeMap<i32, Process> {
     use crate::output::short;
 
     let mut described: BTreeMap<i32, Process> =

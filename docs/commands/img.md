@@ -10,13 +10,20 @@ transcripts hold 957 more inline Pillow snippets.
 - `crop FILE... --box X,Y,W,H` in pixels, or `--frac X,Y,W,H` in fractions of each image, cuts
   the same box out of every file into `NAME-crop`. Files of the same name in different folders
   take as many of their folders as tell them apart: `before/home.png` and `after/home.png` give
-  `before-home-crop.png` and `after-home-crop.png`. A box outside any of the images exits with 2
-  before anything is written, and so does an `--out` with an image extension for several files.
-  `--sheet` also lays the crops out on `crop-sheet.png` beside them, each under its name
-  (`home`, or `before/home`), at most 720 px wide and narrower until the sheet fits the pixel
-  limit, as on the sheet of `diff DIR_A DIR_B`; a sheet that does not fit at 16 px is not
-  written, with a warning on stderr. A sheet that would replace an input or a crop exits with 2
-  before anything is written.
+  `before-home-crop.png` and `after-home-crop.png`. `--box` and `--frac` repeat, `--box` ones
+  first, to cut several regions out of each file: `NAME-crop-1`, `NAME-crop-2`…, and then
+  `--out` must be a directory; a run warns of numbered crops an earlier run left past its last
+  one, of `NAME-crop-1` left when it writes the single `NAME-crop`, and of that `NAME-crop` left
+  when it writes numbered ones. `--zoom N` enlarges each crop N times (above 0) with `zoom`'s
+  filter rule, so nearest-neighbour for a crop of up to 64 px and Lanczos otherwise, and
+  `--filter nearest|smooth` picks one. `--bg COLOR` flattens transparent frames as in `zoom`.
+  A box outside any of the images exits with 2 before anything is written, and so does an `--out`
+  with an image extension for several files. `--sheet` also lays the crops out on
+  `crop-sheet.png` beside them, each under its name (`home`, or `before/home`; with several boxes
+  `home #1`, `home #2`), four across, or with several boxes a row for each file. A crop is at
+  most 720 px wide on it and narrower until the sheet fits the pixel limit, as on the sheet of
+  `diff DIR_A DIR_B`; a sheet that does not fit at 16 px is not written, with a warning on
+  stderr. A sheet that would replace an input or a crop exits with 2 before anything is written.
 - `zoom FILE... --scale N` or `--width W[,W...]`: nearest-neighbour when it enlarges an image
   of up to 64 px, such as an icon of 16–48 px, and Lanczos otherwise; `--filter
   nearest|smooth` picks one. Lanczos works on colours premultiplied by alpha, so transparent
@@ -81,20 +88,35 @@ transcripts hold 957 more inline Pillow snippets.
   installed of Helvetica, Arial, Noto Sans, DejaVu Sans and Liberation Sans, or else the first
   system face that is not monospaced, emoji or symbols; on a machine without fonts the sheet
   has no labels and a warning says so.
-- `stats FILE... --alpha N --bg COLOR --at X,Y --colors N` reads and writes nothing, in place
-  of the probe and pixel scripts of brand-lab and acme-mascot. A line per file gives its size,
-  `box X,Y,W,H` around the content (`box none` when there is none), the content's `coverage` of
-  the image, the mean luma `yavg` and `colors`, the `--colors` (5) most common colours of the
-  content with their share of it. Content is the pixels with alpha above `--alpha` (0), or
-  with `--bg` the pixels that, laid over that opaque colour, differ from it by more than 24 in
-  a channel, so `--bg white` gives a dark logo's box on a transparent PNG; their colours are
-  then counted as they show over it, and a `--bg` that is not opaque exits with 2. `yavg` is
+- `stats FILE... --box X,Y,W,H | --frac X,Y,W,H --alpha N | --bg COLOR | --brighter N --at X,Y
+  --colors N` reads and writes nothing, in place of the probe and pixel scripts of brand-lab and
+  acme-mascot. A line per file gives its size, `region X,Y,W,H` when `--box` or `--frac`
+  (read as in `crop`) limits it, `box X,Y,W,H` around the content (`box none` when there is
+  none), `centre +3.5,-1.0`, the content `coverage` of the region, the mean luma `yavg`,
+  the mean colours `content #rrggbb rest #rrggbb` (`none` for no pixels) and `colors`, the
+  `--colors` (5) most common colours of the content with their share of it. Coordinates are
+  the image's, and `yavg`, `coverage` and the colours count the region only. `centre` is the
+  box's centre minus the region's, +x right and +y down, in pixels to the half, so a mark that
+  sits in the middle gives `+0.0,+0.0`. With several files a last line, `all N files box
+  X,Y,W,H centre +x,+y`, gives the box around the content of all and its centre, for a mark that
+  must stay in place; `box none centre none (regions differ)` when the files' pixel regions
+  do, as the whole frame or `--frac` gives on images of other sizes, since their boxes don't
+  compare; the same `--box` on files of any size compares. Content is one of three rules, and two flags at once exit with 2: the pixels
+  with alpha above `--alpha` (0); with `--bg` the pixels that, laid over that opaque colour,
+  differ from it by more than 24 in a channel, so `--bg white` gives a dark logo's box on a
+  transparent PNG; or with `--brighter` the pixels whose brightest channel, laid over black, is
+  above N, for a light mark on a dark frame. Colours of `--bg` and `--brighter` are counted as
+  they show over the colour; with `--alpha` as stored, so the colour a transparent pixel hides
+  counts in `rest`. A `--bg` that is not opaque exits with 2. `yavg` is
   the mean of 0.299 R + 0.587 G + 0.114 B with alpha ignored, as ffmpeg's
   `format=gray,signalstats` YAVG that folio's `normalize.sh` reads, and comes within 0.5 of it.
   A colour is the mean of the pixels that share their top 5 bits in each channel. A share
   never rounds to 0% or 100%: it shows as `<0.01%` or `>99.9%`. Each `--at X,Y` adds a line
   `X,Y #rrggbbaa` under the file's; a point outside any of the images exits with 2 before
-  anything is printed. `--json` prints the same fields for each file.
+  anything is printed, and so does a box outside any of them. `--json` prints an array with the
+  same fields for each file (`region`, `box`, `centre` as `[x, y]`, `content_color`,
+  `rest_color`), and for several files a last element `{"all": N, "box": ..., "centre": ...}`, with
+  `"reason": "regions differ"` when box and centre are null.
 - `level FILE... --mean-luma L --toward COLOR --width W` brings each image to the mean luma L,
   0 to 255, as folio's `normalize.sh` does, so a set of panels sits at one value. The luma is
   measured on the image scaled to 400 px wide, with each pixel weighted by its alpha: on an

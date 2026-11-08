@@ -1171,13 +1171,17 @@ fn worktrees(dir: &Path) -> Result<Vec<Worktree>> {
     Ok(found)
 }
 
-/// What `task land` did to one thing: `deleted`, `stopped` for a dev server, `skipped` when
-/// there was nothing to delete, or `kept` when it stays for a reason.
+/// What `task land` did to one thing: `deleted`, `stopped` for a dev server or a scratch db,
+/// `skipped` when there was nothing to delete, `kept` when it stays for a reason, or `stays` for
+/// a scratch db land could not remove, which its `--keep` ends later.
 #[derive(Serialize)]
 struct Step {
     action: &'static str,
     what: String,
     reason: Option<String>,
+    /// The container of a scratch db that stays, when docker listed it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    id: Option<String>,
 }
 
 /// Whether `a` and `b` are one directory, which their spellings do not show where the file
@@ -1191,7 +1195,7 @@ fn same(a: &Path, b: &Path) -> bool {
 }
 
 fn step(action: &'static str, what: impl Into<String>, reason: Option<String>) -> Step {
-    Step { action, what: what.into(), reason }
+    Step { action, what: what.into(), reason, id: None }
 }
 
 /// Removes the task's worktree only when its HEAD is in the merged work, the PR's head or the
@@ -1233,7 +1237,9 @@ fn remove_worktree(
 /// locked worktree or one with changes or untracked files, which `git worktree remove` refuses,
 /// stays with its servers running. A server that may still run, or whose pidfile kit cannot
 /// read, gets a `kept` step and keeps the worktree, and the error says so. No server starts
-/// there until the worktree has gone.
+/// there until the worktree has gone. Once the servers stopped, the worktree's scratch dbs go
+/// (`kit db scratch`), a step each; one land cannot remove gets a `stays` step and does not keep
+/// the worktree.
 fn remove_stopped(
     root: &Path,
     worktree: &Worktree,
@@ -1262,6 +1268,16 @@ fn remove_stopped(
                 step("kept", what, Some(error.clone()))
             }
         });
+    }
+    // A scratch db that docker could not remove leaves the worktree; its time ends it later.
+    if running.is_empty() {
+        for removal in crate::db::scratch::remove_under(path) {
+            let what = format!("scratch db {}", removal.name);
+            steps.push(match removal.error {
+                None => step("stopped", what, None),
+                Some(error) => Step { id: removal.id, ..step("stays", what, Some(error)) },
+            });
+        }
     }
     let removed = if running.is_empty() {
         let path = path.to_string_lossy();
@@ -2267,6 +2283,21 @@ mod tests {
         let removed = at("deleted", &fixture.worktree.display().to_string()).unwrap();
         assert!(stopped < removed);
         assert!(!server.running() && process::read(&key).unwrap().is_none());
+    }
+
+    /// land removes the scratch dbs kit marked as the worktree's and leaves a container named as
+    /// kit names one that kit did not mark.
+    #[test]
+    fn land_removes_the_worktrees_scratch_dbs_only() {
+        let fixture = fixture("scratch", true);
+        let root = fs::canonicalize(&fixture.worktree).unwrap();
+        let Some(docker) = crate::db::scratch::tests::Docker::new(&root) else { return };
+        let id = docker.marked("db", crate::slot::now() + 3_600);
+        let name = format!("kit-scratch-{}-other", &crate::project::root_hash(&root)[..8]);
+        let foreign = docker.created(&name, &[]);
+        let steps = fixture.land(true).unwrap();
+        assert!(steps.iter().any(|step| step.action == "stopped" && step.what == "scratch db db"));
+        assert!(!docker.exists(&id) && docker.exists(&foreign) && !fixture.worktree.exists());
     }
 
     #[test]

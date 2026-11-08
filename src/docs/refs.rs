@@ -211,9 +211,14 @@ fn by_anchor(
 /// The heading of `doc` that `anchor` names, in the order `show` looks: as written, then in
 /// any case, then without Gitea's `user-content-` in either; headings without an anchor never.
 pub fn anchored<'a>(doc: &'a Doc, anchor: &str) -> Option<&'a Heading> {
+    anchor_at(&doc.headings, anchor).map(|at| &doc.headings[at])
+}
+
+/// The index of the heading `anchor` names among `headings`, looked up as `anchored` does.
+pub(crate) fn anchor_at(headings: &[Heading], anchor: &str) -> Option<usize> {
     let bare = anchor.strip_prefix("user-content-");
     let named = |name: &str, exact: bool| {
-        doc.headings.iter().find(|heading| {
+        headings.iter().position(|heading| {
             !heading.slug.is_empty()
                 && match exact {
                     true => heading.slug == name,
@@ -245,13 +250,19 @@ fn by_heading(
         return Err(usage(format!("{raw}: no heading text")));
     }
     let files = library.everything(docs)?;
+    let found = matches(library, &files, titled(title, level));
+    pick(library, &files, found, raw, title, |heading| heading.title.clone())
+}
+
+/// Whether a heading is titled `title`, in any case and with or without its marks, at `level`
+/// when one is given.
+pub(crate) fn titled(title: &str, level: Option<usize>) -> impl Fn(&Heading) -> bool {
     let (lower, anchor) = (title.to_lowercase(), markdown::anchor(title));
-    let found = matches(library, &files, |heading| {
+    move |heading| {
         level.is_none_or(|level| heading.level == level)
             && (heading.title.to_lowercase() == lower
                 || (!anchor.is_empty() && heading.anchor == anchor))
-    });
-    pick(library, &files, found, raw, title, |heading| heading.title.clone())
+    }
 }
 
 /// The (file, heading) pairs of `files` whose headings `wanted` takes.

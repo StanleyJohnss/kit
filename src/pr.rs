@@ -9,9 +9,10 @@ use anyhow::{Context, Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+use crate::body::{self, Select};
 use crate::gitea::{
     self, CloseComment, CommentArgs, Done, Repo, User, comment_command, comments, fetch, git,
-    git_raw, minute, print_comments, read_body_file, replaced,
+    git_raw, minute, read_body_file, replaced,
 };
 use crate::issue::State;
 use crate::output::{deadline, print_json, usage};
@@ -60,6 +61,8 @@ pub enum Command {
         /// Print the PR's description under its line.
         #[arg(long)]
         body: bool,
+        #[command(flatten)]
+        select: Select,
     },
     /// Add a comment with --body or --body-file's text, or with --edit replace a comment's text.
     Comment(CommentArgs),
@@ -252,7 +255,9 @@ pub fn run(ctx: &Ctx, command: Command) -> Result<()> {
             comment_command(&repo, args, |repo, number| read(repo, number).map(drop))?
                 .print(ctx.json)
         }
-        Command::Show { number, comments: with_comments, body: with_body } => {
+        Command::Show { number, comments: with_comments, body: with_body, select } => {
+            // Sections are of the description.
+            let with_body = with_body || !select.section.is_empty();
             let pr = match number {
                 Some(number) => read(&repo, number)?,
                 None => {
@@ -266,6 +271,12 @@ pub fn run(ctx: &Ctx, command: Command) -> Result<()> {
                 }
             };
             let comments = if with_comments { comments(&repo, pr.number)? } else { Vec::new() };
+            let description = pr.body.as_deref().unwrap_or_default().trim_end();
+            let headings = markdown::outline(description);
+            let picks = match select.section.is_empty() {
+                true => None,
+                false => Some(body::pick(&headings, &select.section, &format!("#{}", pr.number))?),
+            };
             let blocked = !pr.merged && pr.state == "open" && !pr.mergeable;
             let conflicts = if blocked { conflicts(&repo, &pr) } else { None };
             if ctx.json {
@@ -278,6 +289,9 @@ pub fn run(ctx: &Ctx, command: Command) -> Result<()> {
                 }
                 if with_comments {
                     value["comments"] = serde_json::to_value(&comments)?;
+                }
+                if let Some(picks) = &picks {
+                    value["sections"] = body::json_sections(description, &headings, picks);
                 }
                 return print_json(&value);
             }
@@ -308,7 +322,7 @@ pub fn run(ctx: &Ctx, command: Command) -> Result<()> {
                 }
                 _ => String::new(),
             };
-            println!(
+            let first = format!(
                 "#{} {status}  head {} {}  base {} {}  {size}{}",
                 pr.number,
                 head.branch(),
@@ -317,11 +331,25 @@ pub fn run(ctx: &Ctx, command: Command) -> Result<()> {
                 base.sha,
                 pr.html_url
             );
-            let body = pr.body.as_deref().unwrap_or_default().trim_end();
-            if with_body && !body.trim_start().is_empty() {
-                println!("\n{body}");
+            let mut command = format!("kit pr show {}", pr.number);
+            if with_comments {
+                command.push_str(" --comments");
             }
-            print_comments(&comments);
+            if let Some(flag) = body::project_flag(ctx) {
+                command.push(' ');
+                command.push_str(&flag);
+            }
+            let rendered: Vec<String> = comments.iter().map(gitea::Comment::rendered).collect();
+            let input = body::Input {
+                body: with_body.then_some(description),
+                headings: &headings,
+                picks: picks.as_deref(),
+                comments: &rendered,
+                select: &select,
+                command: &command,
+                whole: "--body",
+            };
+            body::print(&first, &input);
             Ok(())
         }
         Command::Merge(args) => merge(ctx, &repo, args),
