@@ -80,13 +80,13 @@ the affected tests. Fresh numbers come from `kit sessions`.
 7. **Images inside the binary:** the `image` crate, `resvg` for SVG. Pillow, ImageMagick, sharp
    and `sips` are not needed.
 8. **The only external dependencies are two browser engines and ffmpeg**, besides git, tea
-   and ssh, and psql or docker for `kit db query`. Chromium, the default, is driven over CDP
-   with `chromiumoxide` 0.9.1 and shared per machine. WebKit is Playwright's build, driven over
-   its inspector pipe (JSON messages ending in a NUL byte on fds 3 and 4); the Mac build has no
-   debugging port, so every call starts its own WebKit and stops it, with no keeper. Where kit
-   finds each engine is in docs/commands.md ("Common flags and files"). `kit doctor` reports
-   what it found and what is missing, a missing WebKit being optional there, and a command that
-   needs a missing engine exits 3.
+   and ssh, psql or docker for `kit db query`, and python3 or sqlite3 on a `--sqlite` host.
+   Chromium, the default, is driven over CDP with `chromiumoxide` 0.9.1 and shared per machine.
+   WebKit is Playwright's build, driven over its inspector pipe (JSON messages ending in NUL on
+   fds 3 and 4); the Mac build has no debugging port, so each call starts and stops its own
+   WebKit. Where kit finds each engine is in docs/commands.md ("Common flags and files").
+   `kit doctor` reports what it found and what is missing (WebKit is optional), and a command
+   that needs a missing engine exits 3.
 9. **The box proxy.** All traffic goes through `HTTPS_PROXY`. Chromium does not pick it up by
    itself, so `kit` passes `--proxy-server` from the variable, and Chromium bypasses localhost
    on its own. WebKit gets `--proxy` and, on Linux, an `--ignore-host` for each `NO_PROXY` entry

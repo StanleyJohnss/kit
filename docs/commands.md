@@ -177,8 +177,8 @@ transcript study AGENTS.md describes.
   - `[dev]`: the dev server of `kit dev`, its `command` and `ready` path, and
     `[dev.servers.NAME]`, more servers of the same shape with their own `pages`;
   - `[deploy]`: the host, directory and checks of `kit deploy`;
-  - `[db]`: the `container`, `host`, `os_user`, `database` and `user` of `kit db query`, and
-    `scratch_image`, the image of `kit db scratch start`;
+  - `[db]`: the `container`, `host`, `os_user`, `database`, `user` and `sqlite` of
+    `kit db query`, and `scratch_image`, the image of `kit db scratch start`;
   - `[site]`: the settings of `kit site check`: `forbidden`, the words it reports in visible
     text, `allow`, the phrases they may stand in, `exclude`, the selectors whose text it skips,
     `dashes`, whether it reports dashes, `widths`, the widths it checks, `indexable`,
