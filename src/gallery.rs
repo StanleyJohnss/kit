@@ -10,7 +10,7 @@ use anyhow::Result;
 use base64::Engine;
 use serde::{Deserialize, Serialize};
 
-use crate::film::video::local_media;
+use crate::film::video::quick_media;
 use crate::img::{self, Format};
 use crate::output::{print_json, size, usage};
 use crate::project::{default_out, words};
@@ -209,6 +209,10 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
         let meta = &metas.options[option];
         let body = body(file, &bytes, &css, ffprobe.is_some())?;
         cards.push_str(&card(&label(index), name, &body, meta, args.avatar));
+    }
+    // An avatar page shows no wordmark, so it carries and counts no wordmark font.
+    if args.avatar {
+        metas.fonts.clear();
     }
     if !metas.bytes.is_empty() {
         hash(&metas.bytes);
@@ -535,11 +539,14 @@ fn body(path: &Path, bytes: &[u8], css: &str, probe: bool) -> Result<Body> {
             let mut facts = Vec::new();
             let mut dimensions = None;
             if probe {
-                // A file ffprobe rejects exits 2, a broken ffprobe 1, as in `kit film`.
-                let video = local_media(path)?;
+                // A file ffprobe rejects exits 2, a broken ffprobe 1, as in `kit film`. A length
+                // it does not find, as in a one-frame video, is left off the card.
+                let video = quick_media(path)?;
                 dimensions = Some((video.width, video.height));
                 facts.push(format!("{}\u{d7}{}", video.width, video.height));
-                facts.push(format!("{:.1} s", video.duration));
+                if video.duration.is_finite() && video.duration > 0.0 {
+                    facts.push(format!("{:.1} s", video.duration));
+                }
             }
             facts.push(size(bytes.len() as u64));
             let data = base64::engine::general_purpose::STANDARD.encode(bytes);

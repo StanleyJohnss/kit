@@ -224,7 +224,7 @@ pub fn look(ctx: &Ctx, args: LookArgs) -> Result<()> {
     let remote =
         remote(&args.video).map(|url| Remote { url, timeout: (args.timeout * 1e6).round() as u64 });
     let remote = remote.as_ref();
-    let media = media(&args.video, remote)?;
+    let media = media(&args.video, remote, false)?;
     let (times, stamps) = moments(&args.at, args.every, media.duration)?;
     if let Some(t) = times.iter().find(|&&t| t >= media.duration) {
         return Err(usage(format!("{t}s is past the end of the {:.2}s video", media.duration)));
@@ -294,7 +294,7 @@ pub fn look(ctx: &Ctx, args: LookArgs) -> Result<()> {
 
 pub fn probe(ctx: &Ctx, args: ProbeArgs) -> Result<()> {
     let ffmpeg = program("ffmpeg")?;
-    let media = media(&args.video, None)?;
+    let media = media(&args.video, None, false)?;
     let sources =
         (!args.sources.is_empty()).then(|| sources(&args.video, &args.sources)).transpose()?;
     let (threads, video) = slot::video(Duration::from_secs(args.timeout))?;
@@ -400,7 +400,7 @@ pub fn web(ctx: &Ctx, args: WebArgs) -> Result<()> {
         let fps = args.fps.unwrap_or(30.0);
         (label, Source::Frames { paths, size, fps })
     } else {
-        (stem(&args.input, None), Source::Video(media(&args.input, None)?))
+        (stem(&args.input, None), Source::Video(media(&args.input, None, false)?))
     };
     let (source_width, source_height, duration) = match &source {
         Source::Video(media) => (media.width, media.height, media.duration),
@@ -927,14 +927,16 @@ fn write_staged(
     staged.keep_mode()
 }
 
-/// `media` of a local file, for the commands that show a video.
-pub(crate) fn local_media(path: &Path) -> Result<Media> {
-    media(path, None)
+/// A local file's size and length from one ffprobe run, with no pass over its packets. A length
+/// ffprobe does not find, as in a one-frame video, is 0 rather than an error.
+pub(crate) fn quick_media(path: &Path) -> Result<Media> {
+    media(path, None, true)
 }
 
 /// The first video stream, the length and the first audio stream, from ffprobe. A file that is
-/// not a video exits with 2. `remote` is given for a URL, which only `look` takes.
-fn media(path: &Path, remote: Option<&Remote>) -> Result<Media> {
+/// not a video exits with 2. `remote` is given for a URL, which only `look` takes. `quick` skips
+/// the pass over the packets, as a URL always does.
+fn media(path: &Path, remote: Option<&Remote>, quick: bool) -> Result<Media> {
     let ffprobe = program("ffprobe")?;
     let timeout = remote.map(|remote| remote.timeout);
     if timeout.is_none() && self::remote(path).is_some() {
@@ -992,7 +994,7 @@ fn media(path: &Path, remote: Option<&Remote>) -> Result<Media> {
         })
         .filter(|fps| fps.is_finite())
         .unwrap_or(0.0);
-    let (last, duration) = if timeout.is_some() {
+    let (last, duration) = if timeout.is_some() || quick {
         // Reading every packet of a URL would fetch the whole video, so its length is the
         // stream's, or the container's, and its last frame starts one frame before that.
         let duration = number(&video["duration"])
@@ -1028,7 +1030,7 @@ fn media(path: &Path, remote: Option<&Remote>) -> Result<Media> {
             }
         }
     };
-    if !duration.is_finite() || duration <= 0.0 {
+    if !quick && (!duration.is_finite() || duration <= 0.0) {
         return Err(usage(format!("{}: the video stream has no length", path.display())));
     }
     // Only `probe` prints the size, and it reads a file.
