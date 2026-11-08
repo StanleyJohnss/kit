@@ -401,7 +401,7 @@ files from a host to here and writes nothing on the host, so auto mode can take 
   git. Two files for one local path, such as `/a/x.log` and `/b/x.log`, and a file and a
   directory for one place exit 2 before anything is copied; the same file named twice is
   copied once; the same file named for two places (`/etc/nginx/nginx.conf /etc/nginx`) lands
-  at both, read from the host once. On a Mac places are compared without regard to case, so `README` and `readme`
+  at both from the first copy the host sends. On a Mac places are compared without regard to case, so `README` and `readme`
   of one host directory exit 2 too: on that file system they are one file.
 - A local file with the host's content stays and is reported `unchanged` (kit compares after
   the content has arrived; the host sends every file). Another content replaces the file whole,
