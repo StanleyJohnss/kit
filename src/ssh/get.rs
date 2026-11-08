@@ -133,9 +133,14 @@ struct Failed {
 /// the file is gone, `e PATHLEN 0 0` and the path that it cannot be read. `z 0 0 0` ends the
 /// stream. kit hashes what it received, so a file that changed while sent fails there.
 ///
+/// A host with neither `sha256sum` nor `shasum` stops the script first, with exit 3.
+///
 /// `SEND` holds the functions the pass needs, so that `find -exec sh -c` can define them too.
 /// It has no single quote. `sz`, `md` and `sha` use GNU, BusyBox and macOS tools in turn.
 const SCRIPT: &str = r#"h=$1; shift
+command -v sha256sum >/dev/null 2>&1 || command -v shasum >/dev/null 2>&1 || {
+  echo "the host has neither sha256sum nor shasum" >&2; exit 3
+}
 SEND='sz() { stat -c %s -- "$1" 2>/dev/null || stat -f %z -- "$1" 2>/dev/null || wc -c < "$1" 2>/dev/null; }
 md() { stat -c %a -- "$1" 2>/dev/null || stat -f %Lp -- "$1" 2>/dev/null || echo 644; }
 sha() { if command -v sha256sum >/dev/null 2>&1; then sha256sum; else shasum -a 256; fi; }
@@ -487,17 +492,17 @@ fn transfer(ctx: &Ctx, args: &GetArgs, ssh: &Path, entries: &mut Vec<Entry>) -> 
     if process::interrupted() != 0 {
         bail!("interrupted");
     }
-    if waited == Waited::TimedOut || matches!(end, End::TimedOut) {
+    // The receiver's own error (a refusal, a usage error, a local write error) made kit stop ssh:
+    // that is the error to report, not the timeout of the stop.
+    let receiver_error = matches!(&result, Err(error) if error.downcast_ref::<Ended>().is_none());
+    if waited == Waited::TimedOut || (matches!(end, End::TimedOut) && !receiver_error) {
         bail!(
             "{at}: ssh stopped at --timeout {}s after {} files; raise --timeout for a large copy",
             args.timeout,
             entries.iter().filter(|entry| matches!(entry, Entry::Got(_))).count()
         );
     }
-    // A refusal or a local error of the receiver; a stream that just ended is ssh's to explain.
-    if let Err(error) = &result
-        && error.downcast_ref::<Ended>().is_none()
-    {
+    if receiver_error {
         return result;
     }
     if status.code() != Some(0) {
@@ -524,6 +529,9 @@ fn check(host: &str, sudo: bool, at: &str, code: i32, errors: &[&str]) -> Result
     match code {
         0 => Ok(()),
         255 => Err(unreached(at.to_string(), errors)),
+        3 if errors.last().is_some_and(|error| error.contains("neither sha256sum")) => {
+            Err(missing(format!("{at}: {}", errors.last().unwrap())))
+        }
         code if sudo && sudo_refused(code, errors.last().copied()) => {
             bail!("{host}: sudo needs a password (sudo -n)")
         }
@@ -604,8 +612,11 @@ impl Receiver<'_> {
                 println!("{note}");
             }
         }
-        let index: HashMap<&str, usize> =
-            items.iter().enumerate().map(|(at, item)| (item.path.as_str(), at)).collect();
+        // A host path can have several items: the same file named for different places.
+        let mut index: HashMap<&str, Vec<usize>> = HashMap::new();
+        for (at, item) in items.iter().enumerate() {
+            index.entry(item.path.as_str()).or_default().push(at);
+        }
         let mut done = vec![false; items.len()];
         loop {
             let header = text(&mut input, b'\n', "a frame header")?;
@@ -614,6 +625,10 @@ impl Receiver<'_> {
                 bail!("{at}: the host sent {header:?}");
             };
             if kind == "z" {
+                // A planned file the host sent no frame for is gone, as if it had said so.
+                for (item, _) in items.iter().zip(&done).filter(|(_, done)| !**done) {
+                    self.vanished(item);
+                }
                 return Ok(());
             }
             let begin = Instant::now();
@@ -627,69 +642,75 @@ impl Receiver<'_> {
             let mut path = vec![0; length as usize];
             exact(&mut input, &mut path, "a path")?;
             let path = String::from_utf8_lossy(&path).into_owned();
-            let item = index.get(path.as_str()).copied().filter(|&i| !done[i]);
-            if let Some(i) = item {
-                done[i] = true;
-            }
-            let item = item.map(|i| &items[i]);
-            match (kind, item) {
-                ("f", _) => self.file(&mut input, item, &path, number(bytes)?, mode, begin)?,
-                ("x", Some(item)) => self.vanished(item),
-                ("e", Some(item)) => {
-                    let at = label(host, &item.path);
-                    let hint = if self.args.sudo { "" } else { "; use --sudo to read it as root" };
-                    self.fail(item, anyhow::anyhow!("{at}: Permission denied{hint}"));
+            let mut targets = Vec::new();
+            for &i in index.get(path.as_str()).map_or(&[][..], Vec::as_slice) {
+                if !done[i] {
+                    done[i] = true;
+                    targets.push(&items[i]);
                 }
-                _ => {}
+            }
+            match kind {
+                "f" => self.file(&mut input, &targets, &path, number(bytes)?, mode, begin)?,
+                "x" => targets.iter().for_each(|item| self.vanished(item)),
+                _ => {
+                    for item in targets {
+                        let at = label(host, &item.path);
+                        let sudo = self.args.sudo;
+                        let hint = if sudo { "" } else { "; use --sudo to read it as root" };
+                        self.fail(item, anyhow::anyhow!("{at}: Permission denied{hint}"));
+                    }
+                }
             }
         }
     }
 
-    /// Reads one file's content and trailer, and lands it when `item` is a file kit wants.
+    /// Reads one file's content and trailer once, and lands it at each of `items`, the places
+    /// kit wants it (none: the content is dropped).
     fn file(
         &mut self,
         input: &mut impl BufRead,
-        item: Option<&Item>,
+        items: &[&Item],
         path: &str,
         bytes: u64,
         mode: &str,
         begin: Instant,
     ) -> Result<()> {
-        let mut temp = None;
-        if let Some(item) = item {
-            let dir = item.dest.parent().filter(|dir| !dir.as_os_str().is_empty());
-            let dir = dir.unwrap_or(Path::new("."));
-            fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
-            let (name, file) = temp_file_mode(dir, 0o600)?;
-            temp = Some((Temp(name), file));
+        // Each temporary file is in the nearest directory that exists, so a file that is not
+        // installed leaves no new directories; install makes them just before the rename.
+        let mut temps = Vec::new();
+        for item in items {
+            let dir = item.dest.ancestors().skip(1).find(|dir| dir.is_dir());
+            let (name, file) = temp_file_mode(dir.unwrap_or(Path::new(".")), 0o600)?;
+            temps.push((Temp(name), file));
         }
-        let hash = content(input, bytes, temp.as_mut().map(|(_, file)| file), path)?;
+        let mut sinks: Vec<&mut File> = temps.iter_mut().map(|(_, file)| file).collect();
+        let hash = content(input, bytes, &mut sinks, path)?;
         let trailer = text(input, b'\n', "a trailer")?;
-        let Some(item) = item else { return Ok(()) };
-        let Some((temp, file)) = temp else { return Ok(()) };
-        drop(file);
-        if trailer == "gone" {
-            self.vanished(item);
-        } else if trailer != hash {
-            let at = label(&self.args.alias, &item.path);
-            if item.skip {
-                eprintln!("warning: {}: skipped, it changed while copied", shown(&at));
-            } else {
-                let error = anyhow::anyhow!(
-                    "{at}: changed while copied; {} is as it was",
-                    item.dest.display()
-                );
-                self.fail(item, error);
-            }
-        } else {
-            match self.install(item, temp, &hash, bytes, mode, begin) {
-                Ok(got) => {
-                    if !self.ctx.json {
-                        println!("{}", got.line());
-                    }
-                    self.entries.push(Entry::Got(got));
+        for (item, (temp, file)) in items.iter().zip(temps) {
+            drop(file);
+            if trailer == "gone" {
+                self.vanished(item);
+            } else if trailer != hash {
+                let at = label(&self.args.alias, &item.path);
+                if item.skip {
+                    eprintln!("warning: {}: skipped, it changed while copied", shown(&at));
+                } else {
+                    let error = anyhow::anyhow!(
+                        "{at}: changed while copied; {} is as it was",
+                        item.dest.display()
+                    );
+                    self.fail(item, error);
                 }
-                Err(error) => self.fail(item, error),
+            } else {
+                match self.install(item, temp, &hash, bytes, mode, begin) {
+                    Ok(got) => {
+                        if !self.ctx.json {
+                            println!("{}", got.line());
+                        }
+                        self.entries.push(Entry::Got(got));
+                    }
+                    Err(error) => self.fail(item, error),
+                }
             }
         }
         Ok(())
@@ -771,6 +792,9 @@ impl Receiver<'_> {
             None => (u32::from_str_radix(mode, 8).unwrap_or(0o600) & 0o777) | 0o600,
         };
         fs::set_permissions(&temp.0, fs::Permissions::from_mode(mode))?;
+        if let Some(dir) = dest.parent().filter(|dir| !dir.as_os_str().is_empty()) {
+            fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+        }
         fs::rename(&temp.0, dest).with_context(|| format!("replacing {}", dest.display()))?;
         temp.keep();
         Ok(got(if previous.is_some() { "written" } else { "new" }, bytes))
@@ -813,11 +837,11 @@ fn exact(input: &mut impl Read, buffer: &mut [u8], what: &str) -> Result<()> {
     })
 }
 
-/// Copies `bytes` bytes of the stream into `sink` (or drops them) and returns their SHA-256.
+/// Copies `bytes` bytes of the stream into each of `sinks` (or drops them) and returns their SHA-256.
 fn content(
     input: &mut impl Read,
     bytes: u64,
-    mut sink: Option<&mut File>,
+    sinks: &mut [&mut File],
     path: &str,
 ) -> Result<String> {
     let mut context = ring::digest::Context::new(&ring::digest::SHA256);
@@ -830,7 +854,7 @@ fn content(
             return Err(Ended(format!("the content of {}", shown(path))).into());
         }
         context.update(&buffer[..read]);
-        if let Some(file) = sink.as_mut() {
+        for file in sinks.iter_mut() {
             file.write_all(&buffer[..read]).context("writing the temporary file")?;
         }
         left -= read as u64;

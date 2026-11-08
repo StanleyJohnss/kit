@@ -374,13 +374,16 @@ files from a host to here and writes nothing on the host, so auto mode can take 
   computed after sending. Every length is declared, so the stream cannot slip out of step: a
   file that changes size while it is sent is cut or padded with zeros to SIZE, and its trailer
   hash then differs from the hash of what kit received. kit writes each file to a temporary
-  file `.kit-PID-N.tmp` in the target's directory while it arrives, hashes what it received,
-  and renames the file into place only when the hash is the host's trailer. A file that
+  file `.kit-PID-N.tmp` in the target's directory (in the nearest directory that exists, when
+  the target's is new) while it arrives, hashes what it received, and renames the file into
+  place, making its directories then, only when the hash is the host's trailer: a skipped file
+  leaves no empty directories. A file that
   changed while it was sent is not installed: for a file REMOTE names that is an error
   (`changed while copied; PATH is as it was`, exit 1 at the end of the run), for one a glob
   or a directory found a `warning:` line (`skipped, it changed while copied`), as for one that
   vanished between the listing and its frame. A file REMOTE names that is gone, or that the
-  user may not read, fails the run at its end (exit 1); the other files still arrive and land.
+  user may not read, fails the run at its end (exit 1); a planned file the stream ended without
+  a frame for is handled as gone; the other files still arrive and land.
   A stream cut short (the connection closed, or the timeout) fails with `the stream was cut
   short in …`; the temporary file goes, also on a signal, and the files that already landed
   stay and are listed. The ssh has a pidfile and the sweep of an ssh a killed kit left, as an
@@ -397,7 +400,8 @@ files from a host to here and writes nothing on the host, so auto mode can take 
   means a directory, however many files it matches. Without `--out` kit writes nothing under
   git. Two files for one local path, such as `/a/x.log` and `/b/x.log`, and a file and a
   directory for one place exit 2 before anything is copied; the same file named twice is
-  copied once. On a Mac places are compared without regard to case, so `README` and `readme`
+  copied once; the same file named for two places (`/etc/nginx/nginx.conf /etc/nginx`) lands
+  at both, read from the host once. On a Mac places are compared without regard to case, so `README` and `readme`
   of one host directory exit 2 too: on that file system they are one file.
 - A local file with the host's content stays and is reported `unchanged` (kit compares after
   the content has arrived; the host sends every file). Another content replaces the file whole,
@@ -426,8 +430,9 @@ files from a host to here and writes nothing on the host, so auto mode can take 
   (ssh's lines after a 255, or the reason for one file) for a failure. `--timeout` (60)
   bounds the whole run, the transfer included, as `put` bounds its call: on a timeout kit
   kills ssh's group, prints the files that landed, and exits 1 with `raise --timeout for a
-  large copy`; a signal does the same and exits 128 + N. The host needs a POSIX sh, `find`,
-  `head -c`, `wc -c`, `stat` (`-c` or `-f`) and `sha256sum` or `shasum`; GNU, BusyBox and macOS
+  large copy` (an error of kit's own that stops ssh, such as a refusal, is reported as itself,
+  not as a timeout); a signal does the same and exits 128 + N. The host needs a POSIX sh, `find`,
+  `head -c`, `wc -c`, `stat` (`-c` or `-f`) and `sha256sum` or `shasum` (with neither, the run exits 3 naming both); GNU, BusyBox and macOS
   tools do, and `put` needs a POSIX sh only.
 
 ```
