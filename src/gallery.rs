@@ -1,5 +1,5 @@
-//! `kit gallery`: options to choose from on one HTML page. Each image, SVG or HTML fragment is
-//! a card with a letter, its name and a button to pick it, and the bar at the bottom holds the
+//! `kit gallery`: options to choose from on one HTML page. Each image, GIF, video, SVG or HTML
+//! fragment is a card with a letter, its name and a button to pick it, and the bar at the bottom holds the
 //! choice to copy into the chat. The page carries everything in itself.
 
 use std::cmp::Ordering;
@@ -10,10 +10,11 @@ use anyhow::Result;
 use base64::Engine;
 use serde::{Deserialize, Serialize};
 
+use crate::film::video::quick_media;
 use crate::img::{self, Format};
 use crate::output::{print_json, size, usage};
 use crate::project::{default_out, words};
-use crate::{Ctx, css};
+use crate::{Ctx, css, doctor, tools};
 
 const CSS: &str = include_str!("gallery.css");
 const SCRIPT: &str = include_str!("gallery.js");
@@ -24,11 +25,19 @@ const GENERATOR: &str = "<meta name=\"generator\" content=\"kit gallery\">";
 /// Images up to this size are icons, shown at 16 to 48 px on light and dark.
 const ICON: u32 = 128;
 
+/// A page larger than this opens slowly on a phone.
+const HEAVY: u64 = 25 * 1024 * 1024;
+
 #[derive(clap::Args)]
 pub struct Args {
-    /// Images (PNG, JPEG, WebP, SVG), HTML fragments, or folders of them, in order.
+    /// Images (PNG, JPEG, WebP, GIF, SVG), videos (MP4, M4V, WebM), HTML fragments, or folders of
+    /// them, in order.
     #[arg(required = true)]
     files: Vec<PathBuf>,
+    /// Show every option, image or video, as Telegram shows a profile picture: a large circle
+    /// and a dark and a light chat-list row with it at 54 and 34 px.
+    #[arg(long)]
+    avatar: bool,
     /// The page title [default: meta.json's title, or the folder of the first option].
     #[arg(long)]
     title: Option<String>,
@@ -102,6 +111,8 @@ enum Body {
     Art { light: String, dark: String },
     /// A larger raster image, as it is.
     Image { uri: String, width: u32, height: u32 },
+    /// A video that plays muted and looped, as it is.
+    Video { uri: String, facts: String, dimensions: Option<(u32, u32)> },
     /// An HTML fragment in a frame of its own.
     Html(String),
 }
@@ -119,6 +130,21 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
     let folder = first_folder(&args.files)?;
     let mut metas = read_meta(args.meta.as_deref(), &folder, &files)?;
     let css = css::stylesheets(&args.css)?;
+    if args.avatar
+        && let Some(file) = files.iter().find(|file| matches!(kind(file), Some(Kind::Html)))
+    {
+        let shown = file.display();
+        return Err(usage(format!("--avatar: {shown}: an HTML fragment is not a picture")));
+    }
+    let ffprobe = tools::on_path("ffprobe");
+    let videos = files.iter().any(|file| matches!(kind(file), Some(Kind::Video(_))));
+    if videos && ffprobe.is_none() {
+        let hint = doctor::install_hint("ffprobe");
+        eprintln!("kit: warning: no ffprobe, so video durations and sizes are left out: {hint}");
+    }
+    if args.avatar && metas.options.iter().any(|meta| meta.wordmark.is_some()) {
+        eprintln!("kit: warning: --avatar: a picture has no wordmark, so meta.json's are left out");
+    }
     if !css.is_empty() && !files.iter().any(|file| matches!(kind(file), Some(Kind::Html))) {
         eprintln!("kit: warning: --css: no HTML options to style");
     }
@@ -181,7 +207,12 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
         hash(name.as_bytes());
         hash(&bytes);
         let meta = &metas.options[option];
-        cards.push_str(&card(&label(index), name, &body(file, &bytes, &css)?, meta));
+        let body = body(file, &bytes, &css, ffprobe.is_some())?;
+        cards.push_str(&card(&label(index), name, &body, meta, args.avatar));
+    }
+    // An avatar page shows no wordmark, so it carries and counts no wordmark font.
+    if args.avatar {
+        metas.fonts.clear();
     }
     if !metas.bytes.is_empty() {
         hash(&metas.bytes);
@@ -205,6 +236,13 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
         count = files.len(),
         fonts = metas.fonts,
     );
+    if page.len() as u64 > HEAVY {
+        let shown = size(page.len() as u64);
+        eprintln!(
+            "kit: warning: the page is {shown}, over {}: a phone opens it slowly",
+            size(HEAVY)
+        );
+    }
     let bytes = img::write_file(&path, |mut file| Ok(file.write_all(page.as_bytes())?))?;
     let written = Page { path, options: files.len(), bytes };
     if ctx.json {
@@ -215,7 +253,7 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
     Ok(())
 }
 
-/// The files to show, in order: a folder gives its images and HTML files by name, counting
+/// The files to show, in order: a folder gives its images, videos and HTML files by name, counting
 /// numbers (`v2` before `v10`), and leaves out kit's own pages.
 fn options(inputs: &[PathBuf]) -> Result<Vec<PathBuf>> {
     let mut files = Vec::new();
@@ -229,7 +267,7 @@ fn options(inputs: &[PathBuf]) -> Result<Vec<PathBuf>> {
                 .filter(|path| path.is_file() && kind(path).is_some() && !own_page(path))
                 .collect();
             if found.is_empty() {
-                return Err(usage(format!("{}: no images or HTML files", input.display())));
+                return Err(usage(format!("{}: no images, videos or HTML files", input.display())));
             }
             found.sort_by(|a, b| natural(&a.to_string_lossy(), &b.to_string_lossy()));
             files.extend(found);
@@ -237,7 +275,9 @@ fn options(inputs: &[PathBuf]) -> Result<Vec<PathBuf>> {
             files.push(input);
         } else {
             let shown = input.display();
-            return Err(usage(format!("{shown}: kit gallery shows images, SVG and HTML files")));
+            let what =
+                "kit gallery shows images, GIFs, MP4, M4V and WebM videos, SVG and HTML files";
+            return Err(usage(format!("{shown}: {what}")));
         }
     }
     Ok(files)
@@ -246,6 +286,9 @@ fn options(inputs: &[PathBuf]) -> Result<Vec<PathBuf>> {
 enum Kind {
     Svg,
     Raster,
+    Gif,
+    /// A video, with its MIME type.
+    Video(&'static str),
     Html,
 }
 
@@ -257,6 +300,9 @@ fn kind(path: &Path) -> Option<Kind> {
     match extension.as_str() {
         "svg" => Some(Kind::Svg),
         "png" | "jpg" | "jpeg" | "webp" => Some(Kind::Raster),
+        "gif" => Some(Kind::Gif),
+        "mp4" | "m4v" => Some(Kind::Video("video/mp4")),
+        "webm" => Some(Kind::Video("video/webm")),
         _ => None,
     }
 }
@@ -446,9 +492,70 @@ fn names(files: &[PathBuf]) -> Vec<String> {
     if unique(&short) { short } else { paths(true) }
 }
 
-/// `css` is the `--css` stylesheets, which an HTML fragment gets before its own styles.
-fn body(path: &Path, bytes: &[u8], css: &str) -> Result<Body> {
+/// `css` is the `--css` stylesheets, which an HTML fragment gets before its own styles;
+/// `probe` reads a video's duration and size with ffprobe, which kit found.
+fn body(path: &Path, bytes: &[u8], css: &str, probe: bool) -> Result<Body> {
+    let bad = |what: &str| usage(format!("{}: not {what}", path.display()));
     match kind(path) {
+        Some(Kind::Gif) => {
+            // The image crate here has no GIF decoder; the logical screen's size is in the header.
+            let size = (bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a"))
+                .then(|| bytes.get(6..10))
+                .flatten()
+                .map(|b| {
+                    (
+                        u32::from(u16::from_le_bytes([b[0], b[1]])),
+                        u32::from(u16::from_le_bytes([b[2], b[3]])),
+                    )
+                })
+                .filter(|&(width, height)| width > 0 && height > 0);
+            let Some((width, height)) = size else { return Err(bad("a GIF")) };
+            let data = base64::engine::general_purpose::STANDARD.encode(bytes);
+            let uri = format!("data:image/gif;base64,{data}");
+            if width.max(height) <= ICON {
+                Ok(Body::Icon { light: uri, dark: None })
+            } else {
+                Ok(Body::Image { uri, width, height })
+            }
+        }
+        Some(Kind::Video(mime)) => {
+            let known = if mime == "video/webm" {
+                bytes.starts_with(&[0x1a, 0x45, 0xdf, 0xa3])
+            } else {
+                // The first box is usually `ftyp`; other files start with one of these.
+                bytes.get(4..8).is_some_and(|kind| {
+                    [b"ftyp", b"moov", b"wide", b"free", b"skip", b"mdat"]
+                        .iter()
+                        .any(|k| *k == kind)
+                })
+            };
+            if !known {
+                return Err(bad(if mime == "video/webm" {
+                    "a WebM video"
+                } else {
+                    "an MP4 video"
+                }));
+            }
+            let mut facts = Vec::new();
+            let mut dimensions = None;
+            if probe {
+                // A file ffprobe rejects exits 2, a broken ffprobe 1, as in `kit film`. A length
+                // it does not find, as in a one-frame video, is left off the card.
+                let video = quick_media(path)?;
+                dimensions = Some((video.width, video.height));
+                facts.push(format!("{}\u{d7}{}", video.width, video.height));
+                if video.duration.is_finite() && video.duration > 0.0 {
+                    facts.push(format!("{:.1} s", video.duration));
+                }
+            }
+            facts.push(size(bytes.len() as u64));
+            let data = base64::engine::general_purpose::STANDARD.encode(bytes);
+            Ok(Body::Video {
+                uri: format!("data:{mime};base64,{data}"),
+                facts: facts.join(" \u{b7} "),
+                dimensions,
+            })
+        }
         Some(Kind::Html) => {
             // A fragment without a doctype renders in quirks mode, where the page fills its
             // frame and the frame cannot shrink to it.
@@ -541,7 +648,7 @@ fn label(index: usize) -> String {
     letters.iter().rev().collect()
 }
 
-fn card(label: &str, name: &str, body: &Body, meta: &Meta) -> String {
+fn card(label: &str, name: &str, body: &Body, meta: &Meta, avatar: bool) -> String {
     // A name from meta.json keeps the file beside it in the copied choice, so the files can be
     // told apart: `Вариант B · Round seal (seal.svg)`.
     let (name, choice) = match &meta.name {
@@ -563,6 +670,7 @@ fn card(label: &str, name: &str, body: &Body, meta: &Meta) -> String {
         None => mark,
     };
     let view = match body {
+        _ if avatar => avatar_view(body, &name),
         Body::Icon { light, dark } => {
             // Each pane holds its image once, in the large view, and the page's script shows it
             // at the sizes. A raster icon grows with its pixels showing; the sizes show it as a
@@ -597,14 +705,22 @@ fn card(label: &str, name: &str, body: &Body, meta: &Meta) -> String {
              alt=\"\"></div>",
             lockup(String::new())
         ),
+        Body::Video { uri, dimensions, .. } => format!(
+            "{}<div class=\"shot\">{}</div>",
+            lockup(String::new()),
+            video(Some(uri), "", *dimensions)
+        ),
         Body::Html(html) => format!(
             "{}<iframe srcdoc=\"{}\" title=\"{label}\"></iframe>",
             lockup(String::new()),
             escape(html)
         ),
     };
-    let notes =
+    let mut notes =
         meta.notes.as_ref().map(|notes| format!("<p class=\"notes\">{}</p>", escape(notes)));
+    if let Body::Video { facts, .. } = body {
+        notes.get_or_insert_default().push_str(&format!("<p class=\"facts\">{facts}</p>"));
+    }
     let swatches: String = meta
         .swatches
         .iter()
@@ -621,6 +737,61 @@ fn card(label: &str, name: &str, body: &Body, meta: &Meta) -> String {
          <button type=\"button\" class=\"btn pick\" data-off=\"Выбрать\" data-on=\"Выбрано\" \
          aria-pressed=\"false\">Выбрать</button></header>{view}{swatches}</article>",
         notes.unwrap_or_default()
+    )
+}
+
+/// A video that starts on its own, muted and looped, and plays inline on an iPhone. `uri` is
+/// the video's bytes, which the page's script turns into a blob address that WebKit plays and
+/// seeks where it would not a data address; without `uri` the script gives it that address from
+/// another video of the same option. Its size, when known, reserves the card's room as the video
+/// loads; the page's styles give the box the picture's proportions.
+fn video(uri: Option<&str>, class: &str, dimensions: Option<(u32, u32)>) -> String {
+    let size = dimensions
+        .map(|(width, height)| {
+            format!(" width=\"{width}\" height=\"{height}\" style=\"--w: {width}; --h: {height}\"")
+        })
+        .unwrap_or_default();
+    let data = uri.map(|uri| format!(" data-src=\"{uri}\"")).unwrap_or_default();
+    format!(
+        "<video{class}{size}{data} autoplay muted loop playsinline \
+         preload=\"auto\" disablepictureinpicture></video>"
+    )
+}
+
+/// An option as a profile picture: a large circle, and a dark and a light chat-list row with it
+/// at 54 and 34 px beside the name. The media is in the page once, in the large circle; the
+/// page's script shows it in the small ones, a video as a video of each circle.
+fn avatar_view(body: &Body, name: &str) -> String {
+    // An SVG has an ink for each background, as on its cards: the night row and a dark page show
+    // the `dark` variant, the day row and a light page the `light` one.
+    let big = match body {
+        Body::Video { uri, dimensions, .. } => video(Some(uri), " class=\"source\"", *dimensions),
+        Body::Icon { light, dark: Some(dark) } | Body::Art { light, dark } => format!(
+            "<img class=\"source ink-light\" src=\"{light}\" alt=\"\">\
+             <img class=\"source ink-dark\" src=\"{dark}\" alt=\"\">"
+        ),
+        Body::Icon { light: uri, .. } | Body::Image { uri, .. } => {
+            format!("<img class=\"source\" src=\"{uri}\" alt=\"\">")
+        }
+        Body::Html(_) => String::new(),
+    };
+    let small = if matches!(body, Body::Video { .. }) {
+        |_: u32| video(None, "", None)
+    } else {
+        |px: u32| format!("<img width=\"{px}\" height=\"{px}\" alt=\"\">")
+    };
+    let row = |px: u32| {
+        format!(
+            "<div class=\"row\"><span class=\"pic p{px}\">{}</span><b>{name}</b></div>",
+            small(px)
+        )
+    };
+    let chat = |theme: &str| format!("<div class=\"chat {theme}\">{}{}</div>", row(54), row(34));
+    format!(
+        "<div class=\"avatar\"><div class=\"pic big\">{big}</div>\
+         <div class=\"chats\">{}{}</div></div>",
+        chat("night"),
+        chat("day")
     )
 }
 
