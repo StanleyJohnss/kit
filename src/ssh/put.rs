@@ -241,21 +241,21 @@ enum Entry {
 }
 
 #[derive(Serialize)]
-struct Failed {
-    host: String,
-    local: PathBuf,
-    remote: String,
+pub(super) struct Failed {
+    pub(super) host: String,
+    pub(super) local: PathBuf,
+    pub(super) remote: String,
     /// `failed`.
-    result: &'static str,
+    pub(super) result: &'static str,
     /// ssh's own error lines.
-    errors: Vec<String>,
+    pub(super) errors: Vec<String>,
 }
 
 /// ssh exited 255: no connection or login, with ssh's lines.
 #[derive(Debug)]
-struct Unreached {
+pub(super) struct Unreached {
     at: String,
-    lines: Vec<String>,
+    pub(super) lines: Vec<String>,
 }
 
 impl std::fmt::Display for Unreached {
@@ -265,6 +265,16 @@ impl std::fmt::Display for Unreached {
 }
 
 impl std::error::Error for Unreached {}
+
+/// The error for an ssh that exited 255, after printing ssh's own lines (the first 20) on
+/// stderr as `ssh run` shows them; they stay in the error for `--json`.
+pub(super) fn unreached(at: String, errors: &[&str]) -> anyhow::Error {
+    let lines: Vec<String> = errors.iter().take(20).map(|line| line.to_string()).collect();
+    for line in &lines {
+        let _ = writeln!(std::io::stderr(), "{line}");
+    }
+    Unreached { at, lines }.into()
+}
 
 /// Where and how the files go.
 struct Target<'a> {
@@ -309,12 +319,7 @@ impl Target<'_> {
                 // ssh's own errors, such as a refused key, say why: put prints them on stderr
                 // as `ssh run` shows them, and `run` adds them to the failed file's `errors` in
                 // `--json`.
-                let lines: Vec<String> =
-                    errors.iter().take(20).map(|line| line.to_string()).collect();
-                for line in &lines {
-                    let _ = writeln!(std::io::stderr(), "{line}");
-                }
-                return Err(Unreached { at, lines }.into());
+                return Err(unreached(at, &errors));
             }
             code if self.sudo && sudo_refused(code, errors.last().copied()) => {
                 bail!("{}: sudo needs a password (sudo -n)", self.host)
