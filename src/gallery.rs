@@ -708,7 +708,7 @@ fn card(label: &str, name: &str, body: &Body, meta: &Meta, avatar: bool) -> Stri
         Body::Video { uri, dimensions, .. } => format!(
             "{}<div class=\"shot\">{}</div>",
             lockup(String::new()),
-            video(uri, "", *dimensions)
+            video(Some(uri), "", *dimensions)
         ),
         Body::Html(html) => format!(
             "{}<iframe srcdoc=\"{}\" title=\"{label}\"></iframe>",
@@ -740,27 +740,32 @@ fn card(label: &str, name: &str, body: &Body, meta: &Meta, avatar: bool) -> Stri
     )
 }
 
-/// A video that starts on its own, muted and looped, and plays inline on an iPhone. The page's
-/// script turns `data-src` into a blob address, which WebKit plays and seeks where it would not
-/// a data address; its size, when known, keeps the card from jumping as the video loads.
-fn video(uri: &str, class: &str, dimensions: Option<(u32, u32)>) -> String {
+/// A video that starts on its own, muted and looped, and plays inline on an iPhone. `uri` is
+/// the video's bytes, which the page's script turns into a blob address that WebKit plays and
+/// seeks where it would not a data address; without `uri` the script gives it that address from
+/// another video of the same option. Its size, when known, reserves the card's room as the video
+/// loads; the page's styles give the box the picture's proportions.
+fn video(uri: Option<&str>, class: &str, dimensions: Option<(u32, u32)>) -> String {
     let size = dimensions
-        .map(|(width, height)| format!(" width=\"{width}\" height=\"{height}\""))
+        .map(|(width, height)| {
+            format!(" width=\"{width}\" height=\"{height}\" style=\"--w: {width}; --h: {height}\"")
+        })
         .unwrap_or_default();
+    let data = uri.map(|uri| format!(" data-src=\"{uri}\"")).unwrap_or_default();
     format!(
-        "<video{class}{size} data-src=\"{uri}\" autoplay muted loop playsinline \
+        "<video{class}{size}{data} autoplay muted loop playsinline \
          preload=\"auto\" disablepictureinpicture></video>"
     )
 }
 
 /// An option as a profile picture: a large circle, and a dark and a light chat-list row with it
 /// at 54 and 34 px beside the name. The media is in the page once, in the large circle; the
-/// page's script shows it in the small ones.
+/// page's script shows it in the small ones, a video as a video of each circle.
 fn avatar_view(body: &Body, name: &str) -> String {
     // An SVG has an ink for each background, as on its cards: the night row and a dark page show
     // the `dark` variant, the day row and a light page the `light` one.
     let big = match body {
-        Body::Video { uri, dimensions, .. } => video(uri, " class=\"source\"", *dimensions),
+        Body::Video { uri, dimensions, .. } => video(Some(uri), " class=\"source\"", *dimensions),
         Body::Icon { light, dark: Some(dark) } | Body::Art { light, dark } => format!(
             "<img class=\"source ink-light\" src=\"{light}\" alt=\"\">\
              <img class=\"source ink-dark\" src=\"{dark}\" alt=\"\">"
@@ -771,7 +776,7 @@ fn avatar_view(body: &Body, name: &str) -> String {
         Body::Html(_) => String::new(),
     };
     let small = if matches!(body, Body::Video { .. }) {
-        |px: u32| format!("<canvas width=\"{0}\" height=\"{0}\"></canvas>", px * 2)
+        |_: u32| video(None, "", None)
     } else {
         |px: u32| format!("<img width=\"{px}\" height=\"{px}\" alt=\"\">")
     };

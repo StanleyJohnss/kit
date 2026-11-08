@@ -44,86 +44,56 @@
   for (const hero of document.querySelectorAll('.hero')) {
     for (const size of hero.closest('.pane').querySelectorAll('.sizes img')) size.src = hero.src;
   }
-  // A video plays while it is on screen: ten looping videos at once would tire a phone. A video
-  // that is off screen is paused, on its first frame until it has played and where it stopped
-  // after. An avatar's video stays on while any of its views, the large circle or the chat rows,
-  // is on screen. WebKit will not reliably play or seek an MP4 from a data address, so a video
-  // holds its bytes in `data-src` and plays from a blob address made from them.
-  const videos = [...document.querySelectorAll('video')];
-  const onscreen = new Set();
+  // A video plays while it is on screen and is paused off screen: ten looping videos at once
+  // would tire a phone, and phone browsers pause a video that left the screen anyway. An
+  // avatar's large circle and its chat-row circles are videos of their own, each played while it
+  // shows. A paused video shows its first frame until it has played and where it stopped after.
+  // WebKit will not reliably play or seek an MP4 from a data address, so the one video of an
+  // option holds its bytes in `data-src`, and every video of the option plays from the same blob
+  // address made from them.
+  const visible = new Set();
   const sync = (video) => {
-    if (onscreen.has(video)) video.play().catch(() => {});
+    if (visible.has(video)) video.play().catch(() => {});
     else video.pause();
   };
+  const videos = [...document.querySelectorAll('video')];
   if (videos.length) {
-    const views = new Map(videos.map((video) => [video.closest('.avatar') || video, video]));
     const watching = new IntersectionObserver((entries) => {
       for (const { target, isIntersecting } of entries) {
-        const video = views.get(target);
-        if (isIntersecting) onscreen.add(video);
-        else onscreen.delete(video);
-        sync(video);
+        if (isIntersecting) visible.add(target);
+        else visible.delete(target);
+        sync(target);
       }
     });
-    for (const view of views.keys()) watching.observe(view);
+    for (const video of videos) {
+      video.muted = true;
+      video.addEventListener('loadeddata', () => sync(video));
+      watching.observe(video);
+    }
   }
-  for (const video of videos) {
-    video.muted = true;
-    video.addEventListener('loadeddata', () => sync(video));
+  for (const holder of document.querySelectorAll('video[data-src]')) {
     (async () => {
-      let src = video.dataset.src;
+      let src = holder.dataset.src;
       try {
         src = URL.createObjectURL(await (await fetch(src)).blob());
       } catch {
         // Without the blob the data address plays where the browser takes it.
       }
+      holder.removeAttribute('data-src');
       // The time makes a browser that does not play the video yet show its first frame.
-      video.src = `${src}#t=0.001`;
+      for (const video of (holder.closest('.avatar') || holder).querySelectorAll('video')) {
+        video.src = `${src}#t=0.001`;
+      }
     })();
   }
-  // An avatar's media is in its large circle once. An image is shown again in the small circles
-  // (an SVG in the variant for the row's background); a video is drawn into them, a square from
-  // its middle, so that one video plays in all of them.
+  // An avatar's image is in its large circle once and is shown again in the small circles (an
+  // SVG in the variant for the row's background).
   for (const avatar of document.querySelectorAll('.avatar')) {
     const source = avatar.querySelector('.source');
-    const smalls = [...avatar.querySelectorAll('.chats .pic > *')];
-    if (source instanceof HTMLVideoElement) {
-      const draw = () => {
-        const [width, height] = [source.videoWidth, source.videoHeight];
-        const side = Math.min(width, height);
-        if (!side) return;
-        for (const canvas of smalls) {
-          canvas.getContext('2d').drawImage(source, (width - side) / 2, (height - side) / 2, side, side,
-            0, 0, canvas.width, canvas.height);
-        }
-      };
-      for (const type of ['loadeddata', 'seeked']) source.addEventListener(type, draw);
-      if (source.readyState >= 2) draw();
-      // Each frame the video shows is drawn, and nothing is drawn while it is paused.
-      if ('requestVideoFrameCallback' in source) {
-        const tick = () => {
-          draw();
-          source.requestVideoFrameCallback(tick);
-        };
-        source.requestVideoFrameCallback(tick);
-      } else {
-        let running = false;
-        const frame = () => {
-          running = !source.paused && !source.ended;
-          if (!running) return;
-          draw();
-          requestAnimationFrame(frame);
-        };
-        source.addEventListener('playing', () => {
-          if (!running) {
-            running = true;
-            requestAnimationFrame(frame);
-          }
-        });
-      }
-    } else {
-      const [light, dark] = ['.ink-light', '.ink-dark'].map((ink) => avatar.querySelector(ink));
-      for (const small of smalls) small.src = (small.closest('.night') && dark ? dark : light || source).src;
+    if (source instanceof HTMLVideoElement) continue;
+    const [light, dark] = ['.ink-light', '.ink-dark'].map((ink) => avatar.querySelector(ink));
+    for (const small of avatar.querySelectorAll('.chats .pic > *')) {
+      small.src = (small.closest('.night') && dark ? dark : light || source).src;
     }
   }
   // An HTML option is as tall as its content: measured in a frame of no height, then shown at

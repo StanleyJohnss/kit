@@ -75,7 +75,9 @@ iframe { display: block; width: 100%; height: 320px; border: 1px solid var(--lin
 .bar p { margin: 0; font-size: 15px; }
 .bar small { display: block; opacity: .7; font-size: 12.5px; }
 .bar .btn { background: var(--paper); color: var(--ink); border-color: transparent; }
-.shot video { display: block; max-width: 100%; max-height: 80vh; height: auto; margin-inline: auto; }
+.shot video { display: block; max-width: 100%; max-height: 80vh; width: auto; height: auto; margin-inline: auto; }
+/* With its size known, the box is the picture's: as wide as the card or as tall as 80vh allows. */
+.shot video[style] { width: min(100%, calc(80vh * var(--w) / var(--h))); aspect-ratio: var(--w) / var(--h); }
 .facts { margin: 2px 0 0; color: var(--ink-3); font: 13px ui-monospace, Menlo, monospace; }
 /* A profile picture as Telegram shows it: a circle, and chat-list rows with it beside the name. */
 .avatar { display: grid; gap: 20px; justify-items: center; }
