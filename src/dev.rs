@@ -24,6 +24,8 @@ use crate::process::{self, Record};
 use crate::project::{Project, root_hash, state_dir};
 use crate::{listen, page, serve, shell, slot, tools, wait};
 
+mod port;
+
 /// The name of the server `[dev]` describes, or kit guesses.
 pub const DEFAULT: &str = "web";
 
@@ -74,10 +76,18 @@ struct ServerConfig {
 pub enum Command {
     /// Start a dev server on a free port and wait until it answers; print its URL.
     Start(StartArgs),
-    /// Stop a dev server of this worktree.
+    /// Stop a dev server of this worktree, or whatever listens on a loopback port.
     Stop {
         /// A server from [dev.servers] [default: web, the [dev] command]
         name: Option<String>,
+        /// Stop what listens on this TCP port of loopback, found by its socket, by its process
+        /// group; a group that holds this shell stops without it. One in another worktree is
+        /// named and left unless --force.
+        #[arg(long, value_name = "PORT", conflicts_with = "name", value_parser = clap::value_parser!(u16).range(1..))]
+        port: Option<u16>,
+        /// With --port: also stop a listener that runs in another worktree.
+        #[arg(long, requires = "port")]
+        force: bool,
     },
     /// List the dev servers of every worktree.
     #[command(alias = "list")]
@@ -138,7 +148,8 @@ struct Server {
 pub fn run(ctx: &Ctx, command: Command) -> Result<()> {
     match command {
         Command::Start(args) => start(ctx, args),
-        Command::Stop { name } => stop(ctx, name.as_deref()),
+        Command::Stop { port: Some(port), force, .. } => stop_port(ctx, port, force),
+        Command::Stop { name, .. } => stop(ctx, name.as_deref()),
         Command::Ls { all } => ls(ctx, all),
         Command::Serve(args) => serve::run(args),
         Command::Keep(args) => keep(args),
@@ -1125,6 +1136,22 @@ fn stop(ctx: &Ctx, name: Option<&str>) -> Result<()> {
         None => println!("{name} is not running in {}", project.root.display()),
     }
     Ok(())
+}
+
+/// `kit dev stop --port`: stops the listeners of loopback port `port`.
+fn stop_port(ctx: &Ctx, port: u16, force: bool) -> Result<()> {
+    // The groups of the running servers: their names for the listing, their pidfiles to stop.
+    let (mut names, mut keys) = (BTreeMap::new(), BTreeMap::new());
+    for key in process::list(PREFIX)? {
+        let Some(record) = process::read(&key)?.filter(Record::running) else { continue };
+        names.insert(record.pgid, key.get(PREFIX.len() + 17..).unwrap_or(&key).to_owned());
+        keys.insert(record.pgid, key);
+    }
+    let here = ctx.project.as_ref().map(Project::repo_root);
+    let request = port::Request { port, force, here, json: ctx.json };
+    let listeners = listen::listeners(&names)?;
+    let relist = || listen::listeners(&names);
+    port::run(&request, listeners, &keys, |key| stop_server(key).map(drop), relist)
 }
 
 /// Lists the servers of every worktree and removes the pidfiles of those that ended; with

@@ -16,7 +16,8 @@ transcript study AGENTS.md describes.
 | `kit gallery`: options to choose from | [gallery.md](commands/gallery.md) |
 | `kit render`: assets from templates | [render.md](commands/render.md) |
 | `kit film`: video from an HTML scene | [film.md](commands/film.md) |
-| `kit pr`, `kit issue`: Gitea | [pr.md](commands/pr.md) |
+| `kit pr`: Gitea pull requests | [pr.md](commands/pr.md) |
+| `kit issue`: Gitea issues | [issue.md](commands/issue.md) |
 | `kit task`: the task lifecycle | [task.md](commands/task.md) |
 | `kit init`: a new project | [init.md](commands/init.md) |
 | `kit dev`, `kit wait`, `kit port`, `kit slots`: local runs | [dev.md](commands/dev.md) |

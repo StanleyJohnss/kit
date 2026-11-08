@@ -385,7 +385,7 @@ fn own_page(path: &Path) -> bool {
 }
 
 /// Orders names as people count: runs of digits by their number, so `v2` comes before `v10`.
-fn natural(a: &str, b: &str) -> Ordering {
+pub(crate) fn natural(a: &str, b: &str) -> Ordering {
     let (mut a, mut b) = (a.chars().peekable(), b.chars().peekable());
     loop {
         let order = match (a.peek(), b.peek()) {

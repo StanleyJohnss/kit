@@ -760,7 +760,7 @@ fn round(value: f64, digits: i32) -> f64 {
     (value * scale).round() / scale + 0.0
 }
 
-fn median(values: &[f64]) -> f64 {
+pub(crate) fn median(values: &[f64]) -> f64 {
     percentile(values, 50.0)
 }
 
