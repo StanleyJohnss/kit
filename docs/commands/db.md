@@ -284,10 +284,11 @@ kit: state.db: python3 on acme-panel exited with 1
   under `/var/lib/private`, and needs the sudoers rule psql needs. An ssh that cannot log in, a
   sudo that wants a password and a missing `timeout` or `sudo` exit as for psql; a reader that
   fails exits 1 with `kit: state.db: python3 on H exited with 1`, its error the last line
-  shown. kit names a lock only from the reader's own error line (`Error: statement N: database
-  is locked`, the shell's `Runtime error`, `Parse error` or `Error:` one) after it exited with
-  1, so a row holding those words does not count. On a production host every call needs the
-  owner's go-ahead, as `kit db query --host` does.
+  shown. kit names a lock only when the reader exited with 1 and SQLite's message in its own
+  error line is the lock's (`Error: statement N: database is locked`, the shell's `Runtime
+  error near line N: database is locked (5)` or `Parse error ...`), so a row or a message that
+  quotes those words does not count. On a production host every call needs the owner's
+  go-ahead, as `kit db query --host` does.
 - The output goes to `--out F`, else `db/FILE-YYYYMMDD-HHMMSS[-N].log`, on a host
   `db/HOST-FILE-…`, in kit's output directory (FILE the file name's letters and digits:
   `bot-db`). `--json` prints `sqlite` (the path read, absolute on this machine), `host`,

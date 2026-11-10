@@ -525,13 +525,23 @@ fn on_host(
     // The reader's own error line, which a row cannot stand in for: it ends a run that exited
     // with the reader's code.
     let own = last.strip_prefix("Error: ");
-    let locked = last.contains("database is locked")
-        && match reader {
-            Reader::Python => last.starts_with("Error: statement "),
-            Reader::Shell => ["Error:", "Runtime error", "Parse error"]
-                .iter()
-                .any(|start| last.starts_with(start)),
-        };
+    // SQLite's message in that line, after the statement or line it names, so a message that
+    // quotes the SQL (`no such table: database is locked`) is no lock.
+    let message = match reader {
+        Reader::Python => last.strip_prefix("Error: statement "),
+        Reader::Shell => ["Runtime error near line ", "Parse error near line "]
+            .iter()
+            .find_map(|start| last.strip_prefix(start)),
+    };
+    let message = message.and_then(|rest| rest.split_once(": ")).map(|(_, message)| message);
+    let message = message.or(match reader {
+        Reader::Python => None,
+        Reader::Shell => own,
+    });
+    // The shell adds the code: `database is locked (5)`.
+    let locked = message.is_some_and(|message| {
+        message == "database is locked" || message.starts_with("database is locked (")
+    });
     match (status, exit) {
         (_, Some(0)) => Ok(()),
         (_, Some(1)) if locked => bail!(
