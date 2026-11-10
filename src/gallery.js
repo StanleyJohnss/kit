@@ -81,7 +81,8 @@
       }
       holder.removeAttribute('data-src');
       // The time makes a browser that does not play the video yet show its first frame.
-      for (const video of (holder.closest('.avatar') || holder).querySelectorAll('video')) {
+      const avatar = holder.closest('.avatar');
+      for (const video of avatar ? avatar.querySelectorAll('video') : [holder]) {
         video.src = `${src}#t=0.001`;
       }
     })();
