@@ -32,6 +32,7 @@ use crate::shell::quote;
 use crate::{ssh, tools};
 
 pub mod scratch;
+mod sqlite;
 
 /// The pidfiles of queries: `db-<kit pid>-<pid>`.
 const PREFIX: &str = "db-";
@@ -65,8 +66,8 @@ const SIZES: &str = "printf 'kit-limits %s %s %s\\n' \"$(getconf ARG_MAX 2>/dev/
 
 #[derive(clap::Subcommand)]
 pub enum Command {
-    /// Run read-only SQL with psql, locally, in a docker container or on a host over ssh, and
-    /// save its output.
+    /// Run read-only SQL with psql, locally, in a docker container or on a host over ssh, or
+    /// read a SQLite file, and save its output.
     Query(QueryArgs),
     /// Throwaway PostgreSQL bases in docker for this worktree: start, sql, ls and stop.
     #[command(subcommand)]
@@ -88,22 +89,26 @@ pub struct QueryArgs {
     /// Read the scratch base NAME of this worktree (`kit db scratch start`), in place of [db].
     #[arg(long, value_name = "NAME", conflicts_with_all = ["container", "host", "os_user"])]
     scratch: Option<String>,
-    /// Run psql on this host over ssh: an alias from ~/.ssh/config, or USER@HOST [default:
-    /// `host` in [db]].
+    /// Run psql, or read the --sqlite file, on this host over ssh: an alias from
+    /// ~/.ssh/config, or USER@HOST [default: `host` in [db]].
     #[arg(long, value_name = "HOST")]
     host: Option<String>,
-    /// On the host, run psql as this system user with `sudo -n -u`, as for peer
-    /// authentication [default: `os_user` in [db]].
+    /// On the host, run psql or the SQLite reader as this system user with `sudo -n -u`, as
+    /// for peer authentication or a file only it may read [default: `os_user` in [db]].
     #[arg(long, value_name = "USER")]
     os_user: Option<String>,
+    /// Read this SQLite database file, read-only, in place of PostgreSQL; on a host an absolute
+    /// path [default: `sqlite` in [db]].
+    #[arg(long, value_name = "PATH", conflicts_with_all = ["container", "database", "user", "scratch"])]
+    sqlite: Option<String>,
     /// The database [default: `database` in [db], else psql's].
     #[arg(long, value_name = "NAME")]
     database: Option<String>,
     /// The database role [default: `user` in [db], else psql's].
     #[arg(long, value_name = "ROLE")]
     user: Option<String>,
-    /// Save the output to this file [default: db/HOST-TIME.log, db/CONTAINER-TIME.log or
-    /// db/local-TIME.log in kit's output directory].
+    /// Save the output to this file [default: db/HOST-TIME.log, db/CONTAINER-TIME.log,
+    /// db/local-TIME.log, or db/[HOST-]FILE-TIME.log for --sqlite, in kit's output directory].
     #[arg(long, value_name = "FILE")]
     out: Option<PathBuf>,
     /// Seconds the whole run may take, and each statement.
@@ -125,6 +130,8 @@ pub struct DbConfig {
     pub user: Option<String>,
     /// The image of `kit db scratch start`.
     pub scratch_image: Option<String>,
+    /// The SQLite file `kit db query` reads in place of PostgreSQL, on `host` when that is set.
+    pub sqlite: Option<String>,
 }
 
 /// Where psql runs: on a host, as `os_user` when there is one.
@@ -266,12 +273,15 @@ pub fn run(ctx: &Ctx, command: Command) -> Result<()> {
 fn query(ctx: &Ctx, mut args: QueryArgs) -> Result<()> {
     // One --timeout for the wait for a scratch base's server and the run.
     let end = deadline(Duration::from_secs(args.timeout))?;
-    let sql = match (args.sql, &args.file) {
+    let sql = match (args.sql.take(), &args.file) {
         (Some(sql), _) => sql,
         (None, Some(file)) => fs::read_to_string(file)
             .map_err(|error| usage(format!("{}: {error}", file.display())))?,
         (None, None) => unreachable!("clap requires --sql or --file"),
     };
+    if let Some(database) = sqlite::wanted(ctx, &args)? {
+        return sqlite::query(ctx, database, &sql, &args, end);
+    }
     let statements =
         guard(&sql).map_err(|problem| usage(format!("kit runs only reads: {problem}")))?;
     if statements.is_empty() {
@@ -305,13 +315,7 @@ fn query(ctx: &Ctx, mut args: QueryArgs) -> Result<()> {
     let flagged = args.container.is_some() || args.host.is_some();
     let container = config.and_then(|db| db.container.as_ref()).filter(|_| !flagged);
     let container = setting(args.container, container, "container")?;
-    let host = config.and_then(|db| db.host.as_ref()).filter(|_| !flagged);
-    let host = setting(args.host, host, "host")?;
-    let os_user = config.and_then(|db| db.os_user.as_ref()).filter(|_| !flagged);
-    let os_user = setting(args.os_user, os_user, "os_user")?;
-    if os_user.is_some() && host.is_none() {
-        return Err(usage("--os-user needs a host: give --host, or host in [db]"));
-    }
+    let (host, os_user) = host_and_os_user(args.host, args.os_user, config, flagged)?;
     let database = setting(args.database, config.and_then(|db| db.database.as_ref()), "database")?;
     let user = setting(args.user, config.and_then(|db| db.user.as_ref()), "user")?;
     if container.is_none() && host.is_none() && database.is_none() && user.is_none() {
@@ -434,7 +438,7 @@ fn query(ctx: &Ctx, mut args: QueryArgs) -> Result<()> {
                 let last = outcome.ran.shown.last().map_or("", |line| line.trim());
                 match code {
                     255 => bail!("{label}: ssh exited with 255: no connection or login to {host}"),
-                    _ => match not_found(code, last, host) {
+                    _ => match not_found(code, last, host, &PSQL_NAMES) {
                         Some(error) => Err(error),
                         None => bail!("{label}: psql on {host} exited with {code}"),
                     },
@@ -486,6 +490,24 @@ fn setting(flag: Option<String>, key: Option<&String>, name: &str) -> Result<Opt
     Ok(Some(value))
 }
 
+/// The host and system user a read runs on and as: `--host` and `--os-user`, else `host` and
+/// `os_user` of `config`, the `[db]` the read uses, unless `flagged`, a flag that names where it
+/// runs, replaces both keys. `--os-user` without a host exits 2.
+fn host_and_os_user(
+    host: Option<String>,
+    os_user: Option<String>,
+    config: Option<&DbConfig>,
+    flagged: bool,
+) -> Result<(Option<String>, Option<String>)> {
+    let keys = config.filter(|_| !flagged);
+    let host = setting(host, keys.and_then(|db| db.host.as_ref()), "host")?;
+    let os_user = setting(os_user, keys.and_then(|db| db.os_user.as_ref()), "os_user")?;
+    if os_user.is_some() && host.is_none() {
+        return Err(usage("--os-user needs a host: give --host, or host in [db]"));
+    }
+    Ok((host, os_user))
+}
+
 /// The words that run `psql` in `target` with `seconds` of `--timeout` left: psql's own on this
 /// machine; in a container `docker exec NAME`, then `timeout -s INT -k 1 SECONDS+1 timeout -s
 /// INT -k 2 SECONDS`; on a host `sudo -n -u OS_USER --` for an `os_user`, then the two
@@ -515,6 +537,9 @@ fn host_words(os_user: Option<&str>, seconds: u64, psql: Vec<String>) -> Vec<Str
     let words = sudo.into_iter().flatten().chain(timeouts);
     words.map(str::to_owned).chain(psql).collect()
 }
+
+/// What `kit db query` needs on a host for psql, as `not_found` names them.
+const PSQL_NAMES: [&str; 3] = ["psql", "timeout", "sudo"];
 
 /// The start of every script kit runs on a host: `/`, which every user may enter, so psql run
 /// as another user does not warn on stderr that it cannot enter the login's home.
@@ -764,7 +789,7 @@ fn host_checks(
                  or leave out os_user"
             );
         }
-        if let Some(error) = not_found(code, last, host) {
+        if let Some(error) = not_found(code, last, host, &PSQL_NAMES) {
             return Err(error);
         }
         bail!("{host}: psql --version exited with {code}: {last}");
@@ -806,16 +831,20 @@ fn room_on(host: &str, limits: Option<&str>) -> Result<usize> {
     })
 }
 
-/// Exit 3 naming what is missing on `host`, for sh's or timeout's 126 or 127, or sudo's 1 with
-/// `command not found`, from `last`, the last line of the output.
-fn not_found(code: i32, last: &str, host: &str) -> Option<anyhow::Error> {
+/// Exit 3 naming which of `names` is missing on `host`, for sh's or timeout's 126 or 127, or
+/// sudo's 1 with `command not found`, from `last`, the last line of the output.
+fn not_found(code: i32, last: &str, host: &str, names: &[&str]) -> Option<anyhow::Error> {
     let sudo = code == 1 && last.starts_with("sudo") && last.ends_with("command not found");
     if !matches!(code, 126 | 127) && !sudo {
         return None;
     }
-    let names = ["psql", "timeout", "sudo"];
-    let name = names.into_iter().find(|name| last.contains(name));
-    let name = name.unwrap_or("psql, timeout or sudo");
+    let name = match names.iter().find(|name| last.contains(*name)) {
+        Some(name) => name.to_string(),
+        None => match names.split_last() {
+            Some((final_name, rest)) => format!("{} or {final_name}", rest.join(", ")),
+            None => "a program".into(),
+        },
+    };
     Some(missing(format!("{name} not found on {host}: {last}")))
 }
 
