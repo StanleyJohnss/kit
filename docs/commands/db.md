@@ -208,11 +208,13 @@ kit: state.db: python3 on acme-panel exited with 1
 
 - The file is `--sqlite PATH`, else `sqlite` in `[db]`, unless `--container`, `--database`,
   `--user` or `--scratch` asks for PostgreSQL. `--sqlite` with one of those flags exits 2, and
-  so does `[db] sqlite` next to `container`, `database` or `user`, for every `kit db query`.
-  A relative `--sqlite` starts at the current directory, a relative `[db] sqlite` at the
-  project's root. `--host H`, else `host` in `[db]`, reads it on H (below), with `--os-user` and
-  `os_user` as for psql; there the path must be absolute. A path that is empty, missing or no
-  file exits 2.
+  so does `[db] sqlite` next to `container`, `database` or `user` for every `kit db query`
+  without `--scratch`. A relative `--sqlite` starts at the current directory, a relative
+  `[db] sqlite` at the project's root. `--host H` reads the file on H (below), with
+  `--os-user`; `host` and `os_user` in `[db]` apply only with `[db] sqlite`, so an explicit
+  `--sqlite` is read on this machine unless `--host` is given, even where `[db]` names a
+  PostgreSQL host. On a host the path must be absolute. A path that is empty, missing, no file
+  or unreadable exits 2, on a host too.
 - **The output matches psql's:** for each statement that has columns a header line of their
   names, then its rows, tabs between the fields, no row count. NULL is empty, integers are
   decimal, reals are written as Python's `repr` writes them (`0.30000000000000004`, `1e+16`),
@@ -222,22 +224,23 @@ kit: state.db: python3 on acme-panel exited with 1
   shell on a host writes its own way: reals with 15 digits (`0.3`, `1.0e+16`), blobs raw, no
   header for a result without rows, and `Runtime error near line 3: ...`.
 - **Nothing can write**, in three layers:
-  - before anything runs, kit refuses with exit 2 what could open or write another file, run a
-    program or SQL kit cannot read, or set the read-only switch back. Outside strings and
-    comments, read as SQLite reads them (`'...'` strings, `"..."`, `` `...` `` and `[...]`
-    names as the words they spell, `--` and `/* */` comments, any case): `ATTACH`, `DETACH`,
-    `VACUUM` (`VACUUM INTO` writes a new file even from a read-only connection); a `PRAGMA`
-    with a value (`= V` or `(V)`) except those whose value names what they read
-    (`table_info`, `table_xinfo`, `table_list`, `index_info`, `index_xinfo`, `index_list`,
-    `foreign_key_list`, `foreign_key_check`, `integrity_check`, `quick_check`), and
-    `wal_checkpoint`, `optimize` (`pragma_optimize` too) and `incremental_vacuum` with none;
-    the functions that load code, touch files or run SQL text: `load_extension`,
-    `fts3_tokenizer`, `readfile`, `writefile`, `edit`, `fsdir`, `zipfile`, `zipfile_cds`,
-    `sha3_query` and `eval`. Anywhere, strings and comments too: a line, or a statement after
-    its `;`, that starts with `.`, which the sqlite3 shell runs as its own command (`.shell`,
-    `.system`, `.output`), and a NUL byte. A string, quoted name or `/*` comment that does not
-    end is refused too. So a column named `edit` is refused, quoted or not;
-  - the file opens read-only (`SQLITE_OPEN_READONLY`; on a host `file:PATH?mode=ro`, the path
+  - before anything runs, kit refuses with exit 2 what could open or write another file, load
+    code or set the read-only switch back. Outside strings and comments, read as SQLite reads
+    them (`'...'` strings, `"..."`, `` `...` `` and `[...]` names as the words they spell, `--`
+    and `/* */` comments, any case): `ATTACH`, `DETACH`, `VACUUM` (`VACUUM INTO` writes a new
+    file even from a read-only connection); a `PRAGMA` with a value (`= V` or `(V)`) except
+    those whose value names what they read (`table_info`, `table_xinfo`, `table_list`,
+    `index_info`, `index_xinfo`, `index_list`, `foreign_key_list`, `foreign_key_check`,
+    `integrity_check`, `quick_check`), and `wal_checkpoint`, `optimize` (`pragma_optimize` too)
+    and `incremental_vacuum` with none; `load_extension` and `fts3_tokenizer`, which load code.
+    A NUL byte anywhere, and a string, quoted name or `/*` comment that does not end, are
+    refused too. When the host's sqlite3 shell reads, kit also refuses, after the first login,
+    the shell's functions that touch files or run SQL text (`readfile`, `writefile`, `edit`,
+    `fsdir`, `zipfile`, `zipfile_cds`, `sha3_query`, `eval`) outside strings and comments, and,
+    strings and comments too, a line, or a statement after its `;`, that starts with `.`, which
+    the shell runs as its own command (`.shell`, `.system`, `.output`). So a column named `edit`
+    is refused there, quoted or not, and passes on this machine and with python3;
+  - the file opens read-only (`SQLITE_OPEN_READONLY`; on a host `file://PATH?mode=ro`, the path
     percent-encoded), never as immutable, with `PRAGMA query_only=1` before the SQL, so an
     `INSERT`, `UPDATE`, `DELETE`, DDL or `BEGIN IMMEDIATE` fails with
     `attempt to write a readonly database` and the file stays byte for byte as it was;
@@ -254,31 +257,37 @@ kit: state.db: python3 on acme-panel exited with 1
   keep the `-wal` and `-shm` files a reader opened next to it.
 - **On this machine** kit reads with its built-in SQLite and needs no program. `--timeout` stops
   a statement at its end (`stopped after 60s` in the summary, `kit: bot.db: the read stopped
-  after 60s, at statement 1`); Ctrl-C, SIGTERM or SIGHUP stop it at once and kit exits with
-  128 + the signal.
+  after 60s, at statement 1`); Ctrl-C, SIGTERM or SIGHUP stop it at once, in a wait for a lock
+  too, and kit exits with 128 + the signal.
 - **On a host** kit logs in twice with `ssh -o BatchMode=yes -T -- H 'sh -s'`, as for psql. The
   first login runs, as the read will (`cd /`, `sudo -n -u U --` for `--os-user U`, then the two
   `timeout`s, bounded by 5 s), a check for `python3` with its `sqlite3` module, else a
   `sqlite3` shell that takes `-safe` (3.37 and newer); with neither kit exits 3 with `H: kit
   reads SQLite there with python3 and its sqlite3 module, or with sqlite3 3.37 or newer (for
   -safe), and found neither`. The second runs the reader with the SQL in a quoted heredoc of
-  sh's stdin, so no SQL reaches a command line (`ps` shows `python3 -I -`, or the sqlite3 shell's
-  words and the path, each quoted once):
+  sh's stdin, so no SQL reaches a command line (`ps` shows `python3 -I -`, or `sh -c` checking
+  the path and the sqlite3 shell's words, each quoted once). Both readers first check the path
+  as kit does on this machine, as the user they read as, and kit exits 2 with the same message:
   - `python3 -I -` reads kit's program and its arguments, the path and the statements as base64
     JSON, and does what kit does on this machine: `mode=ro`, `query_only`, the authorizer, the
-    attached limit and a stop at the end of `--timeout`;
+    attached limit and a stop at the end of `--timeout`. Its SQLite must be 3.8.0 or newer, for
+    `query_only`; an older one exits 3 with `H: the host's SQLite 3.7.17 is older than 3.8.0`;
   - `sqlite3 -safe -readonly -batch -bail -header` with a tab separator, `.timeout`,
     `PRAGMA query_only=1` and `BEGIN` in `-cmd`s reads the statements, each ended by `;` on a
     line of its own. Safe mode refuses `ATTACH`, and so `VACUUM INTO`, and `readfile`,
     `writefile`, `edit`, `load_extension` and `zipfile`; kit's check before covers `fsdir`, which
     safe mode leaves, and the dot-commands.
 
-  The reader's lock wait and stop end a second before the `timeout`s send SIGINT. `--os-user U`
-  reads a file only U may, such as one under `/var/lib/private`, and needs the sudoers rule
-  psql needs. An ssh that cannot log in, a sudo that wants a password and a missing `timeout` or
-  `sudo` exit as for psql; a reader that fails exits 1 with `kit: state.db: python3 on H exited
-  with 1`, its error the last line shown. On a production host every call needs the owner's
-  go-ahead, as `kit db query --host` does.
+  The reader's lock wait and stop end a second before the `timeout`s send SIGINT; python3 sets
+  each statement's lock wait to the time left, and its stop at that end reads as a timeout
+  (`stopped after 60s`), as on this machine. `--os-user U` reads a file only U may, such as one
+  under `/var/lib/private`, and needs the sudoers rule psql needs. An ssh that cannot log in, a
+  sudo that wants a password and a missing `timeout` or `sudo` exit as for psql; a reader that
+  fails exits 1 with `kit: state.db: python3 on H exited with 1`, its error the last line
+  shown. kit names a lock only from the reader's own error line (`Error: statement N: database
+  is locked`, the shell's `Runtime error`, `Parse error` or `Error:` one) after it exited with
+  1, so a row holding those words does not count. On a production host every call needs the
+  owner's go-ahead, as `kit db query --host` does.
 - The output goes to `--out F`, else `db/FILE-YYYYMMDD-HHMMSS[-N].log`, on a host
   `db/HOST-FILE-…`, in kit's output directory (FILE the file name's letters and digits:
   `bot-db`). `--json` prints `sqlite` (the path read, absolute on this machine), `host`,

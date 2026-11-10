@@ -315,13 +315,7 @@ fn query(ctx: &Ctx, mut args: QueryArgs) -> Result<()> {
     let flagged = args.container.is_some() || args.host.is_some();
     let container = config.and_then(|db| db.container.as_ref()).filter(|_| !flagged);
     let container = setting(args.container, container, "container")?;
-    let host = config.and_then(|db| db.host.as_ref()).filter(|_| !flagged);
-    let host = setting(args.host, host, "host")?;
-    let os_user = config.and_then(|db| db.os_user.as_ref()).filter(|_| !flagged);
-    let os_user = setting(args.os_user, os_user, "os_user")?;
-    if os_user.is_some() && host.is_none() {
-        return Err(usage("--os-user needs a host: give --host, or host in [db]"));
-    }
+    let (host, os_user) = host_and_os_user(args.host, args.os_user, config, flagged)?;
     let database = setting(args.database, config.and_then(|db| db.database.as_ref()), "database")?;
     let user = setting(args.user, config.and_then(|db| db.user.as_ref()), "user")?;
     if container.is_none() && host.is_none() && database.is_none() && user.is_none() {
@@ -444,7 +438,7 @@ fn query(ctx: &Ctx, mut args: QueryArgs) -> Result<()> {
                 let last = outcome.ran.shown.last().map_or("", |line| line.trim());
                 match code {
                     255 => bail!("{label}: ssh exited with 255: no connection or login to {host}"),
-                    _ => match not_found(code, last, host) {
+                    _ => match not_found(code, last, host, &PSQL_NAMES) {
                         Some(error) => Err(error),
                         None => bail!("{label}: psql on {host} exited with {code}"),
                     },
@@ -496,6 +490,24 @@ fn setting(flag: Option<String>, key: Option<&String>, name: &str) -> Result<Opt
     Ok(Some(value))
 }
 
+/// The host and system user a read runs on and as: `--host` and `--os-user`, else `host` and
+/// `os_user` of `config`, the `[db]` the read uses, unless `flagged`, a flag that names where it
+/// runs, replaces both keys. `--os-user` without a host exits 2.
+fn host_and_os_user(
+    host: Option<String>,
+    os_user: Option<String>,
+    config: Option<&DbConfig>,
+    flagged: bool,
+) -> Result<(Option<String>, Option<String>)> {
+    let keys = config.filter(|_| !flagged);
+    let host = setting(host, keys.and_then(|db| db.host.as_ref()), "host")?;
+    let os_user = setting(os_user, keys.and_then(|db| db.os_user.as_ref()), "os_user")?;
+    if os_user.is_some() && host.is_none() {
+        return Err(usage("--os-user needs a host: give --host, or host in [db]"));
+    }
+    Ok((host, os_user))
+}
+
 /// The words that run `psql` in `target` with `seconds` of `--timeout` left: psql's own on this
 /// machine; in a container `docker exec NAME`, then `timeout -s INT -k 1 SECONDS+1 timeout -s
 /// INT -k 2 SECONDS`; on a host `sudo -n -u OS_USER --` for an `os_user`, then the two
@@ -525,6 +537,9 @@ fn host_words(os_user: Option<&str>, seconds: u64, psql: Vec<String>) -> Vec<Str
     let words = sudo.into_iter().flatten().chain(timeouts);
     words.map(str::to_owned).chain(psql).collect()
 }
+
+/// What `kit db query` needs on a host for psql, as `not_found` names them.
+const PSQL_NAMES: [&str; 3] = ["psql", "timeout", "sudo"];
 
 /// The start of every script kit runs on a host: `/`, which every user may enter, so psql run
 /// as another user does not warn on stderr that it cannot enter the login's home.
@@ -774,7 +789,7 @@ fn host_checks(
                  or leave out os_user"
             );
         }
-        if let Some(error) = not_found(code, last, host) {
+        if let Some(error) = not_found(code, last, host, &PSQL_NAMES) {
             return Err(error);
         }
         bail!("{host}: psql --version exited with {code}: {last}");
@@ -816,16 +831,20 @@ fn room_on(host: &str, limits: Option<&str>) -> Result<usize> {
     })
 }
 
-/// Exit 3 naming what is missing on `host`, for sh's or timeout's 126 or 127, or sudo's 1 with
-/// `command not found`, from `last`, the last line of the output.
-fn not_found(code: i32, last: &str, host: &str) -> Option<anyhow::Error> {
+/// Exit 3 naming which of `names` is missing on `host`, for sh's or timeout's 126 or 127, or
+/// sudo's 1 with `command not found`, from `last`, the last line of the output.
+fn not_found(code: i32, last: &str, host: &str, names: &[&str]) -> Option<anyhow::Error> {
     let sudo = code == 1 && last.starts_with("sudo") && last.ends_with("command not found");
     if !matches!(code, 126 | 127) && !sudo {
         return None;
     }
-    let names = ["psql", "timeout", "sudo"];
-    let name = names.into_iter().find(|name| last.contains(name));
-    let name = name.unwrap_or("psql, timeout or sudo");
+    let name = match names.iter().find(|name| last.contains(*name)) {
+        Some(name) => name.to_string(),
+        None => match names.split_last() {
+            Some((final_name, rest)) => format!("{} or {final_name}", rest.join(", ")),
+            None => "a program".into(),
+        },
+    };
     Some(missing(format!("{name} not found on {host}: {last}")))
 }
 

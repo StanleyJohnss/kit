@@ -1,8 +1,9 @@
 //! `kit db query --sqlite`: reads a SQLite database as `kit db query` reads PostgreSQL, the
 //! statements split at `;` in one read-only transaction, the output saved and its first and last
 //! lines printed. Nothing can write, in three layers. Before anything runs, kit's lexer refuses
-//! what could open or write another file, run a program or SQL kit cannot read, or lift the
-//! read-only setting (`guard`). The file opens read-only, never immutable, with `query_only` on.
+//! what could open or write another file, load code or lift the read-only setting (`guard`),
+//! and for a host's sqlite3 shell its commands and its functions that touch files or run SQL
+//! text (`shell_guard`). The file opens read-only, never immutable, with `query_only` on.
 //! SQLite's own authorizer, which sees each statement as SQLite parsed it, refuses ATTACH,
 //! DETACH (VACUUM INTO attaches its new file), a PRAGMA that sets a value and the functions that
 //! touch files or run SQL text, and the limit of attached databases is 0. On this machine kit
@@ -52,20 +53,29 @@ const QUERY_PRAGMAS: &[&str] = &[
 /// The pragmas refused without a value too: they checkpoint, vacuum or analyze.
 const DENIED_PRAGMAS: &[&str] = &["incremental_vacuum", "optimize", "wal_checkpoint"];
 
-/// The functions refused: they load code, read or write files or run SQL text. Only the sqlite3
-/// shell has most of them (`fsdir` is its table of files).
-const DENIED_FUNCTIONS: &[&str] = &[
-    "edit",
-    "eval",
-    "fsdir",
-    "fts3_tokenizer",
-    "load_extension",
-    "readfile",
-    "sha3_query",
-    "writefile",
-    "zipfile",
-    "zipfile_cds",
-];
+/// The functions refused on every path: they load code.
+const DENIED_FUNCTIONS: &[&str] = &["fts3_tokenizer", "load_extension"];
+
+/// The sqlite3 shell's functions that read or write files or run SQL text (`fsdir` is its table
+/// of files): the text check refuses them only when the shell reads, since SQLite and Python
+/// have none of them, and the authorizers deny them too.
+const SHELL_FUNCTIONS: &[&str] =
+    &["edit", "eval", "fsdir", "readfile", "sha3_query", "writefile", "zipfile", "zipfile_cds"];
+
+/// The exit of a host's reader for a path that is missing, not a file or unreadable, after an
+/// `Error: PATH: WHY` line: kit exits 2 with it, as on this machine.
+const PATH_EXIT: i32 = 66;
+
+/// The Python reader's exit when its SQLite is older than 3.8.0, which has no `query_only`.
+const OLD_EXIT: i32 = 69;
+
+/// POSIX sh that checks the path, its `$1`, as kit does on this machine, then runs the rest of
+/// its words with the path last; else it prints `Error: PATH: WHY` and exits `PATH_EXIT`.
+const SHELL_CHECK: &str = "p=$1; shift; if [ ! -e \"$p\" ]; then m='No such file or directory \
+                           (os error 2)'; elif [ ! -f \"$p\" ]; then m='not a file'; elif [ ! \
+                           -r \"$p\" ]; then m='Permission denied (os error 13)'; else exec \
+                           \"$@\" \"$p\"; fi; printf 'Error: %s: %s\\n' \"$p\" \"$m\" >&2; \
+                           exit 66";
 
 /// More words refused outside strings and comments, and why: ATTACH and DETACH, VACUUM, whose
 /// INTO writes a new file even from a read-only connection, and `pragma_optimize`, the table form
@@ -79,6 +89,9 @@ const DENIED_WORDS: &[(&str, &str)] = &[
 
 /// The Python program that reads on a host (see the module's comment).
 const PYTHON: &str = include_str!("sqlite.py");
+
+/// How long the busy handler sleeps between two tries for a lock.
+const LOCK_STEP: Duration = Duration::from_millis(20);
 
 /// The longest the check for python3 and sqlite3 may take on a host.
 const PROBE_SECONDS: u64 = 5;
@@ -113,8 +126,9 @@ struct Outcome {
 
 /// The SQLite database to read, or None for PostgreSQL: `--sqlite`, else `[db] sqlite` unless a
 /// flag of PostgreSQL (`--container`, `--database`, `--user`, `--scratch`) is given. The host is
-/// `--host`, else `host` in `[db]`, with `os_user` as for psql. `[db] sqlite` with `container`,
-/// `database` or `user` exits 2 for any query, as `--sqlite` with their flags does in clap.
+/// `--host`, else, for `[db] sqlite` only, `host` in `[db]`, with `os_user` as for psql.
+/// `[db] sqlite` with `container`, `database` or `user` exits 2 unless `--scratch` is given, as
+/// `--sqlite` with their flags does in clap.
 pub(super) fn wanted(ctx: &Ctx, args: &QueryArgs) -> Result<Option<Sqlite>> {
     if args.scratch.is_some() {
         return Ok(None);
@@ -146,14 +160,15 @@ pub(super) fn wanted(ctx: &Ctx, args: &QueryArgs) -> Result<Option<Sqlite>> {
     {
         return Err(usage("kit.toml: [db] os_user needs host in [db]"));
     }
-    let flagged = args.host.is_some();
-    let host = db.and_then(|db| db.host.as_ref()).filter(|_| !flagged);
-    let host = super::setting(args.host.clone(), host, "host")?;
-    let os_user = db.and_then(|db| db.os_user.as_ref()).filter(|_| !flagged);
-    let os_user = super::setting(args.os_user.clone(), os_user, "os_user")?;
-    if os_user.is_some() && host.is_none() {
-        return Err(usage("--os-user needs a host: give --host, or host in [db]"));
-    }
+    // `host` and `os_user` in [db] go with its `sqlite`: an explicit --sqlite is read on this
+    // machine unless --host is given.
+    let keys = db.filter(|_| args.sqlite.is_none());
+    let (host, os_user) = super::host_and_os_user(
+        args.host.clone(),
+        args.os_user.clone(),
+        keys,
+        args.host.is_some(),
+    )?;
     if host.is_some() && !path.starts_with('/') {
         return Err(usage(format!("{source}: {path}: on a host the path must be absolute")));
     }
@@ -203,6 +218,7 @@ fn locally(
     if !path.is_file() {
         return Err(usage(format!("{}: not a file", given.display())));
     }
+    fs::File::open(&path).map_err(|error| usage(format!("{}: {error}", given.display())))?;
     let signals = process::Signals::catch();
     let stem = format!("{}-{}", stem(label, "sqlite"), stamp(false));
     let (log, file, unstarted) = open_out(ctx.project.as_ref(), args.out.as_deref(), "db", &stem)?;
@@ -268,14 +284,7 @@ fn read(path: &Path, statements: &[&str], end: Instant, out: &mut impl Write) ->
         }
     };
     for (at, statement) in statements.iter().enumerate() {
-        let left = end.saturating_duration_since(Instant::now());
-        let error = match db.busy_timeout(left).map_err(Stopped::Sqlite) {
-            Ok(()) => match rows(&db, statement, out) {
-                Ok(()) => continue,
-                Err(error) => error,
-            },
-            Err(error) => error,
-        };
+        let Err(error) = rows(&db, statement, out) else { continue };
         match error {
             Stopped::Io(error) => return Err(error.into()),
             Stopped::Sqlite(error) => {
@@ -306,17 +315,28 @@ impl From<std::io::Error> for Stopped {
     }
 }
 
-/// The connection: read-only, never immutable, `query_only` on, no checkpoint when it closes,
-/// no attached database, then BEGIN, the authorizer and the progress handler.
+/// The connection: read-only, never immutable, a busy handler, `query_only` on, no checkpoint
+/// when it closes, no attached database, then BEGIN, the authorizer and the progress handler.
+/// The busy handler waits for a lock in steps of `LOCK_STEP` and gives up at `end` or on a
+/// signal, which SQLite's own busy timeout would sleep through.
 fn open(path: &Path, end: Instant) -> rusqlite::Result<Connection> {
     let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
     let mut db = Connection::open_with_flags(path, flags)?;
     db.set_db_config(rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)?;
-    db.busy_timeout(end.saturating_duration_since(Instant::now()))?;
+    db.busy_handler(Some(move |_| {
+        let left = end.saturating_duration_since(Instant::now());
+        if left.is_zero() || process::interrupted() != 0 {
+            return false;
+        }
+        std::thread::sleep(left.min(LOCK_STEP));
+        true
+    }))?;
     db.execute_batch("PRAGMA query_only=1")?;
     let on: i64 = db.query_row("PRAGMA query_only", [], |row| row.get(0))?;
     if on != 1 {
-        return Err(rusqlite::Error::InvalidQuery);
+        let message = "could not make the session read-only (query_only did not take)";
+        let code = rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_ERROR);
+        return Err(rusqlite::Error::SqliteFailure(code, Some(message.into())));
     }
     db.set_limit(Limit::SQLITE_LIMIT_ATTACHED, 0)?;
     db.execute_batch("BEGIN")?;
@@ -327,8 +347,8 @@ fn open(path: &Path, end: Instant) -> rusqlite::Result<Connection> {
 }
 
 /// SQLite's authorizer: refuses ATTACH and DETACH, a PRAGMA with a value other than a reading
-/// one's, the pragmas of `DENIED_PRAGMAS` and the functions of `DENIED_FUNCTIONS`, and any
-/// action rusqlite cannot name.
+/// one's, the pragmas of `DENIED_PRAGMAS`, the functions of `DENIED_FUNCTIONS` and
+/// `SHELL_FUNCTIONS`, and any action rusqlite cannot name.
 fn authorize(context: AuthContext<'_>) -> Authorization {
     let denied = match context.action {
         AuthAction::Attach { .. } | AuthAction::Detach { .. } | AuthAction::Unknown { .. } => true,
@@ -338,7 +358,8 @@ fn authorize(context: AuthContext<'_>) -> Authorization {
                 || (pragma_value.is_some() && !QUERY_PRAGMAS.contains(&name.as_str()))
         }
         AuthAction::Function { function_name } => {
-            DENIED_FUNCTIONS.contains(&function_name.to_ascii_lowercase().as_str())
+            let name = function_name.to_ascii_lowercase();
+            DENIED_FUNCTIONS.contains(&name.as_str()) || SHELL_FUNCTIONS.contains(&name.as_str())
         }
         _ => false,
     };
@@ -373,8 +394,13 @@ fn field(value: ValueRef<'_>) -> String {
         ValueRef::Real(real) => python_repr(real),
         ValueRef::Text(text) => String::from_utf8_lossy(text).into_owned(),
         ValueRef::Blob(blob) => {
-            let hex: String = blob.iter().map(|byte| format!("{byte:02x}")).collect();
-            format!("\\x{hex}")
+            use std::fmt::Write as _;
+            let mut hex = String::with_capacity(2 + 2 * blob.len());
+            hex.push_str("\\x");
+            for byte in blob {
+                let _ = write!(hex, "{byte:02x}");
+            }
+            hex
         }
     }
 }
@@ -446,6 +472,10 @@ fn on_host(
     let file = tools::on_path("ssh")
         .ok_or_else(|| missing(format!("ssh is not on PATH: {}", super::install_hint("ssh"))))?;
     let (reader, took) = probe(&file, host, os_user, label, args.timeout, end)?;
+    if let Reader::Shell = reader {
+        shell_guard(statements)
+            .map_err(|problem| usage(format!("kit runs only reads: {problem}")))?;
+    }
     let seconds = seconds_left(end);
     let (words, body) = match reader {
         Reader::Python => {
@@ -492,16 +522,30 @@ fn on_host(
     };
     report(ctx, &outcome, label, args.timeout)?;
     let name = reader.name();
+    // The reader's own error line, which a row cannot stand in for: it ends a run that exited
+    // with the reader's code.
+    let own = last.strip_prefix("Error: ");
+    let locked = last.contains("database is locked")
+        && match reader {
+            Reader::Python => last.starts_with("Error: statement "),
+            Reader::Shell => ["Error:", "Runtime error", "Parse error"]
+                .iter()
+                .any(|start| last.starts_with(start)),
+        };
     match (status, exit) {
         (_, Some(0)) => Ok(()),
-        _ if last.contains("database is locked") => bail!(
+        (_, Some(1)) if locked => bail!(
             "{label}: the database stayed locked past --timeout ({}s): another connection holds \
              its lock",
             args.timeout
         ),
+        (_, Some(PATH_EXIT)) if own.is_some() => Err(usage(own.unwrap_or_default().to_owned())),
+        (_, Some(OLD_EXIT)) if own.is_some() => {
+            Err(missing(format!("{host}: {}", own.unwrap_or_default())))
+        }
         _ if timed_out => bail!("{label}: {name} on {host} stopped after {}s", args.timeout),
         (_, Some(255)) => bail!("{label}: ssh exited with 255: no connection or login to {host}"),
-        (_, Some(code)) => match missing_on(code, &last, host) {
+        (_, Some(code)) => match super::not_found(code, &last, host, &HOST_NAMES) {
             Some(error) => Err(error),
             None => bail!("{label}: {name} on {host} exited with {code}"),
         },
@@ -544,7 +588,7 @@ fn probe(
         );
     }
     if code != 0 {
-        if let Some(error) = missing_on(code, last, host) {
+        if let Some(error) = super::not_found(code, last, host, &HOST_NAMES) {
             return Err(error);
         }
         bail!("{host}: the check for python3 and sqlite3 exited with {code}: {last}");
@@ -560,18 +604,8 @@ fn probe(
     }
 }
 
-/// Exit 3 naming what is missing on `host`, for sh's or timeout's 126 or 127, or sudo's 1 with
-/// `command not found`, from `last`, the last line of the output.
-fn missing_on(code: i32, last: &str, host: &str) -> Option<anyhow::Error> {
-    let sudo = code == 1 && last.starts_with("sudo") && last.ends_with("command not found");
-    if !matches!(code, 126 | 127) && !sudo {
-        return None;
-    }
-    let names = ["python3", "sqlite3", "timeout", "sudo"];
-    let name = names.into_iter().find(|name| last.contains(name));
-    let name = name.unwrap_or("python3, sqlite3, timeout or sudo");
-    Some(missing(format!("{name} not found on {host}: {last}")))
-}
+/// What a SQLite read needs on a host, as `not_found` names them.
+const HOST_NAMES: [&str; 4] = ["python3", "sqlite3", "timeout", "sudo"];
 
 /// The Python reader's stdin: its arguments as base64 JSON in `ARGS`, then the program.
 fn python(sqlite: &Sqlite, statements: &[&str], seconds: u64) -> Result<String> {
@@ -581,7 +615,7 @@ fn python(sqlite: &Sqlite, statements: &[&str], seconds: u64) -> Result<String> 
         "seconds": seconds,
         "query_pragmas": QUERY_PRAGMAS,
         "denied_pragmas": DENIED_PRAGMAS,
-        "denied_functions": DENIED_FUNCTIONS,
+        "denied_functions": ([DENIED_FUNCTIONS, SHELL_FUNCTIONS].concat()),
     });
     let encoded = base64::engine::general_purpose::STANDARD.encode(serde_json::to_vec(&args)?);
     let lines: Vec<&str> = encoded
@@ -592,15 +626,15 @@ fn python(sqlite: &Sqlite, statements: &[&str], seconds: u64) -> Result<String> 
     Ok(format!("ARGS = \"\"\"\n{}\n\"\"\"\n{PYTHON}", lines.join("\n")))
 }
 
-/// The sqlite3 shell's words: safe mode, read-only, the first error ends the run, a header and
-/// tabs between the fields, NULL empty; `.timeout` waits for a lock, `query_only` and BEGIN
-/// before the SQL, which it reads from stdin.
+/// The sqlite3 shell's words, after `SHELL_CHECK` of the path: safe mode, read-only, the first
+/// error ends the run, a header and tabs between the fields, NULL empty; `.timeout` waits for a
+/// lock, `query_only` and BEGIN before the SQL, which it reads from stdin.
 fn shell_words(path: &str, seconds: u64) -> Vec<String> {
     // A second before the `timeout`s send SIGINT, so a lock ends with SQLite's error.
     let wait = format!(".timeout {}", (seconds * 1000).saturating_sub(1000).max(500));
-    let words = ["sqlite3", "-safe", "-readonly", "-batch", "-bail", "-header"];
-    let words = words.into_iter().chain(["-separator", "\t", "-nullvalue", ""]);
-    let words = words.chain(["-cmd", &wait, "-cmd", "PRAGMA query_only=1", "-cmd", "BEGIN", path]);
+    let words = ["sh", "-c", SHELL_CHECK, "sh", path, "sqlite3", "-safe", "-readonly", "-batch"];
+    let words = words.into_iter().chain(["-bail", "-header", "-separator", "\t", "-nullvalue", ""]);
+    let words = words.chain(["-cmd", &wait, "-cmd", "PRAGMA query_only=1", "-cmd", "BEGIN"]);
     words.map(str::to_owned).collect()
 }
 
@@ -642,9 +676,8 @@ enum Token {
 }
 
 /// The statements of the SQL, without their `;` and those of only whitespace and comments, or
-/// why kit refuses the SQL: a NUL byte; a line, or a statement, that starts with `.`, which the
-/// sqlite3 shell would run as one of its commands; and, outside strings and comments, the words
-/// of `DENIED_WORDS` and `DENIED_FUNCTIONS` and a PRAGMA that sets a value or is denied.
+/// why kit refuses the SQL: a NUL byte and, outside strings and comments, the words of
+/// `DENIED_WORDS` and `DENIED_FUNCTIONS` and a PRAGMA that sets a value or is denied.
 pub(super) fn guard(sql: &str) -> Result<Vec<&str>, String> {
     if sql.contains('\0') {
         return Err("the SQL has a NUL byte".into());
@@ -656,9 +689,7 @@ pub(super) fn guard(sql: &str) -> Result<Vec<&str>, String> {
             return Err(format!("{word} {why}; kit refuses the word outside strings"));
         }
         if DENIED_FUNCTIONS.contains(&word.as_str()) {
-            return Err(format!(
-                "{word} could load code, read or write files or run SQL kit cannot read"
-            ));
+            return Err(format!("{word} could load code"));
         }
         if word == "pragma" {
             pragma(&tokens[at + 1..])?;
@@ -672,21 +703,35 @@ pub(super) fn guard(sql: &str) -> Result<Vec<&str>, String> {
     let mut statements = Vec::new();
     for end in ends.chain([sql.len()]) {
         let statement = &sql[from..end];
-        // Each line of the SQL, and each statement's first one, which the sqlite3 shell reads
-        // as a line of its own (`shell_input`).
-        if let Some(line) = statement.lines().find(|line| line.trim_start().starts_with('.')) {
-            return Err(format!(
-                "{:?} starts with ., a sqlite3 shell command; kit refuses such a line anywhere, \
-                 strings and comments too",
-                line.trim()
-            ));
-        }
         if blank(statement.as_bytes()) < statement.len() {
             statements.push(statement);
         }
         from = end + 1;
     }
     Ok(statements)
+}
+
+/// What only the sqlite3 shell would run in `statements`, which `guard` passed: a line, each
+/// statement's first among them (`shell_input`), that starts with `.`, one of its commands, and,
+/// outside strings and comments, the words of `SHELL_FUNCTIONS`.
+fn shell_guard(statements: &[&str]) -> Result<(), String> {
+    for statement in statements {
+        if let Some(line) = statement.lines().find(|line| line.trim_start().starts_with('.')) {
+            return Err(format!(
+                "{:?} starts with ., a sqlite3 shell command; kit refuses such a line anywhere \
+                 when the shell reads, strings and comments too",
+                line.trim()
+            ));
+        }
+        for token in tokens(statement)? {
+            if let Token::Word(word) = token
+                && SHELL_FUNCTIONS.contains(&word.as_str())
+            {
+                return Err(format!("{word} could read or write files or run SQL kit cannot read"));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Refuses the PRAGMA whose tokens after the word `pragma` are `rest`: `[SCHEMA.]NAME`, then `=`
@@ -711,9 +756,9 @@ fn pragma(rest: &[Token]) -> Result<(), String> {
     Ok(())
 }
 
-/// SQLite's whitespace.
+/// SQLite's whitespace (`sqlite3Isspace`), the vertical tab among it.
 fn space(byte: u8) -> bool {
-    matches!(byte, b' ' | b'\t' | b'\n' | b'\x0c' | b'\r')
+    matches!(byte, b' ' | b'\t' | b'\n' | b'\x0b' | b'\x0c' | b'\r')
 }
 
 /// The length of the whitespace and comments at the start of `rest`.
@@ -837,10 +882,16 @@ mod tests {
     }
 
     /// VACUUM INTO, which writes a new file even from a read-only connection, is refused before
-    /// anything runs, however it is spelled, and SQLite's authorizer refuses it past the check.
+    /// anything runs, however it is spelled, and SQLite's authorizer refuses it past the check;
+    /// so is a PRAGMA that sets a value after a vertical tab, which SQLite reads as whitespace.
     #[test]
     fn vacuum_into_is_refused() {
-        for sql in ["VACUUM INTO '/tmp/x.db'", "select 1;/* x */ VaCuUm\n\"main\" INTO 'x'"] {
+        let refused = [
+            "VACUUM INTO '/tmp/x.db'",
+            "select 1;/* x */ VaCuUm\n\"main\" INTO 'x'",
+            "PRAGMA query_only \x0b= 0",
+        ];
+        for sql in refused {
             assert!(guard(sql).is_err(), "passed: {sql}");
         }
         let (dir, path) = database("vacuum");
