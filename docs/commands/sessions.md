@@ -327,7 +327,8 @@ its own:
   before. The last lines count the entries left out before and after, with the `--from` that
   shows them. `--entry N` prints one entry whole and takes no `--tail` or `--from`; with
   `--in` it prints the entry when it is of one of those parts, else the line `entry 161 is of
-  part commands, not of --in prompts`, and exits 0 either way.
+  part commands, not of --in prompts`, and exits 0 either way; its `--json` adds `filtered`,
+  the entry's part when `--in` left it out, else null.
 - `--subagents` lists a Claude session's subagents instead: one line per file under
   `<session>/subagents/` (workflows' folders included) in the order they started, with its id,
   the `agentType` and `description` of its `agent-<id>.meta.json`, its entries and its first

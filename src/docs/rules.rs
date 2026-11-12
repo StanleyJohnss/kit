@@ -50,6 +50,8 @@ struct Matched {
 
 #[derive(Serialize)]
 struct ForReport {
+    /// The project's `[[docs.rule]]` count.
+    rules: usize,
     files: usize,
     sections: Vec<Applies>,
     shown: Option<show::Report>,
@@ -58,18 +60,18 @@ struct ForReport {
 pub fn run(ctx: &Ctx, args: ForArgs) -> Result<()> {
     let docs = Docs::new(ctx, &args.common)?;
     let rules: &[Rule] = ctx.project.as_ref().map_or(&[], |project| &project.config.docs.rule);
-    let files: Vec<String> = match args.changed {
-        true => crate::test::changed(&docs.root, args.base.as_deref())?.2,
-        false => args.paths.iter().map(|path| docs.relative(path)).collect(),
-    };
-    // A project without rules ties no docs to paths: nothing about the arguments is wrong.
+    // A project without rules ties no docs to paths, whatever the files: no diff to compute.
     if rules.is_empty() {
         if ctx.json {
-            return print_json(&ForReport { files: files.len(), sections: vec![], shown: None });
+            return print_json(&serde_json::json!({ "rules": 0, "sections": [] }));
         }
         println!("no [[docs.rule]] in kit.toml: this project ties no docs to paths");
         return Ok(());
     }
+    let files: Vec<String> = match args.changed {
+        true => crate::test::changed(&docs.root, args.base.as_deref())?.2,
+        false => args.paths.iter().map(|path| docs.relative(path)).collect(),
+    };
     let mut library = Library::default();
     let mut found: Vec<(Target, Applies)> = Vec::new();
     for rule in rules {
@@ -125,7 +127,7 @@ pub fn run(ctx: &Ctx, args: ForArgs) -> Result<()> {
         false => None,
     };
     if ctx.json {
-        return print_json(&ForReport { files: files.len(), sections, shown });
+        return print_json(&ForReport { rules: rules.len(), files: files.len(), sections, shown });
     }
     Ok(())
 }
