@@ -362,7 +362,9 @@ e2e ok 95.4s runtime/kit/test/20261029-200418/e2e.log
   it was, as when the tested files are committed during the run, so `kit pr merge` and
   `--plan` count the run for it), `tree` (`clean`, or
   `dirty` with the start of `code`, or
-  `dirty, changed during the run` when the files changed while the stages ran), `code`
+  `dirty, changed during the run` when the files changed while the stages ran, or when git
+  could not hash the tree after them, unless it could not before them either and HEAD did not
+  move), `code`
   (the git tree of the same code, above; left out for a tree that changed during the run), the
   `selection` (`pick`: `changed`, `all`, `rerun-failed`, `stage` or `unaffected`, `profile`,
   `base`), `required` (the

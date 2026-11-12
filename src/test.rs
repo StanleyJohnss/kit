@@ -1211,7 +1211,7 @@ fn remember(
     root: &Path,
     project: &str,
     on: Option<&str>,
-    mut before: checks::State,
+    before: checks::State,
     args: &Args,
     all: &[Stage],
     picked: &[&Stage],
@@ -1219,10 +1219,7 @@ fn remember(
 ) {
     // Without stages nothing ran, so the tree is the one `before` read.
     let (head, tree, code) = match on.is_none() && !results.is_empty() {
-        true => {
-            let after = before.again(root).ok();
-            ran_on(before, after)
-        }
+        true => ran_on(before, checks::state(root, false).ok()),
         false => (before.head, before.tree, before.code),
     };
     let selection = checks::Selection {
@@ -1266,13 +1263,12 @@ fn remember(
 /// committed. A code that changed, or that git could not tell after a commit, is not the one
 /// the stages saw: the run counts as dirty, with no code.
 fn ran_on(before: checks::State, after: Option<checks::State>) -> (String, String, Option<String>) {
+    // Without a code, only an unmoved HEAD tells that nothing changed.
+    let kept = |after: &checks::State| {
+        after.code == before.code && (after.code.is_some() || after.head == before.head)
+    };
     match after {
-        Some(after) if after.code.is_some() && after.code == before.code => {
-            (after.head, after.tree, after.code)
-        }
-        Some(after) if after.head == before.head && after.code == before.code => {
-            (before.head, before.tree, before.code)
-        }
+        Some(after) if kept(&after) => (after.head, after.tree, after.code),
         _ => (before.head, "dirty, changed during the run".to_owned(), None),
     }
 }
@@ -2135,21 +2131,10 @@ mod tests {
 
     #[test]
     fn a_commit_during_a_run_keeps_its_pass_only_when_it_keeps_the_code() {
-        let dir = std::env::temp_dir().join(format!("kit-test-commit-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
-        let git = |args: &[&str]| {
-            let identity = ["-c", "user.name=kit", "-c", "user.email=kit@localhost"];
-            let output = Command::new("git")
-                .args(identity)
-                .args(["-c", "commit.gpgsign=false"])
-                .args(args)
-                .current_dir(&dir)
-                .output()
-                .unwrap();
-            assert!(output.status.success(), "git {args:?}");
-            String::from_utf8_lossy(&output.stdout).trim().to_owned()
-        };
+        // Removed when dropped, also after a failed assert.
+        let temp = TempHome::new("commit").unwrap();
+        let dir = temp.0.clone();
+        let git = |args: &[&str]| crate::task::tests::run(&dir, args);
         git(&["init", "-q", "-b", "main"]);
         fs::write(dir.join("a.rs"), "1\n").unwrap();
         git(&["add", "a.rs"]);
@@ -2158,14 +2143,13 @@ mod tests {
         // with `edit` a.rs changes first. Whether `kit pr merge` takes the pass on the new head.
         let merges = |test: &str, edit: bool| {
             fs::write(dir.join(test), "test\n").unwrap();
-            let mut before = checks::state(&dir, false).unwrap();
+            let before = checks::state(&dir, false).unwrap();
             if edit {
                 fs::write(dir.join("a.rs"), "2\n").unwrap();
             }
             git(&["add", "-A"]);
             git(&["commit", "-q", "-m", test]);
-            let after = before.again(&dir).ok();
-            let (head, tree, code) = ran_on(before, after);
+            let (head, tree, code) = ran_on(before, checks::state(&dir, false).ok());
             let run = checks::Run {
                 time: "20261112T120000Z".into(),
                 machine: "box".into(),
@@ -2188,7 +2172,6 @@ mod tests {
         };
         assert!(merges("a_test.rs", false));
         assert!(!merges("b_test.rs", true));
-        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

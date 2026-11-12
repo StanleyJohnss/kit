@@ -115,49 +115,37 @@ pub struct State {
     /// The git tree of its content as git would commit it (see `code`); None when git cannot
     /// write it, as with an untracked file it cannot read.
     pub code: Option<String>,
-    /// The copy of the index `code` was written in, which `again` starts from.
-    index: Option<Index>,
 }
 
 impl State {
     /// HEAD with `code`, its tree, as on a host that runs on HEAD's tree exactly.
     pub fn clean(head: String, code: Option<String>) -> State {
-        State { head, tree: CLEAN.to_owned(), code, index: None }
-    }
-
-    /// The worktree's state now, its code written in this state's copy of the index, so the
-    /// modified and untracked files hashed for this state are hashed again only when they
-    /// changed since.
-    pub fn again(&mut self, root: &Path) -> Result<State> {
-        read(root, false, self.index.take())
+        State { head, tree: CLEAN.to_owned(), code }
     }
 }
 
 /// The state of the worktree at `root`. A code git cannot write leaves the state dirty with no
-/// code, so the run is still recorded, and with `warn` prints why on stderr.
+/// code, so the run is still recorded, and with `warn` prints why on stderr. The code is
+/// compared with the tree of the HEAD read first, so a commit that lands meanwhile does not
+/// make the old HEAD look clean with the new code.
 pub fn state(root: &Path, warn: bool) -> Result<State> {
-    read(root, warn, None)
-}
-
-/// `state`, with the code written in `index` when given.
-fn read(root: &Path, warn: bool, index: Option<Index>) -> Result<State> {
     let head = git(root, &["rev-parse", "HEAD"])?;
-    let (code, index) = match code(root, index) {
-        Ok(found) => found,
+    let code = match code(root) {
+        Ok(code) => code,
         Err(error) => {
             if warn {
                 let what = "the run counts as one on a dirty tree and no stage is reused";
                 let _ = writeln!(std::io::stderr(), "kit: warning: {error:#}; {what}");
             }
             let tree = "dirty, code unknown".to_owned();
-            return Ok(State { head, tree, code: None, index: None });
+            return Ok(State { head, tree, code: None });
         }
     };
-    let tree = match git(root, &["rev-parse", "HEAD^{tree}"])? == code {
+    let tree = match git(root, &["rev-parse", &format!("{head}^{{tree}}")])? == code {
         true => CLEAN.to_owned(),
         false => format!("dirty {}", &code[..12.min(code.len())]),
     };
-    Ok(State { head, tree, code: Some(code), index: Some(index) })
+    Ok(State { head, tree, code: Some(code) })
 }
 
 /// A temporary copy of the index, removed when dropped.
@@ -170,18 +158,17 @@ impl Drop for Index {
 }
 
 /// The git tree of the worktree at `root` as git would commit it: HEAD with every staged,
-/// unstaged and untracked file git does not ignore, written by `git add -A` into `index`, or
-/// into a new copy of the real index, so the real index stays as it is and files whose entries
-/// match are not hashed again. The blobs and tree it writes stay in the repository as loose
-/// objects, since later runs diff their code against this one to carry passes; `git gc`
-/// prunes them once they expire.
-fn code(root: &Path, index: Option<Index>) -> Result<(String, Index)> {
-    let fresh = index.is_none();
-    let temp = index.unwrap_or_else(|| {
-        let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
-        let nanos = stamp.unwrap_or_default().subsec_nanos();
-        Index(std::env::temp_dir().join(format!("kit-index-{}-{nanos}", std::process::id())))
-    });
+/// unstaged and untracked file git does not ignore, written by `git add -A` into a copy of the
+/// index that lives only for this call, so the real index stays as it is and unchanged files
+/// are not hashed again. The blobs and tree it writes stay in the repository as loose objects,
+/// since later runs diff their code against this one to carry passes; `git gc` prunes them
+/// once they expire.
+fn code(root: &Path) -> Result<String> {
+    let index = git(root, &["rev-parse", "--path-format=absolute", "--git-path", "index"])?;
+    let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+    let nanos = stamp.unwrap_or_default().subsec_nanos();
+    let temp =
+        Index(std::env::temp_dir().join(format!("kit-index-{}-{nanos}", std::process::id())));
     let with_index = |args: &[&str]| -> Result<String> {
         let output = Command::new("git")
             .args(args)
@@ -201,19 +188,15 @@ fn code(root: &Path, index: Option<Index>) -> Result<(String, Index)> {
         }
         Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned())
     };
-    if fresh {
-        let index = git(root, &["rev-parse", "--path-format=absolute", "--git-path", "index"])?;
-        match fs::copy(&index, &temp.0) {
-            Ok(_) => {}
-            Err(error) if error.kind() == ErrorKind::NotFound => {
-                with_index(&["read-tree", "HEAD"])?;
-            }
-            Err(error) => return Err(error).with_context(|| format!("copying {index}")),
+    match fs::copy(&index, &temp.0) {
+        Ok(_) => {}
+        Err(error) if error.kind() == ErrorKind::NotFound => {
+            with_index(&["read-tree", "HEAD"])?;
         }
+        Err(error) => return Err(error).with_context(|| format!("copying {index}")),
     }
     with_index(&["add", "-A"])?;
-    let tree = with_index(&["write-tree"])?;
-    Ok((tree, temp))
+    with_index(&["write-tree"])
 }
 
 /// The code a check looks at, and what changed in it since another code, for reused and
@@ -281,7 +264,9 @@ impl<'a> Code<'a> {
     /// hash tells whether the stage changed, and `records` reads only runs with the same
     /// kit.toml.
     fn carries(&self, from: &str, project: &str, set: Option<&GlobSet>) -> bool {
-        let (Some(set), Some(files)) = (set, self.changed(from, project)) else { return false };
+        // A stage without globs never carries: no diff to read.
+        let Some(set) = set else { return false };
+        let Some(files) = self.changed(from, project) else { return false };
         !files.iter().any(|file| set.is_match(file))
     }
 }
@@ -437,8 +422,9 @@ pub fn load(root: &Path) -> Result<Vec<Run>> {
 /// `required` do.
 struct Newest<'a> {
     results: Vec<Found<'a>>,
-    /// The project, the stage and its last status.
-    missing: Vec<(&'a str, &'a str, String)>,
+    /// The project, the stage, its last status, and whether that status says nothing of the
+    /// code, so an error note stands for it.
+    missing: Vec<(&'a str, &'a str, String, bool)>,
     /// The newest `error` of each stage with no other record on the head's code, which the
     /// Checks section notes for a rerun.
     errors: Vec<(&'a StageRun, &'a Run)>,
@@ -582,7 +568,7 @@ impl<'a> Tally<'a> {
 /// What the runs say of `sha`'s code `code`: which runs count, those on this code and those on
 /// older code with the same kit.toml, the stages the runs require, what picks each, each
 /// stage's `Tally`, in the order of its first record, with records on older code only for a
-/// required stage, the status each stage last had on this code, and the newest `error` of each
+/// required stage, the record each stage last had on this code, and the newest `error` of each
 /// stage on this code, in the order of the stages' first errors, which the tally leaves out.
 struct Records<'a> {
     /// Whether each of the runs counts.
@@ -590,7 +576,7 @@ struct Records<'a> {
     required: Vec<(&'a str, &'a str)>,
     rules: BTreeMap<(&'a str, &'a str), &'a Rule>,
     tally: Vec<((&'a str, &'a str), Tally<'a>)>,
-    last: BTreeMap<(&'a str, &'a str), String>,
+    last: BTreeMap<(&'a str, &'a str), &'a StageRun>,
     errors: Vec<(&'a StageRun, &'a Run)>,
 }
 
@@ -604,7 +590,7 @@ fn records<'a>(runs: &'a [Run], sha: &str, code: &Code) -> Records<'a> {
         let from = run.code.as_deref();
         source[at] = from.and_then(|from| code.changed(from, &run.project)).is_some_and(same_toml);
     }
-    let mut last: BTreeMap<(&str, &str), String> = BTreeMap::new();
+    let mut last: BTreeMap<(&str, &str), &StageRun> = BTreeMap::new();
     let mut required: Vec<(&str, &str)> = Vec::new();
     let mut rules: BTreeMap<(&str, &str), &Rule> = BTreeMap::new();
     let on_head = runs.iter().zip(&head).filter_map(|(run, &head)| head.then_some(run));
@@ -632,7 +618,7 @@ fn records<'a>(runs: &'a [Run], sha: &str, code: &Code) -> Records<'a> {
         for stage in &run.stages {
             let want = key(run, &stage.name);
             if head {
-                last.insert(want, stage.status.clone());
+                last.insert(want, stage);
                 if stage.status == "error" {
                     let seen =
                         |(stage, run): &&mut (&StageRun, &Run)| key(run, &stage.name) == want;
@@ -710,7 +696,7 @@ pub fn standing_failures<'a>(
 /// that ran.
 fn newest<'a>(runs: &'a [Run], sha: &str, code: &Code, diff: Option<&'a Diff>) -> Newest<'a> {
     let files = diff.map(|diff| &diff.files[..]);
-    let Records { ran, required, rules, tally, mut last, errors } = records(runs, sha, code);
+    let Records { ran, required, rules, tally, last, errors } = records(runs, sha, code);
     let on_head = |run: &Run| on_head(run, sha, code);
     let failed_on = |stage: &StageRun, run: &Run| {
         let head = run.head.get(..7).unwrap_or(&run.head);
@@ -723,6 +709,8 @@ fn newest<'a>(runs: &'a [Run], sha: &str, code: &Code, diff: Option<&'a Diff>) -
         .filter(|(stage, run)| !decided_on_head(&key(run, &stage.name)))
         .collect();
     let mut results: Vec<Found> = Vec::new();
+    // The line of each stage still failing on older code.
+    let mut failing: BTreeMap<(&str, &str), String> = BTreeMap::new();
     for (want, entry) in tally {
         match entry.verdict() {
             Some((stage, run, _)) if on_head(run) => {
@@ -738,7 +726,7 @@ fn newest<'a>(runs: &'a [Run], sha: &str, code: &Code, diff: Option<&'a Diff>) -
             // not run, interrupted, an error), as its results are above, so it does not hide
             // the failure.
             Some((stage, run, _)) => {
-                last.insert(want, failed_on(stage, run));
+                failing.insert(want, failed_on(stage, run));
             }
             None => {}
         }
@@ -753,12 +741,19 @@ fn newest<'a>(runs: &'a [Run], sha: &str, code: &Code, diff: Option<&'a Diff>) -
         .into_iter()
         .filter(|&want| !results.iter().any(|(stage, run, _)| key(run, &stage.name) == want))
         .map(|want| {
-            let last = last.remove(&want).unwrap_or_else(|| "not run".to_owned());
-            let last = match last.as_str() {
-                "targeted" => "passed only its targets, with no --enough".to_owned(),
-                _ => last,
+            let (failed, last) = (failing.remove(&want), last.get(&want));
+            // A last record that neither weighs nor is the agent's decision says nothing of
+            // the code; a failure it does not hide does.
+            let silent = failed.is_none() && last.is_some_and(|&s| !weighs(s) && !decision(s));
+            let status = match (failed, last) {
+                (Some(failed), _) => failed,
+                (None, Some(stage)) if stage.status == "targeted" => {
+                    "passed only its targets, with no --enough".to_owned()
+                }
+                (None, Some(stage)) => stage.status.clone(),
+                (None, None) => "not run".to_owned(),
             };
-            (want.0, want.1, last)
+            (want.0, want.1, status, silent)
         })
         .collect();
     let unrun = diff.map_or_else(Vec::new, |diff| unrun(runs, &ran, diff));
@@ -900,8 +895,8 @@ pub fn lacking(
         }
         if runs.iter().any(|run| on_head(run, sha, code)) {
             return Err(format!(
-                "the kit test runs on {sha} are from a kit that did not record the stages a \
-                 merge needs: run kit test again"
+                "the kit test runs on {sha}'s code are from a kit that did not record the \
+                 stages a merge needs: run kit test again"
             ));
         }
         return Err(format!("no kit test run on {sha}'s code"));
@@ -909,7 +904,9 @@ pub fn lacking(
     let failed = newest.results.iter().filter(|(stage, ..)| failure(stage));
     let failed = failed
         .map(|(stage, run, _)| (run.project.as_str(), stage.name.as_str(), status(stage).into()));
-    let stages = failed.chain(newest.missing).map(|(project, name, status)| Lack {
+    let missing =
+        newest.missing.into_iter().map(|(project, name, status, _)| (project, name, status));
+    let stages = failed.chain(missing).map(|(project, name, status)| Lack {
         project: project.to_owned(),
         stage: Some(name.to_owned()),
         status,
@@ -987,10 +984,9 @@ pub fn section(runs: &[Run], sha: &str, code: &Code, diff: Option<&Diff>) -> Str
         }
         let noted =
             |want: (&str, &str)| errors.iter().any(|(stage, run)| key(run, &stage.name) == want);
-        for (project, name, status) in missing {
+        for (project, name, status, silent) in missing {
             // The note below says it, and a later status that says nothing of the code (cut
             // short, not run, skipped) asks for the same rerun.
-            let silent = matches!(status.as_str(), "error" | "interrupted" | "not run" | "skipped");
             if silent && noted((project, name)) {
                 continue;
             }
