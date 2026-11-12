@@ -277,10 +277,10 @@ recently updated one in any state, and
   a worktree that stays for any reason keeps its servers;
 - removes, once those servers stopped, the worktree's scratch dbs (`kit db scratch`), found by
   the labels kit marked them with, under their locks (waiting up to 60 s in all for the starts
-  and stops of them), with a line `stopped scratch db NAME` each; one land cannot remove gets a
+  and stops of them), which it holds until the worktree is gone, with a line `stopped scratch db NAME` each; one land cannot remove gets a
   line `stays scratch db NAME: another kit db scratch command holds it` or `stays scratch db
   NAME: MESSAGE; finish with docker rm -f -v ID` (in `--json` a step `stays` with `id` when
-  docker listed it), which neither keeps the worktree nor makes the command fail, and its
+  docker listed it; a busy lock of a base docker does not list gets none), which neither keeps the worktree nor makes the command fail, and its
   `--keep` ends it later. docker is asked only when the worktree's mark, which a start writes
   before it creates a base, is in kit's state directory; without docker or an answering daemon
   there are none;

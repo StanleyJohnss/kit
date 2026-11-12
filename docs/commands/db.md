@@ -317,7 +317,9 @@ scratch db: postgresql://acme@127.0.0.1:40575/acme ready after 1.5s, goes at 14:
   replaces the base with an empty one. A base whose container no longer runs, or whose time is
   up, is replaced. A start, a stop and `kit task land` hold the base's lock
   (`scratch/CONTAINER.lock` in kit's state directory) while they change it, so two of them
-  never race on one base; one that waits longer than its `--timeout` for another exits 1.
+  never race on one base; one that waits longer than its `--timeout` for another exits 1. A
+  land holds the locks until the worktree is gone, so a start that waited for one exits 1 with
+  `its worktree ... is gone` before it runs a container.
 - The image is `--image`, else `scratch_image` in `[db]`, else `postgres:18-alpine`. A missing
   image is pulled (`docker pull`); a failed pull exits 1 with docker's message.
 - The port is a free loopback port leased under kit's port lock, as `kit port` leases one,
@@ -335,10 +337,11 @@ scratch db: postgresql://acme@127.0.0.1:40575/acme ready after 1.5s, goes at 14:
   socket, so it never counts. kit tries every 0.1 s and checks every second that the container
   still runs; `--timeout` bounds the whole start, a pull included. Only `the database system is
   starting up` (SQLSTATE 57P03), `too many clients` (53300) and a refused or dropped connection
-  count as not yet; any other
-  error from the server exits 1 at once with its message. A container that exits, a server that
-  refuses the session or takes none in time, a worktree gone once `docker run` returned (a
-  `kit task land` that stopped waiting for the start removed it), or a later step that fails,
+  count as not yet, and a start that runs out of time names the last of those two messages;
+  any other error from the server exits 1 at once with its message. A container that exits, a
+  server that refuses the session or takes none in time, a worktree gone once the server took
+  a session (a `kit task land` that stopped waiting for the start removed it), or a later step
+  that fails,
   exits 1 after the
   container's last 20 log lines on stderr, and the container is removed.
 - A base goes `--keep` after its last start (`30m`, `4h`, `1d`, `1h30m`; 1m to 7d). `start`,
@@ -348,7 +351,7 @@ scratch db: postgresql://acme@127.0.0.1:40575/acme ready after 1.5s, goes at 14:
   scratch db NAME of WORKTREE stays: MESSAGE; finish with docker rm -f -v ID` and the command
   goes on. `ls` and `kit db query --scratch` read and remove nothing. `kit task land` and
   `--drop` remove the bases of the worktree they remove. A start writes the worktree's mark
-  (`scratch/worktree-HASH` in kit's state directory) before `docker run`, and land asks
+  (`scratch/worktree-HASH` in kit's state directory) before it pulls the image, and land asks
   docker only when the mark is there; only a stop or a land removes it, under its lock, once no
   other command holds a lock of the worktree's bases and docker lists none of them.
 
