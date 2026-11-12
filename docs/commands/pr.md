@@ -155,10 +155,11 @@ one place, and `--old-file OLD --new-file NEW` does the same with the text of tw
 too long or too multi-line for an argument. Each of the two files needs the other (exit 2). Both
 forms refuse with exit 2 an `OLD` that is empty, not in the body, or in it more than once, and a
 second `--replace`; the message quotes only the first non-blank line of `OLD`, cut to 60
-characters, says when `OLD` starts with blank lines, and for a miss on a multi-line `OLD` says on
-which line of the body its first line stands. The body's line ending is CRLF when it holds a
-`\r\n` (one edited in the web editor) and LF otherwise; `OLD` and `NEW` are given that ending, and
-only the matched bytes change. A body with mixed endings may not match a multi-line `OLD`. The files lose all their
+characters (an `OLD` of only blank lines whole), says when `OLD` starts with blank lines, and for
+a miss on a multi-line `OLD` says on which line of the body its first line stands. A line break
+of `OLD` matches the body's whether that is CRLF (a body edited in the web editor) or LF, also in
+a body with both; `NEW` takes the ending of the first line break at or after the match, else of
+the last one before it, and only the matched bytes change. The files lose all their
 trailing newlines and carriage returns, as `$(cat FILE)` loses them. `OLD` and `NEW` of
 `--replace` may start with `-`, as a checklist item does (`--replace '- [ ] tests' '- [x]
 tests'`), so an `OLD` or `NEW` that is one of the command's options (`--base`, `--body-file`,

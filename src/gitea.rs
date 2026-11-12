@@ -14,7 +14,7 @@ use serde_json::{Value, json};
 
 use crate::Ctx;
 use crate::output::{missing, print_json, usage};
-use crate::{process, tools};
+use crate::{markdown, process, tools};
 
 /// The Gitea repository of the project's origin.
 pub struct Repo {
@@ -656,52 +656,78 @@ pub fn replaced(
 }
 
 /// `text` cut to its first non-blank line and 60 characters, quoted, for a message; blank lines
-/// before that line are counted, since they are what a near miss often turns on.
+/// before that line are counted, since they are what a near miss often turns on. A text of only
+/// blank lines is quoted as it is.
 fn glimpse(text: &str) -> String {
-    let mut lines = text.trim_end().lines().peekable();
-    let mut blank = 0;
-    while lines.next_if(|line| line.trim().is_empty()).is_some() {
-        blank += 1;
-    }
-    let first = lines.next().unwrap_or_default();
-    let cut: String = first.chars().take(60).collect();
-    let more = cut.len() < first.len() || lines.next().is_some();
-    let dots = if more { "..." } else { "" };
-    let blanks = match blank {
-        0 => String::new(),
-        1 => " (OLD starts with 1 blank line)".to_owned(),
-        n => format!(" (OLD starts with {n} blank lines)"),
+    let quote = |line: &str, more: bool| {
+        let cut: String = line.chars().take(60).collect();
+        let dots = if more || cut.len() < line.len() { "..." } else { "" };
+        format!("{cut:?}{dots}")
     };
-    format!("{cut:?}{dots}{blanks}")
+    if text.trim().is_empty() {
+        return quote(text, false);
+    }
+    let blank = leading_blanks(text);
+    let mut lines = text.trim_end().lines().skip(blank);
+    let first = lines.next().unwrap_or_default();
+    let quoted = quote(first, lines.next().is_some());
+    match blank {
+        0 => quoted,
+        1 => format!("{quoted} (OLD starts with 1 blank line)"),
+        n => format!("{quoted} (OLD starts with {n} blank lines)"),
+    }
 }
 
-/// `body` with the one occurrence of `old` replaced by `new`: the line ending of the body (CRLF
-/// when it holds `\r\n`, else LF) is given to `old` and `new`, so a body Gitea keeps with CRLF
-/// (one edited in the web editor) is found by an `old` with LF, and the reverse. Only the matched
-/// bytes change. A body with mixed endings may not match a multi-line `old`.
+/// How many blank lines `text` starts with.
+fn leading_blanks(text: &str) -> usize {
+    text.lines().take_while(|line| line.trim().is_empty()).count()
+}
+
+/// `body` with the one occurrence of `old` replaced by `new`. A line break matches whether it is
+/// CRLF or LF, so an `old` with LF finds a body Gitea keeps with CRLF (one edited in the web
+/// editor), the reverse, and a body with both. `new` takes the ending of the first line break at
+/// or after the match, else of the last one before it. Only the matched bytes change.
 fn replace_in(body: &str, old: &str, new: &str, number: u64, flag: &str) -> Result<String> {
     if old.is_empty() {
         return Err(usage(format!("{flag}: OLD is empty")));
     }
-    let ending = |text: &str| {
-        let lf = text.replace("\r\n", "\n");
-        if body.contains("\r\n") { lf.replace('\n', "\r\n") } else { lf }
-    };
-    let (old, new) = (ending(old), ending(new));
-    match body.matches(old.as_str()).count() {
+    let old = markdown::with_ending(old, "\n");
+    let lf = markdown::with_ending(body, "\n");
+    match lf.matches(old.as_str()).count() {
         0 => {}
-        1 => return Ok(body.replacen(old.as_str(), &new, 1)),
+        1 => {
+            // Where each byte of `lf` is in `body`: the LF of a CRLF stands at its CR.
+            let bytes = body.as_bytes();
+            let mut at = Vec::with_capacity(lf.len() + 1);
+            let mut i = 0;
+            while i < bytes.len() {
+                at.push(i);
+                i += if bytes[i..].starts_with(b"\r\n") { 2 } else { 1 };
+            }
+            at.push(bytes.len());
+            let from = lf.find(old.as_str()).unwrap_or_default();
+            let (start, end) = (at[from], at[from + old.len()]);
+            let after = body[start..].find('\n').map(|n| start + n);
+            let eol = match after.or_else(|| body[..start].rfind('\n')) {
+                Some(n) if n > 0 && bytes[n - 1] == b'\r' => "\r\n",
+                _ => "\n",
+            };
+            let new = markdown::with_ending(new, eol);
+            return Ok(format!("{}{new}{}", &body[..start], &body[end..]));
+        }
         n => return Err(usage(format!("{flag}: {} is in #{number} {n} times", glimpse(&old)))),
     }
     // The first line of OLD may be there while a later one differs.
-    let blank = old.lines().take_while(|line| line.trim().is_empty()).count();
     let first = old.lines().find(|line| !line.trim().is_empty()).unwrap_or_default().trim();
     let near = (old.contains('\n') && !first.is_empty())
         .then(|| body.lines().position(|line| line.contains(first)))
         .flatten();
     let hint = near.map_or(String::new(), |at| {
-        let rest = if blank == 0 { ", the rest differs" } else { "" };
-        format!(" (its first line is on line {}{rest})", at + 1)
+        let rest = match leading_blanks(&old) {
+            0 => "the rest differs",
+            _ => "the blank lines before it or the rest differ",
+        };
+        format!(" (its first line is on line {}, {rest})", at + 1)
     });
     Err(usage(format!("{flag}: #{number} has no {}{hint}", glimpse(&old))))
 }
@@ -717,5 +743,15 @@ mod tests {
         }
         assert_eq!(slug("a.b", Some("owner/toolkit")).unwrap(), "owner/a.b");
         assert_eq!(slug("o/.x", None).unwrap(), "o/.x");
+    }
+
+    #[test]
+    fn replace_matches_mixed_line_endings() {
+        // A CRLF start (the web editor) with an LF tail (an API edit).
+        let body = "a\r\nb\r\nc\nd\n";
+        let replace = |old: &str, new: &str| replace_in(body, old, new, 1, "--replace");
+        assert_eq!(replace("b\nc", "x\ny").unwrap(), "a\r\nx\r\ny\nd\n");
+        assert_eq!(replace("c\r\nd", "x\ny").unwrap(), "a\r\nb\r\nx\ny\n");
+        assert!(replace("b\nd", "x").is_err());
     }
 }
