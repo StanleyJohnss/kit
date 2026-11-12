@@ -518,7 +518,7 @@ fn project_locks(root: &Path, patterns: &[String]) -> Result<Vec<PathBuf>> {
             paths.push(PathBuf::from(pattern));
             continue;
         }
-        let glob = GlobBuilder::new(pattern).literal_separator(true).build();
+        let glob = GlobBuilder::new(pattern).literal_separator(true).empty_alternates(true).build();
         let glob = glob.map_err(|error| usage(format!("[slots] locks: {error}")))?;
         // Every match lies under the parts before the first wildcard, and no deeper than the
         // pattern unless it has `**`.

@@ -378,7 +378,7 @@ impl<'de> Deserialize<'de> for Globs {
 pub fn glob_set(patterns: &[String]) -> Result<GlobSet, globset::Error> {
     let mut set = GlobSetBuilder::new();
     for pattern in patterns {
-        set.add(GlobBuilder::new(pattern).literal_separator(true).build()?);
+        set.add(GlobBuilder::new(pattern).literal_separator(true).empty_alternates(true).build()?);
     }
     set.build()
 }
@@ -2010,6 +2010,16 @@ fn writable(dir: &Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_empty_alternate_takes_the_name_without_it() {
+        // #300: `{,.studio}` is "nothing or .studio", else the stage misses vite.config.ts and
+        // `kit pr merge` lets the change through unchecked.
+        let set = glob_set(&["frontend/vite{,.studio}.config.ts".to_owned()]).unwrap();
+        for file in ["frontend/vite.config.ts", "frontend/vite.studio.config.ts"] {
+            assert!(touches(Some(&set), &[file.to_owned()]), "{file}");
+        }
+    }
 
     #[test]
     fn stale_runs_are_the_oldest_beyond_keep_and_never_the_current_or_other_names() {
