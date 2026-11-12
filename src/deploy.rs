@@ -2939,20 +2939,23 @@ exit "$code"
         let line = format!("build exited with 3: broken; {} is live", second.name());
         assert_eq!(summary(&built), line);
         assert_eq!(bench.releases(), vec![second.name()]);
+        assert!(!bench.locked());
         // So does a build that exits 0 but leaves only an empty folder to publish, before the
-        // upload: git archive would pack the empty tree, and the switch put it live.
+        // upload: git archive would pack the empty tree, and with no `after` to fail, the
+        // switch would keep it live.
         let hollow = Target {
             build: "rm -rf dist && mkdir -p dist/sub".into(),
             publish: Some("dist".into()),
+            after: String::new(),
             ..bench.target(None)
         };
         let empty = bench.deploy(&hollow, "hollow");
         let failure = "the release would be empty: dist/ holds no file after the build";
         assert_eq!(empty.failure.as_deref(), Some(failure));
         assert!(empty.settled && !empty.switched && empty.release.is_none());
-        assert_eq!(empty.live.as_deref(), Some(second.name().as_str()));
+        assert_eq!(summary(&empty), format!("{failure}; {} is live", second.name()));
+        assert!(fs::read_link(host.join("current")).unwrap().ends_with(second.name()));
         assert_eq!(bench.releases(), vec![second.name()]);
-        assert!(!bench.locked());
         assert!(!bench.locked());
         // A refused lock leaves the outcome unsettled, as whoever holds it may switch, and names
         // what was live when kit asked; nothing goes up.

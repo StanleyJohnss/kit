@@ -66,8 +66,8 @@ removed old release 20261027T110312Z-0c9a7e1
    go instead, under their paths in it, through `git archive --add-file`: a link goes as the
    file it points to, a link to a directory stops the deploy, and a `publish` that is not a
    directory after the build exits 2. A `publish` that holds no file, only empty folders or
-   nothing, stops the deploy before the upload with the live release untouched, as a failed
-   build does. Each file is an argument of git, so a `publish` of more
+   nothing, stops the deploy before the upload as a failed build does, and the live
+   release stays. Each file is an argument of git, so a `publish` of more
    than about 10,000 files can exceed the system's limit on arguments. On the host the archive
    unpacks into `releases/NAME.partial`, which is renamed to `releases/NAME`, where NAME is the
    UTC time and the short SHA, so names sort by the time of the deploy, and the live release is
