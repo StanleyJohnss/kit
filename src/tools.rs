@@ -153,15 +153,41 @@ pub fn is_executable(path: &Path) -> bool {
     path.metadata().is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
 }
 
-/// The version word in `text`: its first word that starts with a digit, such as `2.39.5` in
-/// `git version 2.39.5 (Apple Git-154)` or `18beta1` in `psql (PostgreSQL) 18beta1`, skipping
-/// a range such as `2000-2026` in `ffmpeg version N-118000-g1234 Copyright (c) 2000-2026`.
-/// `kit doctor` prints it and the version checks read it, so both find the same word.
+/// The first line of `text` that holds more than blanks, trimmed: the line `kit doctor` and the
+/// version checks read a version from.
+pub fn first_line(text: &str) -> &str {
+    text.lines().map(str::trim).find(|line| !line.is_empty()).unwrap_or("")
+}
+
+/// The version word in `first_line(text)`, without trailing punctuation (`29.9.2` in `Docker
+/// version 29.9.2, build 1234`): the word after a `version` token when there is one, such as
+/// `2.39.5` in `git version 2.39.5 (Apple Git-154)`, `development` in tea's `Version:
+/// development golang: 1.26.5` or `N-118000-g1234` in a git-master ffmpeg's; else the first
+/// word before any `Copyright` that starts with a digit, such as `18beta1` in `psql
+/// (PostgreSQL) 18beta1`, skipping one whose digits run into a `-`, a range such as
+/// `2000-2026`. `kit doctor` prints it and the version checks read it, so both find the same
+/// word.
 fn version_word(text: &str) -> Option<&str> {
-    text.split_whitespace().find(|word| {
-        let rest = word.trim_start_matches(|c: char| c.is_ascii_digit());
-        rest.len() < word.len() && !rest.starts_with('-')
-    })
+    let words: Vec<&str> = first_line(text).split_whitespace().collect();
+    let token = |word: &str| word.trim_end_matches([':', ',']).eq_ignore_ascii_case("version");
+    if let Some(word) =
+        words.windows(2).find(|pair| token(pair[0])).and_then(|pair| trimmed(pair[1]))
+    {
+        return Some(word);
+    }
+    words
+        .into_iter()
+        .take_while(|word| !word.eq_ignore_ascii_case("copyright"))
+        .find(|word| {
+            let rest = word.trim_start_matches(|c: char| c.is_ascii_digit());
+            rest.len() < word.len() && !rest.starts_with('-')
+        })
+        .and_then(trimmed)
+}
+
+/// `word` without trailing punctuation, None when nothing is left.
+fn trimmed(word: &str) -> Option<&str> {
+    Some(word.trim_end_matches(|c: char| !c.is_alphanumeric())).filter(|word| !word.is_empty())
 }
 
 /// The major and minor version in `text`'s version word, the minor 0 when it has none: `git
@@ -175,7 +201,7 @@ pub fn major_minor(text: &str) -> Option<(u32, u32)> {
     Some((major, parts.next().unwrap_or(0)))
 }
 
-/// The version word in the first line a program prints for `arg`, such as `--version`. A
+/// The version word in the first line, not blank, a program prints for `arg` (`--version`). A
 /// program still running after 5 seconds is killed, with anything it started, and gives None.
 pub fn version(path: &Path, arg: &str) -> Option<String> {
     let mut command = Command::new(path);
@@ -195,7 +221,7 @@ pub fn version(path: &Path, arg: &str) -> Option<String> {
     unsafe { libc::kill(-(child.id() as libc::pid_t), libc::SIGKILL) };
     let _ = child.wait();
     let text = strip_ansi(&String::from_utf8_lossy(&bytes.ok()?));
-    version_word(text.lines().next()?).map(str::to_owned)
+    version_word(&text).map(str::to_owned)
 }
 
 fn strip_ansi(text: &str) -> String {
