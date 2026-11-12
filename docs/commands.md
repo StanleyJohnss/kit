@@ -215,10 +215,13 @@ transcript study AGENTS.md describes.
 
   Stored cookies and localStorage go only to the session hosts: the browsed hosts (the
   target, the servers of `--serve` and `--compare`, every page a steps file opens) and their
-  site family, which for a host of three labels or more that is not an IP address or
-  `localhost` is its parent (the host without its first label) and every host under it, so
-  `app.example.com` takes cookies of `example.com` and `api.example.com`. On a three-label
-  public suffix such as `example.co.uk` the family is the whole suffix. A cookie goes in when
+  site family, which for a host that is not an IP address, `localhost` or itself a public
+  suffix is its registrable domain (a public suffix and one label more, by the Public Suffix
+  List kit carries; a name under no listed suffix takes its last label as one) and every
+  host under it, so `app.example.com` takes cookies of `example.com` and `api.example.com`,
+  while `example.co.uk`, `myapp.vercel.app` and `user.github.io` share none with other
+  sites under their suffix. An IP address, `localhost` and a public suffix such as
+  `github.io` stand alone. A cookie goes in when
   its domain, without the leading dot, is in that set, an origin's localStorage when its host
   is; kit leaves out the others with one warning that counts them. Each
   tab gets the cookies once, before its first page, so a cookie the site renews stays
