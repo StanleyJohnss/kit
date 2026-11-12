@@ -50,7 +50,8 @@ e2e ok 95.4s runtime/kit/test/20261029-200418/e2e.log
   digits, `-` and `_`, and two names that differ only in case exit 2, since their logs would
   be one file on the Mac. `command` is a shell line, run with `sh -c` at the project root, so
   `&&`, variables and redirections work as in the scripts it replaces. `paths` are globs
-  relative to the root: `*` stays within a directory, `**` crosses them, `{a,b}` picks one, and an empty one counts (`vite{,.studio}.config.ts` takes `vite.config.ts` too).
+  relative to the root: `*` stays within a directory, `**` crosses them, `{a,b}` picks one,
+  and an empty one counts (`vite{,.studio}.config.ts` takes `vite.config.ts` too).
   Unlike in .gitignore, a pattern without a slash matches from the root: `*.md` takes only
   top-level files, `**/*.md` takes them all.
   Without `paths` any change picks the stage, and `paths = []` leaves it to `--all`. A change
