@@ -941,12 +941,46 @@ struct Info {
 /// `/proc/PID/stat`.
 #[cfg(target_os = "linux")]
 fn info(pid: i32) -> Option<Info> {
+    let stat = stat(pid)?;
+    Some(Info { zombie: stat.zombie, started: stat.started })
+}
+
+/// The fields of `/proc/PID/stat` kit reads.
+#[cfg(target_os = "linux")]
+pub struct Stat {
+    pub zombie: bool,
+    pub parent: i32,
+    pub group: i32,
+    /// In clock ticks since boot.
+    pub started: u64,
+}
+
+/// Process `pid`'s `/proc/PID/stat`, None when it is gone.
+#[cfg(target_os = "linux")]
+pub fn stat(pid: i32) -> Option<Stat> {
     let text = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-    // The command name in parentheses may hold spaces; the fields after it start at the state.
+    // The command name in parentheses may hold spaces and parentheses; the fields after it
+    // start at the state, then the parent and the group; the start time is the 22nd field.
     let mut fields = text.rsplit_once(')')?.1.split_whitespace();
     let zombie = fields.next()? == "Z";
-    let started = fields.nth(18)?.parse().ok()?;
-    Some(Info { zombie, started })
+    let parent = fields.next()?.parse().ok()?;
+    let group = fields.next()?.parse().ok()?;
+    let started = fields.nth(16)?.parse().ok()?;
+    Some(Stat { zombie, parent, group, started })
+}
+
+/// Every process of the machine with its `/proc/PID/stat`; one that exits meanwhile is left out.
+#[cfg(target_os = "linux")]
+pub fn stats() -> Vec<(i32, Stat)> {
+    let Ok(dir) = fs::read_dir("/proc") else { return Vec::new() };
+    let pids = dir.flatten().filter_map(|entry| entry.file_name().to_str()?.parse::<i32>().ok());
+    pids.filter_map(|pid| Some((pid, stat(pid)?))).collect()
+}
+
+/// The process group of `pid`, or -1 when it is gone.
+pub fn group(pid: i32) -> i32 {
+    // SAFETY: getpgid has no preconditions.
+    unsafe { libc::getpgid(pid) }
 }
 
 /// The state and start time of process `pid`: the start in microseconds since the epoch from

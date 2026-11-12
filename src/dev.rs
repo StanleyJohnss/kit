@@ -506,24 +506,9 @@ fn group_others(_me: i32) -> bool {
 /// with the group it leads, or None when it joined a group it does not lead.
 #[cfg(target_os = "linux")]
 fn strays(me: i32) -> Vec<(i32, Option<i32>)> {
-    let Ok(entries) = fs::read_dir("/proc") else { return Vec::new() };
-    let mut found = Vec::new();
-    for entry in entries.flatten() {
-        let Some(pid) = entry.file_name().to_str().and_then(|name| name.parse::<i32>().ok()) else {
-            continue;
-        };
-        let Ok(stat) = fs::read_to_string(format!("/proc/{pid}/stat")) else { continue };
-        // After the command name in parentheses: the state, the parent and the group.
-        let Some((_, rest)) = stat.rsplit_once(')') else { continue };
-        let mut fields = rest.split_whitespace().skip(1).map(|field| field.parse::<i32>().ok());
-        let (Some(Some(parent)), Some(Some(group))) = (fields.next(), fields.next()) else {
-            continue;
-        };
-        if parent == me && group != me {
-            found.push((pid, (group == pid).then_some(group)));
-        }
-    }
-    found
+    let stats = process::stats().into_iter();
+    let found = stats.filter(|(_, stat)| stat.parent == me && stat.group != me);
+    found.map(|(pid, stat)| (pid, (stat.group == pid).then_some(stat.group))).collect()
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -1144,13 +1129,13 @@ fn stop_port(ctx: &Ctx, port: u16, force: bool) -> Result<()> {
     let (mut names, mut keys) = (BTreeMap::new(), BTreeMap::new());
     for key in process::list(PREFIX)? {
         let Some(record) = process::read(&key)?.filter(Record::running) else { continue };
-        names.insert(record.pgid, key.get(PREFIX.len() + 17..).unwrap_or(&key).to_owned());
+        names.insert(record.pgid, name_of(&key).to_owned());
         keys.insert(record.pgid, key);
     }
     let here = ctx.project.as_ref().map(Project::repo_root);
     let request = port::Request { port, force, here, json: ctx.json };
-    let listeners = listen::listeners(&names)?;
-    let relist = || listen::listeners(&names);
+    let listeners = listen::listeners(&names, Some(port))?;
+    let relist = || listen::listeners(&names, Some(port));
     port::run(&request, listeners, &keys, |key| stop_server(key).map(drop), relist)
 }
 
@@ -1190,7 +1175,7 @@ fn ls(ctx: &Ctx, all: bool) -> Result<()> {
         }
         servers.push(server);
     }
-    let listeners = if all { Some(listen::listeners(&groups)?) } else { None };
+    let listeners = if all { Some(listen::listeners(&groups, None)?) } else { None };
     if ctx.json {
         return match listeners {
             Some(listeners) => print_json(&serde_json::json!({
@@ -1252,6 +1237,12 @@ fn server(name: &str, record: &Record) -> Server {
 fn project(ctx: &Ctx) -> Result<&Project> {
     let project = ctx.project.as_ref();
     project.ok_or_else(|| usage("kit dev runs in a git worktree or a directory with kit.toml"))
+}
+
+/// The server name of a pidfile name `dev-<root hash>-NAME`, as `key` makes it; the hash is 16
+/// hex digits.
+fn name_of(key: &str) -> &str {
+    key.get(PREFIX.len() + 17..).unwrap_or(key)
 }
 
 /// The pidfile name of server `name` of the project at `root`: `dev-<root hash>-NAME`.

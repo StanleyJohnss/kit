@@ -111,21 +111,24 @@ start time), so a server started meanwhile keeps its own. It never matches proce
 loopback reaches (the listeners `ls --all` lists), for the servers `pkill -f` used to stop. kit
 finds the process by its socket, never by name (on Linux the inode in `/proc/net/tcp{,6}` and
 the `/proc/PID/fd` links; on the Mac `lsof`, unverified there), and prints a line per process
-group as it stops it: port, pid, command, folder and how many processes ended, or `--json` an
+group as it stops it: port, pid, command, folder, what it stopped (`its group`, or `the
+listener and its descendants`) and how many processes ran there when the stop began, or `--json` an
 array with `port`, `pid`, `command`, `folder`, `stopped`, `kit` and `descendants_only`. The
 command and folder are those of each group's own lowest pid, as `ls --all` shows them, on the Mac too; each group
 is judged by its own processes for the forwarder and worktree checks, and any refused group refuses the stop. A dev server of
 kit stops as `kit dev stop NAME` stops it; any other group gets SIGTERM and SIGKILL to what is
 left after 5 seconds. It never signals its caller: when the listener's group holds kit or one
 of its ancestors, as a server started with `&` from the agent's shell does, only the listener
-and its descendants stop and the line says so. A listener whose folder is under a git worktree
+and its descendants stop and the line says so; a pid among them that ends and comes back as
+another process during the stop is left alone (kit knows each by its start time). A listener whose folder is under a git worktree
 other than the current project's repository root belongs to another agent: kit names it and
-exits 1 until `--force`; a folder outside any git tree, or a removed one, counts as no other
-worktree, and outside a project every git tree is another. It exits 1 and names what it found
-when nothing listens on PORT, when the listener is another user's (its pid is unreadable), when
+exits 1 until `--force`; a git submodule counts as the worktree of its outermost superproject,
+and a folder outside any git tree, or a removed one, counts as no other worktree, and outside a project every git tree is another. It exits 1 and names what it found
+when nothing listens on PORT, when the listener is a process of another uid (its pid is
+unreadable: another user's, or a rootless container's under a subordinate uid), when
 the listener is an ancestor of kit, and when a container port forwarder holds the port
 (a process is one when the file name of its executable or of its `argv[0]` is on the list, an
-argument never counts; the Mac has only `argv[0]`, from the same ps listing as `ls --all`; a
+argument never counts; the Mac has only `argv[0]`, from ps's `comm`, so a path with spaces stays whole; a
 `podman` or `conmon` that holds the port is refused too, as podman 3's rootlessport re-executes
 podman: rootless docker's `rootlessport`, `docker-proxy` and `rootlesskit`; Docker Desktop's
 `com.docker.*` and `vpnkit`; podman's `podman`, `conmon`, `pasta` and `slirp4netns`; `gvproxy`; Lima's and Colima's
@@ -135,9 +138,10 @@ NAME` for a container labelled `kit.scratch=NAME`; without a container from dock
 forwarder and says to stop the container with the tool that runs it. All checks run before the
 first signal, so a refusal stops nothing. A group that fails to stop exits 1 after the lines of
 the groups already stopped; with `--json` it then prints an object `{"stopped": [...],
-"error": "..."}` instead of the array. After the stop kit looks at the port once more, for
-1 second (a supervisor such as nodemon, npm, `cargo watch` or a service manager may start the
-server again): if anything listens on PORT again it exits 1 with one line, `port N listens
+"error": "..."}` instead of the array. When a parent of what it stopped still runs outside it,
+other than kit's own shell and its ancestors, kit looks at the port once more, for 1 second (a
+supervisor such as nodemon, npm, `cargo watch` or a service manager may start the server
+again); a dev server of kit, whose keeper starts nothing again, needs no look: if anything listens on PORT again it exits 1 with one line, `port N listens
 again: pid X CMD in FOLDER, parent pid Y CMD`, with `(another worktree's)` after the folder when
 it is in a worktree other than the current one, so that `--force` does not stop another agent's
 server by mistake. The line does not say whether that is a restart or another process. NAME and `--port` exclude each other.
@@ -159,7 +163,7 @@ on the port is held by a process of the listener's group or of a kit group, as f
 container's port proxy of a dev server (on Linux, from `/proc/locks`; kit never takes the lock
 to find out), `kit port lease` when
 the port has a `kit port` lease that has not ended, and `not kit` otherwise. A socket of
-another user's process has the pid `-` and neither command nor folder. On Linux kit reads
+a process of another uid (another user's, or a rootless container's) has the pid `-` and neither command nor folder. On Linux kit reads
 `/proc/net/tcp` and `tcp6` and finds the pids through the `socket:[INODE]` links of its own
 processes' descriptors; on the Mac it runs `lsof`, which lists only the user's own sockets,
 and exits 3 without it (unverified on a Mac). `--json` prints the results of all three
