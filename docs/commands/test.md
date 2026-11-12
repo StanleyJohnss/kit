@@ -347,14 +347,18 @@ e2e ok 95.4s runtime/kit/test/20261029-200418/e2e.log
   run's record names ALIAS as its `machine`, with the tree `clean`.
 - Under a failed stage's line kit prints the first 10 lines of its log that report an error,
   found by the patterns of `kit run`, as `  LINE: text`, each cut to 200 characters. Style
-  findings take only the room the others leave, and kit stops reading the log after 10,010 of
-  them, so an error past those is not listed. A stage that timed out prints them too; a log
-  kit cannot read prints none.
+  findings take only the room the others leave. kit reads at most the first 200,000 lines,
+  and stops after 10 error lines or 10,000 style findings past theirs; then a last line says
+  so, `  [N more error lines up to line M of LOG, not checked past it]` or `  [not checked for
+  errors past line M of LOG]`, and one that read the whole log names the rest, `  [N more
+  error lines in LOG]`. A stage that timed out prints them too; a log kit cannot read prints
+  none.
 - `--json` prints the run directory (null when no stage ran) and per stage `name`, `status`
   (`ok`, `reused`, `carried`, `failed`, `skipped`, and `unaffected` from `--unaffected`, its
   reason in `note`), `seconds`, `log` (for a reused or carried stage the log of the pass it
   stands on), `note`, for a run on targets `targets`, and for a failed stage with error lines
-  `errors` (`line`, `text`).
+  `errors` (`line`, `text`), `more_errors` when it counted more and `scanned_to`, the last
+  line checked, when it stopped early.
 - In git, each run that ran a stage, and a `--changed` run that matched none, adds a JSON line
   to `<state>/test/runs-<hash>.jsonl`, keyed by the repository's common git directory, so
   every worktree on the machine writes to one file, under a flock: `time` (UTC), `machine`,

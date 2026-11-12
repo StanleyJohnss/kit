@@ -157,6 +157,8 @@ struct Errors<'a> {
     last_minor: bool,
     /// A line `finding` matched, an error if a location follows it.
     pending: Option<(u64, String)>,
+    /// The last line checked, when `scan` stopped the checks before the end.
+    scanned_to: Option<u64>,
 }
 
 impl<'a> Errors<'a> {
@@ -172,7 +174,22 @@ impl<'a> Errors<'a> {
             error_listed: false,
             last_minor: false,
             pending: None,
+            scanned_to: None,
         }
+    }
+
+    /// Checks the line unless the list is full of errors other than style findings, or
+    /// `MINOR_PAST` style findings went past it, and no location of a listed error or finding
+    /// can follow. False once it stopped, with `scanned_to` the line before.
+    fn scan(&mut self, line: u64, raw: &str) -> bool {
+        let full = self.found.len() >= self.max || self.minor_past >= MINOR_PAST;
+        let open = self.after_error && self.error_listed || self.pending.is_some();
+        if self.scanned_to.is_some() || full && !open {
+            self.scanned_to.get_or_insert(line - 1);
+            return false;
+        }
+        self.check(line, raw);
+        true
     }
 
     /// Notes the last line printed before the cut: an error there keeps the location after it.
@@ -214,28 +231,60 @@ impl<'a> Errors<'a> {
     }
 
     /// Lists an error line, or counts it past the limit; a location goes with its error, listed
-    /// when the error was, past the limit too.
+    /// when the error was, and is not counted past the limit.
     fn add(&mut self, line: u64, text: String, location: bool) {
         let minor = if location { self.last_minor } else { self.matcher.minor.is_match(&text) };
         let list = if minor { &mut self.minor } else { &mut self.found };
         let listed = if location { self.error_listed } else { list.len() < self.max };
         if listed {
             list.push(ErrorLine { line, text });
-        } else {
+        } else if !location {
             self.more += 1;
-            self.minor_past += u64::from(minor && !location);
+            self.minor_past += u64::from(minor);
         }
         (self.error_listed, self.last_minor) = (listed, minor);
     }
 
-    /// The error lines in file order, minor ones in the room the others left, and how many
-    /// more there were.
-    fn listed(mut self) -> (Vec<ErrorLine>, u64) {
+    /// The error lines in file order, minor ones in the room the others left, how many more
+    /// there were and the last line checked when the checks stopped early.
+    fn listed(mut self) -> Found {
         let room = self.max.saturating_sub(self.found.len());
         let more = self.more + self.minor.len().saturating_sub(room) as u64;
         self.found.extend(self.minor.into_iter().take(room));
         self.found.sort_by_key(|error| error.line);
-        (self.found, more)
+        Found { errors: self.found, more, scanned_to: self.scanned_to }
+    }
+}
+
+/// The error lines kit lists from a log, how many more it counted past them, and the last line
+/// it checked when it stopped before the end.
+#[derive(Default, Serialize)]
+pub struct Found {
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub errors: Vec<ErrorLine>,
+    #[serde(rename = "more_errors", skip_serializing_if = "is_zero")]
+    pub more: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub scanned_to: Option<u64>,
+}
+
+fn is_zero(count: &u64) -> bool {
+    *count == 0
+}
+
+impl Found {
+    /// The line under the listed error lines of the log at `path`: `[N more error lines in
+    /// LOG]`, and where kit stopped checking when it stopped early.
+    pub fn note(&self, path: &Path) -> Option<String> {
+        let file = path.display();
+        match (self.more, self.scanned_to) {
+            (0, None) => None,
+            (more, None) => Some(format!("[{more} more error lines in {file}]")),
+            (0, Some(line)) => Some(format!("[not checked for errors past line {line} of {file}]")),
+            (more, Some(line)) => Some(format!(
+                "[{more} more error lines up to line {line} of {file}, not checked past it]"
+            )),
+        }
     }
 }
 
@@ -245,8 +294,7 @@ pub struct Capped {
     pub lines: u64,
     head: Vec<String>,
     tail: Vec<String>,
-    pub errors: Vec<ErrorLine>,
-    pub more: u64,
+    pub found: Found,
 }
 
 impl Capped {
@@ -255,14 +303,12 @@ impl Capped {
         self.head.iter().chain(&self.tail).cloned().collect()
     }
 
-    /// `shown` with the error lines under the cut line, as `  1234: text`, and
-    /// `[N more error lines in LOG]` for those past the limit.
+    /// `shown` with the error lines under the cut line, as `  1234: text`, and `Found::note`.
     pub fn printed(&self, path: &Path) -> Vec<String> {
         let mut lines = self.head.clone();
-        lines.extend(self.errors.iter().map(|error| format!("  {}: {}", error.line, error.text)));
-        if self.more > 0 {
-            lines.push(format!("[{} more error lines in {}]", self.more, path.display()));
-        }
+        let errors = &self.found.errors;
+        lines.extend(errors.iter().map(|error| format!("  {}: {}", error.line, error.text)));
+        lines.extend(self.found.note(path));
         lines.extend(self.tail.iter().cloned());
         lines
     }
@@ -309,7 +355,7 @@ pub fn read_capped(
         if tail.len() as u64 > keep - half {
             let (number, cut) = tail.pop_front().expect("the tail is not empty");
             if let Some(errors) = &mut errors {
-                errors.check(number, &cut);
+                errors.scan(number, &cut);
             }
         }
         true
@@ -321,26 +367,30 @@ pub fn read_capped(
         errors.finish(tail.front().map(|(_, line)| line.as_str()));
     }
     let tail = tail.into_iter().map(|(_, line)| shown(&line)).collect();
-    let (errors, more) = errors.map_or((Vec::new(), 0), Errors::listed);
-    Ok(Capped { lines, head, tail, errors, more })
+    let found = errors.map_or_else(Found::default, Errors::listed);
+    Ok(Capped { lines, head, tail, found })
 }
 
-/// Style findings past the `max` that `error_lines` lists and still reads on through, looking
-/// for other error lines: a log full of them is not read whole.
+/// Style findings past the `max` that kit lists and still checks lines after, looking for other
+/// error lines: a log full of them is not read whole.
 const MINOR_PAST: u64 = 10_000;
 
+/// The lines of a log `error_lines` checks at most, so a long log with few errors is not read
+/// whole either.
+const SCAN_LINES: u64 = 200_000;
+
 /// The first `max` lines of the file that `ERRORS` finds, with the location after the last,
-/// cut to 200 characters. Style findings take the room the others leave, from those found up
-/// to `MINOR_PAST` style findings past the list.
-pub fn error_lines(path: &Path, max: usize) -> Result<Vec<ErrorLine>> {
+/// cut to 200 characters, from its first `SCAN_LINES` lines. Style findings take the room the
+/// others leave, from those found up to `MINOR_PAST` style findings past the list.
+pub fn error_lines(path: &Path, max: usize) -> Result<Found> {
     let mut errors = Errors::new(&ERRORS, max);
     each_line(path, |number, line| {
-        errors.check(number, line);
-        let reading = errors.found.len() < max && errors.minor_past < MINOR_PAST;
-        // One line more after the last listed error, for its location.
-        reading || errors.after_error && errors.error_listed
+        if number > SCAN_LINES && errors.scanned_to.is_none() {
+            errors.scanned_to = Some(SCAN_LINES);
+        }
+        errors.scan(number, line)
     })?;
-    Ok(errors.listed().0)
+    Ok(errors.listed())
 }
 
 /// More bytes than 200 characters of up to 4 bytes each take: as much of a line as `short`

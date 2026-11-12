@@ -64,6 +64,9 @@ struct Outcome {
     errors: Vec<ErrorLine>,
     /// The error lines past the limit, which the text output counts.
     more_errors: u64,
+    /// The last line checked for errors when kit stopped checking the cut middle early.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    scanned_to: Option<u64>,
 }
 
 /// Runs the program in the directory Ctx found the project from, so the program, kit.toml and
@@ -129,8 +132,9 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
         output: path,
         lines: capped.lines,
         shown: capped.shown(),
-        errors: capped.errors.clone(),
-        more_errors: capped.more,
+        errors: capped.found.errors.clone(),
+        more_errors: capped.found.more,
+        scanned_to: capped.found.scanned_to,
     };
     if ctx.json {
         print_json(&outcome)?;

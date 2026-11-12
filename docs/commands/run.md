@@ -27,7 +27,10 @@ the agent to run the build again.
   program failed (an exit other than 0, a signal or the timeout), kit prints under the line
   that names the file the cut lines that report an error, with their line numbers in the file
   (`  1234: error[E0425]: ...`), at most a quarter of `--lines` and at least 10, each with
-  the `-->` location that follows it, then `[N more error lines in FILE]` for the rest. kit
+  the `-->` location that follows it, then `[N more error lines in FILE]` for the rest, a
+  location not counted. Once the list is full, or 10,000 style findings (below) went past
+  theirs, kit checks no more cut lines and says so: `[N more error lines up to line M of FILE,
+  not checked past it]`, or `[not checked for errors past line M of FILE]`. kit
   strips terminal escape sequences (colours, charset switches) from every line it prints, and
   from error lines before it matches them. The patterns cover cargo and rustc (`error:`,
   `error[E…]:`, the `--> file:line` right after one, `panicked at`), Python (`Traceback`,
@@ -72,4 +75,5 @@ cargo exit 0 after 55.8s: 212 lines, 7 KB in $CLAUDE_JOB_DIR/tmp/kit/run/cargo-2
   file without execute permission, exits 1. `--json` prints `program`, `args`, `cwd`, `exit`,
   `signal` (the one that killed the program), `timed_out`, `seconds`, `output`, `lines`,
   `bytes`, the `shown` lines (without the error lines) and the cut middle's `errors` (`line`,
-  `text`), with `more_errors` past their limit.
+  `text`), with `more_errors` past their limit and `scanned_to`, the last line checked, when
+  kit stopped checking early.
