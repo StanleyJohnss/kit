@@ -626,11 +626,11 @@ fn plan(ctx: &Ctx, args: Args) -> Result<Plan> {
     };
     // The files are named after `url`, and the steps start on `open`. The steps file is read
     // once, and resolved again on the server.
-    let mut source =
+    let steps_file =
         args.steps.as_deref().map(|path| steps::source(path, "--steps")).transpose()?;
-    let mut resolve = |url: &str, open: &str, wanted: &[(String, String)]| -> Result<_> {
-        let read = |source: &mut steps::Source| source.steps(open, slice, mobile);
-        let steps = source.as_mut().map(read).transpose()?;
+    let resolve = |url: &str, open: &str, wanted: &[(String, String)]| -> Result<_> {
+        let read = |steps_file| steps::read(steps_file, open, slice, mobile);
+        let steps = steps_file.as_ref().map(read).transpose()?;
         // Steps that take no capture need no output directory. The files are Chromium's names,
         // which each engine's come from.
         let (paths, pages) = if args.pages {
