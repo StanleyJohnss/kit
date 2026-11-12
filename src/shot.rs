@@ -624,10 +624,13 @@ fn plan(ctx: &Ctx, args: Args) -> Result<Plan> {
         Some((pages, _)) => page_paths(pages, base, real, most, timeout, locale.as_ref()),
         None => Ok(Vec::new()),
     };
-    // The files are named after `url`, and the steps start on `open`.
-    let resolve = |url: &str, open: &str, wanted: &[(String, String)]| -> Result<_> {
-        let read = |path| steps::read(path, "--steps", open, slice, mobile);
-        let steps = args.steps.as_deref().map(read).transpose()?;
+    // The files are named after `url`, and the steps start on `open`. The steps file is read
+    // once, and resolved again on the server.
+    let mut source =
+        args.steps.as_deref().map(|path| steps::source(path, "--steps")).transpose()?;
+    let mut resolve = |url: &str, open: &str, wanted: &[(String, String)]| -> Result<_> {
+        let read = |source: &mut steps::Source| source.steps(open, slice, mobile);
+        let steps = source.as_mut().map(read).transpose()?;
         // Steps that take no capture need no output directory. The files are Chromium's names,
         // which each engine's come from.
         let (paths, pages) = if args.pages {

@@ -410,15 +410,51 @@ impl Steps {
     }
 }
 
-/// Reads a steps file, which the flag `flag` named. Every mistake in it exits 2 and names the
-/// step. `slice` says that each capture of the one view also writes strips named `-part1`,
-/// `-part2`…, and `mobile` that the views have touch, which `swipe` needs.
-pub fn read(path: &Path, flag: &str, target: &str, slice: bool, mobile: bool) -> Result<Steps> {
-    let file_name = path.display();
+/// A steps file, read once, which the flag `flag` named: `steps` resolves it against a target,
+/// and asks git about its save-auth files and the file itself only the first time.
+pub struct Source {
+    path: PathBuf,
+    flag: &'static str,
+    text: String,
+    /// The files of the save-auth steps in order, once git has been asked about them.
+    saved: Option<Vec<PathBuf>>,
+}
+
+/// Reads the steps file at `path`; one kit cannot read exits 2.
+pub fn source(path: &Path, flag: &'static str) -> Result<Source> {
     let text = std::fs::read_to_string(path)
-        .map_err(|error| usage(format!("{flag} {file_name}: {error}")))?;
-    let file: File = toml::from_str(&text)
-        .map_err(|error| hint::toml_error(&file_name.to_string(), &text, &error))?;
+        .map_err(|error| usage(format!("{flag} {}: {error}", path.display())))?;
+    Ok(Source { path: path.to_owned(), flag, text, saved: None })
+}
+
+impl Source {
+    /// The steps on `target`, as `read` gives them.
+    pub fn steps(&mut self, target: &str, slice: bool, mobile: bool) -> Result<Steps> {
+        let (path, flag, text) = (&self.path, self.flag, &self.text);
+        let (steps, saved) = read(path, flag, text, target, slice, mobile, self.saved.as_deref())?;
+        self.saved = Some(saved);
+        Ok(steps)
+    }
+}
+
+/// The steps file `text` at `path`, which the flag `flag` named. Every mistake in it exits 2
+/// and names the step. `slice` says that each capture of the one view also writes strips named
+/// `-part1`, `-part2`…, and `mobile` that the views have touch, which `swipe` needs. `saved`
+/// holds the save-auth files of an earlier read of the same text, which git was asked about
+/// then; the files of this read come back with the steps.
+fn read(
+    path: &Path,
+    flag: &str,
+    text: &str,
+    target: &str,
+    slice: bool,
+    mobile: bool,
+    saved: Option<&[PathBuf]>,
+) -> Result<(Steps, Vec<PathBuf>)> {
+    let file_name = path.display();
+    let mut saves = Vec::new();
+    let file: File = toml::from_str(text)
+        .map_err(|error| hint::toml_error(&file_name.to_string(), text, &error))?;
     let base = url::Url::parse(target).map_err(|error| usage(format!("{target}: {error}")))?;
     let first = Stage { label: "the target".into(), url: target.into(), steps: Vec::new() };
     let mut stages = vec![first];
@@ -543,9 +579,13 @@ pub fn read(path: &Path, flag: &str, target: &str, slice: bool, mobile: bool) ->
                 stages.last_mut().unwrap().steps.push(step(Action::Check(Check::Url(pattern))));
             }
             Action::SaveAuth(path, shown) => {
-                let path = auth::save_target(&path, &shown).map_err(|why| {
-                    why.fail(format!("{file_name}: step {number}: save-auth {shown}: {why}"))
-                })?;
+                let path = match saved.and_then(|saved| saved.get(saves.len())) {
+                    Some(path) => path.clone(),
+                    None => auth::save_target(&path, &shown).map_err(|why| {
+                        why.fail(format!("{file_name}: step {number}: save-auth {shown}: {why}"))
+                    })?,
+                };
+                saves.push(path.clone());
                 stages.last_mut().unwrap().steps.push(step(Action::SaveAuth(path, shown)));
             }
             action => stages.last_mut().unwrap().steps.push(step(action)),
@@ -560,7 +600,7 @@ pub fn read(path: &Path, flag: &str, target: &str, slice: bool, mobile: bool) ->
     let on_open = file.on_open;
     let saves_auth = (stages.iter().flat_map(|stage| &stage.steps))
         .any(|step| matches!(step.action, Action::SaveAuth(..)));
-    if saves_auth {
+    if saves_auth && saved.is_none() {
         auth::ignored(path).map_err(|why| {
             why.fail(format!(
                 "{flag} {file_name}: a steps file with save-auth holds the password, so it must \
@@ -568,7 +608,7 @@ pub fn read(path: &Path, flag: &str, target: &str, slice: bool, mobile: bool) ->
             ))
         })?;
     }
-    Ok(Steps {
+    let steps = Steps {
         on_open,
         clock,
         leading,
@@ -579,7 +619,8 @@ pub fn read(path: &Path, flag: &str, target: &str, slice: bool, mobile: bool) ->
         serial,
         saves_auth,
         selectors,
-    })
+    };
+    Ok((steps, saves))
 }
 
 /// The step's key, its value for messages and its action. A route's GLOB resolves against
