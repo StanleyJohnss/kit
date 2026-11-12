@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use anyhow::{Context, Result, bail};
+use globset::GlobSet;
 use serde::{Deserialize, Serialize};
 
 use crate::gitea::git;
@@ -274,18 +275,22 @@ impl<'a> Code<'a> {
         self.tree.is_some() && run.code == self.tree
     }
 
-    /// Whether a pass with `paths` in the project `project` on the code `from` carries to this
-    /// code: the stage has paths, none of them matches a file that changed since, and, with
-    /// `toml`, the project's kit.toml is the same. A stage without paths, or `paths = []`,
-    /// never carries.
-    fn carries(&self, from: &str, project: &str, paths: Option<&[String]>, toml: bool) -> bool {
-        let Some(paths) = paths.filter(|paths| !paths.is_empty()) else { return false };
-        let (Ok(set), Some(files)) = (crate::test::glob_set(paths), self.changed(from, project))
-        else {
-            return false;
-        };
-        !files.iter().any(|file| set.is_match(file) || (toml && file == "kit.toml"))
+    /// Whether a pass in the project `project` on the code `from` carries to this code: the
+    /// stage's globs `set` (`carrying`) match no file that changed since. Unlike
+    /// `test::touches`, a change to kit.toml alone does not stop it: the stage's definition
+    /// hash tells whether the stage changed, and `records` reads only runs with the same
+    /// kit.toml.
+    fn carries(&self, from: &str, project: &str, set: Option<&GlobSet>) -> bool {
+        let (Some(set), Some(files)) = (set, self.changed(from, project)) else { return false };
+        !files.iter().any(|file| set.is_match(file))
     }
+}
+
+/// The globs a stage with `paths` carries passes by: None without paths, with `paths = []` or
+/// with globs that do not build, so the stage never carries.
+fn carrying(paths: Option<&[String]>) -> Option<GlobSet> {
+    let paths = paths.filter(|paths| !paths.is_empty())?;
+    crate::test::glob_set(paths).ok()
 }
 
 /// The pass `kit test` stands on instead of running the stage `name` with the definition `def`
@@ -338,6 +343,7 @@ pub fn last<'a>(
         "targeted" => !targets.is_empty() && stage.targets == targets,
         _ => false,
     };
+    let set = carrying(paths);
     for run in runs.iter().rev().filter(|run| run.machine == machine && run.project == project) {
         let Some(from) = &run.code else { continue };
         let found =
@@ -346,7 +352,7 @@ pub fn last<'a>(
             });
         let Some(stage) = found else { continue };
         let same = code.holds(run);
-        if !same && !code.carries(from, project, paths, false) {
+        if !same && !code.carries(from, project, set.as_ref()) {
             continue;
         }
         return Some(Last { same, run, stage });
@@ -457,8 +463,8 @@ pub struct HeadProject {
 }
 
 /// The projects with stages that `diff`'s files fall in, each file in its deepest project, and
-/// that have no run that `ran` takes, as folders in the order of the files.
-fn unrun<'a>(runs: &[Run], ran: impl Fn(&Run) -> bool, diff: &'a Diff) -> Vec<&'a str> {
+/// that have none of the runs `ran` marks, as folders in the order of the files.
+fn unrun<'a>(runs: &[Run], ran: &[bool], diff: &'a Diff) -> Vec<&'a str> {
     let mut touched: Vec<&str> = Vec::new();
     for file in &diff.files {
         let holds = |project: &&HeadProject| {
@@ -472,7 +478,9 @@ fn unrun<'a>(runs: &[Run], ran: impl Fn(&Run) -> bool, diff: &'a Diff) -> Vec<&'
             touched.push(&project.folder);
         }
     }
-    touched.retain(|folder| !runs.iter().any(|run| run.project == *folder && ran(run)));
+    let counts =
+        |folder: &&str| runs.iter().zip(ran).any(|(run, &ran)| ran && run.project == *folder);
+    touched.retain(|folder| !counts(folder));
     touched
 }
 
@@ -571,13 +579,14 @@ impl<'a> Tally<'a> {
     }
 }
 
-/// What the runs say of `sha`'s code `code`: the runs on older code with the same kit.toml,
-/// newest first, the stages the runs require, what picks each, each stage's `Tally`, in the
-/// order of its first record, the status each stage last had on this code, and the newest
-/// `error` of each stage on this code, in the order of the stages' first errors, which the
-/// tally leaves out.
+/// What the runs say of `sha`'s code `code`: which runs count, those on this code and those on
+/// older code with the same kit.toml, the stages the runs require, what picks each, each
+/// stage's `Tally`, in the order of its first record, with records on older code only for a
+/// required stage, the status each stage last had on this code, and the newest `error` of each
+/// stage on this code, in the order of the stages' first errors, which the tally leaves out.
 struct Records<'a> {
-    sources: Vec<&'a Run>,
+    /// Whether each of the runs counts.
+    ran: Vec<bool>,
     required: Vec<(&'a str, &'a str)>,
     rules: BTreeMap<(&'a str, &'a str), &'a Rule>,
     tally: Vec<((&'a str, &'a str), Tally<'a>)>,
@@ -586,23 +595,21 @@ struct Records<'a> {
 }
 
 fn records<'a>(runs: &'a [Run], sha: &str, code: &Code) -> Records<'a> {
-    let on_head = |run: &Run| on_head(run, sha, code);
-    // Newest first, as `Code` compares only so many.
-    let sources: Vec<&Run> = runs
-        .iter()
-        .rev()
-        .filter(|run| !on_head(run))
-        .filter(|run| {
-            let same_toml = |files: Vec<String>| !files.iter().any(|file| file == "kit.toml");
-            let from = run.code.as_deref();
-            from.and_then(|from| code.changed(from, &run.project)).is_some_and(same_toml)
-        })
-        .collect();
-    let source = |run: &Run| sources.iter().any(|source| std::ptr::eq(*source, run));
+    let head: Vec<bool> = runs.iter().map(|run| on_head(run, sha, code)).collect();
+    // The runs on older code with the same kit.toml, newest first, as `Code` compares only so
+    // many.
+    let mut source = vec![false; runs.len()];
+    for (at, run) in runs.iter().enumerate().rev().filter(|&(at, _)| !head[at]) {
+        let same_toml = |files: Vec<String>| !files.iter().any(|file| file == "kit.toml");
+        let from = run.code.as_deref();
+        source[at] = from.and_then(|from| code.changed(from, &run.project)).is_some_and(same_toml);
+    }
     let mut last: BTreeMap<(&str, &str), String> = BTreeMap::new();
     let mut required: Vec<(&str, &str)> = Vec::new();
     let mut rules: BTreeMap<(&str, &str), &Rule> = BTreeMap::new();
-    for run in runs.iter().filter(|run| on_head(run)).chain(sources.iter().copied()) {
+    let on_head = runs.iter().zip(&head).filter_map(|(run, &head)| head.then_some(run));
+    let sources = runs.iter().zip(&source).rev().filter_map(|(run, &source)| source.then_some(run));
+    for run in on_head.chain(sources) {
         for name in &run.required {
             if !required.contains(&key(run, name)) {
                 required.push(key(run, name));
@@ -614,10 +621,12 @@ fn records<'a>(runs: &'a [Run], sha: &str, code: &Code) -> Records<'a> {
     }
     let mut tally: Vec<((&str, &str), Tally)> = Vec::new();
     let mut errors: Vec<(&StageRun, &Run)> = Vec::new();
+    // Each stage's globs, built once.
+    let mut sets: BTreeMap<(&str, &str), Option<GlobSet>> = BTreeMap::new();
     let mut at_time = 0;
-    for run in runs {
-        let head = on_head(run);
-        if !head && !source(run) {
+    for (at, run) in runs.iter().enumerate() {
+        let head = head[at];
+        if !head && !source[at] {
             continue;
         }
         for stage in &run.stages {
@@ -636,10 +645,14 @@ fn records<'a>(runs: &'a [Run], sha: &str, code: &Code) -> Records<'a> {
             if !weighs(stage) {
                 continue;
             }
-            let paths = rules.get(&want).and_then(|rule| rule.paths.as_deref());
-            let carries = |from: &str| code.carries(from, want.0, paths, true);
-            if !head && !run.code.as_deref().is_some_and(carries) {
-                continue;
+            if !head {
+                let set = sets.entry(want).or_insert_with(|| {
+                    carrying(rules.get(&want).and_then(|rule| rule.paths.as_deref()))
+                });
+                let carries = |from: &str| code.carries(from, want.0, set.as_ref());
+                if !run.code.as_deref().is_some_and(carries) {
+                    continue;
+                }
             }
             let at = match tally.iter().position(|(seen, _)| *seen == want) {
                 Some(at) => at,
@@ -654,28 +667,41 @@ fn records<'a>(runs: &'a [Run], sha: &str, code: &Code) -> Records<'a> {
             at_time += 1;
         }
     }
-    Records { sources, required, rules, tally, last, errors }
+    // Older code speaks only for the stages a merge needs: another stage keeps what its
+    // records on the head's code give it.
+    tally.retain_mut(|(want, entry)| {
+        if !required.contains(want) {
+            entry.carried = Side::default();
+        }
+        entry.head.any() || entry.carried.any()
+    });
+    let ran = head.iter().zip(&source).map(|(&head, &source)| head || source).collect();
+    Records { ran, required, rules, tally, last, errors }
 }
 
-/// The failure that `kit pr merge` counts over a new decision on the stage `name` of the
-/// project `project` on `sha`'s code `code`, from any machine: the newest failure on this code
-/// with no full pass after it, or, with no full pass on this code and for a stage a merge
+/// The failure that `kit pr merge` counts over a new decision on each of the stages `names` of
+/// the project `project` on `sha`'s code `code`, from any machine: the newest failure on this
+/// code with no full pass after it, or, with no full pass on this code and for a stage a merge
 /// requires, one on older code that carries to it; and whether it ran on this code.
-pub fn standing_failure<'a>(
+pub fn standing_failures<'a>(
     runs: &'a [Run],
     sha: &str,
     code: &Code,
-    want: (&str, &str),
-) -> Option<(&'a StageRun, &'a Run, bool)> {
-    let Records { tally, required, .. } = records(runs, sha, code);
-    let (_, entry) = tally.into_iter().find(|(seen, _)| *seen == want)?;
-    if let Some((stage, run, _)) = entry.head.failed {
-        return Some((stage, run, true));
-    }
-    if entry.head.pass.is_some() || !required.contains(&want) {
-        return None;
-    }
-    entry.carried.failed.map(|(stage, run, _)| (stage, run, false))
+    project: &str,
+    names: &[&str],
+) -> Vec<Option<(&'a StageRun, &'a Run, bool)>> {
+    let Records { tally, .. } = records(runs, sha, code);
+    let failure = |name: &str| {
+        let (_, entry) = tally.iter().find(|(seen, _)| *seen == (project, name))?;
+        if let Some((stage, run, _)) = entry.head.failed {
+            return Some((stage, run, true));
+        }
+        if entry.head.pass.is_some() {
+            return None;
+        }
+        entry.carried.failed.map(|(stage, run, _)| (stage, run, false))
+    };
+    names.iter().map(|name| failure(name)).collect()
 }
 
 /// `code` is `sha`'s: runs on the same code count as runs on it, and the passes of runs on
@@ -684,9 +710,8 @@ pub fn standing_failure<'a>(
 /// that ran.
 fn newest<'a>(runs: &'a [Run], sha: &str, code: &Code, diff: Option<&'a Diff>) -> Newest<'a> {
     let files = diff.map(|diff| &diff.files[..]);
-    let Records { sources, required, rules, tally, mut last, errors } = records(runs, sha, code);
+    let Records { ran, required, rules, tally, mut last, errors } = records(runs, sha, code);
     let on_head = |run: &Run| on_head(run, sha, code);
-    let source = |run: &Run| sources.iter().any(|source| std::ptr::eq(*source, run));
     let failed_on = |stage: &StageRun, run: &Run| {
         let head = run.head.get(..7).unwrap_or(&run.head);
         format!("{} on {head}, {}", status(stage), time(&run.time))
@@ -698,15 +723,7 @@ fn newest<'a>(runs: &'a [Run], sha: &str, code: &Code, diff: Option<&'a Diff>) -
         .filter(|(stage, run)| !decided_on_head(&key(run, &stage.name)))
         .collect();
     let mut results: Vec<Found> = Vec::new();
-    for (want, mut entry) in tally {
-        // Older code speaks only for the stages a merge needs: another stage keeps the line
-        // its records on the head's code give it.
-        if !required.contains(&want) {
-            if !entry.head.any() {
-                continue;
-            }
-            entry.carried = Side::default();
-        }
+    for (want, entry) in tally {
         match entry.verdict() {
             Some((stage, run, _)) if on_head(run) => {
                 let other = run.head != sha || run.tree != CLEAN;
@@ -744,8 +761,7 @@ fn newest<'a>(runs: &'a [Run], sha: &str, code: &Code, diff: Option<&'a Diff>) -
             (want.0, want.1, last)
         })
         .collect();
-    let ran = |run: &Run| on_head(run) || source(run);
-    let unrun = diff.map_or_else(Vec::new, |diff| unrun(runs, ran, diff));
+    let unrun = diff.map_or_else(Vec::new, |diff| unrun(runs, &ran, diff));
     Newest { results, missing, errors, not_needed, unrun, required: any }
 }
 
@@ -882,7 +898,7 @@ pub fn lacking(
         if !newest.unrun.is_empty() {
             return Ok(unrun.collect());
         }
-        if runs.iter().any(|run| run.head == sha && run.tree == CLEAN) {
+        if runs.iter().any(|run| on_head(run, sha, code)) {
             return Err(format!(
                 "the kit test runs on {sha} are from a kit that did not record the stages a \
                  merge needs: run kit test again"
@@ -929,7 +945,8 @@ fn how(stage: &StageRun) -> String {
 /// it ran on.
 pub fn section(runs: &[Run], sha: &str, code: &Code, diff: Option<&Diff>) -> String {
     let on_sha: Vec<&Run> = runs.iter().filter(|run| run.head == sha).collect();
-    let dirty = on_sha.iter().filter(|run| run.tree != CLEAN && !code.holds(run)).count();
+    // A run on the SHA with a dirty tree never holds its code, which is the SHA's tree.
+    let dirty = on_sha.iter().filter(|run| run.tree != CLEAN).count();
     let Newest { results, missing, errors, not_needed, unrun, .. } = newest(runs, sha, code, diff);
     let mut text = String::from("## Checks\n\n");
     let none = results.is_empty() && missing.is_empty() && errors.is_empty();
@@ -971,18 +988,17 @@ pub fn section(runs: &[Run], sha: &str, code: &Code, diff: Option<&Diff>) -> Str
         let noted =
             |want: (&str, &str)| errors.iter().any(|(stage, run)| key(run, &stage.name) == want);
         for (project, name, status) in missing {
-            // The note below says it.
-            if status == "error" && noted((project, name)) {
+            // The note below says it, and a later status that says nothing of the code (cut
+            // short, not run, skipped) asks for the same rerun.
+            let silent = matches!(status.as_str(), "error" | "interrupted" | "not run" | "skipped");
+            if silent && noted((project, name)) {
                 continue;
             }
             text.push_str(&format!("- {} {status}\n", stage_name(project, name)));
         }
         // An error in kit says nothing of the code: a note to rerun, whatever decides the stage.
         for (stage, run) in &errors {
-            let at = match (run.time.get(9..11), run.time.get(11..13)) {
-                (Some(hour), Some(minute)) => format!("{hour}:{minute} UTC"),
-                _ => run.time.clone(),
-            };
+            let at = clock(&run.time);
             let log =
                 stage.log.as_ref().map_or(String::new(), |log| format!("; log {}", log.display()));
             let name = stage_name(&run.project, &stage.name);
@@ -1011,10 +1027,24 @@ pub fn section(runs: &[Run], sha: &str, code: &Code, diff: Option<&Diff>) -> Str
 
 /// `20261029T201349Z` as `2026-10-29 20:13 UTC`.
 fn time(stamp: &str) -> String {
-    match (stamp.get(..4), stamp.get(4..6), stamp.get(6..8), stamp.get(9..11), stamp.get(11..13)) {
-        (Some(y), Some(m), Some(d), Some(h), Some(min)) => format!("{y}-{m}-{d} {h}:{min} UTC"),
-        _ => stamp.to_owned(),
-    }
+    parts(stamp)
+        .map_or_else(|| stamp.to_owned(), |[y, m, d, h, min]| format!("{y}-{m}-{d} {h}:{min} UTC"))
+}
+
+/// `20261029T201349Z` as `20:13 UTC`.
+fn clock(stamp: &str) -> String {
+    parts(stamp).map_or_else(|| stamp.to_owned(), |[.., h, min]| format!("{h}:{min} UTC"))
+}
+
+/// A `Run::time` stamp's year, month, day, hour and minute.
+fn parts(stamp: &str) -> Option<[&str; 5]> {
+    Some([
+        stamp.get(..4)?,
+        stamp.get(4..6)?,
+        stamp.get(6..8)?,
+        stamp.get(9..11)?,
+        stamp.get(11..13)?,
+    ])
 }
 
 /// `body` with its Checks section replaced by `section`, or with `section` added at the end

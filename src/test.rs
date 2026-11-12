@@ -207,9 +207,7 @@ impl Stage {
     /// `command` with `fill` applied to the stage's own text only: the targets go in after it,
     /// as given, so a `{port}` in a target stays as it is.
     fn command_with(&self, fill: impl Fn(&str) -> String) -> String {
-        let slot =
-            self.targets.as_deref().and_then(|targets| Some((targets, targets_slot(targets)?)));
-        let Some((targets, (at, flag))) = slot.filter(|_| !self.picked.is_empty()) else {
+        let Some((before, after, flag)) = self.around() else {
             return fill(&self.command);
         };
         let words: Vec<String> = self
@@ -220,19 +218,25 @@ impl Stage {
                 None => word(target),
             })
             .collect();
-        let (before, after) = (fill(&targets[..at.start]), fill(&targets[at.end..]));
-        format!("{before}{}{after}", words.join(" "))
+        format!("{}{}{}", fill(before), words.join(" "), fill(after))
     }
 
     /// Whether the stage takes a port: `{port}` in the stage's text of the command it runs,
     /// its targets left out, or in an env value.
     fn uses_port(&self) -> bool {
-        let found = std::cell::Cell::new(false);
-        self.command_with(|text| {
-            found.set(found.get() || text.contains(PORT));
-            String::new()
-        });
-        found.get() || self.env.values().any(|value| value.contains(PORT))
+        let own = match self.around() {
+            Some((before, after, _)) => before.contains(PORT) || after.contains(PORT),
+            None => self.command.contains(PORT),
+        };
+        own || self.env.values().any(|value| value.contains(PORT))
+    }
+
+    /// When this run puts targets in the `targets` command: its text before and after them,
+    /// and the FLAG of `{targets FLAG}`.
+    fn around(&self) -> Option<(&str, &str, Option<&str>)> {
+        let targets = self.targets.as_deref().filter(|_| !self.picked.is_empty())?;
+        let (at, flag) = targets_slot(targets)?;
+        Some((&targets[..at.start], &targets[at.end..], flag))
     }
 
     /// A reason the stage's own settings are wrong.
@@ -719,6 +723,13 @@ pub fn run(ctx: &Ctx, mut args: Args) -> Result<()> {
     let mut earlier: Vec<Option<StageResult>> = stages.iter().map(|_| None).collect();
     if let Some(code) = code_of.as_ref().filter(|_| !args.force) {
         for (index, stage) in stages.iter().enumerate() {
+            // A stage after a need that runs runs too (`tie_to_needs`): no pass to look up.
+            let need_runs = |(other, found): (&&Stage, &Option<StageResult>)| {
+                found.is_none() && stage.needs.contains(&other.name)
+            };
+            if stages[..index].iter().zip(&earlier).any(need_runs) {
+                continue;
+            }
             let paths = stage.paths.0.as_ref().map(|(patterns, _)| &patterns[..]);
             let (name, def) = ((folder.as_str(), stage.name.as_str()), (&*stage.def(), paths));
             let found = checks::earlier(&runs, code, &machine, name, def, &stage.picked);
@@ -1147,13 +1158,12 @@ fn unaffected(ctx: &Ctx, project: &Project, args: &Args, all: &[Stage]) -> Resul
     let folder = project.dir.to_string_lossy();
     let runs = checks::load(repo).unwrap_or_default();
     let code_of = checks::Code::of(repo, &code);
+    // What `kit pr merge` weighs: every machine's records, `--on` hosts included.
+    let names: Vec<&str> = picked.iter().map(|stage| stage.name.as_str()).collect();
+    let failures = checks::standing_failures(&runs, &before.head, &code_of, &folder, &names);
     let mut results = Vec::new();
-    for stage in &picked {
-        // What `kit pr merge` weighs: every machine's records, `--on` hosts included.
-        let name = (&*folder, stage.name.as_str());
-        if let Some((failed, run, same)) =
-            checks::standing_failure(&runs, &before.head, &code_of, name)
-        {
+    for (stage, failure) in picked.iter().zip(failures) {
+        if let Some((failed, run, same)) = failure {
             let (status, at) = (&failed.status, when(&run.time));
             let head = run.head.get(..7).unwrap_or(&run.head);
             let place = match same {
