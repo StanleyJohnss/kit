@@ -1,23 +1,25 @@
 //! `kit ssh get`: copies files from a host and writes nothing there, in one ssh call. A POSIX sh
-//! script on the host expands the REMOTE words (a glob, a directory) and streams what they
-//! name: first a listing of the files with their sizes, then every file as a frame (a header
-//! line, the path, exactly the declared number of content bytes, the SHA-256 the host computed
-//! after sending). kit writes each file to a temporary file beside its target, checks the hash
-//! and renames it into place.
+//! script on the host expands the REMOTE words (a glob, a directory) and lists the files they
+//! name with their sizes; kit answers on stdin with the files it wants and the hashes of its
+//! copies, and the host sends each file it does not have as a frame (a header line, the path,
+//! exactly the declared number of content bytes, the host's SHA-256). kit writes each file to a
+//! temporary file near its target inside the output directory, checks the hash and renames it
+//! into place.
 
 use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command as Process, Stdio};
+use std::process::{ChildStdin, Command as Process, Stdio};
+use std::sync::mpsc::{self, RecvTimeoutError};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use serde::Serialize;
 
-use super::put::{Unreached, sha256, unreached};
-use super::{LOCALE, SUDO, host_name, spawn_ssh, ssh_args, sudo_refused};
+use super::put::{Failed, Unreached, failure, hex, sha256};
+use super::{LOCALE, SUDO, host_name, spawn_ssh, ssh_args};
 use crate::Ctx;
 use crate::capture::signalled;
 use crate::img::{temp_file, temp_file_mode};
@@ -101,64 +103,53 @@ enum Entry {
     Failed(Failed),
 }
 
-/// A failure in `--json`: ssh could not connect or log in (its own lines), or one file could
-/// not be copied (the reason).
-#[derive(Serialize)]
-struct Failed {
-    host: String,
-    /// Absolute; left out when the failure names no place here.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    local: Option<PathBuf>,
-    remote: String,
-    /// `failed`.
-    result: &'static str,
-    errors: Vec<String>,
-}
-
 /// The sh script the host runs, with the ssh user's home as `$1` and the REMOTE words as the
-/// rest, after `LOCALE`. It writes nothing on the host. Two passes expand the words (a word
-/// that names an existing path is that path, `F`; any other is a glob, expanded without field
-/// splitting, so a name with spaces comes through whole, `G`).
+/// rest, after `LOCALE`. It writes nothing on the host. It expands the words (a word that
+/// names an existing path is that path, `F`; any other is a glob, expanded without field
+/// splitting, so a name with spaces comes through whole, `G`) and prints a listing of
+/// NUL-terminated fields: `F PATH` or `G PATH` for a file, `D PATH PHYSICAL` for a directory
+/// followed by `f SIZE RELATIVE` for each regular file below it (links are left out), `W LINE`
+/// for a match or file that vanished meanwhile, then `E`. A path found nowhere, a directory the
+/// user cannot search (or, below a glob, read), a socket or a failure of find stops it with a
+/// message on stderr and exit 1.
 ///
-/// The `list` pass prints NUL-terminated fields: `F PATH` or `G PATH` for a file, `D PATH
-/// PHYSICAL` for a directory followed by `f SIZE RELATIVE` for each regular file below it
-/// (links are left out), `W LINE` for a match or file that vanished meanwhile, then `E`. A path
-/// found nowhere, a directory the user cannot search, a socket or a failure of find stops it
-/// with a message on stderr and exit 1.
+/// kit then writes on stdin the files it wants, each once, as NUL-terminated `HASH PATH`: HASH
+/// is the SHA-256 of kit's copy, or `-` when kit has none. `SEND`, run by `xargs`, prints one
+/// frame per file: the line `f PATHLEN SIZE MODE`, the PATHLEN bytes of the path, exactly SIZE
+/// bytes of content (padded with zeros or cut when the file changed size meanwhile, so the
+/// framing never slips), and a line with the file's SHA-256, or `gone` when it cannot be read.
+/// The hash is taken before sending when kit gave one, and a match sends `u PATHLEN 0 0` and
+/// the path instead of the content; without one it is taken after. `x`, `n` and `e` with
+/// `PATHLEN 0 0` and the path say the file is gone, is no regular file now, or cannot be read.
+/// `z 0 0 0` ends the stream. kit hashes what it received, so a file that changed while sent
+/// fails there. `LC_ALL=C` makes `${#}` count bytes.
 ///
-/// The `send` pass then prints one frame per file: the line `f PATHLEN SIZE MODE`, the PATHLEN
-/// bytes of the path, exactly SIZE bytes of content (padded with zeros or cut when the file
-/// changed size meanwhile, so the framing never slips), and a line with the SHA-256 of the file
-/// as it is after sending, or `gone` when it cannot be read. `x PATHLEN 0 0` and the path say
-/// the file is gone, `e PATHLEN 0 0` and the path that it cannot be read. `z 0 0 0` ends the
-/// stream. kit hashes what it received, so a file that changed while sent fails there.
-///
-/// A host with neither `sha256sum` nor `shasum` stops the script first, with exit 3.
-///
-/// `SEND` holds the functions the pass needs, so that `find -exec sh -c` can define them too.
-/// It has no single quote. `sz`, `md` and `sha` use GNU, BusyBox and macOS tools in turn.
+/// A host without `sha256sum` or `shasum`, or without `xargs`, stops the script first with
+/// exit 3. `stat` is GNU and BusyBox's `-c` or macOS's `-f`.
 const SCRIPT: &str = r#"h=$1; shift
-command -v sha256sum >/dev/null 2>&1 || command -v shasum >/dev/null 2>&1 || {
-  echo "the host has neither sha256sum nor shasum" >&2; exit 3
-}
-SEND='sz() { stat -c %s -- "$1" 2>/dev/null || stat -f %z -- "$1" 2>/dev/null || wc -c < "$1" 2>/dev/null; }
-md() { stat -c %a -- "$1" 2>/dev/null || stat -f %Lp -- "$1" 2>/dev/null || echo 644; }
-sha() { if command -v sha256sum >/dev/null 2>&1; then sha256sum; else shasum -a 256; fi; }
-rec() { kn=$(printf %s "$2" | wc -c); kn=$((kn)); printf "%s %s 0 0\n" "$1" "$kn"; printf %s "$2"; }
-send() {
-  kf=$1
-  [ -e "$kf" ] || { rec x "$kf"; return; }
-  [ -r "$kf" ] || { rec e "$kf"; return; }
-  ks=$(sz "$kf") || { rec x "$kf"; return; }
-  ks=$((ks)); km=$(md "$kf")
-  kn=$(printf %s "$kf" | wc -c); kn=$((kn))
-  printf "f %s %s %s\n" "$kn" "$ks" "$km"
+if command -v sha256sum >/dev/null 2>&1; then SHA=sha256sum
+elif command -v shasum >/dev/null 2>&1; then SHA='shasum -a 256'
+else echo 'the host has neither sha256sum nor shasum' >&2; exit 3; fi
+command -v xargs >/dev/null 2>&1 || { echo 'the host has no xargs' >&2; exit 3; }
+export SHA
+SEND='rec() { printf "%s %s 0 0\n" "$1" "${#2}"; printf %s "$2"; }
+for a; do
+  kh=${a%% *}; kf=${a#* }
+  [ -e "$kf" ] || { rec x "$kf"; continue; }
+  [ -f "$kf" ] || { rec n "$kf"; continue; }
+  [ -r "$kf" ] || { rec e "$kf"; continue; }
+  st=$(stat -L -c "%s %a" -- "$kf" 2>/dev/null || stat -L -f "%z %Lp" -- "$kf" 2>/dev/null) || { rec x "$kf"; continue; }
+  ks=${st% *}; ko=
+  if [ "$kh" != - ]; then
+    ko=$($SHA < "$kf" 2>/dev/null) && ko=${ko%% *} || ko=gone
+    [ "$ko" != "$kh" ] || { rec u "$kf"; continue; }
+  fi
+  printf "f %s %s %s\n" "${#kf}" "$ks" "${st#* }"
   printf %s "$kf"
   { head -c "$ks" "$kf" 2>/dev/null; head -c "$ks" /dev/zero; } | head -c "$ks"
-  ko=$(sha 2>/dev/null < "$kf") && ko=${ko%% *} || ko=
-  printf "%s\n" "${ko:-gone}"
-}'
-eval "$SEND"
+  [ -n "$ko" ] || { ko=$($SHA < "$kf" 2>/dev/null) && ko=${ko%% *} || ko=gone; }
+  printf "%s\n" "$ko"
+done'
 list() {
   { err=$(
     if find . -maxdepth 0 -printf '' 2>/dev/null; then
@@ -172,16 +163,16 @@ list() {
   if [ -n "$bad" ]; then printf '%s\n' "$bad" >&2; exit 1; fi
   [ "$st" = 0 ] || [ -n "$err" ] || { printf '%s: not every file could be listed\n' "$1" >&2; exit 1; }
 }
-sendall() {
-  find -H "$1" -type f -exec sh -c "$SEND
-for f; do send \"\$f\"; done" sh {} + 2>/dev/null
-}
 missing() {
   d=$1
   while :; do
     case $d in */*) d=${d%/*}; [ -n "$d" ] || d=/ ;; *) d=. ;; esac
     if [ -d "$d" ]; then
       [ -x "$d" ] || { printf '%s: Permission denied\n' "$1" >&2; exit 1; }
+      r=${1#"${d%/}"/}
+      case ${r%%/*} in
+        *[][*?]*) [ -r "$d" ] || { printf '%s: Permission denied\n' "$1" >&2; exit 1; } ;;
+      esac
       break
     fi
   done
@@ -189,44 +180,35 @@ missing() {
 }
 emit() {
   if [ -d "$1" ]; then
-    if [ "$pass" = list ]; then
-      printf 'D\0%s\0%s\0' "$1" "$(CDPATH= cd -P -- "$1" && pwd -P)"
-      list "$1"
-    else
-      sendall "$1"
-    fi
+    printf 'D\0%s\0%s\0' "$1" "$(CDPATH= cd -P -- "$1" && pwd -P)"
+    list "$1"
   elif [ -f "$1" ]; then
-    if [ "$pass" = list ]; then printf '%s\0%s\0' "$2" "$1"; else send "$1"; fi
-  elif [ "$pass" = list ]; then
-    printf '%s is neither a regular file nor a directory\n' "$1" >&2; exit 1
+    printf '%s\0%s\0' "$2" "$1"
   else
-    rec x "$1"
+    printf '%s is neither a regular file nor a directory\n' "$1" >&2; exit 1
   fi
 }
 ifs=$IFS
-for pass in list send; do
-  for p; do
-    case $p in "~") p=$h ;; "~/"*) p=$h/${p#"~/"} ;; /*) ;; *) p=./$p ;; esac
-    while :; do case $p in ?*/) p=${p%/} ;; *) break ;; esac; done
-    if [ -e "$p" ]; then emit "$p" F; continue; fi
-    IFS=
-    for m in $p; do
-      IFS=$ifs
-      if [ -e "$m" ]; then
-        emit "$m" G
-      elif [ "$pass" = send ]; then
-        rec x "$m"
-      elif [ "$m" = "$p" ]; then
-        missing "$m"
-      else
-        printf 'W\0%s: No such file or directory\0' "$m"
-      fi
-      IFS=
-    done
+for p; do
+  case $p in "~") p=$h ;; "~/"*) p=$h/${p#"~/"} ;; /*) ;; *) p=./$p ;; esac
+  while :; do case $p in ?*/) p=${p%/} ;; *) break ;; esac; done
+  if [ -e "$p" ]; then emit "$p" F; continue; fi
+  IFS=
+  for m in $p; do
     IFS=$ifs
+    if [ -e "$m" ]; then
+      emit "$m" G
+    elif [ "$m" = "$p" ]; then
+      missing "$m"
+    else
+      printf 'W\0%s: No such file or directory\0' "$m"
+    fi
+    IFS=
   done
-  if [ "$pass" = list ]; then printf 'E\0'; fi
+  IFS=$ifs
 done
+printf 'E\0'
+LC_ALL=C xargs -0 sh -c "$SEND" sh || exit 1
 printf 'z 0 0 0\n'
 "#;
 
@@ -238,6 +220,8 @@ struct Item {
     /// A file that is gone or changes while it is copied is skipped with a warning: a glob or a
     /// directory found it, the agent did not name it.
     skip: bool,
+    /// The SHA-256 and size of the local file `dest` replaces, taken before the transfer.
+    was: Option<(String, u64)>,
 }
 
 /// What the listing found for one REMOTE match.
@@ -269,8 +253,9 @@ fn base(path: &str) -> Option<&str> {
 /// Where each file goes: below `--out` or `ssh/ALIAS/` in kit's output directory, a file
 /// under its own name, a directory under its name with its tree. `--out` names the file itself
 /// for a single REMOTE word that has no glob characters and names a single file; a glob always
-/// means a directory.
-fn destinations(ctx: &Ctx, args: &GetArgs, found: &[Found]) -> Result<Vec<Item>> {
+/// means a directory. Also returns the directory the files go into: `--out`, its parent for a
+/// file, or `ssh/ALIAS/`.
+fn destinations(ctx: &Ctx, args: &GetArgs, found: &[Found]) -> Result<(Vec<Item>, PathBuf)> {
     // Absolute, so `local` in `--json` is; the printed line shows it relative to the cwd.
     let into =
         args.out.as_ref().is_some_and(|out| out.as_os_str().as_encoded_bytes().ends_with(b"/"));
@@ -279,12 +264,14 @@ fn destinations(ctx: &Ctx, args: &GetArgs, found: &[Found]) -> Result<Vec<Item>>
         ([Found::File { path, glob }], [word], Some(out))
             if !into && !word.contains(['*', '?', '[']) && !out.is_dir() =>
         {
-            Some(Item { path: path.clone(), dest: out.clone(), skip: *glob })
+            Some(Item { path: path.clone(), dest: out.clone(), skip: *glob, was: None })
         }
         _ => None,
     };
     if let Some(item) = single {
-        return Ok(vec![item]);
+        // Absolute, so a file has a parent.
+        let root = item.dest.parent().unwrap_or(Path::new("/")).to_path_buf();
+        return Ok((vec![item], root));
     }
     let root = match out {
         Some(out) => {
@@ -304,7 +291,8 @@ fn destinations(ctx: &Ctx, args: &GetArgs, found: &[Found]) -> Result<Vec<Item>>
         match found {
             Found::File { path, glob } => {
                 let name = base(path).ok_or_else(|| usage(format!("{path}: no file name")))?;
-                items.push(Item { path: path.clone(), dest: root.join(name), skip: *glob });
+                let dest = root.join(name);
+                items.push(Item { path: path.clone(), dest, skip: *glob, was: None });
             }
             Found::Dir { path, physical, files } => {
                 let name = base(path).or_else(|| base(physical)).unwrap_or("root");
@@ -317,6 +305,7 @@ fn destinations(ctx: &Ctx, args: &GetArgs, found: &[Found]) -> Result<Vec<Item>>
                         path: below(path, rel),
                         dest: root.join(name).join(rel),
                         skip: true,
+                        was: None,
                     });
                 }
             }
@@ -355,7 +344,7 @@ fn destinations(ctx: &Ctx, args: &GetArgs, found: &[Found]) -> Result<Vec<Item>>
             )));
         }
     }
-    Ok(unique)
+    Ok((unique, root))
 }
 
 /// A place as the local file system tells places apart: without regard to case on a Mac.
@@ -367,7 +356,7 @@ pub fn run(ctx: &Ctx, args: GetArgs) -> Result<()> {
     if !host_name(&args.alias) {
         return Err(usage(format!("{:?}: not a host", args.alias)));
     }
-    if args.remote.iter().any(|remote| remote.is_empty() || remote.contains('\0')) {
+    if args.remote.iter().any(String::is_empty) {
         return Err(usage("REMOTE: empty"));
     }
     let ssh = tools::on_path("ssh").ok_or_else(|| missing("ssh is not on PATH"))?;
@@ -444,30 +433,42 @@ fn transfer(ctx: &Ctx, args: &GetArgs, ssh: &Path, entries: &mut Vec<Entry>) -> 
     let deadline = begin + Duration::from_secs(args.timeout);
     let mut ssh = Process::new(ssh);
     ssh.args(ssh_args(&[], &args.alias, &command))
-        .stdin(Stdio::null())
+        .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(errors);
     let (mut child, key) = spawn_ssh(&mut ssh, true, &path, || {})?;
     let pid = child.id() as libc::pid_t;
     let stdout = child.stdout.take().context("ssh without stdout")?;
+    let stdin = child.stdin.take().context("ssh without stdin")?;
     let (waited, rx, result, finished, forgotten) = std::thread::scope(|scope| {
-        let mut rx = Receiver { ctx, args, entries: Vec::new(), failures: Vec::new() };
+        let mut rx = Receiver {
+            ctx,
+            args,
+            root: PathBuf::new(),
+            entries: Vec::new(),
+            failures: Vec::new(),
+            unmade: Vec::new(),
+        };
+        let (sender, receiver) = mpsc::channel();
         let mut handle = Some(scope.spawn(move || {
-            let result = rx.receive(BufReader::with_capacity(1 << 18, stdout));
+            let result = rx.receive(BufReader::with_capacity(1 << 18, stdout), stdin);
+            let _ = sender.send(());
             (rx, result)
         }));
-        let mut waited = Waited::Finished;
-        while handle.as_ref().is_some_and(|handle| !handle.is_finished()) {
+        // The receiver's end wakes this wait at once; a signal ends it within `POLL`.
+        let waited = loop {
             if process::interrupted() != 0 {
-                waited = Waited::Interrupted;
-                break;
+                break Waited::Interrupted;
             }
-            if Instant::now() >= deadline {
-                waited = Waited::TimedOut;
-                break;
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                break Waited::TimedOut;
             }
-            std::thread::sleep(Duration::from_millis(20));
-        }
+            match receiver.recv_timeout(left.min(crate::wait::POLL)) {
+                Err(RecvTimeoutError::Timeout) => {}
+                _ => break Waited::Finished,
+            }
+        };
         let mut done = None;
         // The receiver failed on its own: ssh has no more to say that we want.
         let mut stop = waited != Waited::Finished;
@@ -492,6 +493,15 @@ fn transfer(ctx: &Ctx, args: &GetArgs, ssh: &Path, entries: &mut Vec<Entry>) -> 
     if process::interrupted() != 0 {
         bail!("interrupted");
     }
+    let mut stderr = Vec::new();
+    (&mut reader).take(1 << 20).read_to_end(&mut stderr)?;
+    let stderr = String::from_utf8_lossy(&stderr);
+    let lines: Vec<&str> = stderr.lines().filter(|line| !line.trim().is_empty()).collect();
+    // ssh exited 255 on its own (kit stops it with a signal): the connection broke, and what
+    // the receiver made of the stream's end matters less than ssh's own lines.
+    if status.code() == Some(255) {
+        return Err(failure(&args.alias, args.sudo, &at, 255, &lines, |_| ""));
+    }
     // The receiver's own error (a refusal, a usage error, a local write error) made kit stop ssh:
     // that is the error to report, not the timeout of the stop.
     let receiver_error = matches!(&result, Err(error) if error.downcast_ref::<Ended>().is_none());
@@ -505,13 +515,23 @@ fn transfer(ctx: &Ctx, args: &GetArgs, ssh: &Path, entries: &mut Vec<Entry>) -> 
     if receiver_error {
         return result;
     }
-    if status.code() != Some(0) {
-        let Some(code) = status.code() else { bail!("{at}: ssh {}", signalled(status)) };
-        let mut stderr = Vec::new();
-        (&mut reader).take(1 << 20).read_to_end(&mut stderr)?;
-        let stderr = String::from_utf8_lossy(&stderr);
-        let lines: Vec<&str> = stderr.lines().filter(|line| !line.trim().is_empty()).collect();
-        check(&args.alias, args.sudo, &at, code, &lines)?;
+    match status.code() {
+        Some(0) => {}
+        // Only the script exits 3: the host lacks a tool it needs.
+        Some(3) => {
+            let error = lines.last().copied().unwrap_or("the host lacks a tool kit ssh get needs");
+            return Err(missing(format!("{at}: {error}")));
+        }
+        Some(code) => {
+            return Err(failure(&args.alias, args.sudo, &at, code, &lines, |error| {
+                if !args.sudo && error.ends_with("Permission denied") {
+                    "; use --sudo to read it as root"
+                } else {
+                    ""
+                }
+            }));
+        }
+        None => bail!("{at}: ssh {}", signalled(status)),
     }
     result.map_err(|ended| anyhow::anyhow!("{at}: {ended:#}"))?;
     let mut failures = failures.into_iter();
@@ -522,27 +542,6 @@ fn transfer(ctx: &Ctx, args: &GetArgs, ssh: &Path, entries: &mut Vec<Entry>) -> 
         return Err(first);
     }
     Ok(())
-}
-
-/// Fails with the host's error for an ssh that exited `code`, other than 0.
-fn check(host: &str, sudo: bool, at: &str, code: i32, errors: &[&str]) -> Result<()> {
-    match code {
-        0 => Ok(()),
-        255 => Err(unreached(at.to_string(), errors)),
-        3 if errors.last().is_some_and(|error| error.contains("neither sha256sum")) => {
-            Err(missing(format!("{at}: {}", errors.last().unwrap())))
-        }
-        code if sudo && sudo_refused(code, errors.last().copied()) => {
-            bail!("{host}: sudo needs a password (sudo -n)")
-        }
-        code => match errors.last() {
-            Some(error) if !sudo && error.ends_with("Permission denied") => {
-                bail!("{at}: {error}; use --sudo to read it as root")
-            }
-            Some(error) => bail!("{at}: {error}"),
-            None => bail!("{at}: the host's script exited with {code}"),
-        },
-    }
 }
 
 /// The temporary file beside a target, removed unless `keep` says it was renamed.
@@ -564,15 +563,20 @@ impl Drop for Temp {
 struct Receiver<'a> {
     ctx: &'a Ctx,
     args: &'a GetArgs,
+    /// The directory the files go into; temporary files stay inside it.
+    root: PathBuf,
     entries: Vec<Entry>,
     /// Files that failed; the run goes on with the others and fails at the end.
     failures: Vec<anyhow::Error>,
+    /// Directories kit could not make, with the reason, so it does not try again for each file.
+    unmade: Vec<(PathBuf, String)>,
 }
 
 impl Receiver<'_> {
-    /// Reads the listing, refuses what is too large, plans the destinations, then lands each
-    /// frame. Ok once the stream's end came; `Ended` if it stopped before.
-    fn receive(&mut self, mut input: impl BufRead) -> Result<()> {
+    /// Reads the listing, refuses what is too large, plans the destinations, writes the files
+    /// it wants on `stdin`, then lands each frame. Ok once the stream's end came; `Ended` if it
+    /// stopped before.
+    fn receive(&mut self, mut input: impl BufRead, stdin: ChildStdin) -> Result<()> {
         let host = self.args.alias.as_str();
         let at = format!("{host}:{}", self.args.remote.join(" "));
         let found = parse(&at, host, &mut input)?;
@@ -594,17 +598,26 @@ impl Receiver<'_> {
                 notes.push(format!("{name}: directory, {} files, {}", files.len(), size(total)));
             }
         }
-        let items = destinations(self.ctx, self.args, &found)?;
-        for item in &items {
-            match fs::metadata(&item.dest) {
+        let (mut items, root) = destinations(self.ctx, self.args, &found)?;
+        self.root = root;
+        for item in &mut items {
+            let dest = &item.dest;
+            match fs::metadata(dest) {
                 Ok(meta) if !meta.is_file() => bail!(
                     "{}: exists and is not a regular file; kit replaces files only",
-                    item.dest.display()
+                    dest.display()
                 ),
-                Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
-                    return Err(error).with_context(|| format!("reading {}", item.dest.display()));
+                Ok(_) => {
+                    let mut file =
+                        File::open(dest).with_context(|| format!("reading {}", dest.display()))?;
+                    let was =
+                        sha256(&mut file).with_context(|| format!("reading {}", dest.display()))?;
+                    item.was = Some(was);
                 }
-                _ => {}
+                Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+                    return Err(error).with_context(|| format!("reading {}", dest.display()));
+                }
+                Err(_) => {}
             }
         }
         if !self.ctx.json {
@@ -612,11 +625,34 @@ impl Receiver<'_> {
                 println!("{note}");
             }
         }
-        // A host path can have several items: the same file named for different places.
+        // A host path can have several items: the same file named for different places. The
+        // host gets each path once, with kit's hash when every place has that same content.
         let mut index: HashMap<&str, Vec<usize>> = HashMap::new();
+        let mut wanted = Vec::new();
         for (at, item) in items.iter().enumerate() {
-            index.entry(item.path.as_str()).or_default().push(at);
+            index.entry(item.path.as_str()).or_insert_with(|| {
+                wanted.push(item.path.as_str());
+                Vec::new()
+            });
+            index.get_mut(item.path.as_str()).unwrap().push(at);
         }
+        let mut request = Vec::new();
+        for path in wanted {
+            let mut hashes =
+                index[path].iter().map(|&i| items[i].was.as_ref().map(|(hash, _)| hash));
+            let first = hashes.next().flatten();
+            let hash = match first {
+                Some(first) if hashes.all(|hash| hash == Some(first)) => first.as_str(),
+                _ => "-",
+            };
+            request.extend_from_slice(format!("{hash} {path}\0").as_bytes());
+        }
+        // On a thread of its own: the host sends frames while it reads, and a long list would
+        // fill both pipes. An ssh that ended takes the rest with it.
+        let mut stdin = stdin;
+        std::thread::spawn(move || {
+            let _ = stdin.write_all(&request);
+        });
         let mut done = vec![false; items.len()];
         loop {
             let header = text(&mut input, b'\n', "a frame header")?;
@@ -627,7 +663,7 @@ impl Receiver<'_> {
             if kind == "z" {
                 // A planned file the host sent no frame for is gone, as if it had said so.
                 for (item, _) in items.iter().zip(&done).filter(|(_, done)| !**done) {
-                    self.vanished(item);
+                    self.missed(item, "it vanished", "No such file or directory");
                 }
                 return Ok(());
             }
@@ -636,7 +672,7 @@ impl Receiver<'_> {
                 text.parse().map_err(|_| anyhow::anyhow!("{at}: the host sent {header:?}"))
             };
             let length = number(length)?;
-            if length > 1 << 16 || !matches!(kind, "f" | "x" | "e") {
+            if length > 1 << 16 || !matches!(kind, "f" | "u" | "x" | "n" | "e") {
                 bail!("{at}: the host sent {header:?}");
             }
             let mut path = vec![0; length as usize];
@@ -651,7 +687,21 @@ impl Receiver<'_> {
             }
             match kind {
                 "f" => self.file(&mut input, &targets, &path, number(bytes)?, mode, begin)?,
-                "x" => targets.iter().for_each(|item| self.vanished(item)),
+                "u" => {
+                    for item in targets {
+                        let Some((hash, bytes)) = &item.was else {
+                            bail!("{at}: the host called {} unchanged", shown(&path));
+                        };
+                        let got = self.got(item, "unchanged", hash, *bytes, Some(*bytes), begin);
+                        self.landed(got);
+                    }
+                }
+                "x" => targets
+                    .iter()
+                    .for_each(|item| self.missed(item, "it vanished", "No such file or directory")),
+                "n" => targets.iter().for_each(|item| {
+                    self.missed(item, "it is no regular file now", "not a regular file now")
+                }),
                 _ => {
                     for item in targets {
                         let at = label(host, &item.path);
@@ -664,8 +714,8 @@ impl Receiver<'_> {
         }
     }
 
-    /// Reads one file's content and trailer once, and lands it at each of `items`, the places
-    /// kit wants it (none: the content is dropped).
+    /// Reads one file's content and trailer once into one temporary file, and lands it at each
+    /// of `items`, the places kit wants it (none: the content is dropped).
     fn file(
         &mut self,
         input: &mut impl BufRead,
@@ -675,21 +725,23 @@ impl Receiver<'_> {
         mode: &str,
         begin: Instant,
     ) -> Result<()> {
-        // Each temporary file is in the nearest directory that exists, so a file that is not
-        // installed leaves no new directories; install makes them just before the rename.
-        let mut temps = Vec::new();
-        for item in items {
-            let dir = item.dest.ancestors().skip(1).find(|dir| dir.is_dir());
-            let (name, file) = temp_file_mode(dir.unwrap_or(Path::new(".")), 0o600)?;
-            temps.push((Temp(name), file));
+        let mut temp = None;
+        if let Some(first) = items.first() {
+            match self.temp_beside(first) {
+                Ok(made) => temp = Some(made),
+                Err(error) => {
+                    items.iter().for_each(|item| self.fail(item, anyhow::anyhow!("{error:#}")))
+                }
+            }
         }
-        let mut sinks: Vec<&mut File> = temps.iter_mut().map(|(_, file)| file).collect();
-        let hash = content(input, bytes, &mut sinks, path)?;
+        let hash = content(input, bytes, temp.as_mut().map(|(_, file)| file), path)?;
         let trailer = text(input, b'\n', "a trailer")?;
-        for (item, (temp, file)) in items.iter().zip(temps) {
-            drop(file);
+        let Some((temp, file)) = temp else { return Ok(()) };
+        drop(file);
+        let mut temp = Some(temp);
+        for (n, item) in items.iter().enumerate() {
             if trailer == "gone" {
-                self.vanished(item);
+                self.missed(item, "it vanished", "No such file or directory");
             } else if trailer != hash {
                 let at = label(&self.args.alias, &item.path);
                 if item.skip {
@@ -702,13 +754,16 @@ impl Receiver<'_> {
                     self.fail(item, error);
                 }
             } else {
-                match self.install(item, temp, &hash, bytes, mode, begin) {
-                    Ok(got) => {
-                        if !self.ctx.json {
-                            println!("{}", got.line());
-                        }
-                        self.entries.push(Entry::Got(got));
-                    }
+                // The last place takes the temporary file, the others a copy of it.
+                let mine = match &temp {
+                    Some(_) if n + 1 == items.len() => Ok(temp.take().unwrap()),
+                    Some(source) => self.copy_beside(item, &source.0),
+                    None => unreachable!("the last place takes the file"),
+                };
+                let landed =
+                    mine.and_then(|mine| self.install(item, mine, &hash, bytes, mode, begin));
+                match landed {
+                    Ok(got) => self.landed(got),
                     Err(error) => self.fail(item, error),
                 }
             }
@@ -716,14 +771,59 @@ impl Receiver<'_> {
         Ok(())
     }
 
-    /// The host no longer has `item`: a warning for a glob's or directory's file, a failure for
-    /// one the agent named.
-    fn vanished(&mut self, item: &Item) {
+    /// A new temporary file in the nearest directory of `item.dest` that exists inside the
+    /// root, which is made when none is, so a file that is not installed leaves no new
+    /// directories below it and no temporary file lands outside it.
+    fn temp_beside(&mut self, item: &Item) -> Result<(Temp, File)> {
+        let dir = item
+            .dest
+            .ancestors()
+            .skip(1)
+            .take_while(|dir| dir.starts_with(&self.root))
+            .find(|dir| dir.is_dir())
+            .map(Path::to_path_buf);
+        let dir = match dir {
+            Some(dir) => dir,
+            None => {
+                let root = self.root.clone();
+                self.make_dir(&root)?;
+                root
+            }
+        };
+        let (name, file) = temp_file_mode(&dir, 0o600)?;
+        Ok((Temp(name), file))
+    }
+
+    /// A copy of the temporary file `source` beside `item.dest`.
+    fn copy_beside(&mut self, item: &Item, source: &Path) -> Result<Temp> {
+        let (temp, file) = self.temp_beside(item)?;
+        drop(file);
+        fs::copy(source, &temp.0).with_context(|| format!("writing {}", temp.0.display()))?;
+        Ok(temp)
+    }
+
+    /// `create_dir_all`, failing at once with the first error for a directory below one kit
+    /// could not make.
+    fn make_dir(&mut self, dir: &Path) -> Result<()> {
+        if let Some((unmade, error)) =
+            self.unmade.iter().find(|(unmade, _)| dir.starts_with(unmade))
+        {
+            bail!("creating {}: {error}", unmade.display());
+        }
+        fs::create_dir_all(dir).map_err(|error| {
+            self.unmade.push((dir.to_path_buf(), error.to_string()));
+            anyhow::Error::from(error).context(format!("creating {}", dir.display()))
+        })
+    }
+
+    /// A file that is not the host's regular file any more: a warning for a glob's or
+    /// directory's file, the error for one the agent named.
+    fn missed(&mut self, item: &Item, warning: &str, error: &str) {
         let at = label(&self.args.alias, &item.path);
         if item.skip {
-            eprintln!("warning: {}: skipped, it vanished", shown(&at));
+            eprintln!("warning: {}: skipped, {warning}", shown(&at));
         } else {
-            self.fail(item, anyhow::anyhow!("{at}: No such file or directory"));
+            self.fail(item, anyhow::anyhow!("{at}: {error}"));
         }
     }
 
@@ -738,10 +838,38 @@ impl Receiver<'_> {
         self.failures.push(error);
     }
 
+    fn landed(&mut self, got: Got) {
+        if !self.ctx.json {
+            println!("{}", got.line());
+        }
+        self.entries.push(Entry::Got(got));
+    }
+
+    fn got(
+        &self,
+        item: &Item,
+        result: &'static str,
+        hash: &str,
+        bytes: u64,
+        was_bytes: Option<u64>,
+        begin: Instant,
+    ) -> Got {
+        Got {
+            host: self.args.alias.clone(),
+            remote: plain(&item.path).to_string(),
+            local: item.dest.clone(),
+            result,
+            bytes,
+            was_bytes,
+            sha256: hash.to_string(),
+            seconds: begin.elapsed().as_secs_f64(),
+        }
+    }
+
     /// Renames the temporary file, whose hash is the host's, over `item.dest`, unless the file
     /// there has the same content.
     fn install(
-        &self,
+        &mut self,
         item: &Item,
         temp: Temp,
         hash: &str,
@@ -759,27 +887,19 @@ impl Receiver<'_> {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
             Err(error) => return Err(error).with_context(|| format!("reading {}", dest.display())),
         };
-        let was = match &previous {
-            Some(_) => {
+        // Hashed before the transfer, unless the file appeared since.
+        let was = match (&previous, &item.was) {
+            (Some(_), Some(was)) => Some(was.clone()),
+            (Some(_), None) => {
                 let mut file =
                     File::open(dest).with_context(|| format!("reading {}", dest.display()))?;
                 Some(sha256(&mut file).with_context(|| format!("reading {}", dest.display()))?)
             }
-            None => None,
+            (None, _) => None,
         };
         let was_bytes = was.as_ref().map(|(_, bytes)| *bytes);
-        let got = |result, bytes| Got {
-            host: self.args.alias.clone(),
-            remote: plain(&item.path).to_string(),
-            local: dest.clone(),
-            result,
-            bytes,
-            was_bytes,
-            sha256: hash.to_string(),
-            seconds: begin.elapsed().as_secs_f64(),
-        };
         if was.as_ref().is_some_and(|(was, _)| was == hash) {
-            return Ok(got("unchanged", bytes));
+            return Ok(self.got(item, "unchanged", hash, bytes, was_bytes, begin));
         }
         if process::interrupted() != 0 {
             bail!("interrupted");
@@ -792,12 +912,13 @@ impl Receiver<'_> {
             None => (u32::from_str_radix(mode, 8).unwrap_or(0o600) & 0o777) | 0o600,
         };
         fs::set_permissions(&temp.0, fs::Permissions::from_mode(mode))?;
-        if let Some(dir) = dest.parent().filter(|dir| !dir.as_os_str().is_empty()) {
-            fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+        if let Some(dir) = dest.parent() {
+            self.make_dir(dir)?;
         }
         fs::rename(&temp.0, dest).with_context(|| format!("replacing {}", dest.display()))?;
         temp.keep();
-        Ok(got(if previous.is_some() { "written" } else { "new" }, bytes))
+        let result = if previous.is_some() { "written" } else { "new" };
+        Ok(self.got(item, result, hash, bytes, was_bytes, begin))
     }
 }
 
@@ -837,11 +958,11 @@ fn exact(input: &mut impl Read, buffer: &mut [u8], what: &str) -> Result<()> {
     })
 }
 
-/// Copies `bytes` bytes of the stream into each of `sinks` (or drops them) and returns their SHA-256.
+/// Copies `bytes` bytes of the stream into `sink` (or drops them) and returns their SHA-256.
 fn content(
     input: &mut impl Read,
     bytes: u64,
-    sinks: &mut [&mut File],
+    mut sink: Option<&mut File>,
     path: &str,
 ) -> Result<String> {
     let mut context = ring::digest::Context::new(&ring::digest::SHA256);
@@ -854,12 +975,12 @@ fn content(
             return Err(Ended(format!("the content of {}", shown(path))).into());
         }
         context.update(&buffer[..read]);
-        for file in sinks.iter_mut() {
+        if let Some(file) = sink.as_mut() {
             file.write_all(&buffer[..read]).context("writing the temporary file")?;
         }
         left -= read as u64;
     }
-    Ok(context.finish().as_ref().iter().map(|byte| format!("{byte:02x}")).collect())
+    Ok(hex(context.finish()))
 }
 
 /// The listing at the start of the stream (see `SCRIPT`), up to its `E`. Warnings print at once.
@@ -929,16 +1050,18 @@ mod tests {
         if cfg!(target_os = "macos") {
             assert!(same.err().unwrap().to_string().contains("differ only in case"));
         } else {
-            assert_eq!(same.unwrap().len(), 2);
+            assert_eq!(same.unwrap().0.len(), 2);
         }
-        assert_eq!(destinations(&ctx, &args, &[dir(&["README", "notes"])]).unwrap().len(), 2);
+        assert_eq!(destinations(&ctx, &args, &[dir(&["README", "notes"])]).unwrap().0.len(), 2);
     }
 
     /// A transfer cut short replaces nothing: the file that was there stays as it was and no
     /// temporary file stays beside it. A stub ssh runs the remote command locally and, while a
     /// `cut` file exists, passes on only the stream's first bytes, up to the middle of the
-    /// file's content, and exits 0, as a connection closed early would; the same call without
-    /// the cut replaces the file and keeps its mode, and a third finds it unchanged.
+    /// file's content, and exits 0, as a connection closed early would (through `dd bs=1`,
+    /// which holds back nothing, unlike `head -c`'s buffered output: the host waits for kit's
+    /// answer to the listing); the same call without the cut replaces the file and keeps its
+    /// mode, and a third finds it unchanged.
     #[test]
     fn cut_short_keeps_the_local_file() {
         let mut check = Process::new("sh");
@@ -952,7 +1075,7 @@ mod tests {
         fs::create_dir_all(dir.join("local")).unwrap();
         let ssh = dir.join("ssh");
         let stub = format!(
-            "#!/bin/sh\nfor a; do last=$a; done\nif [ -e '{0}/cut' ]; then sh -c \"$last\" | head -c \"$(cat '{0}/cut')\"; else exec sh -c \"$last\"; fi\n",
+            "#!/bin/sh\nfor a; do last=$a; done\nif [ -e '{0}/cut' ]; then sh -c \"$last\" | dd bs=1 count=\"$(cat '{0}/cut')\" 2>/dev/null; else exec sh -c \"$last\"; fi\n",
             dir.display()
         );
         fs::write(&ssh, stub).unwrap();
