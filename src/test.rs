@@ -613,7 +613,7 @@ pub fn run(ctx: &Ctx, mut args: Args) -> Result<()> {
         let head = git(root, &["rev-parse", "HEAD"])?.trim().to_owned();
         let tree = git(root, &["rev-parse", &format!("{head}^{{tree}}")]);
         let code = tree.ok().map(|tree| tree.trim().to_owned());
-        before = Some(checks::State { head, tree: checks::CLEAN.to_owned(), code });
+        before = Some(checks::State::clean(head, code));
         let status = git(root, &["status", "--porcelain", "--untracked-files=normal"]);
         dirty_here = status.is_ok_and(|status| !status.trim().is_empty());
     }
@@ -1191,8 +1191,8 @@ fn unaffected(ctx: &Ctx, project: &Project, args: &Args, all: &[Stage]) -> Resul
 }
 
 /// Adds the run to the repository's record that `kit pr` reads, under the project's folder
-/// `project`; a failure is a warning. A tree that changed while the stages ran is not the one
-/// they saw, so it counts as dirty. The picked stages that did not start are `not run`,
+/// `project`; a failure is a warning. A code that changed while the stages ran is not the one
+/// they saw, so the run counts as dirty (`ran_on`). The picked stages that did not start are `not run`,
 /// `required` names what `--all` runs and `rules` what picks each of those. A run `on` another
 /// host names that host as the machine and keeps the tree it uploaded. A `--changed` run that
 /// picked no stage is added with none.
@@ -1201,19 +1201,19 @@ fn remember(
     root: &Path,
     project: &str,
     on: Option<&str>,
-    checks::State { head, tree, code }: checks::State,
+    mut before: checks::State,
     args: &Args,
     all: &[Stage],
     picked: &[&Stage],
     results: &[StageResult],
 ) {
-    let same = |after: checks::State| after.head == head && after.code == code;
     // Without stages nothing ran, so the tree is the one `before` read.
-    let changed =
-        on.is_none() && !results.is_empty() && !checks::state(root, false).is_ok_and(same);
-    let (tree, code) = match changed {
-        true => ("dirty, changed during the run".to_owned(), None),
-        false => (tree, code),
+    let (head, tree, code) = match on.is_none() && !results.is_empty() {
+        true => {
+            let after = before.again(root).ok();
+            ran_on(before, after)
+        }
+        false => (before.head, before.tree, before.code),
     };
     let selection = checks::Selection {
         pick: args.pick().to_owned(),
@@ -1247,6 +1247,23 @@ fn remember(
     };
     if let Err(error) = checks::append(root, &run) {
         let _ = writeln!(io::stderr(), "kit: {error:#}");
+    }
+}
+
+/// The commit, tree and code a run's record names, from the worktree's state `before` the stages
+/// ran and `after` (None when git could not read it): `before`'s, or `after`'s when a commit
+/// moved HEAD while they ran and left the code as it was, as when the tested files are
+/// committed. A code that changed, or that git could not tell after a commit, is not the one
+/// the stages saw: the run counts as dirty, with no code.
+fn ran_on(before: checks::State, after: Option<checks::State>) -> (String, String, Option<String>) {
+    match after {
+        Some(after) if after.code.is_some() && after.code == before.code => {
+            (after.head, after.tree, after.code)
+        }
+        Some(after) if after.head == before.head && after.code == before.code => {
+            (before.head, before.tree, before.code)
+        }
+        _ => (before.head, "dirty, changed during the run".to_owned(), None),
     }
 }
 
@@ -2104,6 +2121,64 @@ mod tests {
         let runs = stage_runs(&picked, &[cut("unit", "interrupted"), cut("lint", "error")], None);
         let statuses: Vec<&str> = runs.iter().map(|run| run.status.as_str()).collect();
         assert_eq!(statuses, ["interrupted", "error", "not run"]);
+    }
+
+    #[test]
+    fn a_commit_during_a_run_keeps_its_pass_only_when_it_keeps_the_code() {
+        let dir = std::env::temp_dir().join(format!("kit-test-commit-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let git = |args: &[&str]| {
+            let identity = ["-c", "user.name=kit", "-c", "user.email=kit@localhost"];
+            let output = Command::new("git")
+                .args(identity)
+                .args(["-c", "commit.gpgsign=false"])
+                .args(args)
+                .current_dir(&dir)
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "git {args:?}");
+            String::from_utf8_lossy(&output.stdout).trim().to_owned()
+        };
+        git(&["init", "-q", "-b", "main"]);
+        fs::write(dir.join("a.rs"), "1\n").unwrap();
+        git(&["add", "a.rs"]);
+        git(&["commit", "-q", "-m", "a"]);
+        // A run starts with a new untracked test; while it runs, the files are committed, and
+        // with `edit` a.rs changes first. Whether `kit pr merge` takes the pass on the new head.
+        let merges = |test: &str, edit: bool| {
+            fs::write(dir.join(test), "test\n").unwrap();
+            let mut before = checks::state(&dir, false).unwrap();
+            if edit {
+                fs::write(dir.join("a.rs"), "2\n").unwrap();
+            }
+            git(&["add", "-A"]);
+            git(&["commit", "-q", "-m", test]);
+            let after = before.again(&dir).ok();
+            let (head, tree, code) = ran_on(before, after);
+            let run = checks::Run {
+                time: "20261112T120000Z".into(),
+                machine: "box".into(),
+                project: String::new(),
+                head,
+                tree,
+                code,
+                selection: checks::Selection { pick: "all".into(), profile: None, base: None },
+                required: vec!["unit".into()],
+                rules: BTreeMap::new(),
+                stages: vec![checks::StageRun {
+                    name: "unit".into(),
+                    status: "ok".into(),
+                    ..checks::StageRun::default()
+                }],
+            };
+            let sha = git(&["rev-parse", "HEAD"]);
+            let code = checks::Code::of(&dir, &sha);
+            checks::lacking(&[run], &sha, &code, None).is_ok_and(|lacking| lacking.is_empty())
+        };
+        assert!(merges("a_test.rs", false));
+        assert!(!merges("b_test.rs", true));
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

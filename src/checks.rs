@@ -26,6 +26,8 @@ pub struct Run {
     /// in a sub-project, whose stages are its own even where their names repeat.
     #[serde(default)]
     pub project: String,
+    /// The commit the stages started on, or the one HEAD moved to while they ran, when its
+    /// commit left the code as it was.
     pub head: String,
     /// `clean`, or `dirty` and the start of `code`.
     pub tree: String,
@@ -112,43 +114,78 @@ pub struct State {
     /// The git tree of its content as git would commit it (see `code`); None when git cannot
     /// write it, as with an untracked file it cannot read.
     pub code: Option<String>,
+    /// The copy of the index `code` was written in, which `again` starts from.
+    index: Option<Index>,
+}
+
+impl State {
+    /// HEAD with `code`, its tree, as on a host that runs on HEAD's tree exactly.
+    pub fn clean(head: String, code: Option<String>) -> State {
+        State { head, tree: CLEAN.to_owned(), code, index: None }
+    }
+
+    /// The worktree's state now, its code written in this state's copy of the index, so the
+    /// modified and untracked files hashed for this state are hashed again only when they
+    /// changed since.
+    pub fn again(&mut self, root: &Path) -> Result<State> {
+        read(root, false, self.index.take())
+    }
 }
 
 /// The state of the worktree at `root`. A code git cannot write leaves the state dirty with no
 /// code, so the run is still recorded, and with `warn` prints why on stderr.
 pub fn state(root: &Path, warn: bool) -> Result<State> {
+    read(root, warn, None)
+}
+
+/// `state`, with the code written in `index` when given.
+fn read(root: &Path, warn: bool, index: Option<Index>) -> Result<State> {
     let head = git(root, &["rev-parse", "HEAD"])?;
-    let code = match code(root) {
-        Ok(code) => code,
+    let (code, index) = match code(root, index) {
+        Ok(found) => found,
         Err(error) => {
             if warn {
                 let what = "the run counts as one on a dirty tree and no stage is reused";
                 let _ = writeln!(std::io::stderr(), "kit: warning: {error:#}; {what}");
             }
             let tree = "dirty, code unknown".to_owned();
-            return Ok(State { head, tree, code: None });
+            return Ok(State { head, tree, code: None, index: None });
         }
     };
     let tree = match git(root, &["rev-parse", "HEAD^{tree}"])? == code {
         true => CLEAN.to_owned(),
         false => format!("dirty {}", &code[..12.min(code.len())]),
     };
-    Ok(State { head, tree, code: Some(code) })
+    Ok(State { head, tree, code: Some(code), index: Some(index) })
+}
+
+/// A temporary copy of the index, removed when dropped.
+struct Index(PathBuf);
+
+impl Drop for Index {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
 }
 
 /// The git tree of the worktree at `root` as git would commit it: HEAD with every staged,
-/// unstaged and untracked file git does not ignore, written by `git add -A` into a copy of the
-/// index, so the real index stays as it is and unchanged files are not hashed again.
-fn code(root: &Path) -> Result<String> {
-    let index = git(root, &["rev-parse", "--path-format=absolute", "--git-path", "index"])?;
-    let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
-    let nanos = stamp.unwrap_or_default().subsec_nanos();
-    let temp = std::env::temp_dir().join(format!("kit-index-{}-{nanos}", std::process::id()));
+/// unstaged and untracked file git does not ignore, written by `git add -A` into `index`, or
+/// into a new copy of the real index, so the real index stays as it is and files whose entries
+/// match are not hashed again. The blobs and tree it writes stay in the repository as loose
+/// objects, since later runs diff their code against this one to carry passes; `git gc`
+/// prunes them once they expire.
+fn code(root: &Path, index: Option<Index>) -> Result<(String, Index)> {
+    let fresh = index.is_none();
+    let temp = index.unwrap_or_else(|| {
+        let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+        let nanos = stamp.unwrap_or_default().subsec_nanos();
+        Index(std::env::temp_dir().join(format!("kit-index-{}-{nanos}", std::process::id())))
+    });
     let with_index = |args: &[&str]| -> Result<String> {
         let output = Command::new("git")
             .args(args)
             .current_dir(root)
-            .env("GIT_INDEX_FILE", &temp)
+            .env("GIT_INDEX_FILE", &temp.0)
             .stdin(Stdio::null())
             .output()
             .context("running git")?;
@@ -163,19 +200,19 @@ fn code(root: &Path) -> Result<String> {
         }
         Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned())
     };
-    let tree = (|| {
-        match fs::copy(&index, &temp) {
+    if fresh {
+        let index = git(root, &["rev-parse", "--path-format=absolute", "--git-path", "index"])?;
+        match fs::copy(&index, &temp.0) {
             Ok(_) => {}
             Err(error) if error.kind() == ErrorKind::NotFound => {
                 with_index(&["read-tree", "HEAD"])?;
             }
             Err(error) => return Err(error).with_context(|| format!("copying {index}")),
         }
-        with_index(&["add", "-A"])?;
-        with_index(&["write-tree"])
-    })();
-    let _ = fs::remove_file(&temp);
-    tree
+    }
+    with_index(&["add", "-A"])?;
+    let tree = with_index(&["write-tree"])?;
+    Ok((tree, temp))
 }
 
 /// The code a check looks at, and what changed in it since another code, for reused and
