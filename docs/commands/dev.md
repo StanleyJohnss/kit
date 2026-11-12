@@ -63,7 +63,9 @@ web http://localhost:38367/ already running, pid 274530, log /Users/me/.local/st
   first second of a start and every 200 ms otherwise, for `--timeout S` seconds (120 by
   default). A request may take all the time left, since a page compiled on its first request
   can take longer than `kit wait`'s 5 seconds. When the server exits first or the time runs
-  out, kit prints the last 20 lines of the log, stops the group and exits with 1. A timeout
+  out, kit prints the last 20 lines of the log, stops the group and exits with 1; a run of
+  lines that differ only in their digits, such as the server's log of kit's checks, shows as
+  its first line and `kit: N more like it`, so it does not push the start-up error out. A timeout
   too large for the clock exits with 2 before anything starts.
 - Starts of the same server in the same worktree take turns under a flock, which the keeper
   also takes to stop an idle server and `--compare` holds while it uses the server of its
@@ -209,8 +211,9 @@ poll loops (`until` or `while` with `sleep`) in 33 sessions on box (acme-dashboa
 203) and 106 on the Mac, most of them waiting for a log to show one of several markers, such as
 a ready line or an error.
 
-**`kit wait`** waits for one thing, checking again every 200 ms, and gives up after `--timeout S`
-seconds (30 by default):
+**`kit wait`** waits for one thing, checking again every 200 ms (every 25 ms in the first second
+for `--url`, `--port`, `--file` and `--pid`), and gives up after `--timeout S` seconds (30 by
+default):
 
 - `--url U [--status N]`: the URL answers with status N (200 by default), after redirects; a
   3xx status is checked on the first answer, without following the redirect. The request goes

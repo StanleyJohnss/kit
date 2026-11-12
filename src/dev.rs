@@ -11,7 +11,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command as Process, Stdio};
 use std::sync::mpsc::{self, RecvTimeoutError};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -37,12 +37,6 @@ const START_TIMEOUT: u64 = 120;
 
 /// How long a server may take to end after SIGTERM before it gets SIGKILL.
 const GRACE: Duration = Duration::from_secs(5);
-
-/// How often kit checks whether a server answers during the first `FAST_FOR` of the wait.
-const FAST_POLL: Duration = Duration::from_millis(25);
-
-/// How long kit checks every `FAST_POLL` before it checks every `wait::POLL`.
-const FAST_FOR: Duration = Duration::from_secs(1);
 
 /// Seconds a server `--serve` started stays up after the last kit command used it, unless
 /// `KIT_DEV_IDLE` says otherwise.
@@ -1010,8 +1004,8 @@ fn ready_or_stop(
 
 /// Waits until `url` answers 200, while the server runs. A request may take all the time left,
 /// since a page compiled on its first request can take longer than kit wait's 5 seconds. A
-/// server that is `starting` is checked every `FAST_POLL` in its first `FAST_FOR`; one that
-/// answered before and fails now is not probed that often.
+/// server that is `starting` is checked as often as `wait::poll_after` says; one that answered
+/// before and fails now is checked every `wait::POLL`.
 fn until_ready(
     key: &str,
     record: &Record,
@@ -1020,11 +1014,11 @@ fn until_ready(
     timeout: u64,
     starting: bool,
 ) -> Result<()> {
-    let target = Arc::new(wait::Target::url(url.to_owned(), Some(200), vec![])?);
+    let checker = Checker::new(wait::Target::url(url.to_owned(), Some(200), vec![])?);
     let begun = Instant::now();
     loop {
         let left = deadline.saturating_duration_since(Instant::now());
-        let checked = check(&target, left);
+        let checked = checker.check(left);
         // Also after a request that succeeded: the signal came while it ran.
         if process::interrupted() != 0 {
             bail!("{url}: interrupted");
@@ -1046,27 +1040,45 @@ fn until_ready(
         if Instant::now() >= deadline {
             bail!("{url}: gave up after {timeout}s: {seen}");
         }
-        // A fast server answers within its first second, and a check every `wait::POLL` would
-        // add up to 200 ms to its start.
-        let fast = starting && begun.elapsed() < FAST_FOR;
-        let poll = if fast { FAST_POLL } else { wait::POLL };
+        let poll = if starting { wait::poll_after(begun) } else { wait::POLL };
         thread::sleep(poll.min(deadline.saturating_duration_since(Instant::now())));
     }
 }
 
-/// `target.check(limit)` on a thread of its own, so a signal ends the wait within `wait::POLL`
+/// One thread that runs the checks of a wait, so a signal ends the wait within `wait::POLL`
 /// instead of after a request that can take all the time left; that request runs on until kit
-/// exits.
-fn check(target: &Arc<wait::Target>, limit: Duration) -> Result<String, String> {
-    let (sender, receiver) = mpsc::channel();
-    let request = Arc::clone(target);
-    thread::spawn(move || sender.send(request.check(limit)));
-    loop {
-        match receiver.recv_timeout(wait::POLL) {
-            Ok(seen) => return seen,
-            Err(RecvTimeoutError::Timeout) if process::interrupted() == 0 => {}
-            Err(RecvTimeoutError::Timeout) => return Err("interrupted".into()),
-            Err(RecvTimeoutError::Disconnected) => return Err("the request failed".into()),
+/// exits. The thread ends once its last check is done and the `Checker` is gone.
+struct Checker {
+    asks: mpsc::Sender<Duration>,
+    answers: mpsc::Receiver<Result<String, String>>,
+}
+
+impl Checker {
+    fn new(target: wait::Target) -> Checker {
+        let (asks, asked) = mpsc::channel::<Duration>();
+        let (answer, answers) = mpsc::channel();
+        thread::spawn(move || {
+            for limit in asked {
+                if answer.send(target.check(limit)).is_err() {
+                    break;
+                }
+            }
+        });
+        Checker { asks, answers }
+    }
+
+    /// `target.check(limit)` on the thread.
+    fn check(&self, limit: Duration) -> Result<String, String> {
+        if self.asks.send(limit).is_err() {
+            return Err("the request failed".into());
+        }
+        loop {
+            match self.answers.recv_timeout(wait::POLL) {
+                Ok(seen) => return seen,
+                Err(RecvTimeoutError::Timeout) if process::interrupted() == 0 => {}
+                Err(RecvTimeoutError::Timeout) => return Err("interrupted".into()),
+                Err(RecvTimeoutError::Disconnected) => return Err("the request failed".into()),
+            }
         }
     }
 }
@@ -1386,13 +1398,33 @@ pub fn need(program: &str) -> Result<()> {
     }
 }
 
-/// The last 20 lines of the log, to show why a server did not come up.
+/// The last 20 lines of the log, to show why a server did not come up. A run of lines that
+/// differ only in their digits, such as a server's log of kit's checks, shows as its first line
+/// and a count, so it does not push the start-up error out.
 fn tail(log: &Path) -> String {
     let text = fs::read(log).map(|bytes| String::from_utf8_lossy(&bytes).into_owned());
     let text = text.unwrap_or_default();
-    let lines: Vec<&str> = text.lines().collect();
-    if lines.is_empty() {
+    if text.lines().next().is_none() {
         return format!("kit: {} is empty", log.display());
+    }
+    let shape = |line: &str| line.chars().filter(|c| !c.is_ascii_digit()).collect::<String>();
+    let mut lines: Vec<String> = Vec::new();
+    let (mut last, mut like) = (None, 0);
+    for line in text.lines() {
+        let line_shape = shape(line);
+        if !line.trim().is_empty() && last.as_ref() == Some(&line_shape) {
+            like += 1;
+            continue;
+        }
+        if like > 0 {
+            lines.push(format!("kit: {like} more like it"));
+            like = 0;
+        }
+        lines.push(line.to_owned());
+        last = Some(line_shape);
+    }
+    if like > 0 {
+        lines.push(format!("kit: {like} more like it"));
     }
     let shown = lines[lines.len().saturating_sub(20)..].join("\n");
     format!("kit: the last lines of {}:\n{shown}", log.display())

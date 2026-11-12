@@ -33,6 +33,19 @@ mod host;
 
 pub const POLL: Duration = Duration::from_millis(200);
 
+/// How often a wait checks in its first `FAST_FOR`: a server that comes up within a second
+/// would wait up to `POLL` more for the next check.
+const FAST_POLL: Duration = Duration::from_millis(25);
+
+/// How long a wait checks every `FAST_POLL` before it checks every `POLL`.
+const FAST_FOR: Duration = Duration::from_secs(1);
+
+/// The pause before the next check of a wait that began at `begun`: `FAST_POLL` in its first
+/// `FAST_FOR`, `POLL` after.
+pub fn poll_after(begun: Instant) -> Duration {
+    if begun.elapsed() < FAST_FOR { FAST_POLL } else { POLL }
+}
+
 /// The longest a single HTTP request or connection attempt may take.
 const ATTEMPT: Duration = Duration::from_secs(5);
 
@@ -506,11 +519,17 @@ impl Target {
         })
     }
 
-    /// Checks every `POLL` until the target is ready or `deadline` passes. Returns what made it
-    /// ready, or the last thing kit saw.
+    /// Checks every `POLL` until the target is ready or `deadline` passes, a URL, port, file or
+    /// pid as `poll_after` says. Returns what made it ready, or the last thing kit saw.
     pub fn until(&self, deadline: Instant) -> Result<String, String> {
         let mut before = None;
         let mut skipped = false;
+        let begun = Instant::now();
+        // The other targets run a program, scan the processes or hash a file at each check.
+        let quick = matches!(
+            self,
+            Target::Url { .. } | Target::Port(_) | Target::File { .. } | Target::Pid(_)
+        );
         loop {
             // `--until` and `--ref` catch signals and end on one, the group of their program or
             // git stopped already, and `--until` on a program that cannot start; other targets,
@@ -549,7 +568,8 @@ impl Target {
                     // so a log that grows fast cannot keep a core busy.
                     skipped = more && !skipped;
                     if !skipped {
-                        thread::sleep(POLL.min(deadline.saturating_duration_since(Instant::now())));
+                        let poll = if quick { poll_after(begun) } else { POLL };
+                        thread::sleep(poll.min(deadline.saturating_duration_since(Instant::now())));
                     }
                 }
             }
