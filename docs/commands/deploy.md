@@ -85,7 +85,12 @@ removed old release 20261027T110312Z-0c9a7e1
    the lock kit reads the archive's headers up to its first file: `paths` that together select
    no file, such as `["app", ":!app"]` or a folder whose files are all `export-ignore`, exit 2,
    and so do a pathspec git archive refuses, such as a glob that matches nothing, and, without
-   `paths`, a HEAD whose files are all `export-ignore`; another failure of git archive exits 1. `paths` and `publish` together exit 2, and so does a `publish` or
+   `paths`, a HEAD whose files are all `export-ignore`; another failure of git archive exits 1.
+   This git archive runs with `LC_ALL=C`, so a refusal is told apart in any locale, and under
+   `--timeout` or 60 seconds, whichever is longer, as git may fetch blobs in a partial clone:
+   past it kit stops git and exits 1 with `git archive HEAD did not end in Ns`, and a signal
+   stops git and kit with `interrupted by SIGTERM before the lock` and 128 + the signal.
+   `paths` and `publish` together exit 2, and so does a `publish` or
    `shared` path that is absolute or holds `.` or `..`.
 4. The switch is a transaction that runs on the host on its own. kit starts it with one call,
    and the host runs it detached from the connection: in a background subshell that ignores

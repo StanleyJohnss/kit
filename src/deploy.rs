@@ -327,7 +327,7 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
             // exits. The calls run in groups of their own, so a Ctrl-C reaches kit alone.
             let _signals = process::Signals::catch();
             // Checked before the log exists, so a stop on a bad path leaves no empty log.
-            let head = check_head(&project.root, &target, &say)?;
+            let head = check_head(&project.root, &target, &say, limit)?;
             let log = log_path("deploy")?;
             if let Some(warning) = &head.warning {
                 // After SIGHUP the terminal may be gone, and eprintln! would panic.
@@ -605,8 +605,9 @@ struct Head {
 /// Checks that HEAD has the plain `paths` and returns whether the working tree has changes or
 /// untracked files under them, which the deploy leaves out. With a `build` the working tree
 /// must be clean, and a build with a `publish` directory gets a warning about changes outside a
-/// sub-project's folder; a `publish` directory leaves nothing out.
-fn check_head(root: &Path, target: &Target, say: &dyn Fn(String)) -> Result<Head> {
+/// sub-project's folder; a `publish` directory leaves nothing out. `limit` bounds the archive
+/// that checks the selection holds a file.
+fn check_head(root: &Path, target: &Target, say: &dyn Fn(String), limit: Duration) -> Result<Head> {
     // In a sub-project git runs in its folder, `prefix` below the toplevel. Before 2.41 git
     // archive run there applied .gitattributes and paths outside it wrongly. An untracked
     // folder would go up as an empty release; a publish directory is packed from disk.
@@ -646,7 +647,7 @@ fn check_head(root: &Path, target: &Target, say: &dyn Fn(String)) -> Result<Head
     }
     // git archive takes each pathspec alone, so `app` with `:!app`, or a folder whose files are
     // all export-ignore, passes it and packs an empty release.
-    if target.publish.is_none() && !archive_has_file(root, &target.paths)? {
+    if target.publish.is_none() && !archive_has_file(root, &target.paths, limit)? {
         return Err(usage(if target.paths.is_empty() {
             "the release would be empty: the archive of HEAD here holds no file (all of them \
              export-ignore, submodules only, or an empty tree)"
@@ -748,13 +749,62 @@ fn few(paths: &[&str]) -> Option<String> {
 
 /// Whether the archive of HEAD with `paths`, as `build_and_ship` packs it, holds an entry other
 /// than a directory: git archive keeps the directory of files it leaves out as export-ignore.
-/// kit reads the tar's headers up to the first such entry and stops git there.
-fn archive_has_file(root: &Path, paths: &[String]) -> Result<bool> {
+/// kit reads the tar's headers up to the first such entry and stops git there. git runs in a
+/// group of its own under `limit`, as git may fetch blobs in a partial clone; a signal or the
+/// deadline kills the group. Its messages are in English, so kit can tell a refused pathspec.
+fn archive_has_file(root: &Path, paths: &[String], limit: Duration) -> Result<bool> {
     let mut archive = Process::new("git");
     archive.arg("-C").arg(root).args(["archive", "--format=tar", "HEAD", "--"]).args(paths);
+    archive.env("LC_ALL", "C");
     archive.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
-    let mut archive = archive.spawn().context("starting git archive")?;
-    let mut tar = BufReader::new(archive.stdout.take().context("git archive without stdout")?);
+    let deadline = Instant::now() + limit;
+    let mut archive = process::own_group(&mut archive).spawn().context("starting git archive")?;
+    let tar = archive.stdout.take().context("git archive without stdout")?;
+    let mut stderr = archive.stderr.take().context("git archive without stderr")?;
+    let errors = thread::spawn(move || {
+        let mut text = Vec::new();
+        let _ = stderr.read_to_end(&mut text);
+        text
+    });
+    let scanned = thread::spawn(move || scan_archive(BufReader::new(tar)));
+    let status = loop {
+        if let Some(status) = archive.try_wait()? {
+            break status;
+        }
+        let signal = process::interrupted();
+        if signal != 0 || Instant::now() >= deadline {
+            // The whole group before reaping its leader, whose pid is the group's id.
+            process::signal_group(i32::try_from(archive.id())?, libc::SIGKILL);
+            archive.wait()?;
+            if signal != 0 {
+                let line = format!("interrupted by {} before the lock", Interrupt(signal));
+                // After SIGHUP the terminal may be gone, and eprintln! would panic.
+                let _ = writeln!(io::stderr(), "kit: {line}");
+                crate::journal::finish(128 + signal);
+                std::process::exit(128 + signal);
+            }
+            bail!("git archive HEAD did not end in {}s", limit.as_secs());
+        }
+        thread::sleep(POLL);
+    };
+    let found = scanned.join().map_err(|_| anyhow!("reading git archive's output failed"))?;
+    let stderr = errors.join().unwrap_or_default();
+    let found = found?;
+    if !found && !status.success() {
+        let stderr = String::from_utf8_lossy(&stderr);
+        let said = said(stderr.lines().last().unwrap_or_default());
+        // A pathspec git refuses is a bad setting; a broken repository is not.
+        if stderr.contains("pathspec") {
+            return Err(usage(format!("kit.toml: [deploy] paths: git archive refuses them{said}")));
+        }
+        bail!("git archive HEAD failed{said}");
+    }
+    Ok(found)
+}
+
+/// Whether the tar `tar` holds an entry other than a directory, read up to the first one;
+/// without one it reads to the end, so git writes its trailer whole and exits as it would.
+fn scan_archive(mut tar: impl Read) -> Result<bool> {
     let mut header = [0; 512];
     let mut scan = || -> Result<bool> {
         loop {
@@ -778,24 +828,11 @@ fn archive_has_file(root: &Path, paths: &[String]) -> Result<bool> {
         }
     };
     let found = scan();
-    // git ends on the closed pipe once kit found a file; else kit reads to the end, so git
-    // writes its trailer whole and exits as it would.
+    // git ends on the closed pipe once kit found a file.
     if !matches!(found, Ok(true)) {
         let _ = io::copy(&mut tar, &mut io::sink());
     }
-    drop(tar);
-    let output = archive.wait_with_output()?;
-    let found = found?;
-    if !found && !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        let said = said(stderr.lines().last().unwrap_or_default());
-        // A pathspec git refuses is a bad setting; a broken repository is not.
-        if stderr.contains("pathspec") {
-            return Err(usage(format!("kit.toml: [deploy] paths: git archive refuses them{said}")));
-        }
-        bail!("git archive HEAD failed{said}");
-    }
-    Ok(found)
+    found
 }
 
 /// Whether git is `wanted` (major, minor) or later, read from `git version` (`git version
@@ -2296,6 +2333,9 @@ mod tests {
     use std::fs;
     use std::os::unix::fs::PermissionsExt;
 
+    /// The bound of the archive `check_head` runs.
+    const LIMIT: Duration = Duration::from_secs(60);
+
     /// A repository, a stub ssh that runs the command here, and a "host" directory.
     struct Bench {
         dir: PathBuf,
@@ -2420,7 +2460,7 @@ exit "$code"
             self.git(&["commit", "-q", "-m", version]);
             let remote = self.remote(target, signal);
             let repo = self.dir.join("repo");
-            let head = check_head(&repo, target, &|_| {})?;
+            let head = check_head(&repo, target, &|_| {}, LIMIT)?;
             deploy(&remote, &repo, head, Duration::from_secs(1), say)
         }
 
@@ -2984,16 +3024,17 @@ exit "$code"
             paths: paths.iter().map(|path| path.to_string()).collect(),
             ..plain()
         };
-        assert!(!check_head(&sub, &built, &|_| {}).unwrap().uncommitted);
+        assert!(!check_head(&sub, &built, &|_| {}, LIMIT).unwrap().uncommitted);
         // With a publish directory, which the build may fill from outside, it gets a warning.
         let published = Target { publish: Some("app".into()), build: "true".into(), ..plain() };
-        let warning = check_head(&sub, &published, &|_| {}).unwrap().warning.unwrap();
+        let warning = check_head(&sub, &published, &|_| {}, LIMIT).unwrap().warning.unwrap();
         assert!(warning.starts_with("uncommitted changes outside sub/ (top)"), "{warning}");
-        assert!(!check_head(&sub, &plain(), &|_| {}).unwrap().uncommitted);
-        assert!(!check_head(&sub, &paths(&[":!app"]), &|_| {}).unwrap().uncommitted);
+        assert!(!check_head(&sub, &plain(), &|_| {}, LIMIT).unwrap().uncommitted);
+        assert!(!check_head(&sub, &paths(&[":!app"]), &|_| {}, LIMIT).unwrap().uncommitted);
         // A path that reaches outside the folder exits 2 before the host.
         for outside in ["../top", ":/top", ":(top)top"] {
-            let error = check_head(&sub, &paths(&[outside]), &|_| {}).unwrap_err().to_string();
+            let error =
+                check_head(&sub, &paths(&[outside]), &|_| {}, LIMIT).unwrap_err().to_string();
             assert!(error.ends_with("reaches outside the project's folder"), "{outside}: {error}");
         }
         // The release holds the folder alone, and its paths are relative to it.
@@ -3015,13 +3056,14 @@ exit "$code"
         // A sub-project HEAD lacks would go up as an empty release.
         fs::create_dir_all(repo.join("new")).unwrap();
         fs::write(repo.join("new/page"), "new").unwrap();
-        let error = check_head(&repo.join("new"), &plain(), &|_| {}).unwrap_err().to_string();
+        let error =
+            check_head(&repo.join("new"), &plain(), &|_| {}, LIMIT).unwrap_err().to_string();
         assert!(error.ends_with("commit the sub-project first"), "{error}");
         // A change inside it counts.
         fs::write(sub.join("app/page"), "changed").unwrap();
-        assert!(check_head(&sub, &target, &|_| {}).unwrap().uncommitted);
-        assert!(check_head(&sub, &built, &|_| {}).is_err());
-        assert!(check_head(&sub, &published, &|_| {}).is_err());
+        assert!(check_head(&sub, &target, &|_| {}, LIMIT).unwrap().uncommitted);
+        assert!(check_head(&sub, &built, &|_| {}, LIMIT).is_err());
+        assert!(check_head(&sub, &published, &|_| {}, LIMIT).is_err());
         fs::remove_dir_all(&bench.dir).unwrap();
     }
 
@@ -3040,10 +3082,10 @@ exit "$code"
             paths: paths.iter().map(|path| path.to_string()).collect(),
             ..bench.target(None)
         };
-        assert!(!check_head(&repo, &paths(&["app", "docs"]), &|_| {}).unwrap().uncommitted);
+        assert!(!check_head(&repo, &paths(&["app", "docs"]), &|_| {}, LIMIT).unwrap().uncommitted);
         // Each pathspec matches alone, and git archive would pack an empty release.
         for empty in [&["app", ":!app"][..], &["docs"]] {
-            let error = check_head(&repo, &paths(empty), &|_| {}).unwrap_err();
+            let error = check_head(&repo, &paths(empty), &|_| {}, LIMIT).unwrap_err();
             assert!(matches!(error.downcast_ref::<Fail>(), Some(Fail::Usage(_))), "{error:#}");
             assert!(error.to_string().ends_with("select no file of HEAD"), "{error:#}");
         }
