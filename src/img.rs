@@ -366,9 +366,9 @@ fn crop(ctx: &Ctx, args: CropArgs) -> Result<()> {
     // file's boxes follow each other, so the file is decoded once.
     let mut crops = Vec::new();
     let mut labels = Vec::new();
+    let several = args.files.len() > 1;
     for (job, name) in jobs.into_iter().zip(&names) {
         for (number, &spec) in specs.iter().enumerate() {
-            let several = args.files.len() > 1;
             let area = region(spec, &job.input, several)?;
             let side = |side: u32| scale_side(f64::from(side), zoom);
             let to = (side(area[2]), side(area[3]));
@@ -414,7 +414,13 @@ fn crop(ctx: &Ctx, args: CropArgs) -> Result<()> {
     let (filter, bg) = (args.filter, args.bg);
     let (mut files, mut failure) = write_all(&crops, None, |job, image| {
         let [x, y, w, h] = job.area.expect("crop gives each job its box");
-        let cut = image.crop_imm(x, y, w, h);
+        // An SVG enlarged without an asked filter has only its box drawn at the zoomed size, so
+        // the crop is sharp; it falls back to the raster when that drawing fails.
+        let drawn = (job.input.svg.is_some() && job.to != (w, h) && filter.is_none())
+            .then(|| svg::draw_region(&job.input.path, image.dimensions(), [x, y, w, h], job.to))
+            .and_then(Result::ok)
+            .map(DynamicImage::ImageRgba8);
+        let cut = drawn.unwrap_or_else(|| image.crop_imm(x, y, w, h));
         Some(remake(job, &cut, filter, bg).unwrap_or(cut))
     });
     if let Some((sizes, layout)) = layout.filter(|_| failure.is_none()) {
@@ -617,8 +623,8 @@ struct Sized {
     exact: bool,
 }
 
-/// The result of a job of `zoom` or `convert`: the image at the job's size, flattened onto `bg`,
-/// or `None` for the image as it is.
+/// The result of a job of `zoom`, `convert` or `crop` (of the cut box): the image at the
+/// job's size, flattened onto `bg`, or `None` for the image as it is.
 fn remake(
     job: &Job,
     image: &DynamicImage,
@@ -1192,7 +1198,7 @@ struct Job {
     rows: Option<(u32, u32)>,
     /// For a crop: its box in the image `load` returns.
     area: Option<[u32; 4]>,
-    /// The size of the result of `zoom` and `convert`.
+    /// The size of the result of `zoom`, `convert` and `crop`.
     to: (u32, u32),
     /// Whether a result that is not older than the input is kept.
     fresh: bool,

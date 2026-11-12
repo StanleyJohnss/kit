@@ -66,7 +66,7 @@ struct Stats {
     points: Vec<Point>,
 }
 
-/// The last element of `--json` for several files: the box around the content of all.
+/// The last element of `--json`, for one file too: the box around the content of all.
 #[derive(Serialize)]
 struct Combined {
     /// How many files.
@@ -144,19 +144,19 @@ pub fn stats(ctx: &Ctx, args: StatsArgs) -> Result<()> {
             print_stats(&stats);
         }
     }
-    if inputs.len() > 1 {
-        // Boxes of other pixel regions are not in the same coordinates.
-        combined.reason =
-            regions.iter().any(|region| *region != regions[0]).then_some("regions differ");
-        if combined.reason.is_none() {
-            combined.area = union;
-            combined.centre = union.map(|found| offset(found, regions[0]));
-        }
-        if ctx.json {
-            all.push(Entry::All(combined));
-        } else {
-            print_combined(&combined);
-        }
+    // Boxes of other pixel regions are not in the same coordinates.
+    combined.reason =
+        regions.iter().any(|region| *region != regions[0]).then_some("regions differ");
+    if combined.reason.is_none() {
+        combined.area = union;
+        combined.centre = union.map(|found| offset(found, regions[0]));
+    }
+    // `--json` ends in the combined element for one file too, so its shape does not depend on
+    // the count; the text gives its line only for several.
+    if ctx.json {
+        all.push(Entry::All(combined));
+    } else if inputs.len() > 1 {
+        print_combined(&combined);
     }
     if ctx.json { print_json(&all) } else { Ok(()) }
 }
@@ -218,9 +218,17 @@ fn measure(input: &Input, args: &StatsArgs, region: [u32; 4]) -> Result<Stats> {
     let (mut inside, mut outside) = ([0u64; 3], [0u64; 3]);
     // The content's colours by 5 bits a channel: the pixels and the sums of their channels.
     let mut buckets = vec![[0u64; 4]; 1 << 15];
-    let positions = (ry..ry + rh).flat_map(|y| (rx..rx + rw).map(move |x| (x, y)));
-    for (x, y) in positions {
-        let pixel = image.get_pixel(x, y);
+    // The region's rows are read as slices of the buffer, which `get_pixel` would index and
+    // bounds-check pixel by pixel.
+    let row_bytes = rw as usize * 4;
+    let rows = (ry..ry + rh).map(|y| {
+        let start = (y as usize * width as usize + rx as usize) * 4;
+        (y, &image.as_raw()[start..start + row_bytes])
+    });
+    let cells =
+        rows.flat_map(|(y, row)| (rx..).zip(row.as_chunks::<4>().0).map(move |(x, p)| (x, y, p)));
+    for (x, y, pixel) in cells {
+        let pixel = &Rgba(*pixel);
         let [r, g, b, _] = pixel.0;
         for (sum, channel) in sums.iter_mut().zip([r, g, b]) {
             *sum += u64::from(channel);
@@ -252,12 +260,9 @@ fn measure(input: &Input, args: &StatsArgs, region: [u32; 4]) -> Result<Stats> {
     let colors = common
         .into_iter()
         .take(args.colors)
-        .map(|&[count, r, g, b]| {
-            let mean = |sum: u64| (sum + count / 2) / count;
-            Share {
-                color: format!("#{:02x}{:02x}{:02x}", mean(r), mean(g), mean(b)),
-                share: count as f64 * 100.0 / covered as f64,
-            }
+        .map(|&[count, r, g, b]| Share {
+            color: mean_color([r, g, b], count).expect("a kept bucket has pixels"),
+            share: count as f64 * 100.0 / covered as f64,
         })
         .collect();
     let points = args
