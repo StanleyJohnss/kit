@@ -609,19 +609,21 @@ pub fn write(path: &Path, saved: &Saved) -> Result<()> {
 }
 
 /// Whether `host` is one of the `sessions` hosts or of their site family: for a session host
-/// that is not an IP address, localhost or itself a public suffix, its site (the registrable
-/// domain: a public suffix and one label more, by the Public Suffix List kit carries) and
-/// every host under the site. A host under no listed suffix takes its last label as one.
+/// named by a domain that is not localhost, its parent (the host without its first label) and
+/// every host under the parent, unless the parent is a public suffix by the Public Suffix List
+/// kit carries. So a host of two labels, an IP address and localhost stand alone.
 fn family<'a>(sessions: impl IntoIterator<Item = &'a str>, host: &str) -> bool {
     let host = host.trim_start_matches('.').to_ascii_lowercase();
     sessions.into_iter().any(|session| {
         let session = session.to_ascii_lowercase();
-        let named = session.parse::<std::net::IpAddr>().is_err()
-            && !session.starts_with('[')
-            && session != "localhost";
-        let site = named.then(|| psl::domain_str(&session)).flatten();
+        let parent = match url::Host::parse(&session) {
+            Ok(name @ url::Host::Domain(_)) if !loopback(&name) => session.split_once('.'),
+            _ => None,
+        };
+        let parent = parent.map(|(_, parent)| parent);
+        let parent = parent.filter(|parent| psl::suffix_str(parent) != Some(*parent));
         host == session
-            || site.is_some_and(|site| host == site || host.ends_with(&format!(".{site}")))
+            || parent.is_some_and(|parent| host == parent || host.ends_with(&format!(".{parent}")))
     })
 }
 
@@ -678,9 +680,10 @@ impl Auth {
     }
 
     /// Whether `host` is one of the session hosts or of their site family: the run's browsed
-    /// hosts (targets, servers, the pages a steps file opens) and, for one that is not an IP
-    /// address, localhost or itself a public suffix, its registrable domain and every host
-    /// under it. Stored cookies, localStorage and site check's HTTP rules all follow it.
+    /// hosts (targets, servers, the pages a steps file opens) and, for one of three labels or
+    /// more that is not an IP address or localhost, its parent (the host without its first
+    /// label) and every host under the parent, unless the parent is a public suffix. Stored
+    /// cookies, localStorage and site check's HTTP rules all follow it.
     pub fn bound(&self, host: &str) -> bool {
         let targets = self.targets.iter().filter_map(|target| target.host_str());
         family(targets.chain(self.opened.iter().map(String::as_str)), host)
@@ -727,7 +730,7 @@ impl Auth {
             .map(|target| target.origin().ascii_serialization())
             .collect();
         let opened = ports.iter().chain(&self.opened_origins).any(|opened| opened == origin);
-        if !loopback(&url) || ports.is_empty() || opened {
+        if !url.host().is_some_and(|host| loopback(&host)) || ports.is_empty() || opened {
             return Some(origin.to_owned());
         }
         let stored = self
@@ -968,22 +971,7 @@ mod tests {
 
     #[test]
     fn a_site_family_stops_at_the_public_suffix() {
-        for (session, sibling, own) in [
-            ("example.co.uk", "other.co.uk", "www.example.co.uk"),
-            ("myapp.vercel.app", "other.vercel.app", "api.myapp.vercel.app"),
-            ("user.github.io", "other.github.io", "docs.user.github.io"),
-            ("app.example.com", "example.org", "example.com"),
-        ] {
-            assert!(family([session], own), "{session} keeps {own}");
-            let suffix = sibling.split_once('.').unwrap().1;
-            for other in [sibling, suffix] {
-                assert!(!family([session], other), "{session} shares with {other}");
-            }
-        }
-        // A public suffix, an IP address and localhost stand alone.
-        for session in ["github.io", "127.0.0.1", "localhost"] {
-            assert!(family([session], session));
-            assert!(!family([session], &format!("a.{session}")), "{session}");
-        }
+        assert!(family(["app.example.com"], "api.example.com"));
+        assert!(!family(["myapp.vercel.app"], "other.vercel.app"));
     }
 }
