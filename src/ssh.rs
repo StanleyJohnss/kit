@@ -298,19 +298,21 @@ fn grouped(command: &[u8]) -> Vec<u8> {
 
 /// Runs `command`, POSIX sh, on `host` through `sh -s`, as `kit ssh read` runs
 /// the commands it builds, with `options` such as `ControlMaster` before the host; see
-/// `exchange`. A timeout or a signal kills ssh alone, never a ControlMaster it forked. No
-/// pidfile: the caller sweeps once (`sweep`) and bounds each call. Returns ssh's exit code and
-/// its stdout and stderr together, the last MiB, or Err with how a signal killed ssh; None when
-/// `limit` passed first.
+/// `exchange`. A timeout or a signal kills ssh alone, never a ControlMaster it forked. A `read`
+/// stops the ssh that a killed kit left and gets a pidfile, as `call`'s does; otherwise the
+/// caller sweeps once (`sweep`) and bounds each call. Returns ssh's exit code and its stdout
+/// and stderr together, the last MiB, or Err with how a signal killed ssh; None when `limit`
+/// passed first.
 pub fn sh(
     ssh: &Path,
     host: &str,
     options: &[String],
-    command: &str,
+    command: &[u8],
+    read: bool,
     limit: Duration,
 ) -> Result<Option<Result<(i32, String), String>>> {
-    let input = sh_input(command)?;
-    let answer = exchange(ssh, host, options, "sh -s", input, true, false, limit, Stop::Leader)?;
+    let input = bytes_input(command)?;
+    let answer = exchange(ssh, host, options, "sh -s", input, true, read, limit, Stop::Leader)?;
     Ok(answer.map(|answer| match answer.status.code() {
         Some(code) => Ok((code, String::from_utf8_lossy(&answer.stdout).into_owned())),
         None => Err(format!("ssh {}", signalled(answer.status))),
@@ -328,11 +330,16 @@ pub(crate) fn ssh_args(options: &[String], host: &str, command: &str) -> Vec<Str
 /// `command` as the stdin of `sh -s` (see `grouped`), from an unlinked file, which ssh reads at
 /// its own pace.
 pub(crate) fn sh_input(command: &str) -> Result<Stdio> {
+    bytes_input(command.as_bytes())
+}
+
+/// `sh_input` for a command that need not be UTF-8.
+fn bytes_input(command: &[u8]) -> Result<Stdio> {
     let (path, mut file) = temp_file(&std::env::temp_dir())?;
     let input = File::open(&path);
     fs::remove_file(&path)?;
     let input = input.with_context(|| format!("reading {}", path.display()))?;
-    file.write_all(&grouped(command.as_bytes()))?;
+    file.write_all(&grouped(command))?;
     Ok(Stdio::from(input))
 }
 

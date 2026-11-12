@@ -297,8 +297,9 @@ seconds (30 by default):
   (`ControlMaster=auto`, its socket in `/tmp/kit-UID-ssh/`, one per wait) that ends when the
   wait does (`ssh -O exit`, stopped after 5 seconds), or 10 seconds after its last check. A
   check cut short by the time left or a signal kills its ssh alone, so the master and its
-  ProxyCommand stay; an ssh killed by a signal kit did not send is one failed check. The
-  checks write no pidfile: the wait first stops the ssh of reads a killed kit left.
+  ProxyCommand stay; an ssh killed by a signal kit did not send is one failed check. Each ssh
+  call writes a pidfile while it runs and first stops the ssh of reads a killed kit left, as
+  `kit ssh read` does.
   The host needs curl for `--url` (sent as given, with `-g`; a request takes at most 5
   seconds), bash's `/dev/tcp` or `nc -z` for `--port` (its 127.0.0.1 or ::1; nc also when
   bash was built without `/dev/tcp`), awk, `tail`, `head`, `wc` and `cksum` for markers,
@@ -319,18 +320,22 @@ seconds (30 by default):
   on each ssh call. The program is the caller's, as a local one is, and need not only read.
   Each word goes to the host's `sh -s` single-quoted, as `kit ssh run ALIAS -- PROGRAM` sends
   it, so the host runs it without a shell (`sh -c '…'` gives one), in the ssh user's home
-  directory, in the host's own environment and with stdin from `/dev/null`. A program the
-  host's `command -v` does not find exits with 3 until a run has started it, then counts as a
-  failed run. The line names the run, as a local one does (`exit 1 on run 4, last line: …`,
-  the last line of what the program printed, its stdout and stderr together), and an ssh that
-  could not run it says so with ssh's code and its message (`ssh exit 255 on run 2: ssh:
-  Could not resolve hostname …`, the code `exit` in `--json` then null), so a program that
+  directory, in the host's own environment and with stdin from `/dev/null`; a word need not be
+  UTF-8. The program is an executable file, found as `$PATH` finds it or by a path with `/`,
+  so a shell builtin without one, such as `exit` or `cd`, is no program. A program the host
+  does not have exits with 3 until a run has started it, then counts as a failed run. The
+  line names the run, as a local one does (`exit 1 on run 4, last line: …`, the last line of
+  what the program printed, its stdout and stderr together), and an ssh that could not run it
+  says so with ssh's code and its message (`ssh exit 255 on run 2: ssh: Could not resolve
+  hostname …`, the code `exit` in `--json` then null), so a program that
   exits with 255 itself reads apart from a host kit could not reach; the wait goes on after
   both. A program a signal killed shows the host shell's code, 128 + the signal (`exit 137`).
   A run the deadline cut short follows the run before it (`…; run 5 stopped at the deadline
   after 0.4s`). Where the host's `timeout` takes `timeout N PROGRAM` (GNU, BusyBox 1.30 and
   later), the run goes under `timeout` of the time left plus 2 seconds, so a program the
-  deadline cut off ends on the host shortly after kit's ssh does;
+  deadline cut off ends on the host shortly after kit's ssh does; the first run that gets to
+  the program finds that out, and later runs reuse it. timeout's own messages, such as GNU's
+  `the monitored command dumped core`, are dropped, so the last line stays the program's;
 
 A request or connection attempt takes at most 5 seconds. When the thing is ready, kit prints
 one line with what it saw and how long it took:

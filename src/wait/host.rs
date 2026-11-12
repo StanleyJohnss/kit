@@ -3,6 +3,8 @@
 //! read` does, and that only reads; the program of `--until` runs there every second, its
 //! words quoted as `kit ssh run ALIAS -- PROGRAM` quotes them.
 
+use std::ffi::OsString;
+use std::os::unix::ffi::OsStrExt;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::Mutex;
@@ -14,7 +16,7 @@ use super::{ATTEMPT, Args, LINE, NO_ANSWER, lock};
 use crate::output::{missing, short, size, usage};
 use crate::process::{self, Stop};
 use crate::project::socket_dir;
-use crate::shell::quote;
+use crate::shell::{quote, quote_bytes};
 use crate::ssh::{self, remote_path};
 use crate::tools;
 
@@ -82,21 +84,23 @@ enum Check {
     },
     Pid(i32),
     Gone(String),
-    /// The program of `--until` and its arguments.
-    Until(Vec<String>),
+    /// The program of `--until` and its arguments, bytes that need not be UTF-8.
+    Until(Vec<OsString>),
 }
 
 /// What the checks saw: when the next may run, whether ssh ever answered, the last thing seen,
 /// the error that ends the wait, the marker found with its line, the `--tail` lines, how far
 /// the marker search has read (the inode, the bytes and the whole lines before them) and the
 /// file's last line that was not blank; for `--until`, the runs so far, whether one started
-/// the program, and the exit code of the last that ended.
+/// the program, whether the host's `timeout` takes `timeout N PROGRAM` once a run found out,
+/// and the exit code of the last that ended.
 #[derive(Default)]
 pub struct Seen {
     next: Option<Instant>,
     answered: bool,
     runs: u32,
     started: bool,
+    timeout: Option<bool>,
     pub exit: Option<i32>,
     pub last: String,
     pub fatal: Option<anyhow::Error>,
@@ -129,9 +133,7 @@ impl Remote {
         let check = if let Some(pattern) = args.gone {
             Check::Gone(pattern)
         } else if args.until {
-            let words: Option<Vec<String>> =
-                args.command.into_iter().map(|word| word.into_string().ok()).collect();
-            Check::Until(words.ok_or_else(|| usage("--until: a word that is not UTF-8"))?)
+            Check::Until(args.command)
         } else if let Some(url) = args.url {
             Check::Url { url, status: args.status.unwrap_or(200) }
         } else if let Some(port) = args.port {
@@ -147,8 +149,6 @@ impl Remote {
             Check::Pid(args.pid.unwrap_or_default())
         };
         let ssh = tools::on_path("ssh").ok_or_else(|| missing("ssh is not on PATH"))?;
-        // The checks write no pidfile, so the ssh of a killed kit is stopped here, once.
-        ssh::sweep()?;
         // One connection serves every check: the first ssh starts a master that the next ones
         // use and that ends 10 seconds after the last, or at `close`. The socket is this wait's
         // own, so another wait for the host keeps its master.
@@ -156,8 +156,7 @@ impl Remote {
         let control = socket_dir().ok().map(|dir| dir.join(socket));
         let nanos = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap_or_default();
         let mark = format!("kit:exit:{:x}{:x} ", std::process::id(), nanos.as_nanos());
-        let (tail, seen) = (args.tail, Mutex::default());
-        Ok(Remote { ssh, host, check, tail, control, mark, seen })
+        Ok(Remote { ssh, host, check, tail: args.tail, control, mark, seen: Mutex::default() })
     }
 
     /// The options of every ssh call: the control socket, when kit has a directory for it.
@@ -193,7 +192,10 @@ impl Remote {
             Check::File { path, .. } => path.clone(),
             Check::Pid(pid) => format!("pid {pid}"),
             Check::Gone(pattern) => format!("/{pattern}/"),
-            Check::Until(words) => short(&words.join(" ")),
+            Check::Until(words) => {
+                let words: Vec<_> = words.iter().map(|word| word.to_string_lossy()).collect();
+                short(&words.join(" "))
+            }
         };
         format!("{}: {what}", self.host)
     }
@@ -235,19 +237,21 @@ impl Remote {
         let mut options = self.options();
         options
             .extend(["-o".into(), format!("ConnectTimeout={}", limit.as_secs().clamp(1, CONNECT))]);
-        let result = ssh::sh(&self.ssh, &self.host, &options, &script, limit).and_then(|answer| {
-            answer
-                .map(|answer| match answer {
-                    Ok((code, output)) => self.read(&mut seen, code, &output),
-                    // An ssh a signal killed gave no exit code of the program.
-                    Err(killed) if until => {
-                        seen.exit = None;
-                        Ok(Err(format!("{killed} on run {}", seen.runs)))
-                    }
-                    Err(killed) => Ok(Err(killed)),
-                })
-                .transpose()
-        });
+        // Each call gets a pidfile, so the next kit stops an ssh this one left when killed.
+        let result =
+            ssh::sh(&self.ssh, &self.host, &options, &script, true, limit).and_then(|answer| {
+                answer
+                    .map(|answer| match answer {
+                        Ok((code, output)) => self.read(&mut seen, code, &output),
+                        // An ssh a signal killed gave no exit code of the program.
+                        Err(killed) if until => {
+                            seen.exit = None;
+                            Ok(Err(format!("{killed} on run {}", seen.runs)))
+                        }
+                        Err(killed) => Ok(Err(killed)),
+                    })
+                    .transpose()
+            });
         let result = match result {
             Ok(Some(result)) => result,
             // A run the deadline cut short says less than the run before it.
@@ -277,7 +281,7 @@ impl Remote {
     /// The commands of one check. Every value from the arguments is one quoted word, so the
     /// host's shell reads it back as it was given; each command prints `kit:` lines kit reads,
     /// and a host without a program the check needs exits 69 after `kit: …`.
-    fn script(&self, seen: &Seen, limit: Duration) -> String {
+    fn script(&self, seen: &Seen, limit: Duration) -> Vec<u8> {
         let need = |programs: &str, what: &str| {
             format!(
                 "for x in {programs}; do command -v \"$x\" >/dev/null 2>&1 || \
@@ -355,24 +359,9 @@ impl Remote {
                  else echo kit:exited; fi"
             ),
             // The program's own environment, without LC_ALL, and no stdin, which is the rest of
-            // the script. A timeout that takes `timeout N PROGRAM`, where the host has one, ends
-            // a run that outlives ssh, as one the deadline cut short does. Its stderr goes with
-            // its stdout, before the exit code, which starts a line of its own after output
-            // without a newline at its end.
-            Check::Until(words) => {
-                let line: Vec<String> = words.iter().map(|word| quote(word)).collect();
-                let missing = format!("kit: --until: {}: no such program on the host", words[0]);
-                return format!(
-                    "command -v {} >/dev/null 2>&1 || {{ echo {}; exit 69; }}\n\
-                     t=; timeout 5 true >/dev/null 2>&1 && t='timeout {}'\n\
-                     $t {} </dev/null 2>&1\nprintf '\\n%s%s\\n' {} \"$?\"",
-                    quote(&words[0]),
-                    quote(&missing),
-                    limit.as_secs() + 2,
-                    line.join(" "),
-                    quote(&self.mark)
-                );
-            }
+            // the script. Its stderr goes with its stdout, before the exit code, which starts a
+            // line of its own after output without a newline at its end.
+            Check::Until(words) => return self.until(words, seen.timeout, limit),
             // pgrep never lists itself; this shell and its parent, sshd's session, kit skips.
             Check::Gone(pattern) => format!(
                 "{}echo \"kit:me $$ $PPID\"\npgrep -a -f -u \"$(id -u)\" -- {} 2>&1\n\
@@ -382,7 +371,51 @@ impl Remote {
             ),
         };
         // Bytes rather than characters, and tools' messages in English, which kit reads.
-        format!("export LC_ALL=C\n{script}")
+        format!("export LC_ALL=C\n{script}").into_bytes()
+    }
+
+    /// The run of `--until`'s `words`. The program must be a file the host can execute, found
+    /// as `$PATH` finds it, rather than any word `command -v` knows, such as the builtins `exit`
+    /// and `cd`. A timeout that takes `timeout N PROGRAM`, where the host has one, ends a run
+    /// that outlives ssh, as one the deadline cut short does; the first run that gets that far
+    /// finds out and says so (`kit:timeout`), and later runs use what it found (`timeout`).
+    /// timeout's own messages, such as GNU's `the monitored command dumped core`, go to
+    /// /dev/null, while `sh -c` sends the program's stderr with its stdout.
+    fn until(&self, words: &[OsString], timeout: Option<bool>, limit: Duration) -> Vec<u8> {
+        let program = words[0].as_bytes();
+        let line: Vec<Vec<u8>> = words.iter().map(|word| quote_bytes(word.as_bytes())).collect();
+        let line = line.join(&b' ');
+        let missing = [b"kit: --until: ", program, b": no such program on the host"].concat();
+        let wrap = format!("timeout {} sh -c 'exec \"$@\" 2>&1' sh ", limit.as_secs() + 2);
+        let timed = [wrap.as_bytes(), &line, b" </dev/null 2>/dev/null"].concat();
+        let plain = [&line[..], b" </dev/null 2>&1"].concat();
+        let run = match timeout {
+            Some(true) => timed,
+            Some(false) => plain,
+            None => [
+                &b"t=0; timeout 5 sh -c : >/dev/null 2>&1 && t=1\necho \"kit:timeout $t\"\n\
+                   if [ $t = 1 ]; then "[..],
+                &timed,
+                b"; else ",
+                &plain,
+                b"; fi",
+            ]
+            .concat(),
+        };
+        [
+            &b"w="[..],
+            &quote_bytes(program),
+            b"\nf() ( set -f; case $w in */*) [ -f \"$w\" ] && [ -x \"$w\" ]; exit ;; esac\n\
+              IFS=:; for d in $PATH; do [ -f \"${d:-.}/$w\" ] && [ -x \"${d:-.}/$w\" ] && exit; \
+              done; exit 1 )\nf || { printf '%s\\n' ",
+            &quote_bytes(&missing),
+            b"; exit 69; }\n",
+            &run,
+            b"\nprintf '\\n%s%s\\n' ",
+            &quote_bytes(self.mark.as_bytes()),
+            b" \"$?\"",
+        ]
+        .concat()
     }
 
     /// The marker search: from where the last check stopped, or from the start for a file that
@@ -439,16 +472,12 @@ impl Remote {
             })
             .map_or_else(|| format!("exit {code}"), short);
         // The program of --until may exit with any code; `ran` tells it from ssh's.
-        let until = matches!(self.check, Check::Until(_));
-        match code {
-            255 if !until => return Ok(Err(said.clone())),
-            69 if !until && said.starts_with("kit: ") => {
-                return Err(missing(format!("{}: {}", self.host, &said[5..])));
-            }
-            _ => {}
-        }
         Ok(match &self.check {
             Check::Until(_) => return self.ran(seen, code, &lines, &said),
+            _ if code == 255 => Err(said.clone()),
+            _ if code == 69 && said.starts_with("kit: ") => {
+                return Err(missing(format!("{}: {}", self.host, &said[5..])));
+            }
             Check::Url { status, .. } => match value("kit:status ").map(str::parse::<u16>) {
                 Some(Ok(answer @ 100..)) => {
                     let name = reqwest::StatusCode::from_u16(answer)
@@ -560,7 +589,16 @@ impl Remote {
         };
         seen.started = true;
         seen.exit = Some(exit);
-        let last = lines[..at].iter().map(|line| line.trim()).rfind(|line| !line.is_empty());
+        // The probe's line comes before what the program printed.
+        let mut from = 0;
+        if seen.timeout.is_none() {
+            let probe = lines[..at].iter().position(|line| line.starts_with("kit:timeout "));
+            if let Some(probe) = probe {
+                seen.timeout = Some(lines[probe] == "kit:timeout 1");
+                from = probe + 1;
+            }
+        }
+        let last = lines[from..at].iter().map(|line| line.trim()).rfind(|line| !line.is_empty());
         let mut text = format!("exit {exit} on run {run}");
         if let Some(line) = last {
             text += &format!(", last line: {}", short(line));
