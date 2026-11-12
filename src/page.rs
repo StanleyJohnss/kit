@@ -1705,13 +1705,18 @@ pub struct Cookie {
 
 /// Whether the browser trusts `url`'s origin with Secure cookies: https, or a loopback host.
 pub fn trusted_origin(url: &url::Url) -> bool {
-    url.scheme() == "https"
-        || match url.host() {
-            Some(url::Host::Domain(host)) => host == "localhost" || host.ends_with(".localhost"),
-            Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
-            Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
-            None => false,
-        }
+    url.scheme() == "https" || loopback(url)
+}
+
+/// Whether `url`'s host is the machine itself: localhost, a `.localhost` name or a loopback
+/// address.
+pub fn loopback(url: &url::Url) -> bool {
+    match url.host() {
+        Some(url::Host::Domain(host)) => host == "localhost" || host.ends_with(".localhost"),
+        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+        None => false,
+    }
 }
 
 /// A cookie, path `/`, for the host of the page at `url` in `engine`, with a name and value

@@ -12,7 +12,8 @@ use anyhow::{Result, anyhow};
 use serde_json::{Map, Value};
 
 use super::{
-    Cookie, Engine, HTTP_ONLY_PREFIXES, SECURE_PREFIXES, cookie_problem, host_cookie, prefixed,
+    Cookie, Engine, HTTP_ONLY_PREFIXES, SECURE_PREFIXES, cookie_problem, host_cookie, loopback,
+    prefixed,
 };
 use crate::output::usage;
 
@@ -623,17 +624,6 @@ fn family<'a>(sessions: impl IntoIterator<Item = &'a str>, host: &str) -> bool {
             || parent
                 .is_some_and(|(_, parent)| host == parent || host.ends_with(&format!(".{parent}")))
     })
-}
-
-/// Whether `url`'s host is the machine itself: localhost, a `.localhost` name or a loopback
-/// address.
-fn loopback(url: &url::Url) -> bool {
-    match url.host() {
-        Some(url::Host::Domain(host)) => host == "localhost" || host.ends_with(".localhost"),
-        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
-        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
-        None => false,
-    }
 }
 
 impl Auth {
