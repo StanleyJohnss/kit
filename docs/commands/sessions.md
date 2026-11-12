@@ -298,7 +298,7 @@ session 8d41f0a7-5e3b-4c26-9a1d-6f20b7c4e913, project toolkit, 774 entries: /Use
 9 later entries: --from 766
 ```
 
-**`sessions show SESSION [--tail 50 | --from N|TIME | --entry N] [--in PART,...] [--subagents] [--host ALIAS]`**
+**`sessions show SESSION ([--tail 50 | --from N|TIME | --entry N] [--in PART,...] | --subagents) [--host ALIAS]`**
 prints one transcript's entries in file order, so an agent reads a session without a parser of
 its own:
 
@@ -325,7 +325,9 @@ its own:
   time as `grep` prints it (`2026-10-29 11:37`, with a space or `T`, to the hour, minute or
   second) and prints `--tail` entries from there. `--in` keeps only some parts, numbered as
   before. The last lines count the entries left out before and after, with the `--from` that
-  shows them. `--entry N` prints one entry whole and takes no `--tail`, `--from` or `--in`.
+  shows them. `--entry N` prints one entry whole and takes no `--tail` or `--from`; with
+  `--in` it prints the entry when it is of one of those parts, else the line `entry 161 is of
+  part commands, not of --in prompts`, and exits 0 either way.
 - `--subagents` lists a Claude session's subagents instead: one line per file under
   `<session>/subagents/` (workflows' folders included) in the order they started, with its id,
   the `agentType` and `description` of its `agent-<id>.meta.json`, its entries and its first

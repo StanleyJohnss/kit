@@ -73,13 +73,7 @@ pub struct ShowArgs {
         conflicts_with = "tail")]
     entry: Option<u64>,
     /// Print only these parts [default: all].
-    #[arg(
-        long = "in",
-        value_enum,
-        value_delimiter = ',',
-        value_name = "PART",
-        conflicts_with = "entry"
-    )]
+    #[arg(long = "in", value_enum, value_delimiter = ',', value_name = "PART")]
     parts: Vec<Role>,
     /// List the session's subagents instead of its entries.
     #[arg(long, conflicts_with_all = ["tail", "from", "entry", "parts"])]
@@ -1502,7 +1496,11 @@ fn show(ctx: &Ctx, args: ShowArgs) -> Result<()> {
             let entry = entries
                 .get(at)
                 .ok_or_else(|| usage(format!("--entry {n}: the session has {total} entries")))?;
-            vec![entry]
+            // One entry has one part: --in keeps it or leaves nothing.
+            match args.parts.is_empty() || args.parts.contains(&entry.role) {
+                true => vec![entry],
+                false => vec![],
+            }
         }
         None => picked[start..end].to_vec(),
     };
@@ -1517,6 +1515,14 @@ fn show(ctx: &Ctx, args: ShowArgs) -> Result<()> {
         }));
     }
     println!("{header}");
+    if let (Some(n), true) = (args.entry, shown.is_empty()) {
+        let role = entries[usize::try_from(n - 1).unwrap_or(usize::MAX)].role;
+        let name =
+            |role: &Role| clap::ValueEnum::to_possible_value(role).map(|v| v.get_name().to_owned());
+        let names = args.parts.iter().filter_map(name).collect::<Vec<_>>();
+        let part = name(&role).unwrap_or_default();
+        println!("entry {n} is of part {part}, not of --in {}", names.join(","));
+    }
     for entry in &shown {
         print_entry(entry, args.entry.is_some());
     }
