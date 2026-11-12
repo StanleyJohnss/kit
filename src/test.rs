@@ -20,7 +20,7 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::{Context, Result, anyhow, bail};
-use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
+use globset::{Glob, GlobBuilder, GlobSet, GlobSetBuilder};
 use serde::de::{self, MapAccess, Visitor};
 use serde::{Deserialize, Serialize};
 
@@ -378,9 +378,15 @@ impl<'de> Deserialize<'de> for Globs {
 pub fn glob_set(patterns: &[String]) -> Result<GlobSet, globset::Error> {
     let mut set = GlobSetBuilder::new();
     for pattern in patterns {
-        set.add(GlobBuilder::new(pattern).literal_separator(true).empty_alternates(true).build()?);
+        set.add(glob(pattern)?);
     }
     set.build()
+}
+
+/// A glob of kit.toml, as every setting reads one: `*` within a directory, and an empty
+/// alternate kept, so `vite{,.studio}.config.ts` takes `vite.config.ts` as a shell does.
+pub fn glob(pattern: &str) -> Result<Glob, globset::Error> {
+    GlobBuilder::new(pattern).literal_separator(true).empty_alternates(true).build()
 }
 
 /// Whether a change to `files`, relative to the project's folder, picks a stage with the globs
