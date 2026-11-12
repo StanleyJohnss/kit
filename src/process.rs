@@ -987,10 +987,27 @@ const OUTPUT_GRACE: Duration = Duration::from_millis(200);
 
 /// Runs `command`, with stdin from /dev/null and its output read without blocking, as the
 /// leader of a process group of its own, until it exits, `limit` passes or a `Signals` guard
-/// catches a signal (`interrupted` is set); then SIGKILL ends the group. Output still open `OUTPUT_GRACE` after the leader exited, as an ssh master's, is
-/// dropped, and what the leader left running goes on. Spawn on the thread that waits, as
-/// `own_group` asks.
+/// catches a signal (`interrupted` is set); then SIGKILL ends the group. Output still open
+/// `OUTPUT_GRACE` after the leader exited, as an ssh master's, is dropped, and what the leader
+/// left running goes on. Spawn on the thread that waits, as `own_group` asks.
 pub fn run_bounded(command: &mut Command, limit: Duration) -> io::Result<Bounded> {
+    let mut out = Vec::new();
+    let mut bounded = run_streamed(command, limit, |chunk| {
+        out.extend_from_slice(chunk);
+        false
+    })?;
+    bounded.out = out;
+    Ok(bounded)
+}
+
+/// `run_bounded`, with each chunk of stdout handed to `take` instead of kept in `out`. Once
+/// `take` returns true, kit has what it needs: SIGKILL ends the group at once if the leader
+/// still runs, and the status is None then.
+pub fn run_streamed(
+    command: &mut Command,
+    limit: Duration,
+    mut take: impl FnMut(&[u8]) -> bool,
+) -> io::Result<Bounded> {
     command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
     let mut child = own_group(command).spawn()?;
     // The pipes are read without blocking on this thread, so dropping them ends the reads.
@@ -998,14 +1015,19 @@ pub fn run_bounded(command: &mut Command, limit: Duration) -> io::Result<Bounded
     let fds =
         [out_pipe.as_ref().map(AsRawFd::as_raw_fd), err_pipe.as_ref().map(AsRawFd::as_raw_fd)];
     fds.into_iter().flatten().for_each(nonblocking);
-    let (mut out, mut err) = (Vec::new(), Vec::new());
+    let mut err = Vec::new();
+    let mut keep = |chunk: &[u8]| {
+        err.extend_from_slice(chunk);
+        false
+    };
     let until = Instant::now() + limit;
     let mut exited = None;
     let status = loop {
         let stop = exited.map_or(until, |(_, at)| at + OUTPUT_GRACE);
-        gather(&mut out_pipe, &mut out, stop);
-        gather(&mut err_pipe, &mut err, stop);
+        let enough = gather(&mut out_pipe, &mut take, stop);
+        gather(&mut err_pipe, &mut keep, stop);
         match exited {
+            Some((status, _)) if enough => break Some(status),
             Some((status, at)) => {
                 let closed = out_pipe.is_none() && err_pipe.is_none();
                 if closed || Instant::now() >= at + OUTPUT_GRACE {
@@ -1013,23 +1035,24 @@ pub fn run_bounded(command: &mut Command, limit: Duration) -> io::Result<Bounded
                 }
             }
             None => match child.try_wait()? {
+                Some(status) if enough => break Some(status),
                 Some(status) => {
                     exited = Some((status, Instant::now()));
                     continue;
                 }
-                None if Instant::now() < until && interrupted() == 0 => {}
+                None if !enough && Instant::now() < until && interrupted() == 0 => {}
                 // Only a leader not yet reaped holds its group id, so only then is it signalled.
                 None => {
                     signal_group(child.id() as i32, libc::SIGKILL);
                     let _ = child.wait();
-                    gather(&mut err_pipe, &mut err, Instant::now());
+                    gather(&mut err_pipe, &mut keep, Instant::now());
                     break None;
                 }
             },
         }
         thread::sleep(Duration::from_millis(20));
     };
-    Ok(Bounded { status, out, err })
+    Ok(Bounded { status, out: Vec::new(), err })
 }
 
 /// Sets O_NONBLOCK on `fd`.
@@ -1043,21 +1066,29 @@ fn nonblocking(fd: std::os::fd::RawFd) {
     }
 }
 
-/// Moves what a non-blocking `pipe` holds now into `bytes`, a chunk at least and no more once
+/// Hands what a non-blocking `pipe` holds now to `take`, a chunk at least and no more once
 /// `stop` has passed, so a writer that floods it cannot hold kit; drops the pipe at its end.
-fn gather(pipe: &mut Option<impl io::Read>, bytes: &mut Vec<u8>, stop: Instant) {
+/// Returns true, and reads no further, once `take` returns true.
+fn gather(
+    pipe: &mut Option<impl io::Read>,
+    take: &mut impl FnMut(&[u8]) -> bool,
+    stop: Instant,
+) -> bool {
     let mut chunk = [0; 4096];
     while let Some(reader) = pipe {
         match reader.read(&mut chunk) {
             Ok(read @ 1..) => {
-                bytes.extend_from_slice(&chunk[..read]);
+                if take(&chunk[..read]) {
+                    return true;
+                }
                 if Instant::now() >= stop {
-                    return;
+                    return false;
                 }
             }
             Err(error) if error.kind() == ErrorKind::Interrupted => {}
-            Err(error) if error.kind() == ErrorKind::WouldBlock => return,
+            Err(error) if error.kind() == ErrorKind::WouldBlock => return false,
             _ => *pipe = None,
         }
     }
+    false
 }

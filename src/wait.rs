@@ -454,6 +454,20 @@ impl Target {
         Target::client(url, status, roots)
     }
 
+    /// `url` with any 2xx status for each of `urls`, which share one client.
+    pub fn urls(urls: Vec<String>, roots: Vec<reqwest::Certificate>) -> Result<Vec<Target>> {
+        let mut urls = urls.into_iter();
+        let Some(first) = urls.next() else { return Ok(Vec::new()) };
+        let first = Target::url(first, None, roots)?;
+        let Target::Url { client, .. } = &first else { unreachable!("Target::url gives a Url") };
+        let client = client.clone();
+        let rest = urls.map(|url| match http_url(&url) {
+            true => Ok(Target::Url { url, status: None, client: client.clone() }),
+            false => Err(usage(format!("--url {url}: not an http:// or https:// URL"))),
+        });
+        std::iter::once(Ok(first)).chain(rest).collect()
+    }
+
     /// `url` for a URL already checked.
     fn client(
         url: String,

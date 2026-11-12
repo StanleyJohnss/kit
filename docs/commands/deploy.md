@@ -86,12 +86,13 @@ removed old release 20261027T110312Z-0c9a7e1
    no file, such as `["app", ":!app"]` or a folder whose files are all `export-ignore`, exit 2,
    and so do a pathspec git archive refuses, such as a glob that matches nothing, and, without
    `paths`, a HEAD whose files are all `export-ignore`; another failure of git archive exits 1.
-   This git archive runs with `LC_ALL=C`, so a refusal is told apart in any locale, and under
-   `--timeout` or 60 seconds, whichever is longer, as git may fetch blobs in a partial clone:
-   past it kit stops git and exits 1 with `git archive HEAD did not end in Ns`, and a signal
-   stops git and kit with `interrupted by SIGTERM before the lock` and 128 + the signal.
-   `paths` and `publish` together exit 2, and so does a `publish` or
-   `shared` path that is absolute or holds `.` or `..`.
+   Once kit read a file's header it stops git's group and goes on. This git archive runs in a
+   group of its own with `LC_ALL=C`, so a refusal is told apart in any locale, with
+   `GIT_TERMINAL_PROMPT=0` and ssh in batch mode, so it never prompts, and under `--timeout`
+   or 60 seconds, whichever is longer, as git may fetch blobs in a partial clone: past it kit
+   stops git and exits 1 with `git archive HEAD did not end in Ns`, and a signal stops git and
+   kit with `kit: interrupted` and 128 + the signal. `paths` and `publish` together exit 2,
+   and so does a `publish` or `shared` path that is absolute or holds `.` or `..`.
 4. The switch is a transaction that runs on the host on its own. kit starts it with one call,
    and the host runs it detached from the connection: in a background subshell that ignores
    SIGHUP, as `nohup` does, with stdin from `/dev/null` and its output in `runs/ID.out`, where
@@ -171,14 +172,17 @@ removed old release 20261027T110312Z-0c9a7e1
    stops following without it, its message names those files. Once the host is
    ready, the health URL must answer with a 2xx status, asked every 200 ms until `--timeout`,
    following redirects. `health` may be a list of URLs, such as one for each public hostname:
-   kit asks them in order, each until it answers or the one `--timeout` for them all runs out
-   (each gets at least one second), prints a line for each that passed and stops at the first
-   that fails, which fails the check. `health_resolve` and `health_cacert` apply to every URL.
-   With one URL, `health` in `--json` holds what it saw; with a list, `URL: SEEN` for each URL
-   kit asked, joined with `; `. Without `health_resolve`, kit asks it from its own machine through
-   the proxy, as `kit wait` does; `health_cacert` (a PEM file, relative to the project root,
-   under `~/` or absolute) then adds its CA certificates to the platform's, such as a
-   Cloudflare Origin CA. `health_resolve` (an IPv4 or IPv6 address, IPv6 bare or in
+   kit asks them all at once, each until it answers or the same `--timeout` runs out, prints a
+   line for each that passed in kit.toml's order, and any that fails fails the check, its
+   reason `URL: no 2xx answer in Ns: SEEN`. `health_resolve` and `health_cacert` apply to
+   every URL. In `--json`, `health` holds what the one URL saw, or with a list `URL: SEEN` for
+   each URL that answered, joined with `; `; `health_checks` holds `{"url": URL, "seen": SEEN}`
+   for each configured URL, one or a list, in kit.toml's order, with `seen` null for a URL kit
+   did not ask, as when the deploy stopped before the check, or whose check a signal ended;
+   it is empty without `health`. Without `health_resolve`, kit asks each URL from its own
+   machine through the proxy, as `kit wait` does, with one client; `health_cacert` (a PEM
+   file, relative to the project root, under `~/` or absolute, read once) then adds its CA
+   certificates to the platform's, such as a Cloudflare Origin CA. `health_resolve` (an IPv4 or IPv6 address, IPv6 bare or in
    brackets) checks an origin behind a CDN: a proxy picks the address by the host's name,
    and from box it covers every public IP, so the deploy host asks instead, over ssh, with
    `curl --connect-to HOST::IP:` (IP for HOST on any port); an ssh call that fails is tried
@@ -197,13 +201,12 @@ removed old release 20261027T110312Z-0c9a7e1
    A host without curl 7.49 or newer, the first with `--connect-to`, refuses a pinned deploy
    or rollback at the lock call (step 1), before the build, and kit exits 3 with
    `health_resolve needs curl 7.49 or newer on the host, …; it has curl 7.29`. When kit.toml is
-   read, a `health` that is not an http(s) URL or is an empty list, a `health_resolve` that is
-   not an IP or a URL of which has an IP for a host, either key without `health` and `health_cacert` with an
-   `http://` URL exit 2; a CA file that cannot be read, holds no certificate or a bad one
-   exits 2 when a deploy or rollback starts, before any step, and `deploy list` and
-   `deploy unlock` never read it. kit then
-   writes `ok`, or `abort` when the check
-   failed, and `ok` without a `health` URL; a write that fails is tried again every second
+   read, a `health` URL that is not http(s), an empty `health` list, a `health_resolve` that
+   is not an IP or comes with a `health` URL whose host is an IP, either key without `health`,
+   and `health_cacert` with an `http://` URL exit 2; a CA file that cannot be read, holds no
+   certificate or a bad one exits 2 when a deploy or rollback starts, before any step, and
+   `deploy list` and `deploy unlock` never read it. kit then writes `ok`, or `abort` when the
+   check failed, and `ok` without a `health` URL; a write that fails is tried again every second
    while the host waits for it, and one whose connection dropped after the host took it
    counts as written. Then kit waits for the final line and prints what the host did: the
    host's final state is what kit reports, also in `--json`. kit waits for `ready` as long
@@ -327,13 +330,13 @@ among it, and kit's last line go to `deploy/HOST-YYYYMMDD-HHMMSS-deploy.log`
 (`-rollback.log`) in kit's output directory, named in local time with `-2`, `-3` added for a
 second run in the same second, and an error quotes its last line. `--json` prints, also when
 the deploy fails before the switch, `release` (null before kit named one), `bytes`,
-`uncommitted`, `warning` (null without one), `previous`, `health`, `failure`, `live` (null when kit cannot tell, or nothing
-is live), `rolled_back`, `removed` (the old releases, or the failed one after a switch back),
-`error`, `interrupted` (the signal's name, or null), `settled` (false when kit left the
+`uncommitted`, `warning` (null without one), `previous`, `health`, `health_checks` (step 5),
+`failure`, `live` (null when kit cannot tell, or nothing is live), `rolled_back`, `removed`
+(the old releases, or the failed one after a switch back), `error`, `interrupted` (the signal's name, or null), `settled` (false when kit left the
 transaction to the host, or the lock call failed) and `log`; for `rollback`, `release`
-(null when it picked none), `previous`, `health`, `failure`, `live`, `rolled_back`, `error`,
-`interrupted`, `settled` and `log`; for `list`, `live`, `rollback` (the release a bare rollback picks, or null), `history`
-(oldest first) and `releases`; for `unlock`,
-`unlocked`. Settings missing or wrong exit 2.
+(null when it picked none), `previous`, `health`, `health_checks`, `failure`, `live`,
+`rolled_back`, `error`, `interrupted`, `settled` and `log`; for `list`, `live`, `rollback`
+(the release a bare rollback picks, or null), `history` (oldest first) and `releases`; for
+`unlock`, `unlocked`. Settings missing or wrong exit 2.
 
 Only the owner runs a deploy; a merge needs a review at `xhigh` first.

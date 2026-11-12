@@ -23,7 +23,7 @@ use serde::{Deserialize, Serialize};
 use url::Url;
 
 use crate::Ctx;
-use crate::gitea::{git, git_raw};
+use crate::gitea::{batch_ssh, git, git_raw};
 use crate::output::{Fail, missing, print_json, short, size, usage};
 use crate::project::{default_out, new_log, stamp, words};
 use crate::shell::quote;
@@ -118,14 +118,15 @@ struct Target {
     shared: Vec<String>,
     keep: usize,
     after: String,
-    /// The health URLs and their checks, in kit.toml's order; none without `health`.
-    health: Vec<Health>,
+    /// The health URLs and their check; None without `health`.
+    health: Option<Health>,
 }
 
 /// `[deploy] health` with `health_resolve` and `health_cacert`, checked when kit.toml is read.
 struct Health {
-    url: Url,
-    /// `health_resolve`: the IP of the URL's host as the deploy host sees it. The check then
+    /// One URL or more, in kit.toml's order.
+    urls: Vec<Url>,
+    /// `health_resolve`: the IP of each URL's host as the deploy host sees it. The check then
     /// runs on the host with curl: from box the proxy covers every public IP and picks the
     /// address by name.
     pin: Option<IpAddr>,
@@ -137,9 +138,10 @@ struct Health {
 }
 
 enum Check {
-    /// kit asks the URL from its machine, through the proxy.
-    Local(Arc<wait::Target>),
-    /// curl asks it on the host, pinned; with the CA file's PEM.
+    /// kit asks each URL from its machine, through the proxy, with one client; a check for
+    /// each URL, in their order.
+    Local(Vec<Arc<wait::Target>>),
+    /// curl asks them on the host, pinned; with the CA file's PEM.
     Host(Option<Vec<u8>>),
 }
 
@@ -150,7 +152,7 @@ struct Remote<'a> {
     log: Option<&'a Path>,
     /// The last signal kit caught, or 0, and how many it caught: `process::interrupted` and
     /// `process::caught_count`, or a stand-in in the tests.
-    signal: &'a dyn Fn() -> (i32, u32),
+    signal: &'a (dyn Fn() -> (i32, u32) + Sync),
     /// How long the host waits for kit's verdict past `--timeout`.
     margin: Duration,
     /// The bound of each call to the host, `call_bound` of `--timeout`; of a poll of the state,
@@ -265,8 +267,12 @@ struct Outcome {
     warning: Option<String>,
     /// The release that was live before, if any.
     previous: Option<String>,
-    /// What the health check saw, or None without a `health` URL.
+    /// What the health check saw, or None without a `health` URL: with one URL what it saw,
+    /// with a list `URL: SEEN` for each URL that answered, joined with `; `.
     health: Option<String>,
+    /// Each `health` URL and what kit saw of it, None when kit did not ask it or a signal
+    /// ended its check; empty without `health`.
+    health_checks: Vec<HealthSeen>,
     /// Why the release did not stay live.
     failure: Option<String>,
     /// The release live at the end, or None when kit cannot tell, as after a lock the host
@@ -297,7 +303,25 @@ struct Outcome {
     log: PathBuf,
 }
 
+/// A `health` URL and what kit saw of it, in `--json`.
+#[derive(Serialize)]
+struct HealthSeen {
+    url: String,
+    seen: Option<String>,
+}
+
 impl Outcome {
+    /// An outcome that logs to `log`, each of `target`'s health URLs not asked yet.
+    fn new(target: &Target, log: Option<&Path>) -> Outcome {
+        let urls = target.health.iter().flat_map(|health| &health.urls);
+        let checks = urls.map(|url| HealthSeen { url: url.to_string(), seen: None });
+        Outcome {
+            health_checks: checks.collect(),
+            log: log.map(Path::to_path_buf).unwrap_or_default(),
+            ..Outcome::default()
+        }
+    }
+
     /// Adds `error` to the errors.
     fn fail(&mut self, error: String) {
         let errors = self.error.take().into_iter().chain([error]);
@@ -384,7 +408,8 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
             if ctx.json {
                 print(&serde_json::json!({
                     "release": outcome.release, "previous": outcome.previous,
-                    "health": outcome.health, "failure": outcome.failure, "live": outcome.live,
+                    "health": outcome.health, "health_checks": outcome.health_checks,
+                    "failure": outcome.failure, "live": outcome.live,
                     "rolled_back": outcome.rolled_back, "error": outcome.error,
                     "interrupted": outcome.interrupted, "settled": outcome.settled, "log": log,
                 }))?;
@@ -545,7 +570,8 @@ fn record(log: &Path, line: &str) {
 /// Appends `line` under a header for `what` to the log.
 fn note(log: &Path, what: &str, line: &str) {
     if let Ok((mut file, _)) = append(log) {
-        let _ = writeln!(file, "{HEADER}{what}\n{line}");
+        // One write, so the notes of health checks that run at once stay whole.
+        let _ = file.write_all(format!("{HEADER}{what}\n{line}\n").as_bytes());
     }
 }
 
@@ -757,49 +783,35 @@ fn few(paths: &[&str]) -> Option<String> {
 
 /// Whether the archive of HEAD with `paths`, as `build_and_ship` packs it, holds an entry other
 /// than a directory: git archive keeps the directory of files it leaves out as export-ignore.
-/// kit reads the tar's headers up to the first such entry and stops git there. git runs in a
-/// group of its own under `limit`, as git may fetch blobs in a partial clone; a signal or the
-/// deadline kills the group. Its messages are in English, so kit can tell a refused pathspec.
+/// kit reads the tar's headers up to the first such entry and stops git's group there. git runs
+/// under `limit`, as it may fetch blobs in a partial clone, never prompts, and its messages are
+/// in English, so kit can tell a refused pathspec. A signal ends it with an error that
+/// `output::exit` reports as interrupted.
 fn archive_has_file(root: &Path, paths: &[String], limit: Duration) -> Result<bool> {
     let mut archive = Process::new("git");
     archive.arg("-C").arg(root).args(["archive", "--format=tar", "HEAD", "--"]).args(paths);
-    archive.env("LC_ALL", "C");
-    archive.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
-    let deadline = Instant::now() + limit;
-    let mut archive = process::own_group(&mut archive).spawn().context("starting git archive")?;
-    let tar = archive.stdout.take().context("git archive without stdout")?;
-    let mut stderr = archive.stderr.take().context("git archive without stderr")?;
-    let errors = thread::spawn(move || {
-        let mut text = Vec::new();
-        let _ = stderr.read_to_end(&mut text);
-        text
-    });
-    let scanned = thread::spawn(move || scan_archive(BufReader::new(tar)));
-    let status = loop {
-        if let Some(status) = archive.try_wait()? {
-            break status;
-        }
+    archive.env("LC_ALL", "C").env("GIT_TERMINAL_PROMPT", "0");
+    if let Some(ssh) = batch_ssh(root) {
+        archive.env("GIT_SSH_COMMAND", ssh);
+    }
+    let mut scan = ArchiveScan::default();
+    let ran = process::run_streamed(&mut archive, limit, |chunk| scan.feed(chunk));
+    if scan.found {
+        return Ok(true);
+    }
+    let ran = ran.context("running git archive")?;
+    let Some(status) = ran.status else {
         let signal = process::interrupted();
-        if signal != 0 || Instant::now() >= deadline {
-            // The whole group before reaping its leader, whose pid is the group's id.
-            process::signal_group(i32::try_from(archive.id())?, libc::SIGKILL);
-            archive.wait()?;
-            if signal != 0 {
-                let line = format!("interrupted by {} before the lock", Interrupt(signal));
-                // After SIGHUP the terminal may be gone, and eprintln! would panic.
-                let _ = writeln!(io::stderr(), "kit: {line}");
-                crate::journal::finish(128 + signal);
-                std::process::exit(128 + signal);
-            }
-            bail!("git archive HEAD did not end in {}s", limit.as_secs());
+        if signal != 0 {
+            bail!("interrupted by {} before the lock", Interrupt(signal));
         }
-        thread::sleep(POLL);
+        bail!("git archive HEAD did not end in {}s", limit.as_secs());
     };
-    let found = scanned.join().map_err(|_| anyhow!("reading git archive's output failed"))?;
-    let stderr = errors.join().unwrap_or_default();
-    let found = found?;
-    if !found && !status.success() {
-        let stderr = String::from_utf8_lossy(&stderr);
+    if scan.bad {
+        bail!("reading git archive's output: a header without a size");
+    }
+    if !status.success() {
+        let stderr = String::from_utf8_lossy(&ran.err);
         let said = said(stderr.lines().last().unwrap_or_default());
         // A pathspec git refuses is a bad setting; a broken repository is not.
         if stderr.contains("pathspec") {
@@ -807,40 +819,57 @@ fn archive_has_file(root: &Path, paths: &[String], limit: Duration) -> Result<bo
         }
         bail!("git archive HEAD failed{said}");
     }
-    Ok(found)
+    Ok(false)
 }
 
-/// Whether the tar `tar` holds an entry other than a directory, read up to the first one;
-/// without one it reads to the end, so git writes its trailer whole and exits as it would.
-fn scan_archive(mut tar: impl Read) -> Result<bool> {
-    let mut header = [0; 512];
-    let mut scan = || -> Result<bool> {
-        loop {
-            // An end of the archive, two blocks of zeros, or of git's output.
-            if tar.read_exact(&mut header).is_err() || header.iter().all(|&byte| byte == 0) {
-                return Ok(false);
+/// A tar read as it comes, up to its first entry other than a directory; past its end, two
+/// blocks of zeros, or a header kit cannot read, it takes no more.
+#[derive(Default)]
+struct ArchiveScan {
+    /// The header read so far.
+    header: Vec<u8>,
+    /// The bytes of an entry's data still to skip.
+    skip: u64,
+    found: bool,
+    end: bool,
+    bad: bool,
+}
+
+impl ArchiveScan {
+    /// Reads `chunk`; returns whether the archive holds a file.
+    fn feed(&mut self, mut chunk: &[u8]) -> bool {
+        while !chunk.is_empty() && !(self.found || self.end || self.bad) {
+            if self.skip > 0 {
+                let skipped = chunk.len().min(usize::try_from(self.skip).unwrap_or(usize::MAX));
+                self.skip -= skipped as u64;
+                chunk = &chunk[skipped..];
+                continue;
             }
-            // A pax header, global (`g`) or of the next entry (`x`), or a directory (`5`): skip
-            // its data, rounded up to whole blocks.
-            if !matches!(header[156], b'g' | b'x' | b'5') {
-                return Ok(true);
+            let taken = chunk.len().min(512 - self.header.len());
+            self.header.extend_from_slice(&chunk[..taken]);
+            chunk = &chunk[taken..];
+            if self.header.len() < 512 {
+                break;
             }
-            let size = std::str::from_utf8(&header[124..136]).ok().and_then(|size| {
-                u64::from_str_radix(size.trim_matches(|c: char| c == '\0' || c == ' '), 8).ok()
-            });
-            let size = size.context("reading git archive's output")?;
-            let skip = size.div_ceil(512) * 512;
-            if io::copy(&mut tar.by_ref().take(skip), &mut io::sink())? < skip {
-                return Ok(false);
+            let header = std::mem::take(&mut self.header);
+            if header.iter().all(|&byte| byte == 0) {
+                self.end = true;
+            } else if !matches!(header[156], b'g' | b'x' | b'5') {
+                // Not a pax header, global (`g`) or of the next entry (`x`), nor a directory.
+                self.found = true;
+            } else {
+                // Their data, rounded up to whole blocks, is skipped.
+                let size = std::str::from_utf8(&header[124..136]).ok().and_then(|size| {
+                    u64::from_str_radix(size.trim_matches(|c: char| c == '\0' || c == ' '), 8).ok()
+                });
+                match size {
+                    Some(size) => self.skip = size.div_ceil(512) * 512,
+                    None => self.bad = true,
+                }
             }
         }
-    };
-    let found = scan();
-    // git ends on the closed pipe once kit found a file.
-    if !matches!(found, Ok(true)) {
-        let _ = io::copy(&mut tar, &mut io::sink());
+        self.found
     }
-    found
 }
 
 /// Whether git is `wanted` (major, minor) or later, read from `git version` (`git version
@@ -867,8 +896,7 @@ fn deploy(
     let mut outcome = Outcome {
         uncommitted: head.uncommitted,
         warning: head.warning,
-        log: remote.log.map(Path::to_path_buf).unwrap_or_default(),
-        ..Outcome::default()
+        ..Outcome::new(remote.target, remote.log)
     };
     // The lock comes before the build, so a second deploy cannot rewrite what this one packs.
     let (live, locked) = remote.lock(&owner);
@@ -1149,10 +1177,7 @@ fn rollback(
 ) -> Result<Outcome> {
     let target = remote.target;
     let owner = owner();
-    let mut outcome = Outcome {
-        log: remote.log.map(Path::to_path_buf).unwrap_or_default(),
-        ..Outcome::default()
-    };
+    let mut outcome = Outcome::new(target, remote.log);
     let (asked, locked) = remote.lock(&owner);
     if let Err(error) = locked {
         // A host that lacks a program refuses before it takes the lock.
@@ -1276,43 +1301,44 @@ fn transaction(
     let verdict = match polled {
         Polled::Reached if run.finished() => None,
         Polled::Reached => {
-            // Each URL in turn until one fails, all within `timeout`, each asked at least once.
-            let deadline = Instant::now() + timeout;
-            let mut seen_all = Vec::new();
-            let mut verdict = "ok";
-            for health in &target.health {
-                let left = deadline.saturating_duration_since(Instant::now());
-                let url = &health.url;
-                match remote.health(health, left.max(Duration::from_secs(1))) {
+            // Every URL at once, each until it answers or `timeout` passes.
+            let checked = target.health.as_ref().map(|health| remote.health(health, timeout));
+            let mut failures = Vec::new();
+            let mut signal = None;
+            for (check, seen) in outcome.health_checks.iter_mut().zip(checked.unwrap_or_default()) {
+                let url = &check.url;
+                match seen {
                     Ok(Ok(seen)) => {
                         say(format!("{url}: {seen}"));
-                        seen_all.push((url, seen));
+                        check.seen = Some(seen);
                     }
                     Ok(Err(seen)) => {
                         let seconds = timeout.as_secs();
-                        reason = Some(format!("{url}: no 2xx answer in {seconds}s: {seen}"));
-                        seen_all.push((url, seen));
-                        verdict = "abort";
-                        break;
+                        failures.push(format!("{url}: no 2xx answer in {seconds}s: {seen}"));
+                        check.seen = Some(seen);
                     }
-                    Err(signal) => {
-                        reason = Some(format!("interrupted by {signal}"));
-                        outcome.interrupted = Some(signal);
-                        verdict = "abort";
-                        break;
-                    }
+                    Err(caught) => signal = Some(caught),
                 }
             }
             // One URL's answer alone; with several, each answer led by its URL.
-            outcome.health = match seen_all.as_slice() {
+            let seen = outcome.health_checks.iter();
+            let seen: Vec<_> =
+                seen.filter_map(|check| Some((&check.url, check.seen.as_ref()?))).collect();
+            outcome.health = match seen.as_slice() {
                 [] => None,
-                [(_, seen)] if target.health.len() == 1 => Some(seen.clone()),
+                [(_, seen)] if outcome.health_checks.len() == 1 => Some(seen.to_string()),
                 seen => {
                     let seen = seen.iter().map(|(url, seen)| format!("{url}: {seen}"));
                     Some(seen.collect::<Vec<_>>().join("; "))
                 }
             };
-            Some(verdict)
+            if let Some(signal) = signal {
+                reason = Some(format!("interrupted by {signal}"));
+                outcome.interrupted = Some(signal);
+            } else if !failures.is_empty() {
+                reason = Some(failures.join("; "));
+            }
+            Some(if reason.is_some() { "abort" } else { "ok" })
         }
         Polled::Interrupted(signal) => {
             reason = Some(format!("interrupted by {signal}"));
@@ -1705,7 +1731,7 @@ impl Remote<'_> {
         if !self.target.after.is_empty() {
             args.push("after");
         }
-        if self.target.health.iter().any(|health| health.pin.is_some()) {
+        if self.target.health.as_ref().is_some_and(|health| health.pin.is_some()) {
             args.push("curl");
         }
         match self.call("lock", &args, None, 2, Some(self.limit)) {
@@ -1963,23 +1989,45 @@ impl Remote<'_> {
         }
     }
 
-    /// Asks the health URL until it answers with a 2xx status or `timeout` passes, from kit's
-    /// machine or, pinned, on the host. Returns what it saw, led by
-    /// `origin HOST at IP (on the host)` when pinned, or the signal.
+    /// Asks each health URL, all at once, until it answers with a 2xx status or `timeout`
+    /// passes, from kit's machine or, pinned, on the host. Returns for each URL, in their
+    /// order, what it saw, led by `origin HOST at IP (on the host)` when pinned, or the signal.
     fn health(
         &self,
         health: &Health,
         timeout: Duration,
+    ) -> Vec<Result<Result<String, String>, Interrupt>> {
+        let deadline = Instant::now() + timeout;
+        thread::scope(|scope| {
+            let checks = (0..health.urls.len()).map(|at| {
+                scope.spawn(move || {
+                    let left = deadline.saturating_duration_since(Instant::now());
+                    self.health_of(health, at, left)
+                })
+            });
+            let checks: Vec<_> = checks.collect();
+            let checks = checks.into_iter().map(|check| check.join());
+            checks.map(|seen| seen.unwrap_or_else(|_| Ok(Err("the check failed".into())))).collect()
+        })
+    }
+
+    /// `health` of the URL at `at`.
+    fn health_of(
+        &self,
+        health: &Health,
+        at: usize,
+        timeout: Duration,
     ) -> Result<Result<String, String>, Interrupt> {
+        let url = &health.urls[at];
         let seen = match (&health.check, health.pin) {
             (Some(Check::Host(pem)), Some(ip)) => {
-                let connect = health.connect_to(ip);
-                self.host_health(&health.url, &connect, ip, pem.as_deref(), timeout)?
+                let connect = connect_to(url, ip);
+                self.host_health(url, &connect, ip, pem.as_deref(), timeout)?
             }
-            (Some(Check::Local(check)), _) => self.local_health(check, timeout)?,
+            (Some(Check::Local(checks)), _) => self.local_health(&checks[at], timeout)?,
             _ => Err("kit built no health check".to_owned()),
         };
-        let seen = match health.origin() {
+        let seen = match health.pin.map(|ip| origin(url, ip)) {
             Some(origin) => seen
                 .map(|seen| format!("{origin}: {seen}"))
                 .map_err(|seen| format!("{origin}: {seen}")),
@@ -1987,7 +2035,7 @@ impl Remote<'_> {
         };
         if let Some(log) = self.log {
             let (Ok(line) | Err(line)) = &seen;
-            note(log, "health", &format!("{}: {line}", health.url));
+            note(log, "health", &format!("{url}: {line}"));
         }
         Ok(seen)
     }
@@ -2234,7 +2282,7 @@ impl Target {
 
     /// Reads the CA file and builds the health check, for a deploy or a rollback.
     fn prepare(&mut self) -> Result<()> {
-        for health in &mut self.health {
+        if let Some(health) = &mut self.health {
             health.check = Some(health.build()?);
         }
         Ok(())
@@ -2242,26 +2290,23 @@ impl Target {
 }
 
 impl Health {
-    /// Each `health` URL with `health_resolve` and `health_cacert`, which apply to every one,
-    /// their syntax checked; each mistake exits 2. The CA file is read by `build`.
-    fn new(config: &DeployConfig, root: &Path) -> Result<Vec<Health>> {
+    /// The `health` URLs with `health_resolve` and `health_cacert`, which apply to each of
+    /// them, their syntax checked; each mistake exits 2. The CA file is read by `build`.
+    fn new(config: &DeployConfig, root: &Path) -> Result<Option<Health>> {
         let (resolve, cacert) = (config.health_resolve.as_deref(), config.health_cacert.as_deref());
         let texts = match &config.health {
-            None => vec![],
-            Some(Urls::One(text)) => vec![text.as_str()],
-            Some(Urls::Many(texts)) if texts.is_empty() => {
-                return Err(usage("kit.toml: [deploy] health is an empty list"));
-            }
-            Some(Urls::Many(texts)) => texts.iter().map(String::as_str).collect(),
-        };
-        if texts.is_empty() {
-            if resolve.is_some() || cacert.is_some() {
+            None if resolve.is_some() || cacert.is_some() => {
                 return Err(usage(
                     "kit.toml: [deploy] health_resolve and health_cacert need health",
                 ));
             }
-            return Ok(vec![]);
-        }
+            None => return Ok(None),
+            Some(Urls::One(text)) => std::slice::from_ref(text),
+            Some(Urls::Many(texts)) if texts.is_empty() => {
+                return Err(usage("kit.toml: [deploy] health is an empty list"));
+            }
+            Some(Urls::Many(texts)) => texts.as_slice(),
+        };
         let pin = resolve.map(|resolve| {
             let ip = resolve.strip_prefix('[').and_then(|ip| ip.strip_suffix(']'));
             ip.unwrap_or(resolve).parse::<IpAddr>().map_err(|_| {
@@ -2269,12 +2314,7 @@ impl Health {
             })
         });
         let pin = pin.transpose()?;
-        // `~/` waits for `build`, so `list` and `unlock` need no HOME.
-        let cacert_path = cacert.map(|path| match path.starts_with("~") {
-            true => path.to_path_buf(),
-            false => root.join(path),
-        });
-        let health = texts.into_iter().map(|text| {
+        let urls = texts.iter().map(|text| {
             let url = Url::parse(text).ok().filter(|url| matches!(url.scheme(), "http" | "https"));
             let url = url.ok_or_else(|| {
                 usage(format!("kit.toml: [deploy] health {text}: not an http(s) URL"))
@@ -2289,13 +2329,19 @@ impl Health {
                     "kit.toml: [deploy] health_cacert needs https://, not {url}"
                 )));
             }
-            Ok(Health { url, pin, cacert: cacert_path.clone(), check: None })
+            Ok(url)
         });
-        health.collect()
+        let urls = urls.collect::<Result<_>>()?;
+        // `~/` waits for `build`, so `list` and `unlock` need no HOME.
+        let cacert = cacert.map(|path| match path.starts_with("~") {
+            true => path.to_path_buf(),
+            false => root.join(path),
+        });
+        Ok(Some(Health { urls, pin, cacert, check: None }))
     }
 
-    /// Reads the CA file, each certificate checked as a trust anchor, and builds the check:
-    /// curl on the host with a pin, else kit's own.
+    /// Reads the CA file once, each certificate checked as a trust anchor, and builds the
+    /// check: curl on the host with a pin, else kit's own, one client for every URL.
     fn build(&self) -> Result<Check> {
         let name = "kit.toml: [deploy] health_cacert";
         let path = match self.cacert.as_deref().map(|path| path.strip_prefix("~")) {
@@ -2303,34 +2349,37 @@ impl Health {
             Some(Ok(rest)) => Some(crate::project::home()?.join(rest)),
             Some(Err(_)) => self.cacert.clone(),
         };
-        let roots = path.as_deref().map(|path| crate::origin::certificates(path, name));
-        let roots = roots.transpose()?.unwrap_or_default();
+        let pem = path.as_deref().map(|path| {
+            let pem = std::fs::read(path);
+            let pem = pem.map_err(|error| usage(format!("{name} {}: {error}", path.display())))?;
+            let roots = crate::origin::certificates_in(&pem, path, name)?;
+            Ok::<_, anyhow::Error>((pem, roots))
+        });
+        let pem = pem.transpose()?;
         if self.pin.is_some() {
-            let pem = path.map(|path| {
-                let pem = std::fs::read(&path);
-                pem.map_err(|error| usage(format!("{name} {}: {error}", path.display())))
-            });
-            return Ok(Check::Host(pem.transpose()?));
+            return Ok(Check::Host(pem.map(|(pem, _)| pem)));
         }
+        let roots = pem.map(|(_, roots)| roots).unwrap_or_default();
         let roots = roots.iter().map(|root| reqwest::Certificate::from_der(root.as_ref()));
         let roots = roots.collect::<Result<Vec<_>, _>>()?;
-        let check = wait::Target::url(self.url.to_string(), None, roots)?;
-        Ok(Check::Local(Arc::new(check)))
+        let urls = self.urls.iter().map(Url::to_string).collect();
+        let checks = wait::Target::urls(urls, roots)?;
+        Ok(Check::Local(checks.into_iter().map(Arc::new).collect()))
     }
+}
 
-    /// `origin HOST at IP (on the host)` for a pinned check.
-    fn origin(&self) -> Option<String> {
-        let host = self.url.host_str().unwrap_or_default();
-        self.pin.map(|ip| format!("origin {host} at {ip} (on the host)"))
-    }
+/// `origin HOST at IP (on the host)` for a check of `url` pinned to `ip`.
+fn origin(url: &Url, ip: IpAddr) -> String {
+    let host = url.host_str().unwrap_or_default();
+    format!("origin {host} at {ip} (on the host)")
+}
 
-    /// curl's `--connect-to HOST::IP:`: IP for HOST on any port, IPv6 in brackets.
-    fn connect_to(&self, ip: IpAddr) -> String {
-        let host = self.url.host_str().unwrap_or_default();
-        match ip {
-            IpAddr::V4(_) => format!("{host}::{ip}:"),
-            IpAddr::V6(_) => format!("{host}::[{ip}]:"),
-        }
+/// curl's `--connect-to HOST::IP:` for `url`: IP for HOST on any port, IPv6 in brackets.
+fn connect_to(url: &Url, ip: IpAddr) -> String {
+    let host = url.host_str().unwrap_or_default();
+    match ip {
+        IpAddr::V4(_) => format!("{host}::{ip}:"),
+        IpAddr::V6(_) => format!("{host}::[{ip}]:"),
     }
 }
 
@@ -2453,7 +2502,7 @@ exit "$code"
         fn remote<'a>(
             &'a self,
             target: &'a Target,
-            signal: &'a dyn Fn() -> (i32, u32),
+            signal: &'a (dyn Fn() -> (i32, u32) + Sync),
         ) -> Remote<'a> {
             let margin = Duration::from_secs(3);
             let limit = call_bound(Duration::from_secs(1));
@@ -2487,7 +2536,7 @@ exit "$code"
             &self,
             target: &Target,
             version: &str,
-            signal: &dyn Fn() -> (i32, u32),
+            signal: &(dyn Fn() -> (i32, u32) + Sync),
             say: &dyn Fn(String),
         ) -> Result<Outcome> {
             thread::sleep(Duration::from_millis(1100));
@@ -2634,16 +2683,14 @@ exit "$code"
     }
 
     /// The built health check of `config`.
-    fn checked(config: &DeployConfig, root: &Path) -> Vec<Health> {
-        let mut health = Health::new(config, root).unwrap();
-        for health in &mut health {
-            health.check = Some(health.build().unwrap());
-        }
-        health
+    fn checked(config: &DeployConfig, root: &Path) -> Option<Health> {
+        let mut health = Health::new(config, root).unwrap()?;
+        health.check = Some(health.build().unwrap());
+        Some(health)
     }
 
     /// The health check of `url` on localhost, pinned to `ip` on the host.
-    fn pinned(url: &str, ip: &str) -> Vec<Health> {
+    fn pinned(url: &str, ip: &str) -> Option<Health> {
         let config = DeployConfig {
             health: Some(Urls::One(url.replace("127.0.0.1", "localhost"))),
             health_resolve: Some(ip.into()),
