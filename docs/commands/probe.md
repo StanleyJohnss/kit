@@ -96,6 +96,15 @@ Flags:
   device.
 - `--serve` (or `--serve=NAME`) measures a path on the project's dev server, as in `kit shot`:
   `kit probe --serve /pricing`.
+- `--steps FILE` runs a steps file at each width in each engine, with the runner and grammar
+  of `kit shot --steps` ([steps.md](steps.md)), and measures the page its last stage's steps
+  leave: a `route` step with `body-file` answers the app's API requests from a fixture, so
+  `--contrast` and the layout checks run on that state of an app without its backend. A
+  `shot` or `save-auth` step exits 2. The steps' check, value and warning lines print first,
+  then the findings; `--json` prints `{"steps": [...], "probes": [...]}`. Every width runs,
+  one at a time when the steps use a route or the clipboard, else up to `--jobs N` (1 by
+  default). A width whose last stage has a failed step is not measured, and a failed step or
+  check exits 1. `--cls` counts the shifts since the last page load, the steps' included.
 - `--wait-for`, `--wait-js`, `--settle`, `--timeout` and `--jobs N` work as in `kit shot`:
   up to N widths are measured at once, 4 by default and 1 with `[page] setup`, and the lines are
   those of `--jobs 1`, but for the widths a failure finds under way, which are listed too. A `--select`,

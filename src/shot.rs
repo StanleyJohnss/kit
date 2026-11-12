@@ -20,7 +20,7 @@ use crate::views::{self, Tabs, Timings, millis};
 use crate::{css, dev, process, serve, site, tools};
 
 mod compare;
-mod steps;
+pub(crate) mod steps;
 
 pub use steps::not_a_command as not_a_steps_command;
 
@@ -269,7 +269,7 @@ pub struct Preset {
 }
 
 /// Everything one run needs, resolved from the flags, the preset, `[shot]` and the defaults.
-struct Plan {
+pub(crate) struct Plan {
     /// The engines in the order they run, each with its browser, found before a dev server
     /// starts, so a missing browser costs no start.
     browsers: Vec<(Engine, tools::Found)>,
@@ -305,6 +305,47 @@ struct Plan {
     other: Option<compare::Other>,
 }
 
+impl Plan {
+    /// The plan of a steps file whose steps take no capture, as `kit probe --steps` runs: `jobs`
+    /// views at once, and every view after one whose step failed.
+    pub(crate) fn for_steps(
+        browsers: Vec<(Engine, tools::Found)>,
+        load: Load,
+        views: Vec<View>,
+        jobs: usize,
+    ) -> Plan {
+        Plan {
+            browsers,
+            load,
+            views,
+            full: false,
+            selector: None,
+            all: false,
+            name_attr: None,
+            pad: 0.0,
+            clip: None,
+            prepare: Prepare { hide: Vec::new(), unstick: false, freeze: false, at: None },
+            format: Format::Png,
+            slice: None,
+            sheet: false,
+            look: false,
+            paths: Vec::new(),
+            pages: Vec::new(),
+            jobs,
+            steps: None,
+            keep_going: true,
+            server: None,
+            compare: None,
+            other: None,
+        }
+    }
+
+    /// The engines in the order they run, each with its browser.
+    pub(crate) fn browsers(&self) -> &[(Engine, tools::Found)] {
+        &self.browsers
+    }
+}
+
 /// What kit changes on the page before it captures it.
 #[derive(serde::Serialize)]
 struct Prepare {
@@ -329,7 +370,7 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
         for &(engine, ref found) in &plan.browsers {
             let launch = Launch::new(engine, found, timeout);
             match page::run(launch, async |browser| {
-                steps::run(browser, &plan, steps, engine, &tabs).await
+                steps::run(browser, &plan, steps, engine, &tabs, None).await
             }) {
                 Ok((more, Ok(failure))) => {
                     entries.extend(more);

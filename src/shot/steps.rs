@@ -26,6 +26,20 @@ use crate::page::route::{Reply, Route, Tally};
 use crate::page::{self, Browser, DEEP, Engine, Load, Page, SHOWN, Stop, Watch, evaluate};
 use crate::views::{self, Tabs};
 
+/// What runs on a view's page once the steps of its last stage passed, as `kit probe --steps`
+/// measures it there.
+pub trait After {
+    /// Drops what an earlier attempt at the view gave, which a fresh tab starts over.
+    fn begin(&self, index: usize);
+    /// Runs on the page of the view at `index`, as the steps left it at `view`.
+    fn after<'p>(
+        &'p self,
+        page: &'p Page,
+        index: usize,
+        view: View,
+    ) -> futures::future::LocalBoxFuture<'p, Result<(), Stop>>;
+}
+
 /// A steps file as written.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "kebab-case")]
@@ -1087,50 +1101,63 @@ impl Line {
 /// Prints the captures, checks, values and warnings in the order of the run, then the count of
 /// checks, and fails when a step or a check failed.
 pub fn print(json: bool, entries: &[Entry], failure: Option<anyhow::Error>) -> Result<()> {
-    let checks = |result| {
-        let lines = entries.iter().filter_map(|entry| match entry {
-            Entry::Line(line) => Some(line.result),
-            Entry::File(_) => None,
-        });
-        lines.filter(|line| *line == result).count()
-    };
-    let (ok, failed) = (checks("ok"), checks("fail"));
     if json {
         print_json(&entries)?;
     } else {
-        // The views left unrun share one line, which the JSON gives a line each.
-        // A line of another text, as another engine's, starts a line of its own.
-        let mut skipped: Vec<(&str, &str)> = Vec::new();
-        let flush = |skipped: &mut Vec<(&str, &str)>| {
-            if let Some((_, text)) = skipped.first() {
-                let views: Vec<&str> = skipped.iter().map(|(view, _)| *view).collect();
-                println!("{}: {}", views.join(", "), short(text));
-            }
-            skipped.clear();
-        };
-        for entry in entries {
-            match entry {
-                Entry::Line(Line { result: "skipped", view: Some(view), text, .. }) => {
-                    if skipped.first().is_some_and(|(_, first)| first != text) {
-                        flush(&mut skipped);
-                    }
-                    skipped.push((view, text));
-                }
-                Entry::File(file) => {
-                    flush(&mut skipped);
-                    println!("{}", file_line(file));
-                }
-                Entry::Line(line) => {
-                    flush(&mut skipped);
-                    println!("{}", line.text());
-                }
-            }
+        print_lines(entries);
+    }
+    outcome(entries, failure)
+}
+
+/// The count of the checks whose result is `result`.
+fn checks(entries: &[Entry], result: &str) -> usize {
+    let lines = entries.iter().filter_map(|entry| match entry {
+        Entry::Line(line) => Some(line.result),
+        Entry::File(_) => None,
+    });
+    lines.filter(|line| *line == result).count()
+}
+
+/// Prints the run's lines in its order, then the count of checks.
+pub fn print_lines(entries: &[Entry]) {
+    let (ok, failed) = (checks(entries, "ok"), checks(entries, "fail"));
+    // The views left unrun share one line, which the JSON gives a line each.
+    // A line of another text, as another engine's, starts a line of its own.
+    let mut skipped: Vec<(&str, &str)> = Vec::new();
+    let flush = |skipped: &mut Vec<(&str, &str)>| {
+        if let Some((_, text)) = skipped.first() {
+            let views: Vec<&str> = skipped.iter().map(|(view, _)| *view).collect();
+            println!("{}: {}", views.join(", "), short(text));
         }
-        flush(&mut skipped);
-        if ok + failed > 0 {
-            println!("{ok} OK, {failed} FAIL");
+        skipped.clear();
+    };
+    for entry in entries {
+        match entry {
+            Entry::Line(Line { result: "skipped", view: Some(view), text, .. }) => {
+                if skipped.first().is_some_and(|(_, first)| first != text) {
+                    flush(&mut skipped);
+                }
+                skipped.push((view, text));
+            }
+            Entry::File(file) => {
+                flush(&mut skipped);
+                println!("{}", file_line(file));
+            }
+            Entry::Line(line) => {
+                flush(&mut skipped);
+                println!("{}", line.text());
+            }
         }
     }
+    flush(&mut skipped);
+    if ok + failed > 0 {
+        println!("{ok} OK, {failed} FAIL");
+    }
+}
+
+/// The run's result: `failure`, or the failed checks, or both.
+pub fn outcome(entries: &[Entry], failure: Option<anyhow::Error>) -> Result<()> {
+    let (ok, failed) = (checks(entries, "ok"), checks(entries, "fail"));
     let checks = (failed > 0).then(|| format!("{failed} of {} checks failed", ok + failed));
     match (failure, checks) {
         (None, None) => Ok(()),
@@ -1152,6 +1179,9 @@ pub fn print(json: bool, entries: &[Entry], failure: Option<anyhow::Error>) -> R
 struct Run<'a> {
     plan: &'a Plan,
     steps: &'a Steps,
+    /// The view's place in the plan's views, and what runs after its last stage.
+    index: usize,
+    after: Option<&'a dyn After>,
     /// The view as a `viewport` step last set it.
     view: Cell<View>,
     /// The view in messages: `390px` or `390px dark`.
@@ -1238,13 +1268,14 @@ type Report = (Vec<Entry>, Vec<anyhow::Error>);
 /// run without `--keep-going`, which `--jobs` above 1 implies. A failed check stops nothing. The
 /// errors that stop every view, as a selector the browser cannot parse, are the `Err`, in the
 /// views' order, followed by the failed steps of the views before the first, whose lines come
-/// with them.
+/// with them. `after` runs on each view's page once its last stage's steps passed.
 pub async fn run(
     browser: Browser<'_>,
     plan: &Plan,
     steps: &Steps,
     engine: Engine,
     tabs: &Tabs,
+    after: Option<&dyn After>,
 ) -> (Vec<Entry>, Result<Option<anyhow::Error>, Vec<anyhow::Error>>) {
     // With two engines the lines name the engine, and each counts its own route hits.
     let tag = engine_tag(plan, engine);
@@ -1272,6 +1303,8 @@ pub async fn run(
         let run = Run {
             plan,
             steps,
+            index,
+            after,
             view: Cell::new(view),
             name: label(&view),
             dir,
@@ -1416,6 +1449,9 @@ async fn run_view(
         }
         run.view.set(view);
         run.forget(start);
+        if let Some(after) = run.after {
+            after.begin(run.index);
+        }
         failures.borrow_mut().clear();
         notes.borrow_mut().clear();
         run.swapped.set(false);
@@ -1495,7 +1531,13 @@ async fn run_view(
                 if let Ok(value) = &result {
                     ended.replace(Some(value.as_ref().err().map(|error| format!("{error:#}"))));
                 }
-                result
+                let last = run.steps.stages.last().is_some_and(|last| std::ptr::eq(last, stage));
+                match (result, run.after) {
+                    (Ok(Ok(())), Some(after)) if last => {
+                        after.after(page, run.index, run.view.get()).await.map(Ok)
+                    }
+                    (result, _) => result,
+                }
             };
             match page::open(tab, &load, Instant::now() + timeout, &work).await {
                 Ok(visit) => {

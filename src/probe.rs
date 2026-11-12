@@ -5,6 +5,7 @@
 //! targets and tiny text. `--select` adds the boxes and computed styles of the elements it
 //! names, `--ax` the accessibility tree. `--crops` saves a picture of each finding.
 
+use std::cell::RefCell;
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -18,7 +19,8 @@ use crate::browser::{self, View};
 use crate::output::{Fail, print_json, short, usage};
 use crate::page::{self, Clip, Engine, Grab, Launch, Load, Page, Stop, evaluate};
 use crate::project::default_out;
-use crate::shot::url_stem;
+use crate::shot::steps::{self, After, Steps};
+use crate::shot::{Plan, url_stem};
 use crate::views::{self, Tabs, Timings, millis};
 use crate::{dev, img};
 
@@ -123,6 +125,11 @@ pub struct Args {
     /// other; with both each line names its engine, then differs: lines [default: chromium].
     #[arg(long, value_delimiter = ',', ignore_case = true)]
     engine: Vec<Engine>,
+    /// Run the steps of a TOML file at each width, as kit shot --steps does (routes, clicks,
+    /// checks), and measure the page the last stage's steps leave; shot and save-auth steps
+    /// are not taken.
+    #[arg(long, value_name = "FILE")]
+    steps: Option<PathBuf>,
 }
 
 /// What the script finds at one width.
@@ -351,14 +358,40 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
         }
         None => page::target_url(args.target.as_deref().unwrap_or_default())?,
     };
+    // The steps start on the target, the server's once it starts.
+    let read = |url: &str| -> Result<Option<Steps>> {
+        let read = |path| steps::read(path, "--steps", url, false, args.mobile);
+        args.steps.as_deref().map(read).transpose()
+    };
+    let mut steps = read(&target)?;
+    if let Some(steps) = &steps {
+        if steps.shoots {
+            return Err(usage(
+                "--steps: kit probe takes no shot step; kit shot --steps takes the captures",
+            ));
+        }
+        if steps.saves_auth {
+            return Err(usage("--steps: kit probe takes no save-auth step; kit shot does"));
+        }
+        steps.view_deadline(Duration::from_secs(args.timeout))?;
+    }
     // They may exit 2, so before --out is made and the server starts.
     let mut setup = page::setup(ctx.project.as_ref(), args.reduced_motion, &args.time)?;
     if args.cls {
         setup.scripts.push(cls::observe());
     }
+    // The steps file's leading clock steps fix the Date of its first page already.
+    if let Some(clock) = steps.as_ref().and_then(|steps| steps.clock.clone()) {
+        if setup.clock.is_some() {
+            let from = if args.time.clock.is_some() { "--clock" } else { "[page] clock" };
+            eprintln!("kit: warning: the steps file's leading clock replaces {from}");
+        }
+        setup.clock = Some(clock);
+    }
     let engines = page::engines(&args.engine);
+    let opened: Vec<&str> = steps.as_ref().map_or(vec![&target], |steps| steps.urls().collect());
     for &engine in &engines {
-        page::check_cookies(&setup, engine, [target.as_str()])?;
+        page::check_cookies(&setup, engine, opened.iter().copied())?;
     }
     // A session goes to the target's origin, the server's once it starts.
     let mut auth = page::auth::read(&args.auth)?;
@@ -370,6 +403,9 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
     let only = [(args.ax, "--ax"), (args.ax_root.is_some(), "--ax-root"), (args.cls, "--cls")];
     asks.chromium_only =
         only.iter().filter(|(on, _)| *on).map(|(_, flag)| flag.to_string()).collect();
+    if let Some(steps) = &steps {
+        steps.asks(&mut asks);
+    }
     page::check(&engines, &asks)?;
     let crops = match (&args.out, args.crops) {
         (Some(out), _) => {
@@ -387,9 +423,16 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
     let browsers = page::browsers(&engines)?;
     // Kept to the end of the run, when a server kit started stops.
     let server = args.serve.as_deref().map(|name| dev::serve(ctx, name, path)).transpose()?;
-    let url = server.as_ref().map_or(target, |server| server.url.clone());
+    let url = match &server {
+        Some(server) => {
+            steps = read(&server.url)?;
+            server.url.clone()
+        }
+        None => target,
+    };
     if let Some(auth) = &mut auth {
         auth.bind([url.as_str()], &engines)?;
+        auth.opens(steps.iter().flat_map(|steps| steps.urls()));
     }
     setup.auth = auth.map(page::auth::Auth::ready);
     let load = Load {
@@ -402,7 +445,20 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
     };
     let shown = if crops.is_some() { SHOWN } else { 0 };
     let stem = url_stem(&load.url);
-    let two = browsers.len() > 1;
+    let measuring =
+        Measure { args: &args, styles: &styles, crops: crops.as_deref(), shown, stem: &stem };
+    if let Some(steps) = &steps {
+        let views =
+            widths.iter().map(|&width| View::new(width, args.height, None, args.mobile, false));
+        let (jobs, _) = steps.jobs(args.jobs, true);
+        let tabs = Tabs::take(jobs, load.timeout)?;
+        let timeout = load.timeout;
+        let plan = Plan::for_steps(browsers, load, views.collect(), jobs);
+        let (probes, entries, failure) =
+            after_steps(&plan, steps, &measuring, &widths, timeout, &tabs);
+        drop(tabs);
+        return report(ctx.json, probes, Some(entries), failure, &styles, plan.browsers());
+    }
     // One engine's widths, as many at once as `tabs` allows; those measured before a failure,
     // and beside it, included.
     let measure = async |browser: page::Browser<'_>, engine: Engine, tabs: &Tabs| {
@@ -410,53 +466,12 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
         let results = views::run(tabs, widths.len(), async |index, waited| {
             let width = widths[index];
             let view = View::new(width, args.height, None, args.mobile, false);
-            let options = serde_json::json!({
-                "selects": args.select,
-                "styles": styles,
-                "contrasts": args.contrast,
-                "phone": width < browser::PHONE,
-                "crops": shown,
-            });
-            let script = format!("({PROBE})({options}, {SRONLY}, {NAME})");
             // The visit's own deadline, which its work does not see. page::visit shares one
             // deadline over all its attempts by design (page::retry), so the crops of an attempt
             // after a reload get what the earlier attempts left, as the page load does.
             let deadline = Instant::now() + load.timeout;
             let visit = page::visit(browser, &load, view, async |page| {
-                let started = Instant::now();
-                let mut report = match evaluate(page, script.clone()).await? {
-                    Answer::Report(report) => *report,
-                    Answer::Invalid { invalid } => return Err(Stop::Failed(usage(invalid))),
-                };
-                if args.ax || args.ax_root.is_some() {
-                    match ax::tree(page, args.ax_root.as_deref()).await? {
-                        ax::Found::Tree(tree) => {
-                            (report.ax, report.ax_cut) = (Some(tree.nodes), tree.cut);
-                        }
-                        ax::Found::Unmatched(note) => {
-                            report.ax_unmatched = args.ax_root.clone();
-                            report.ax_unsearched = note;
-                        }
-                    }
-                }
-                let mut failed = Vec::new();
-                // The shifts at load are read before the crops, whose relayouts are not the
-                // page's, and the scroll comes after them, as it moves what they show. The
-                // page's own shifts while the crops are taken are left out with them.
-                let mut early = None;
-                if let Some(dir) = &crops {
-                    if args.cls {
-                        early = Some(cls::load(page, deadline).await?);
-                    }
-                    let stem = dir.join(format!("{stem}-{width}{}", engine.suffix()));
-                    failed = take_crops(page, &mut report, view, &stem, deadline).await?;
-                }
-                if args.cls {
-                    let (cls, warnings) = cls::measure(page, deadline, early).await?;
-                    report.cls = cls;
-                    failed.extend(warnings);
-                }
-                Ok((report, failed, started.elapsed()))
+                measuring.page(page, view, width, engine, deadline).await
             });
             let visit = visit.await.map_err(|error| error.context(format!("{width}px{tag}")))?;
             let (report, failed, took) = visit.value;
@@ -503,17 +518,194 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
         }
     }
     drop(tabs);
+    report(ctx.json, probes, None, views::failure(failures), &styles, &browsers)
+}
+
+/// Prints the probes, after the steps' lines with `--steps`, and fails on the run's failure,
+/// then on the steps' failed checks, then on layout problems.
+fn report(
+    json: bool,
+    mut probes: Vec<Probe>,
+    entries: Option<Vec<steps::Entry>>,
+    failure: Option<anyhow::Error>,
+    styles: &[String],
+    browsers: &[(Engine, crate::tools::Found)],
+) -> Result<()> {
     differ(&mut probes);
-    print(ctx.json, &probes, &styles, &browsers)?;
-    if let Some(error) = views::failure(failures) {
-        return Err(error);
+    match &entries {
+        Some(entries) if json => {
+            print_json(&serde_json::json!({ "steps": entries, "probes": probes }))?;
+        }
+        Some(entries) => {
+            steps::print_lines(entries);
+            print(false, &probes, styles, browsers)?;
+        }
+        None => print(json, &probes, styles, browsers)?,
+    }
+    match entries {
+        Some(entries) => steps::outcome(&entries, failure)?,
+        None => failure.map_or(Ok(()), Err)?,
     }
     let failing = probes.iter().filter(|probe| probe.report.problems() > 0).count();
     if failing > 0 {
-        let engines = if two { " over both engines" } else { "" };
+        let engines = if browsers.len() > 1 { " over both engines" } else { "" };
         bail!("layout problems at {failing} of {} widths{engines}", probes.len());
     }
     Ok(())
+}
+
+/// What measuring a page takes from the flags.
+struct Measure<'a> {
+    args: &'a Args,
+    styles: &'a [String],
+    /// The `--crops` directory.
+    crops: Option<&'a Path>,
+    /// The findings of a kind that get a crop.
+    shown: usize,
+    /// The crops' names start with it.
+    stem: &'a str,
+}
+
+/// What one view's measuring gives: the report, its warnings and how long it took.
+type Found = (Report, Vec<String>, Duration);
+
+impl Measure<'_> {
+    /// Measures the page as it is at `view`, whose crops `width` names; the crops and `--cls`
+    /// end at `deadline`.
+    async fn page(
+        &self,
+        page: &Page,
+        view: View,
+        width: u32,
+        engine: Engine,
+        deadline: Instant,
+    ) -> Result<Found, Stop> {
+        let args = self.args;
+        let options = serde_json::json!({
+            "selects": args.select,
+            "styles": self.styles,
+            "contrasts": args.contrast,
+            "phone": view.width < browser::PHONE,
+            "crops": self.shown,
+        });
+        let script = format!("({PROBE})({options}, {SRONLY}, {NAME})");
+        let started = Instant::now();
+        let mut report = match evaluate(page, script).await? {
+            Answer::Report(report) => *report,
+            Answer::Invalid { invalid } => return Err(Stop::Failed(usage(invalid))),
+        };
+        if args.ax || args.ax_root.is_some() {
+            match ax::tree(page, args.ax_root.as_deref()).await? {
+                ax::Found::Tree(tree) => {
+                    (report.ax, report.ax_cut) = (Some(tree.nodes), tree.cut);
+                }
+                ax::Found::Unmatched(note) => {
+                    report.ax_unmatched = args.ax_root.clone();
+                    report.ax_unsearched = note;
+                }
+            }
+        }
+        let mut failed = Vec::new();
+        // The shifts at load are read before the crops, whose relayouts are not the page's, and
+        // the scroll comes after them, as it moves what they show. The page's own shifts while
+        // the crops are taken are left out with them.
+        let mut early = None;
+        if let Some(dir) = self.crops {
+            if args.cls {
+                early = Some(cls::load(page, deadline).await?);
+            }
+            let stem = dir.join(format!("{}-{width}{}", self.stem, engine.suffix()));
+            failed = take_crops(page, &mut report, view, &stem, deadline).await?;
+        }
+        if args.cls {
+            let (cls, warnings) = cls::measure(page, deadline, early).await?;
+            report.cls = cls;
+            failed.extend(warnings);
+        }
+        Ok((report, failed, started.elapsed()))
+    }
+}
+
+/// `--steps`: measures each view's page once its last stage's steps passed, in its slot.
+struct Probed<'a> {
+    measure: &'a Measure<'a>,
+    widths: &'a [u32],
+    engine: Engine,
+    timeout: Duration,
+    found: RefCell<Vec<Option<Found>>>,
+}
+
+impl After for Probed<'_> {
+    fn begin(&self, index: usize) {
+        self.found.borrow_mut()[index] = None;
+    }
+
+    fn after<'p>(
+        &'p self,
+        page: &'p Page,
+        index: usize,
+        view: View,
+    ) -> futures::future::LocalBoxFuture<'p, Result<(), Stop>> {
+        Box::pin(async move {
+            let width = self.widths[index];
+            let deadline = Instant::now() + self.timeout;
+            let measured = self.measure.page(page, view, width, self.engine, deadline).await?;
+            self.found.borrow_mut()[index] = Some(measured);
+            Ok(())
+        })
+    }
+}
+
+/// Runs the steps at each width in each engine, as kit shot --steps does, and measures the page
+/// each width's steps leave. Returns the probes, the steps' lines and the run's failure.
+fn after_steps(
+    plan: &Plan,
+    steps: &Steps,
+    measure: &Measure,
+    widths: &[u32],
+    timeout: Duration,
+    tabs: &Tabs,
+) -> (Vec<Probe>, Vec<steps::Entry>, Option<anyhow::Error>) {
+    let (mut probes, mut entries, mut failures) = (Vec::new(), Vec::new(), Vec::new());
+    for &(engine, ref found) in plan.browsers() {
+        let probed = Probed {
+            measure,
+            widths,
+            engine,
+            timeout,
+            found: RefCell::new(widths.iter().map(|_| None).collect()),
+        };
+        let launch = Launch::new(engine, found, timeout);
+        let ran = page::run(launch, async |browser| {
+            steps::run(browser, plan, steps, engine, tabs, Some(&probed)).await
+        });
+        let tag = page::engine_tag(plan.browsers(), engine);
+        for (index, measured) in probed.found.into_inner().into_iter().enumerate() {
+            let Some((report, warnings, took)) = measured else { continue };
+            let width = widths[index];
+            let timings = Timings { capture: millis(took), ..Timings::default() };
+            let label = format!("{width}{tag}");
+            let differs = Vec::new();
+            probes.push(Probe { width, engine, report, warnings, differs, label, timings });
+        }
+        match ran {
+            Ok((more, Ok(failure))) => {
+                entries.extend(more);
+                failures.extend(failure.map(|failure| vec![failure]));
+            }
+            // An error that stops every view, as a bad selector, stops every engine too.
+            Ok((more, Err(errors))) => {
+                entries.extend(more);
+                failures.push(errors);
+                break;
+            }
+            Err(error) => {
+                failures.push(vec![error]);
+                break;
+            }
+        }
+    }
+    (probes, entries, views::failure(failures))
 }
 
 /// Saves a crop of each finding the text output shows, in the order of its lines, as
