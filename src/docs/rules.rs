@@ -58,16 +58,18 @@ struct ForReport {
 pub fn run(ctx: &Ctx, args: ForArgs) -> Result<()> {
     let docs = Docs::new(ctx, &args.common)?;
     let rules: &[Rule] = ctx.project.as_ref().map_or(&[], |project| &project.config.docs.rule);
-    if rules.is_empty() {
-        return Err(usage(
-            "no [[docs.rule]] in kit.toml: tie sections to path globs there, as \
-             docs/commands/docs.md (kit docs for) shows",
-        ));
-    }
     let files: Vec<String> = match args.changed {
         true => crate::test::changed(&docs.root, args.base.as_deref())?.2,
         false => args.paths.iter().map(|path| docs.relative(path)).collect(),
     };
+    // A project without rules ties no docs to paths: nothing about the arguments is wrong.
+    if rules.is_empty() {
+        if ctx.json {
+            return print_json(&ForReport { files: files.len(), sections: vec![], shown: None });
+        }
+        println!("no [[docs.rule]] in kit.toml: this project ties no docs to paths");
+        return Ok(());
+    }
     let mut library = Library::default();
     let mut found: Vec<(Target, Applies)> = Vec::new();
     for rule in rules {
