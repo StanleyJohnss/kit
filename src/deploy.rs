@@ -939,8 +939,8 @@ fn build_and_ship(
         None => {
             archive.args(["HEAD", "--"]).args(&target.paths);
         }
-        Some(dir) => {
-            let dir = root.join(dir);
+        Some(publish) => {
+            let dir = root.join(publish);
             if !dir.is_dir() {
                 let shown = dir.display();
                 return Err(usage(format!(
@@ -949,6 +949,12 @@ fn build_and_ship(
             }
             let mut files = Vec::new();
             walk(&dir, Path::new(""), &mut files)?;
+            // git archive would pack the empty tree alone, and the switch would put an empty
+            // release live.
+            if files.is_empty() {
+                let built = if target.build.is_empty() { "" } else { " after the build" };
+                bail!("the release would be empty: {publish}/ holds no file{built}");
+            }
             // A file goes in under the last --prefix before it and its own name.
             let mut prefix = None;
             for (parent, file) in files {
@@ -2933,6 +2939,20 @@ exit "$code"
         let line = format!("build exited with 3: broken; {} is live", second.name());
         assert_eq!(summary(&built), line);
         assert_eq!(bench.releases(), vec![second.name()]);
+        // So does a build that exits 0 but leaves only an empty folder to publish, before the
+        // upload: git archive would pack the empty tree, and the switch put it live.
+        let hollow = Target {
+            build: "rm -rf dist && mkdir -p dist/sub".into(),
+            publish: Some("dist".into()),
+            ..bench.target(None)
+        };
+        let empty = bench.deploy(&hollow, "hollow");
+        let failure = "the release would be empty: dist/ holds no file after the build";
+        assert_eq!(empty.failure.as_deref(), Some(failure));
+        assert!(empty.settled && !empty.switched && empty.release.is_none());
+        assert_eq!(empty.live.as_deref(), Some(second.name().as_str()));
+        assert_eq!(bench.releases(), vec![second.name()]);
+        assert!(!bench.locked());
         assert!(!bench.locked());
         // A refused lock leaves the outcome unsettled, as whoever holds it may switch, and names
         // what was live when kit asked; nothing goes up.
