@@ -69,13 +69,21 @@ pub struct DeployConfig {
     keep: Option<usize>,
     /// A command run on the host in the new `current` after the switch, such as a reload.
     after: Option<String>,
-    /// A URL that must answer with a 2xx status after the switch.
-    health: Option<String>,
-    /// The IP the health URL's host is pinned to, such as an origin behind a CDN.
+    /// A URL, or a list of them, that must each answer with a 2xx status after the switch.
+    health: Option<Urls>,
+    /// The IP each health URL's host is pinned to, such as an origin behind a CDN.
     health_resolve: Option<String>,
-    /// A PEM file of CA certificates the https:// health URL may be signed by, besides the
+    /// A PEM file of CA certificates the https:// health URLs may be signed by, besides the
     /// platform's; relative to the project root or absolute.
     health_cacert: Option<PathBuf>,
+}
+
+/// `[deploy] health`: one URL or a list of them.
+#[derive(Debug, Deserialize)]
+#[serde(untagged, expecting = "a URL or a list of URLs")]
+enum Urls {
+    One(String),
+    Many(Vec<String>),
 }
 
 #[derive(clap::Args)]
@@ -110,8 +118,8 @@ struct Target {
     shared: Vec<String>,
     keep: usize,
     after: String,
-    /// The health URL and its check.
-    health: Option<Health>,
+    /// The health URLs and their checks, in kit.toml's order; none without `health`.
+    health: Vec<Health>,
 }
 
 /// `[deploy] health` with `health_resolve` and `health_cacert`, checked when kit.toml is read.
@@ -1267,27 +1275,45 @@ fn transaction(
     let ready_seen = Instant::now();
     let verdict = match polled {
         Polled::Reached if run.finished() => None,
-        Polled::Reached => Some(match &target.health {
-            None => "ok",
-            Some(health) => match remote.health(health, timeout) {
-                Ok(Ok(seen)) => {
-                    say(format!("{}: {seen}", health.url));
-                    outcome.health = Some(seen);
-                    "ok"
+        Polled::Reached => {
+            // Each URL in turn until one fails, all within `timeout`, each asked at least once.
+            let deadline = Instant::now() + timeout;
+            let mut seen_all = Vec::new();
+            let mut verdict = "ok";
+            for health in &target.health {
+                let left = deadline.saturating_duration_since(Instant::now());
+                let url = &health.url;
+                match remote.health(health, left.max(Duration::from_secs(1))) {
+                    Ok(Ok(seen)) => {
+                        say(format!("{url}: {seen}"));
+                        seen_all.push((url, seen));
+                    }
+                    Ok(Err(seen)) => {
+                        let seconds = timeout.as_secs();
+                        reason = Some(format!("{url}: no 2xx answer in {seconds}s: {seen}"));
+                        seen_all.push((url, seen));
+                        verdict = "abort";
+                        break;
+                    }
+                    Err(signal) => {
+                        reason = Some(format!("interrupted by {signal}"));
+                        outcome.interrupted = Some(signal);
+                        verdict = "abort";
+                        break;
+                    }
                 }
-                Ok(Err(seen)) => {
-                    let (url, seconds) = (&health.url, timeout.as_secs());
-                    reason = Some(format!("{url}: no 2xx answer in {seconds}s: {seen}"));
-                    outcome.health = Some(seen);
-                    "abort"
+            }
+            // One URL's answer alone; with several, each answer led by its URL.
+            outcome.health = match seen_all.as_slice() {
+                [] => None,
+                [(_, seen)] if target.health.len() == 1 => Some(seen.clone()),
+                seen => {
+                    let seen = seen.iter().map(|(url, seen)| format!("{url}: {seen}"));
+                    Some(seen.collect::<Vec<_>>().join("; "))
                 }
-                Err(signal) => {
-                    reason = Some(format!("interrupted by {signal}"));
-                    outcome.interrupted = Some(signal);
-                    "abort"
-                }
-            },
-        }),
+            };
+            Some(verdict)
+        }
         Polled::Interrupted(signal) => {
             reason = Some(format!("interrupted by {signal}"));
             outcome.interrupted = Some(signal);
@@ -1679,7 +1705,7 @@ impl Remote<'_> {
         if !self.target.after.is_empty() {
             args.push("after");
         }
-        if self.target.health.as_ref().is_some_and(|health| health.pin.is_some()) {
+        if self.target.health.iter().any(|health| health.pin.is_some()) {
             args.push("curl");
         }
         match self.call("lock", &args, None, 2, Some(self.limit)) {
@@ -2208,7 +2234,7 @@ impl Target {
 
     /// Reads the CA file and builds the health check, for a deploy or a rollback.
     fn prepare(&mut self) -> Result<()> {
-        if let Some(health) = &mut self.health {
+        for health in &mut self.health {
             health.check = Some(health.build()?);
         }
         Ok(())
@@ -2216,46 +2242,56 @@ impl Target {
 }
 
 impl Health {
-    /// `health` with `health_resolve` and `health_cacert`, their syntax checked; each mistake
-    /// exits 2. The CA file is read by `build`.
-    fn new(config: &DeployConfig, root: &Path) -> Result<Option<Health>> {
+    /// Each `health` URL with `health_resolve` and `health_cacert`, which apply to every one,
+    /// their syntax checked; each mistake exits 2. The CA file is read by `build`.
+    fn new(config: &DeployConfig, root: &Path) -> Result<Vec<Health>> {
         let (resolve, cacert) = (config.health_resolve.as_deref(), config.health_cacert.as_deref());
-        let Some(text) = &config.health else {
+        let texts = match &config.health {
+            None => vec![],
+            Some(Urls::One(text)) => vec![text.as_str()],
+            Some(Urls::Many(texts)) if texts.is_empty() => {
+                return Err(usage("kit.toml: [deploy] health is an empty list"));
+            }
+            Some(Urls::Many(texts)) => texts.iter().map(String::as_str).collect(),
+        };
+        if texts.is_empty() {
             if resolve.is_some() || cacert.is_some() {
                 return Err(usage(
                     "kit.toml: [deploy] health_resolve and health_cacert need health",
                 ));
             }
-            return Ok(None);
-        };
-        let url = Url::parse(text).ok().filter(|url| matches!(url.scheme(), "http" | "https"));
-        let url = url.ok_or_else(|| {
-            usage(format!("kit.toml: [deploy] health {text}: not an http(s) URL"))
-        })?;
+            return Ok(vec![]);
+        }
         let pin = resolve.map(|resolve| {
             let ip = resolve.strip_prefix('[').and_then(|ip| ip.strip_suffix(']'));
-            let ip = ip.unwrap_or(resolve).parse::<IpAddr>().map_err(|_| {
+            ip.unwrap_or(resolve).parse::<IpAddr>().map_err(|_| {
                 usage(format!("kit.toml: [deploy] health_resolve {resolve}: not an IP address"))
+            })
+        });
+        let pin = pin.transpose()?;
+        // `~/` waits for `build`, so `list` and `unlock` need no HOME.
+        let cacert_path = cacert.map(|path| match path.starts_with("~") {
+            true => path.to_path_buf(),
+            false => root.join(path),
+        });
+        let health = texts.into_iter().map(|text| {
+            let url = Url::parse(text).ok().filter(|url| matches!(url.scheme(), "http" | "https"));
+            let url = url.ok_or_else(|| {
+                usage(format!("kit.toml: [deploy] health {text}: not an http(s) URL"))
             })?;
-            if url.domain().is_none() {
+            if let Some(resolve) = resolve.filter(|_| url.domain().is_none()) {
                 return Err(usage(format!(
                     "kit.toml: [deploy] health_resolve {resolve}: {url} has no host name to pin"
                 )));
             }
-            Ok(ip)
+            if cacert.is_some() && url.scheme() != "https" {
+                return Err(usage(format!(
+                    "kit.toml: [deploy] health_cacert needs https://, not {url}"
+                )));
+            }
+            Ok(Health { url, pin, cacert: cacert_path.clone(), check: None })
         });
-        let pin = pin.transpose()?;
-        if cacert.is_some() && url.scheme() != "https" {
-            return Err(usage(format!(
-                "kit.toml: [deploy] health_cacert needs https://, not {url}"
-            )));
-        }
-        // `~/` waits for `build`, so `list` and `unlock` need no HOME.
-        let cacert = cacert.map(|path| match path.starts_with("~") {
-            true => path.to_path_buf(),
-            false => root.join(path),
-        });
-        Ok(Some(Health { url, pin, cacert, check: None }))
+        health.collect()
     }
 
     /// Reads the CA file, each certificate checked as a trust anchor, and builds the check:
@@ -2471,6 +2507,7 @@ exit "$code"
         fn target(&self, health: Option<String>) -> Target {
             let base = self.dir.join("host").display().to_string();
             let after = "cat version > ../../after".into();
+            let health = health.map(Urls::One);
             let health = checked(&DeployConfig { health, ..DeployConfig::default() }, &self.dir);
             Target {
                 host: "stub".into(),
@@ -2597,20 +2634,43 @@ exit "$code"
     }
 
     /// The built health check of `config`.
-    fn checked(config: &DeployConfig, root: &Path) -> Option<Health> {
-        let mut health = Health::new(config, root).unwrap()?;
-        health.check = Some(health.build().unwrap());
-        Some(health)
+    fn checked(config: &DeployConfig, root: &Path) -> Vec<Health> {
+        let mut health = Health::new(config, root).unwrap();
+        for health in &mut health {
+            health.check = Some(health.build().unwrap());
+        }
+        health
     }
 
     /// The health check of `url` on localhost, pinned to `ip` on the host.
-    fn pinned(url: &str, ip: &str) -> Option<Health> {
+    fn pinned(url: &str, ip: &str) -> Vec<Health> {
         let config = DeployConfig {
-            health: Some(url.replace("127.0.0.1", "localhost")),
+            health: Some(Urls::One(url.replace("127.0.0.1", "localhost"))),
             health_resolve: Some(ip.into()),
             ..DeployConfig::default()
         };
         checked(&config, Path::new("/"))
+    }
+
+    #[test]
+    fn second_health_url_failing_switches_back() {
+        let bench = Bench::new("health-list");
+        let first = bench.deploy(&bench.target(None), "1");
+        let (good, bad) = (healthy(), unhealthy());
+        let config = DeployConfig {
+            health: Some(Urls::Many(vec![good.clone(), bad.clone()])),
+            ..DeployConfig::default()
+        };
+        let target = Target { health: checked(&config, &bench.dir), ..bench.target(None) };
+        let failed = bench.deploy(&target, "2");
+        let failure = failed.failure.as_deref().unwrap();
+        assert!(failure.starts_with(&format!("{bad}: no 2xx answer in 1s")), "{failure}");
+        let seen = failed.health.as_deref().unwrap();
+        assert!(seen.starts_with(&format!("{good}: answered 200 OK; {bad}: ")), "{seen}");
+        assert!(failed.settled && failed.rolled_back && failed.error.is_none());
+        assert_eq!(bench.live(), (format!("releases/{}", first.name()), "1".into()));
+        assert!(bench.state().contains("ready\nverdict abort\nback "));
+        fs::remove_dir_all(&bench.dir).unwrap();
     }
 
     #[test]

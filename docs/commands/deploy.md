@@ -31,7 +31,7 @@ build = "pnpm build"            # run locally in the project root before the upl
 shared = [".env", "data"]       # links in each release to the same paths in shared/
 keep = 5                        # releases kept, the default
 after = "systemctl reload app"  # run on the host in current after a switch
-health = "https://app.example/health"
+health = "https://app.example/health"  # or a list: ["https://app.example/health", "https://admin.example/health"]
 # health_resolve = "127.0.0.1"  # check on the host, app.example pinned to this IP as the host sees it
 # health_cacert = "origin-ca.pem"  # CA file beside the platform's; pinned, curl may trust it alone
 ```
@@ -170,7 +170,12 @@ removed old release 20261027T110312Z-0c9a7e1
    and `.back-after` on the host until a later deploy, on stderr and in the log, and when kit
    stops following without it, its message names those files. Once the host is
    ready, the health URL must answer with a 2xx status, asked every 200 ms until `--timeout`,
-   following redirects. Without `health_resolve`, kit asks it from its own machine through
+   following redirects. `health` may be a list of URLs, such as one for each public hostname:
+   kit asks them in order, each until it answers or the one `--timeout` for them all runs out
+   (each gets at least one second), prints a line for each that passed and stops at the first
+   that fails, which fails the check. `health_resolve` and `health_cacert` apply to every URL.
+   With one URL, `health` in `--json` holds what it saw; with a list, `URL: SEEN` for each URL
+   kit asked, joined with `; `. Without `health_resolve`, kit asks it from its own machine through
    the proxy, as `kit wait` does; `health_cacert` (a PEM file, relative to the project root,
    under `~/` or absolute) then adds its CA certificates to the platform's, such as a
    Cloudflare Origin CA. `health_resolve` (an IPv4 or IPv6 address, IPv6 bare or in
@@ -192,8 +197,8 @@ removed old release 20261027T110312Z-0c9a7e1
    A host without curl 7.49 or newer, the first with `--connect-to`, refuses a pinned deploy
    or rollback at the lock call (step 1), before the build, and kit exits 3 with
    `health_resolve needs curl 7.49 or newer on the host, …; it has curl 7.29`. When kit.toml is
-   read, a `health` that is not an http(s) URL, a `health_resolve` that is not an IP or whose
-   URL has an IP for a host, either key without `health` and `health_cacert` with an
+   read, a `health` that is not an http(s) URL or is an empty list, a `health_resolve` that is
+   not an IP or a URL of which has an IP for a host, either key without `health` and `health_cacert` with an
    `http://` URL exit 2; a CA file that cannot be read, holds no certificate or a bad one
    exits 2 when a deploy or rollback starts, before any step, and `deploy list` and
    `deploy unlock` never read it. kit then

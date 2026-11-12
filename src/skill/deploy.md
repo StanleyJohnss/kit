@@ -11,7 +11,7 @@
 
 kit.toml:
 
-- `[deploy]` keys: `host` (an alias or USER@HOST) and `path` (holds `releases/`, `shared/`, `current`), `paths` (what of the commit to publish; all by default), `build` (local command, `sh -c` in the project root), `publish` (a directory instead of `paths`), `shared` (links to `shared/` in each release), `keep` (releases kept, 5), `after` (run on the host in `current` after the switch), `health` (a URL that must answer 2xx), `health_resolve` (an IP to pin the health host to), `health_cacert` (a CA file).
+- `[deploy]` keys: `host` (an alias or USER@HOST) and `path` (holds `releases/`, `shared/`, `current`), `paths` (what of the commit to publish; all by default), `build` (local command, `sh -c` in the project root), `publish` (a directory instead of `paths`), `shared` (links to `shared/` in each release), `keep` (releases kept, 5), `after` (run on the host in `current` after the switch), `health` (a URL, or a list of URLs, each of which must answer 2xx), `health_resolve` (an IP to pin each health host to), `health_cacert` (a CA file).
 
 For the owner's go-ahead sessions:
 
