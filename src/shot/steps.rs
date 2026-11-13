@@ -23,7 +23,7 @@ use crate::page::auth;
 use crate::page::cdp::FrameGone;
 use crate::page::input::Combo;
 use crate::page::route::{self, Reply, Route};
-use crate::page::{self, Browser, DEEP, Engine, Load, Page, SHOWN, Stop, Watch, evaluate};
+use crate::page::{self, Browser, DEEP, Engine, Load, Page, Placed, SHOWN, Stop, Watch, evaluate};
 use crate::views::{self, Tabs};
 
 /// What runs on a view's page once the steps of its last stage passed, as `kit probe --steps`
@@ -267,6 +267,14 @@ impl Action {
             _ => Vec::new(),
         }
     }
+}
+
+/// Where a drag goes once the mouse is down: first a short move that starts the drag, toward a
+/// drop target the tab does not show at the press, or straight to the target it shows.
+#[derive(Clone, Copy)]
+enum Aim {
+    Start(Placed),
+    Target(Placed),
 }
 
 /// A check: it waits until its condition holds, then prints OK or FAIL with what kit saw.
@@ -2204,7 +2212,7 @@ impl Run<'_> {
                     // start move; a frame that left the page or a navigation stops the step here.
                     if reached == 1.0 {
                         match page.place([x, y]).await {
-                            Ok(at) => return Ok((None, Some(at))),
+                            Ok(at) => return Ok(Aim::Target(at)),
                             Err(Stop::Failed(error)) if error.is::<FrameGone>() => {
                                 return Err(Stop::Failed(error));
                             }
@@ -2222,19 +2230,24 @@ impl Run<'_> {
                         Err(Stop::Failed(_)) => start,
                         Err(stop) => return Err(stop),
                     };
-                    let to = [pressed[0] + x - source[0], pressed[1] + y - source[1]];
-                    Ok((Some(toward(pressed, to, [wide, high], scale)), None))
+                    let Placed(from) = pressed;
+                    let to = [from[0] + x - source[0], from[1] + y - source[1]];
+                    Ok(Aim::Start(Placed(toward(from, to, [wide, high], scale))))
                 };
-                let (begin, at) = match aim.await {
+                let aim = match aim.await {
                     Ok(aim) => aim,
                     Err(stop) => {
                         let _ = page.mouse_up(pressed).await;
                         return Err(stop);
                     }
                 };
-                let end = async || match at {
-                    Some(at) => Ok(at),
-                    None => {
+                let begin = match aim {
+                    Aim::Start(begin) => Some(begin),
+                    Aim::Target(_) => None,
+                };
+                let end = async || match aim {
+                    Aim::Target(at) => Ok(at),
+                    Aim::Start(_) => {
                         let at =
                             find(page, Some(watch), to, HOVER_IF_NEEDED, deadline, None).await?;
                         page.place(at).await

@@ -719,6 +719,30 @@ pub struct Shown {
     pub document: String,
 }
 
+/// Why `Page::shown` gives no document.
+pub enum Unshown {
+    /// The page did not answer in the time its bound gives the call, or shows no document yet:
+    /// the bound's text, which tells a slow call from a page that stopped answering.
+    Silent(String),
+    /// The call failed otherwise.
+    Failed(Stop),
+}
+
+impl Unshown {
+    /// The error of an open of `load` whose page did not tell its document.
+    fn stop(self, load: &Load) -> Stop {
+        match self {
+            Unshown::Silent(why) => Stop::Failed(anyhow!("{}: {why}", load.bare_url())),
+            Unshown::Failed(stop) => stop,
+        }
+    }
+}
+
+/// A point of the tab's visual viewport, in CSS pixels: `place` and `mouse_down` give it for a
+/// point of the frame scripts run in, and `drag` and `mouse_up` act there.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Placed(pub [f64; 2]);
+
 /// A rectangle of the page in CSS pixels, from its top left corner.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Clip {
@@ -779,9 +803,7 @@ impl Page {
     pub async fn shut(&self, browser: Browser<'_>) {
         self.shut.set(true);
         match (&self.driver, browser) {
-            (Driver::Chromium(tab), Browser::Chromium(browser)) => {
-                browser.close_tab(tab.page.clone(), tab.context.clone()).await
-            }
+            (Driver::Chromium(tab), Browser::Chromium(browser)) => tab.close(browser).await,
             (Driver::Webkit(tab), _) => tab.clone().close().await,
             (Driver::Chromium(_), Browser::Webkit(_)) => {}
         }
@@ -851,12 +873,14 @@ impl Page {
         }
     }
 
-    /// The main frame's document, or None when the page does not answer in the time its bound
-    /// gives the call; a hung page is broken then.
-    pub async fn shown(&self) -> Option<Result<Shown, Stop>> {
+    /// The main frame's document, or why the page did not tell it in the time its bound gives
+    /// the call; a hung page is broken then.
+    pub async fn shown(&self) -> Result<Shown, Unshown> {
         match &self.driver {
             Driver::Chromium(tab) => tab.shown().await,
-            Driver::Webkit(tab) => tab.shown(),
+            Driver::Webkit(tab) => {
+                tab.shown().ok_or_else(|| Unshown::Silent("WebKit showed no document".into()))
+            }
         }
     }
 
@@ -907,20 +931,23 @@ impl Page {
     /// Moves the mouse to a point of the visual viewport and presses the left button there.
     /// Gives the point in the tab's visual viewport, where the later moves and the release of
     /// `drag` go, and in a frame that viewport's width, height and scale.
-    pub async fn mouse_down(&self, at: [f64; 2]) -> Result<([f64; 2], Option<[f64; 3]>), Stop> {
+    pub async fn mouse_down(&self, at: [f64; 2]) -> Result<(Placed, Option<[f64; 3]>), Stop> {
         use chromiumoxide::cdp::browser_protocol::input::DispatchMouseEventType as Kind;
         let tab = match &self.driver {
             Driver::Chromium(tab) => tab,
-            Driver::Webkit(tab) => return tab.mouse_down(at).await,
+            Driver::Webkit(tab) => {
+                let (at, screen) = tab.mouse_down(at).await?;
+                return Ok((Placed(at), screen));
+            }
         };
         let (at, screen) = tab.placed(at).await?;
         tab.mouse(Kind::MouseMoved, at, false).await?;
-        tab.mouse(Kind::MousePressed, at, true).await?;
-        Ok((at, screen))
+        tab.press_mouse(at).await?;
+        Ok((Placed(at), screen))
     }
 
     /// Lets the button `mouse_down` pressed go at a point of the tab's visual viewport.
-    pub async fn mouse_up(&self, at: [f64; 2]) -> Result<(), Stop> {
+    pub async fn mouse_up(&self, Placed(at): Placed) -> Result<(), Stop> {
         use chromiumoxide::cdp::browser_protocol::input::DispatchMouseEventType as Kind;
         match &self.driver {
             Driver::Chromium(tab) => tab.mouse(Kind::MouseReleased, at, false).await,
@@ -930,11 +957,12 @@ impl Page {
 
     /// A point of the visual viewport as a point of the tab's, which fails for a point of a
     /// frame its parents do not show.
-    pub async fn place(&self, at: [f64; 2]) -> Result<[f64; 2], Stop> {
-        match &self.driver {
-            Driver::Chromium(tab) => tab.place(at).await,
-            Driver::Webkit(tab) => tab.place(at).await,
-        }
+    pub async fn place(&self, at: [f64; 2]) -> Result<Placed, Stop> {
+        let at = match &self.driver {
+            Driver::Chromium(tab) => tab.place(at).await?,
+            Driver::Webkit(tab) => tab.place(at).await?,
+        };
+        Ok(Placed(at))
     }
 
     /// Moves the mouse that `mouse_down` pressed at `from` to the point `end` gives and lets it go
@@ -945,11 +973,13 @@ impl Page {
     /// visual viewport, as `mouse_down` and `place` give them.
     pub async fn drag(
         &self,
-        from: [f64; 2],
-        begin: Option<[f64; 2]>,
-        end: impl AsyncFnOnce() -> Result<[f64; 2], Stop>,
+        Placed(from): Placed,
+        begin: Option<Placed>,
+        end: impl AsyncFnOnce() -> Result<Placed, Stop>,
         deadline: Instant,
     ) -> Result<(), Stop> {
+        let begin = begin.map(|Placed(at)| at);
+        let end = async || end().await.map(|Placed(at)| at);
         match &self.driver {
             Driver::Chromium(tab) => tab.drag(from, begin, end, deadline).await,
             Driver::Webkit(tab) => tab.drag(from, begin, end, deadline).await,
@@ -1343,7 +1373,7 @@ impl Prelude {
         // A target that differs from the page shown only by its #fragment is opened anew, so
         // it reflects the setup rather than keeping the setup page's document.
         if !self.entries.is_empty() {
-            let shown = page.shown().await.and_then(Result::ok);
+            let shown = page.shown().await.ok();
             if shown.is_some_and(|shown| same_document(&shown.url, &self.target)) {
                 page.goto("about:blank", deadline).await.map_err(Stop::Failed)?;
             }
@@ -1374,13 +1404,9 @@ async fn settled(page: &Page, watch: &Watch, deadline: Instant) -> Result<i32, S
         match evaluate::<i32>(page, STATUS.into()).await {
             // The frame may show a new document before its events reach kit.
             Ok(status) if watch.pending().is_none() => {
-                let asked = Instant::now();
-                let Some(shown) = page.shown().await else {
-                    let (url, seconds) = (watch.load.bare_url(), asked.elapsed().as_secs());
-                    return Err(Stop::Failed(anyhow!("{url} stopped answering in {seconds}s")));
-                };
+                let shown = page.shown().await.map_err(|unshown| unshown.stop(&watch.load))?;
                 let document = watch.document.lock().unwrap().0.clone();
-                if Some(shown?.document) == document {
+                if Some(shown.document) == document {
                     return Ok(status);
                 }
             }
@@ -1465,12 +1491,7 @@ async fn open_with<T>(
     page.set_cookies(&cookies).await.map_err(Stop::Failed)?;
     // A URL that differs from the shown one only by its #fragment stays in the same document,
     // which sends no lifecycle events and is ready already.
-    let asked = Instant::now();
-    let Some(shown) = page.shown().await else {
-        let (url, seconds) = (load.bare_url(), asked.elapsed().as_secs());
-        return Err(Stop::Failed(anyhow!("{url} stopped answering in {seconds}s")));
-    };
-    let shown = shown?;
+    let shown = page.shown().await.map_err(|unshown| unshown.stop(load))?;
     let same_document = same_document(&shown.url, &load.url);
     // The navigation below is the first document request after these.
     let seen = net.lock().unwrap().requested();
@@ -1526,22 +1547,19 @@ async fn open_with<T>(
     // The document the frame shows now decides whether a reload replaced the one that went
     // idle; a step may have failed on the new one. The events may still be on their way.
     let reloaded = match page.shown().await {
-        Some(Ok(shown)) => {
+        Ok(shown) => {
             let document = watch.document.lock().unwrap().0.clone();
             document != Some(shown.document)
         }
         // A step that failed says more than this.
-        Some(Err(stop)) => return Err(value.err().unwrap_or(stop)),
+        Err(Unshown::Failed(stop)) => return Err(value.err().unwrap_or(stop)),
         // A renderer that hangs after the work keeps what the work measured, unless the
         // events already showed another document.
-        None => {
+        Err(Unshown::Silent(why)) => {
             let reloaded = watch.pending().is_some();
             if !reloaded && value.is_ok() {
-                watch.warnings.lock().unwrap().push(
-                    "the page stopped answering after kit's work, so a reload could not be \
-                     ruled out"
-                        .into(),
-                );
+                let unsure = "so a reload could not be ruled out";
+                watch.warnings.lock().unwrap().push(format!("after kit's work, {why}, {unsure}"));
             }
             reloaded
         }
