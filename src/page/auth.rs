@@ -610,46 +610,54 @@ pub fn write(path: &Path, saved: &Saved) -> Result<()> {
     Ok(())
 }
 
-/// Whether `host` is one of the `sessions` hosts or of their site family: for a session host
-/// named by a domain other than `localhost` that is not itself a public suffix, its parent
-/// (the host without its first label) and every host under the parent, unless the parent is
-/// a public suffix by the Public Suffix List kit carries. So a host of two labels, an IP
-/// address and `localhost` stand alone. A trailing dot names the same host.
+/// Whether `host` is one of the `sessions` hosts or of their site family: a host in the family
+/// of a session host is under the session's parent (the host without its first label) and has
+/// the session's registrable domain by the Public Suffix List kit carries. A session host that
+/// is an IP address, `localhost`, a public suffix or a name with an empty label stands alone.
+/// Trailing dots are set aside to find the family, and a host belongs to it only with the same
+/// trailing dots as the session host, since the browser keeps `app.example.com.` apart from
+/// `app.example.com`.
 fn family<'a>(sessions: impl IntoIterator<Item = &'a str>, host: &str) -> bool {
-    let host = bare(host.trim_start_matches('.'));
+    let host = host.trim_start_matches('.').to_ascii_lowercase();
     sessions.into_iter().any(|session| {
-        let session = bare(session);
-        let suffix = |name: &str| psl::suffix_str(name) == Some(name);
-        let parent = match url::Host::parse(&session) {
-            Ok(url::Host::Domain(_)) if session != "localhost" && !suffix(&session) => {
-                session.split_once('.').map(|(_, parent)| parent)
-            }
-            _ => None,
-        };
-        let parent = parent.filter(|parent| !parent.is_empty() && !suffix(parent));
-        host == session
-            || parent.is_some_and(|parent| host == parent || host.ends_with(&format!(".{parent}")))
+        let session = session.to_ascii_lowercase();
+        host == session || kin(&session, &host)
     })
 }
 
-/// Whether `site`, a partition key's top-level site, is `session`'s: its registrable domain by
-/// the Public Suffix List, or the host itself, as for an IP address or `localhost`.
-fn own_site(session: &str, site: &str) -> bool {
-    let (session, site) = (bare(session), bare(site));
-    let registrable = match url::Host::parse(&session) {
-        Ok(url::Host::Domain(_)) => psl::domain_str(&session),
-        _ => None,
+/// Whether `host`, another lower-case host than `session`, is in its site family, as `family`
+/// says.
+fn kin(session: &str, host: &str) -> bool {
+    let (name, other) = (session.trim_end_matches('.'), host.trim_end_matches('.'));
+    if session.len() - name.len() != host.len() - other.len() || !named(name) || !named(other) {
+        return false;
+    }
+    let (Some(registrable), Some((_, parent))) = (psl::domain_str(name), name.split_once('.'))
+    else {
+        return false;
     };
-    site == session || registrable == Some(site.as_str())
+    (other == parent || other.ends_with(&format!(".{parent}")))
+        && psl::domain_str(other) == Some(registrable)
 }
 
-/// `host` in lower case without one trailing dot, which names the same host.
-fn bare(host: &str) -> String {
-    let host = host.to_ascii_lowercase();
-    match host.strip_suffix('.') {
-        Some(name) => name.to_owned(),
-        None => host,
-    }
+/// Whether `name`, a host without trailing dots, is a domain name other than `localhost` with
+/// no empty label.
+fn named(name: &str) -> bool {
+    name != "localhost"
+        && !name.split('.').any(str::is_empty)
+        && matches!(url::Host::parse(name), Ok(url::Host::Domain(_)))
+}
+
+/// Whether `site`, a partition key's top-level site, is `session`'s: its registrable domain
+/// when the Public Suffix List knows its suffix, else the session host itself, as for an IP
+/// address, `localhost` or a name under `.internal`.
+fn own_site(session: &str, site: &str) -> bool {
+    let (session, site) = (session.to_ascii_lowercase(), site.to_ascii_lowercase());
+    let name = session.trim_end_matches('.');
+    let known = named(name) && psl::suffix(name.as_bytes()).is_some_and(|s| s.is_known());
+    let registrable = known.then(|| psl::domain_str(name)).flatten();
+    let registrable = registrable.map(|domain| format!("{domain}{}", &session[name.len()..]));
+    site == session || registrable == Some(site)
 }
 
 impl Auth {
@@ -705,10 +713,9 @@ impl Auth {
     }
 
     /// Whether `host` is one of the session hosts or of their site family: the run's browsed
-    /// hosts (targets, servers, the pages a steps file opens) and, for one named by a domain
-    /// other than `localhost` that is not itself a public suffix, its parent (the host without
-    /// its first label) and every host under the parent, unless the parent is a public suffix.
-    /// Stored cookies, localStorage and site check's HTTP rules all follow it.
+    /// hosts (targets, servers, the pages a steps file opens) and, as `family` says, the hosts
+    /// under each one's parent that share its registrable domain. Stored cookies,
+    /// localStorage and site check's HTTP rules all follow it.
     pub fn bound(&self, host: &str) -> bool {
         let targets = self.targets.iter().filter_map(|target| target.host_str());
         family(targets.chain(self.opened.iter().map(String::as_str)), host)
@@ -998,6 +1005,7 @@ mod tests {
     fn a_site_family_stops_at_the_public_suffix() {
         assert!(family(["app.example.com"], "api.example.com"));
         assert!(!family(["myapp.vercel.app"], "other.vercel.app"));
-        assert!(!family(["myapp.vercel.app."], "other.vercel.app"));
+        assert!(!family(["myapp.vercel.app."], "other.vercel.app."));
+        assert!(!family(["www.amazonaws.com"], "bucket.s3.amazonaws.com"));
     }
 }

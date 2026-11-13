@@ -180,7 +180,9 @@ The actions:
   and the current page, with their site family (docs/commands.md), so the cookies of
   `api.example.com` come along from `app.example.com`. Other sites' cookies, as a third-party
   frame's, and partitioned cookies but those kept under a session site, saved as plain
-  cookies unless the same cookie is there unpartitioned too, are left out and counted. kit
+  cookies unless the same cookie is there unpartitioned too, are left out and counted. A
+  session site is a session host's registrable domain when the Public Suffix List knows its
+  suffix, and the host itself when it does not (`.localhost`, `.internal`). kit
   keeps the session in memory until the view ends with every step and check passed in one
   tab, then writes a file of mode 0600 from its creation beside FILE and renames it over
   FILE, so a failed or restarted view, or one where a fresh tab without the session took the
