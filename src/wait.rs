@@ -13,6 +13,7 @@ use std::os::unix::fs::{FileExt, MetadataExt};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::sync::{Mutex, MutexGuard};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
@@ -44,6 +45,27 @@ const FAST_FOR: Duration = Duration::from_secs(1);
 /// `FAST_FOR`, `POLL` after.
 pub fn poll_after(begun: Instant) -> Duration {
     if begun.elapsed() < FAST_FOR { FAST_POLL } else { POLL }
+}
+
+/// The answer a check on another thread sends to `receiver`, looked for every `every` so the
+/// wait ends once `stop` returns a reason; an answer that came with it still counts. None when
+/// the thread ended without one.
+pub fn answer<T, S>(
+    receiver: &Receiver<T>,
+    every: Duration,
+    stop: impl Fn() -> Option<S>,
+) -> Result<Option<T>, S> {
+    loop {
+        match receiver.recv_timeout(every) {
+            Ok(answer) => return Ok(Some(answer)),
+            Err(RecvTimeoutError::Timeout) => {
+                if let Some(reason) = stop() {
+                    return receiver.try_recv().map(Some).map_err(|_| reason);
+                }
+            }
+            Err(RecvTimeoutError::Disconnected) => return Ok(None),
+        }
+    }
 }
 
 /// The longest a single HTTP request or connection attempt may take.

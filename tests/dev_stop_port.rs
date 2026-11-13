@@ -24,7 +24,8 @@ struct Run {
 }
 
 /// Kills the shell's process group, the server in it too, and removes the test's folder when
-/// the test ends, also when it fails before the stop or the stop fails.
+/// the test ends, also when it fails before the stop or the stop fails. `group` is set only
+/// while the shell is not reaped, so its pid, the group's id, cannot belong to another process.
 struct Cleanup {
     group: Option<i32>,
     dir: PathBuf,
@@ -68,8 +69,12 @@ fn in_shell(name: &str, serve: &str, script: &str) -> Run {
     shell.stdin.take().unwrap().write_all(b"go\n").unwrap();
     let mut out = String::new();
     shell.stdout.take().unwrap().read_to_string(&mut out).unwrap();
-    shell.wait().unwrap();
     let down = !listening(port);
+    // The group goes before the shell is reaped, while its id still names it.
+    // SAFETY: killpg has no memory effects; a group that is gone gives ESRCH.
+    unsafe { libc::killpg(shell.id() as i32, libc::SIGKILL) };
+    cleanup.group = None;
+    shell.wait().unwrap();
     Run { out, up, down }
 }
 

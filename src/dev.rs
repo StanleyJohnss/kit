@@ -8,9 +8,10 @@ use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::Write;
 use std::os::unix::ffi::OsStrExt;
+use std::panic::{self, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::process::{Command as Process, Stdio};
-use std::sync::mpsc::{self, RecvTimeoutError};
+use std::sync::mpsc;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -1059,7 +1060,10 @@ impl Checker {
         let (answer, answers) = mpsc::channel();
         thread::spawn(move || {
             for limit in asked {
-                if answer.send(target.check(limit)).is_err() {
+                // A check that panics fails this check, and the thread serves the next one.
+                let checked = panic::catch_unwind(AssertUnwindSafe(|| target.check(limit)));
+                let checked = checked.unwrap_or_else(|_| Err("the check panicked".into()));
+                if answer.send(checked).is_err() {
                     break;
                 }
             }
@@ -1072,14 +1076,9 @@ impl Checker {
         if self.asks.send(limit).is_err() {
             return Err("the request failed".into());
         }
-        loop {
-            match self.answers.recv_timeout(wait::POLL) {
-                Ok(seen) => return seen,
-                Err(RecvTimeoutError::Timeout) if process::interrupted() == 0 => {}
-                Err(RecvTimeoutError::Timeout) => return Err("interrupted".into()),
-                Err(RecvTimeoutError::Disconnected) => return Err("the request failed".into()),
-            }
-        }
+        let interrupted = || (process::interrupted() != 0).then_some("interrupted".to_owned());
+        let seen = wait::answer(&self.answers, wait::POLL, interrupted)?;
+        seen.unwrap_or_else(|| Err("the request failed".into()))
     }
 }
 
@@ -1398,33 +1397,13 @@ pub fn need(program: &str) -> Result<()> {
     }
 }
 
-/// The last 20 lines of the log, to show why a server did not come up. A run of lines that
-/// differ only in their digits, such as a server's log of kit's checks, shows as its first line
-/// and a count, so it does not push the start-up error out.
+/// The last 20 lines of the log, to show why a server did not come up.
 fn tail(log: &Path) -> String {
     let text = fs::read(log).map(|bytes| String::from_utf8_lossy(&bytes).into_owned());
     let text = text.unwrap_or_default();
-    if text.lines().next().is_none() {
+    let lines: Vec<&str> = text.lines().collect();
+    if lines.is_empty() {
         return format!("kit: {} is empty", log.display());
-    }
-    let shape = |line: &str| line.chars().filter(|c| !c.is_ascii_digit()).collect::<String>();
-    let mut lines: Vec<String> = Vec::new();
-    let (mut last, mut like) = (None, 0);
-    for line in text.lines() {
-        let line_shape = shape(line);
-        if !line.trim().is_empty() && last.as_ref() == Some(&line_shape) {
-            like += 1;
-            continue;
-        }
-        if like > 0 {
-            lines.push(format!("kit: {like} more like it"));
-            like = 0;
-        }
-        lines.push(line.to_owned());
-        last = Some(line_shape);
-    }
-    if like > 0 {
-        lines.push(format!("kit: {like} more like it"));
     }
     let shown = lines[lines.len().saturating_sub(20)..].join("\n");
     format!("kit: the last lines of {}:\n{shown}", log.display())

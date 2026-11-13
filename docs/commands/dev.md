@@ -63,9 +63,7 @@ web http://localhost:38367/ already running, pid 274530, log /Users/me/.local/st
   first second of a start and every 200 ms otherwise, for `--timeout S` seconds (120 by
   default). A request may take all the time left, since a page compiled on its first request
   can take longer than `kit wait`'s 5 seconds. When the server exits first or the time runs
-  out, kit prints the last 20 lines of the log, stops the group and exits with 1; a run of
-  lines that differ only in their digits, such as the server's log of kit's checks, shows as
-  its first line and `kit: N more like it`, so it does not push the start-up error out. A timeout
+  out, kit prints the last 20 lines of the log, stops the group and exits with 1. A timeout
   too large for the clock exits with 2 before anything starts.
 - Starts of the same server in the same worktree take turns under a flock, which the keeper
   also takes to stop an idle server and `--compare` holds while it uses the server of its
@@ -140,10 +138,10 @@ NAME` for a container labelled `kit.scratch=NAME`; without a container from dock
 forwarder and says to stop the container with the tool that runs it. All checks run before the
 first signal, so a refusal stops nothing. A group that fails to stop exits 1 after the lines of
 the groups already stopped; with `--json` it then prints an object `{"stopped": [...],
-"error": "..."}` instead of the array. When a parent of what it stopped still runs outside it,
-other than kit's own shell and its ancestors, kit looks at the port once more, for 1 second (a
-supervisor such as nodemon, npm, `cargo watch` or a service manager may start the server
-again); a dev server of kit, whose keeper starts nothing again, needs no look: if anything listens on PORT again it exits 1 with one line, `port N listens
+"error": "..."}` instead of the array. After the stop kit looks at the port once more,
+for 1 second (a supervisor such as nodemon, npm, `cargo watch` or a service manager may start
+the server again); a dev server of kit, whose keeper starts nothing again, needs no look: if
+anything listens on PORT again it exits 1 with one line, `port N listens
 again: pid X CMD in FOLDER, parent pid Y CMD`, with `(another worktree's)` after the folder when
 it is in a worktree other than the current one, so that `--force` does not stop another agent's
 server by mistake. The line does not say whether that is a restart or another process. NAME and `--port` exclude each other.

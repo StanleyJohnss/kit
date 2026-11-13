@@ -13,7 +13,7 @@ use serde::Serialize;
 use crate::listen::{self, Listener};
 use crate::output::print_json;
 use crate::process::{self, group};
-use crate::project::repo_top;
+use crate::project::{git, repo_top};
 
 /// How long a stop waits after SIGTERM before SIGKILL, and after SIGKILL before it gives up.
 const TERM: Duration = Duration::from_secs(5);
@@ -88,12 +88,14 @@ struct Scope {
     set: BTreeMap<i32, Option<u64>>,
 }
 
-/// A process from the table: pid, parent, group and whether it ended but is not yet reaped.
+/// A process from the table: pid, parent, group, start time and whether it ended but is not
+/// yet reaped.
 #[derive(Clone, Copy)]
 struct Entry {
     pid: i32,
     parent: i32,
     group: i32,
+    started: Option<u64>,
     zombie: bool,
 }
 
@@ -173,9 +175,9 @@ pub fn run(
     let table = table();
     let mut results = Vec::new();
     let mut failure = None;
-    // The parents outside what kit stops, each with its start time: one of them may start the
-    // server again.
-    let mut parents = BTreeMap::new();
+    // Whether kit stopped anything but a dev server of its own, which a supervisor may start
+    // again.
+    let mut look = false;
     for (group, held) in groups {
         let key = servers.get(&group);
         let whole = group > 1 && !mine.contains(&group);
@@ -188,11 +190,7 @@ pub fn run(
             // starts nothing again.
             Some(key) if whole => stop_server(key),
             _ => {
-                let outside = table.iter().filter(|entry| live.contains(&entry.pid));
-                let outside = outside.map(|entry| entry.parent).filter(|pid| !live.contains(pid));
-                // kit's own shell does not start the server again while it runs kit.
-                let outside = outside.filter(|pid| *pid > 0 && !lineage.contains(pid));
-                parents.extend(outside.map(|pid| (pid, process::start_time(pid))));
+                look = true;
                 scope.end(&lineage)
             }
         };
@@ -214,12 +212,8 @@ pub fn run(
         }
         results.push(result);
     }
-    // A supervisor (nodemon, npm, cargo watch, a service manager) may start the server again;
-    // only a parent that still runs can.
-    let supervised = parents.iter().any(|(&pid, &started)| {
-        started.is_some() && process::start_time(pid) == started && process::alive(pid)
-    });
-    if failure.is_none() && supervised {
+    // A supervisor (nodemon, npm, cargo watch, a service manager) may start the server again.
+    if failure.is_none() && look {
         failure = listens_again(port, request.here, &relist).err();
     }
     if request.json {
@@ -305,24 +299,21 @@ fn another(cwd: Option<&Path>, here: Option<&Path>) -> bool {
     }
     let Some(top) = repo_top(cwd) else { return false };
     let Some(here) = here else { return true };
+    outermost(top) != outermost(here)
+}
+
+/// The worktree root `top`, canonical, or the outermost superproject of the submodule it is;
+/// git answers nothing outside a submodule.
+fn outermost(top: &Path) -> PathBuf {
     let canonical = |path: &Path| path.canonicalize().unwrap_or_else(|_| path.to_owned());
-    let here = canonical(here);
     let mut top = canonical(top);
-    // Nested submodules up to their outermost superproject; git answers nothing outside one.
     for _ in 0..8 {
-        if top == here {
-            return false;
+        match git(&top, &["rev-parse", "--show-superproject-working-tree"]) {
+            Some(text) => top = canonical(Path::new(&text)),
+            None => break,
         }
-        let mut git = Command::new("git");
-        git.arg("-C").arg(&top).args(["rev-parse", "--show-superproject-working-tree"]);
-        let Ok(output) = git.stderr(std::process::Stdio::null()).output() else { break };
-        let text = String::from_utf8_lossy(&output.stdout).trim().to_owned();
-        if !output.status.success() || text.is_empty() {
-            break;
-        }
-        top = canonical(Path::new(&text));
     }
-    top != here
+    top
 }
 
 /// The file names `pids` run under: the executable's and `argv[0]`'s on Linux (`/proc/PID/exe`
@@ -409,10 +400,9 @@ impl Scope {
         Scope { group, set }
     }
 
-    /// Whether `pid` is a member and still the process kit saw.
-    fn member(&self, pid: i32) -> bool {
-        let started = self.set.get(&pid).copied().flatten();
-        started.is_some() && process::start_time(pid) == started
+    /// Whether `entry` is a member, the process kit saw under its pid.
+    fn member(&self, entry: &Entry) -> bool {
+        entry.started.is_some() && self.set.get(&entry.pid).copied().flatten() == entry.started
     }
 
     /// The members that run: the group's processes, or the listener's pids with every
@@ -424,18 +414,25 @@ impl Scope {
                 members.map(|entry| entry.pid).collect()
             }
             None => {
+                let by_pid: BTreeMap<i32, &Entry> =
+                    table.iter().map(|entry| (entry.pid, entry)).collect();
+                // A pid that came back as a new child of a member is added with its new start.
                 loop {
-                    let new = table.iter().filter(|entry| !self.set.contains_key(&entry.pid));
-                    let children = new.filter(|entry| self.member(entry.parent));
-                    let children: Vec<i32> = children.map(|entry| entry.pid).collect();
+                    let parent = |entry: &Entry| by_pid.get(&entry.parent).copied();
+                    let new = table.iter().filter(|entry| {
+                        entry.started.is_some()
+                            && !self.member(entry)
+                            && parent(entry).is_some_and(|parent| self.member(parent))
+                    });
+                    let children: Vec<(i32, Option<u64>)> =
+                        new.map(|entry| (entry.pid, entry.started)).collect();
                     if children.is_empty() {
                         break;
                     }
-                    let started = children.into_iter().map(|pid| (pid, process::start_time(pid)));
-                    self.set.extend(started);
+                    self.set.extend(children);
                 }
-                let alive = table.iter().filter(|entry| !entry.zombie);
-                alive.map(|entry| entry.pid).filter(|&pid| self.member(pid)).collect()
+                let alive = table.iter().filter(|entry| !entry.zombie && self.member(entry));
+                alive.map(|entry| entry.pid).collect()
             }
         }
     }
@@ -479,6 +476,7 @@ fn table() -> Vec<Entry> {
         pid,
         parent: stat.parent,
         group: stat.group,
+        started: Some(stat.started),
         zombie: stat.zombie,
     };
     process::stats().into_iter().map(entry).collect()
@@ -496,7 +494,8 @@ fn table() -> Vec<Entry> {
         let number = |at: usize| fields.get(at).and_then(|field| field.parse::<i32>().ok());
         if let (Some(pid), Some(parent), Some(group)) = (number(0), number(1), number(2)) {
             let zombie = fields.get(3).is_some_and(|state| state.starts_with('Z'));
-            table.push(Entry { pid, parent, group, zombie });
+            let started = process::start_time(pid);
+            table.push(Entry { pid, parent, group, started, zombie });
         }
     }
     table
