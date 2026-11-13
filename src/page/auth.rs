@@ -648,14 +648,15 @@ fn named(name: &str) -> bool {
         && matches!(url::Host::parse(name), Ok(url::Host::Domain(_)))
 }
 
-/// Whether `site`, a partition key's top-level site, is `session`'s: its registrable domain
-/// when the Public Suffix List knows its suffix, else the session host itself, as for an IP
-/// address, `localhost` or a name under `.internal`.
+/// Whether `site`, a partition key's top-level site, is `session`'s: the session host's
+/// registrable domain by the Public Suffix List kit carries, with the host's trailing dots, as
+/// Chromium computes a site, so a name the list does not know falls under its last two labels
+/// (`app.corp.internal` under `corp.internal`). A host the list gives no registrable domain,
+/// as an IP address, `localhost` or a public suffix, is its own site.
 fn own_site(session: &str, site: &str) -> bool {
     let (session, site) = (session.to_ascii_lowercase(), site.to_ascii_lowercase());
     let name = session.trim_end_matches('.');
-    let known = named(name) && psl::suffix(name.as_bytes()).is_some_and(|s| s.is_known());
-    let registrable = known.then(|| psl::domain_str(name)).flatten();
+    let registrable = named(name).then(|| psl::domain_str(name)).flatten();
     let registrable = registrable.map(|domain| format!("{domain}{}", &session[name.len()..]));
     site == session || registrable == Some(site)
 }
@@ -1007,5 +1008,7 @@ mod tests {
         assert!(!family(["myapp.vercel.app"], "other.vercel.app"));
         assert!(!family(["myapp.vercel.app."], "other.vercel.app."));
         assert!(!family(["www.amazonaws.com"], "bucket.s3.amazonaws.com"));
+        assert!(!own_site("myapp.vercel.app..", "vercel.app.."));
+        assert!(own_site("app.corp.internal", "corp.internal"));
     }
 }
