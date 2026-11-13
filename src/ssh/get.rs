@@ -7,7 +7,7 @@
 //! temporary file near its target inside the output directory, checks the hash and renames it
 //! into place.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::fs::PermissionsExt;
@@ -128,7 +128,8 @@ enum Entry {
 /// A host without `sha256sum` or `shasum`, or without `xargs` or its `-0`, stops the script
 /// first: `lacks` prints `LACKS_LINE` and the tool and exits `LACKS`, which `script` puts in
 /// for `@LACKS_LINE@` and `@LACKS@`. `stat` is GNU and BusyBox's `-c` or macOS's `-f`; on a host
-/// with neither the size comes from `wc -c`, in the listing too, and the mode is 644.
+/// with neither the size comes from `wc -c`, in the listing too, and the mode is 644; a file
+/// `wc` cannot read is listed with size 0, so its `e` frame fails it alone.
 const SCRIPT: &str = r#"h=$1; shift
 lacks() { printf '@LACKS_LINE@%s\n' "$1" >&2; exit @LACKS@; }
 if command -v sha256sum >/dev/null 2>&1; then SHA=sha256sum
@@ -161,7 +162,7 @@ list() {
     if find . -maxdepth 0 -printf '' 2>/dev/null; then
       find -H "$1" -type f -printf 'f\0%s\0%P\0'
     else
-      find -H "$1" -type f -exec sh -c 'd=${1%/}; shift; st=0; for p; do if s=$(stat -c %s -- "$p" 2>/dev/null || stat -f %z -- "$p" 2>/dev/null || { s=$(wc -c 2>/dev/null <"$p") && echo "$((s))"; }); then printf "f\0%s\0%s\0" "$s" "${p#"$d"/}"; elif [ -e "$p" ]; then echo "stat: $p: cannot be read" >&2; st=1; else echo "find: $p: No such file or directory" >&2; fi; done; exit "$st"' sh "$1" {} +
+      find -H "$1" -type f -exec sh -c 'd=${1%/}; shift; for p; do if s=$(stat -c %s -- "$p" 2>/dev/null || stat -f %z -- "$p" 2>/dev/null || { s=$(wc -c 2>/dev/null <"$p") && echo "$((s))"; }); then printf "f\0%s\0%s\0" "$s" "${p#"$d"/}"; elif [ -e "$p" ]; then printf "f\0%s\0%s\0" 0 "${p#"$d"/}"; else echo "find: $p: No such file or directory" >&2; fi; done' sh "$1" {} +
     fi 2>&1 >&3 3>&-
   ); st=$?; } 3>&1
   printf '%s\n' "$err" | grep 'No such file or directory$' | while IFS= read -r l; do printf 'W\0%s\0' "$l"; done
@@ -438,61 +439,114 @@ enum Waited {
     TimedOut,
 }
 
+/// What the calls of one run collected.
+#[derive(Default)]
+struct Tally {
+    /// The directory the files go into; temporary files stay inside it.
+    root: PathBuf,
+    entries: Vec<Entry>,
+    /// Files that failed; the run goes on with the others and fails at the end.
+    failures: Vec<anyhow::Error>,
+    /// Every file the first call planned.
+    planned: Vec<Item>,
+    /// The destinations done with: landed, failed, or skipped with a warning.
+    settled: HashSet<PathBuf>,
+    /// The files the host called unchanged after their local copy changed: a second call
+    /// fetches them.
+    refetch: Vec<Item>,
+}
+
 /// The ssh call, and a second one for the files whose local copy changed between kit's hash
-/// and the host's `u`, which must come whole after all. It starts with the sweep of an ssh a
-/// killed kit left. The files that landed stay and are reported.
+/// and the host's `u`, which must come whole after all; then `settle`, the one way out.
 fn transfer(ctx: &Ctx, args: &GetArgs, ssh: &Path, entries: &mut Vec<Entry>) -> Result<()> {
+    let mut tally = Tally::default();
+    let result = calls(ctx, args, ssh, &mut tally);
+    settle(args, tally, result, entries)
+}
+
+/// The calls, after the sweep of an ssh a killed kit left.
+fn calls(ctx: &Ctx, args: &GetArgs, ssh: &Path, tally: &mut Tally) -> Result<()> {
     super::sweep()?;
     let deadline = Instant::now() + Duration::from_secs(args.timeout);
-    let mut failures = Vec::new();
-    let mut root = PathBuf::new();
-    let again = round(ctx, args, ssh, entries, &mut failures, &mut root, None, deadline)?;
-    // A failed second call still reports the files the first one failed, before its own error.
-    let second = if again.is_empty() {
-        Ok(())
-    } else if Instant::now() >= deadline {
-        Err(anyhow::anyhow!(
-            "{}:{}: --timeout {}s passed before the second call for {} files changed here \
+    round(ctx, args, ssh, tally, None, deadline)?;
+    if tally.refetch.is_empty() {
+        return Ok(());
+    }
+    if Instant::now() >= deadline {
+        let files: HashSet<&str> = tally.refetch.iter().map(|item| item.path.as_str()).collect();
+        let files = match files.len() {
+            1 => "1 file".to_string(),
+            n => format!("{n} files"),
+        };
+        bail!(
+            "{}:{}: --timeout {}s passed before the second call for {files} changed here \
              meanwhile; raise --timeout for a large copy",
             args.alias,
             args.remote.join(" "),
             args.timeout,
-            again.len()
-        ))
-    } else {
-        round(ctx, args, ssh, entries, &mut failures, &mut root, Some(again), deadline).map(drop)
-    };
-    if let Err(error) = second {
-        for failure in &failures {
-            eprintln!("kit: {failure:#}");
-        }
-        return Err(error);
+        );
     }
+    let again = tally.refetch.clone();
+    round(ctx, args, ssh, tally, Some(again), deadline)
+}
+
+/// The end of every run: the files that landed or failed go into `entries`, a planned file
+/// that was not written becomes a failure with the reason it has or the calls' error, every
+/// failure of a file prints on stderr, and the calls' error, else the first failure, is the
+/// run's.
+fn settle(
+    args: &GetArgs,
+    tally: Tally,
+    result: Result<()>,
+    entries: &mut Vec<Entry>,
+) -> Result<()> {
+    let Tally { entries: done, mut failures, planned, settled, refetch, .. } = tally;
+    entries.extend(done);
+    for item in planned.iter().filter(|item| !settled.contains(&item.dest)) {
+        let at = label(&args.alias, &item.path);
+        let reason = if refetch.iter().any(|again| again.dest == item.dest) {
+            format!(
+                "{at}: {} changed here meanwhile and was not fetched again",
+                item.dest.display()
+            )
+        } else if let Err(error) = &result {
+            format!("{error:#}")
+        } else {
+            format!("{at}: not copied")
+        };
+        entries.push(Entry::Failed(Failed {
+            host: args.alias.clone(),
+            local: Some(item.dest.clone()),
+            remote: plain(&item.path).to_string(),
+            result: "failed",
+            errors: vec![reason.clone()],
+        }));
+        if result.is_ok() {
+            failures.push(anyhow::anyhow!(reason));
+        }
+    }
+    let error = result.err();
     let mut failures = failures.into_iter();
-    if let Some(first) = failures.next() {
-        for error in failures {
-            eprintln!("kit: {error:#}");
-        }
-        return Err(first);
+    let first = if error.is_none() { failures.next() } else { None };
+    for failure in failures {
+        eprintln!("kit: {failure:#}");
     }
-    Ok(())
+    error.or(first).map_or(Ok(()), Err)
 }
 
 /// One ssh call with a pidfile, as the other reads have: for the REMOTE words, or with none
 /// for the files `again` names. A receiver thread takes the stream and lands the files; this
 /// thread waits for it until `deadline` and for signals, and stops ssh's whole group on a
-/// timeout, a signal or an error of the receiver. Returns the files to fetch again.
-#[allow(clippy::too_many_arguments)]
+/// timeout, a signal or an error of the receiver. What it lands, fails and plans goes into
+/// `tally`, also when it fails.
 fn round(
     ctx: &Ctx,
     args: &GetArgs,
     ssh: &Path,
-    entries: &mut Vec<Entry>,
-    failures: &mut Vec<anyhow::Error>,
-    root: &mut PathBuf,
+    tally: &mut Tally,
     again: Option<Vec<Item>>,
     deadline: Instant,
-) -> Result<Vec<Item>> {
+) -> Result<()> {
     let at = format!("{}:{}", args.alias, args.remote.join(" "));
     let sudo = if args.sudo { SUDO } else { "" };
     let patterns: Vec<String> = match &again {
@@ -523,16 +577,8 @@ fn round(
     let stdout = child.stdout.take().context("ssh without stdout")?;
     let stdin = child.stdin.take().context("ssh without stdin")?;
     let (waited, rx, result, finished, forgotten) = std::thread::scope(|scope| {
-        let mut rx = Receiver {
-            ctx,
-            args,
-            root: root.clone(),
-            entries: Vec::new(),
-            failures: Vec::new(),
-            unmade: Vec::new(),
-            again,
-            refetch: Vec::new(),
-        };
+        let mut rx =
+            Receiver { ctx, args, tally: std::mem::take(tally), unmade: Vec::new(), again };
         let (sender, receiver) = mpsc::channel();
         let mut handle = Some(scope.spawn(move || {
             let result = rx.receive(BufReader::with_capacity(1 << 18, stdout), stdin);
@@ -570,10 +616,7 @@ fn round(
         };
         (waited, rx, result, finished, forgotten)
     });
-    let Receiver { entries: landed, failures: failed, root: planned, refetch, .. } = rx;
-    entries.extend(landed);
-    failures.extend(failed);
-    *root = planned;
+    *tally = rx.tally;
     let (end, status, _) = finished?;
     forgotten?;
     if process::interrupted() != 0 {
@@ -595,11 +638,11 @@ fn round(
         bail!(
             "{at}: ssh stopped at --timeout {}s after {} files; raise --timeout for a large copy",
             args.timeout,
-            entries.iter().filter(|entry| matches!(entry, Entry::Got(_))).count()
+            tally.entries.iter().filter(|entry| matches!(entry, Entry::Got(_))).count()
         );
     }
     if receiver_error {
-        return result.map(|()| Vec::new());
+        return result;
     }
     // The script's own line and exit code say the host lacks a tool; any other exit fails.
     let lacks = lines.iter().find_map(|line| line.strip_prefix(LACKS_LINE));
@@ -619,8 +662,7 @@ fn round(
         }
         None => bail!("{at}: ssh {}", signalled(status)),
     }
-    result.map_err(|ended| anyhow::anyhow!("{at}: {ended:#}"))?;
-    Ok(refetch)
+    result.map_err(|ended| anyhow::anyhow!("{at}: {ended:#}"))
 }
 
 /// The temporary file beside a target, removed unless `keep` says it was renamed.
@@ -642,18 +684,12 @@ impl Drop for Temp {
 struct Receiver<'a> {
     ctx: &'a Ctx,
     args: &'a GetArgs,
-    /// The directory the files go into; temporary files stay inside it.
-    root: PathBuf,
-    entries: Vec<Entry>,
-    /// Files that failed; the run goes on with the others and fails at the end.
-    failures: Vec<anyhow::Error>,
+    /// The run's tally, taken for this call and given back after it.
+    tally: Tally,
     /// Directories kit could not make, with the reason, so it does not try again for each file.
     unmade: Vec<(PathBuf, String)>,
     /// The files a second call fetches, planned by the first; None in the first.
     again: Option<Vec<Item>>,
-    /// The files the host called unchanged after their local copy changed: the next call
-    /// fetches them.
-    refetch: Vec<Item>,
 }
 
 impl Receiver<'_> {
@@ -693,7 +729,7 @@ impl Receiver<'_> {
             }
         }
         let (mut items, root) = destinations(self.ctx, self.args, found)?;
-        self.root = root;
+        self.tally.root = root;
         for item in &mut items {
             let dest = &item.dest;
             // A copy kit cannot read gets no hash: the host sends the file, and `install` fails
@@ -719,6 +755,7 @@ impl Receiver<'_> {
                 println!("{note}");
             }
         }
+        self.tally.planned = items.clone();
         Ok(items)
     }
 
@@ -800,7 +837,7 @@ impl Receiver<'_> {
                         };
                         // The copy changed since kit hashed it: the next call fetches the file.
                         if !fs::metadata(&item.dest).is_ok_and(|meta| was.same(&meta)) {
-                            self.refetch.push(Item { was: None, ..item.clone() });
+                            self.tally.refetch.push(Item { was: None, ..item.clone() });
                             continue;
                         }
                         let (hash, bytes) = (&was.hash, was.bytes);
@@ -854,8 +891,17 @@ impl Receiver<'_> {
             }
             places.push(item);
         }
-        let hash = content(input, bytes, temp.as_mut().map(|(_, file)| file), path)?;
-        let trailer = text(input, b'\n', "a trailer")?;
+        let received = content(input, bytes, temp.as_mut().map(|(_, file)| file), path)
+            .and_then(|hash| Ok((hash, text(input, b'\n', "a trailer")?)));
+        let (hash, trailer) = match received {
+            Ok(received) => received,
+            Err(error) => {
+                for (item, error) in unplaced {
+                    self.fail(item, error);
+                }
+                return Err(error);
+            }
+        };
         for (item, error) in unplaced {
             if trailer == "gone" && item.skip {
                 self.missed(item, "it vanished", "No such file or directory");
@@ -873,6 +919,7 @@ impl Receiver<'_> {
                 let at = label(&self.args.alias, &item.path);
                 if item.skip {
                     eprintln!("warning: {}: skipped, it changed while copied", shown(&at));
+                    self.tally.settled.insert(item.dest.clone());
                 } else {
                     let error = anyhow::anyhow!(
                         "{at}: changed while copied; {} is as it was",
@@ -913,13 +960,13 @@ impl Receiver<'_> {
             .dest
             .ancestors()
             .skip(1)
-            .take_while(|dir| dir.starts_with(&self.root))
+            .take_while(|dir| dir.starts_with(&self.tally.root))
             .find(|dir| dir.is_dir())
             .map(Path::to_path_buf);
         let dir = match dir {
             Some(dir) => dir,
             None => {
-                let root = self.root.clone();
+                let root = self.tally.root.clone();
                 self.make_dir(&root)?;
                 root
             }
@@ -956,27 +1003,30 @@ impl Receiver<'_> {
         let at = label(&self.args.alias, &item.path);
         if item.skip {
             eprintln!("warning: {}: skipped, {warning}", shown(&at));
+            self.tally.settled.insert(item.dest.clone());
         } else {
             self.fail(item, anyhow::anyhow!("{at}: {error}"));
         }
     }
 
     fn fail(&mut self, item: &Item, error: anyhow::Error) {
-        self.entries.push(Entry::Failed(Failed {
+        self.tally.entries.push(Entry::Failed(Failed {
             host: self.args.alias.clone(),
             local: Some(item.dest.clone()),
             remote: plain(&item.path).to_string(),
             result: "failed",
             errors: vec![format!("{error:#}")],
         }));
-        self.failures.push(error);
+        self.tally.settled.insert(item.dest.clone());
+        self.tally.failures.push(error);
     }
 
     fn landed(&mut self, got: Got) {
         if !self.ctx.json {
             println!("{}", got.line());
         }
-        self.entries.push(Entry::Got(got));
+        self.tally.settled.insert(got.local.clone());
+        self.tally.entries.push(Entry::Got(got));
     }
 
     fn got(

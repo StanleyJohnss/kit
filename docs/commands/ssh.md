@@ -426,7 +426,8 @@ files from a host to here and writes nothing on the host, so auto mode can take 
   covers each directory's tree, not files named or matched one by one.
 - `--sudo` runs the script through `sudo -n -- sh -c …`, as `ssh put --sudo` does, with the
   same `HOST: sudo needs a password (sudo -n)` exit 1. Without it, a file the user may not
-  read fails with the host's `Permission denied` and a hint to use `--sudo`. A directory with
+  read fails with the host's `Permission denied` and a hint to use `--sudo`, alone, also when
+  a directory holds it and the host has no `stat`. A directory with
   an entry the user cannot list fails the listing, nothing is copied.
 - One line per file, as `put` prints them, when the file lands, the paths as the host and
   kit's output directory have them (a name with a control character is quoted with escapes).
@@ -440,7 +441,9 @@ files from a host to here and writes nothing on the host, so auto mode can take 
   (`new`, `written`, `unchanged`), `bytes`, `was_bytes` (the size of the file replaced),
   `sha256` and `seconds`, with the files done before a failure, and an entry of `host`,
   `remote`, `local` (absolute, left out when no place is known), `result` `failed` and `errors`
-  (ssh's lines after a 255, or the reason for one file) for a failure. `--timeout` (60)
+  (ssh's lines after a 255, or the reason for one file) for a failure; each planned file a
+  failed call left unwritten gets such an entry with the call's error, and every failure of a
+  file prints on stderr before the call's error. `--timeout` (60)
   bounds the whole run, the transfer included, as `put` bounds its call: on a timeout kit
   kills ssh's group, prints the files that landed, and exits 1 with `raise --timeout for a
   large copy` (an error of kit's own that stops ssh, such as a refusal, is reported as itself,
