@@ -174,26 +174,31 @@ removed old release 20261027T110312Z-0c9a7e1
    stops following without it, its message names those files. Once the host is ready, the
    health URL must answer with a 2xx status, asked every 200 ms until `--timeout`, following
    redirects. `health` may be a list of URLs, such as one for each public hostname: kit asks
-   them all at once, pinned ones 4 at a time, each until it answers or the same `--timeout`
-   runs out, prints a line for each that passed in kit.toml's order, and any that fails fails
-   the check, its reason `URL: no 2xx answer in Ns: SEEN`; a signal during the check keeps the
-   failures seen before it, and the reason ends with `interrupted by SIGNAL`. `health_resolve`
-   and `health_cacert` apply to every URL. Lines, the log and `--json` name each URL as
-   kit.toml writes it. In `--json`, `health` holds what the one URL saw, or with a list
-   `URL: SEEN` for each URL kit checked, failed ones included, joined with `; `;
+   them all at once, each until it answers or the same `--timeout` runs out, prints a line for
+   each that passed in kit.toml's order, and any that fails fails the check, its reason
+   `URL: no 2xx answer in Ns: SEEN`, or `URL: kit has no result of its check` for a pinned URL
+   the host gave no line for; a signal during the check keeps the failures seen before it,
+   and the reason ends with `interrupted by SIGNAL`. `health_resolve` and `health_cacert`
+   apply to every URL. Lines, kit's `== kit deploy health` note in the log and `--json` name
+   each URL as kit.toml writes it. In `--json`, `health` holds what the one URL saw, or with a
+   list `URL: SEEN` for each URL kit checked, failed ones included, joined with `; `;
    `health_checks` holds `{"url": URL, "seen": SEEN}` for each configured URL, one or a list,
    in kit.toml's order, with `seen` null for a URL kit did not ask, as when the deploy stopped
-   before the check, or whose check a signal ended; it is empty without `health`. Without
-   `health_resolve`, kit asks each URL from its own machine through the proxy, as `kit wait`
-   does, with one client; `health_cacert` (a PEM file, relative to the project root, under
-   `~/` or absolute, read once) then adds its CA certificates to the platform's, such as a
-   Cloudflare Origin CA. `health_resolve` (an IPv4 or IPv6 address, IPv6 bare or in brackets)
+   before the check, whose check a signal ended, or that kit has no result of; it is empty
+   without `health`. Without `health_resolve`, kit asks each URL from its own machine through
+   the proxy, as `kit wait` does, with one client; `health_cacert` (a PEM file, relative to
+   the project root, under `~/` or absolute, read once) then adds its CA certificates to the
+   platform's, such as a Cloudflare Origin CA. `health_resolve` (an IPv4 or IPv6 address, IPv6 bare or in brackets)
    checks an origin behind a CDN: a proxy picks the address by the host's name, and from box
-   it covers every public IP, so the deploy host asks instead, over ssh, with
-   `curl --connect-to HOST::IP:` (IP for HOST on any port); each ssh call is bounded by the
-   time left until `--timeout`, and one that fails is tried again after 200 ms, doubling up to
-   2 s, until then. Each pinned check's ssh output goes into the log in one piece once the
-   check ends, and its failure quotes its own last line. The IP is the origin as the host sees
+   it covers every public IP, so the deploy host asks instead, every URL at once in one ssh
+   call, with `curl --connect-to HOST::IP:` (IP for HOST on any port). The host gets the time
+   left until `--timeout` for all of them and answers `health URL SEEN` for each, the URL
+   percent-encoded as kit sent it, then `checked`; kit bounds the call by that time and 5
+   seconds more, so the answer comes while the host still waits for the verdict. A call ssh
+   fails before any line is tried again after 200 ms, doubling up to 2 s, until `--timeout`.
+   When the answer lacks a URL and no signal ended the call, the reason ends with why, such as
+   `HOST: the health check on the host exited with 255: LINE`. The call's output goes into the
+   log under its `== kit deploy health` header. The IP is the origin as the host sees
    it: `127.0.0.1` is the host's own server. An answer counts only from IP on the port of the
    URL it came from: a proxy that the host's environment sets, which curl follows, or a
    redirect to another host fails the check at once, `curl reached 127.0.0.1 port 3128, not
@@ -333,7 +338,8 @@ bound, or the host has not finished that long after the last: kit then removes t
 last write into ssh's pipe, and ssh and TCP hold a few megabytes besides, so a link that
 needs longer than the bound to send them can trip it: raise `--timeout` on a slow link. ssh's
 keepalives end a dead connection too. The build's output, the host's stderr, the
-transaction's output with `after`'s among it, and kit's last line go to
+transaction's output with `after`'s among it, the pinned health check's answer, what each
+health URL answered and kit's last line go to
 `deploy/HOST-YYYYMMDD-HHMMSS-deploy.log`
 (`-rollback.log`) in kit's output directory, named in local time with `-2`, `-3` added for a
 second run in the same second, and an error quotes its last line. `--json` prints, also when

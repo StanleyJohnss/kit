@@ -542,60 +542,115 @@ verdict) # ID WORD: `ok` or `abort` for the transaction ID, in one rename.
     printf '%s\n' "$2" >"$runs/$1.verdict.next"
     mv -f -- "$runs/$1.verdict.next" "$runs/$1.verdict"
     ;;
-health) # SECONDS URL HOST::IP: IP [ca]: asks URL with curl, connecting to IP for HOST on any
-    # port (--connect-to), every 0.2 s until it answers with a 2xx status or SECONDS pass.
-    # Answers `health answered CODE`, or exits 1 with `health` and the last status or curl's
-    # error. An answer from another address than IP, through a proxy on the host or after a
-    # redirect to another host, fails at once. With `ca`, the PEM on stdin goes to a temporary
-    # file for curl's --cacert, removed when the check ends.
-    seconds=$1 url=$2 connect=$3 pin=$4 ca=
-    trap 'if [ -n "$ca" ]; then rm -f -- "$ca"; fi' EXIT
+health) # SECONDS IP ca|- URL HOST::IP: [URL HOST::IP: ...]: asks each URL with curl, all at
+    # once, connecting to IP for HOST on any port (--connect-to), every 0.2 s until it answers
+    # with a 2xx status or the SECONDS they share pass. Answers `health URL answered CODE`, or
+    # `health URL` and the last status or curl's error, for each URL in their order once its
+    # check and those before it ended, then `checked`; exits 1 when one failed. kit passes each
+    # URL as the url crate writes it, percent-encoded without spaces, so a line stays whole. An
+    # answer from another address than IP, through a proxy on the host or after a redirect to
+    # another host, fails that URL at once. With `ca`, the PEM on stdin goes to a temporary
+    # file for curl's --cacert; the temporary directory goes when the check ends.
+    end=$(($(date +%s) + $1)) pin=$2 ca=$3 dir= pids=
+    shift 3
+    # The checks not waited for yet, whose pids no other process can have taken, then the
+    # directory.
+    trap 'for pid in $pids; do kill "$pid" 2>/dev/null || :; done; if [ -n "$dir" ]; then rm -rf -- "$dir"; fi' EXIT
     trap 'exit 1' HUP INT TERM PIPE
-    if [ "${5-}" = ca ]; then
-        if ! ca=$(mktemp "${TMPDIR:-/tmp}/kit-health-ca.XXXXXX") || ! cat >"$ca"; then
-            say "health writing the CA file in ${TMPDIR:-/tmp} failed"
-            exit 1
-        fi
+    # Says `health URL $1` for each URL of the pairs that follow.
+    each() {
+        line=$1
+        shift
+        while [ $# -ge 2 ]; do
+            say "health $1 $line"
+            shift 2
+        done
+    }
+    if ! dir=$(mktemp -d "${TMPDIR:-/tmp}/kit-health.XXXXXX"); then
+        dir=
+        each "making a directory in ${TMPDIR:-/tmp} failed" "$@"
+        say checked
+        exit 1
     fi
-    set -- -sS -L --max-redirs 10 -o /dev/null --connect-to "$connect"
-    set -- "$@" -w '%{http_code} %{remote_ip} %{remote_port} %{url_effective}'
-    if [ -n "$ca" ]; then set -- "$@" --cacert "$ca"; fi
-    end=$(($(date +%s) + seconds))
-    while :; do
-        left=$((end - $(date +%s)))
-        if [ "$left" -lt 1 ]; then left=1; fi
-        # -w writes the status, the address and port reached and the last URL, after any error.
-        got=$(curl "$@" --max-time "$left" "$url" 2>&1) || :
-        last=$(printf '%s\n' "$got" | tail -n 1)
-        code=${last%% *} last=${last#* }
-        reached=${last%% *} last=${last#* }
-        port=${last%% *} final=${last#* }
-        # A proxy on the host, even on the pinned loopback IP, listens on a port of its own.
-        case $code in [1-9][0-9][0-9])
-            if [ "$reached" != "$pin" ] || [ "$port" != "$(port_of "$final")" ]; then
-                say "health curl reached $reached port $port, not the pinned IP (a proxy on the host, or a redirect to another host)"
-                exit 1
+    if [ "$ca" = ca ] && ! cat >"$dir/ca"; then
+        each "writing the CA file in $dir failed" "$@"
+        say checked
+        exit 1
+    fi
+    # Asks URL $1 through `--connect-to` $2 until it answers or the end, and says what it saw.
+    ask() {
+        url=$1
+        set -- -sS -L --max-redirs 10 -o /dev/null --connect-to "$2"
+        set -- "$@" -w '%{http_code} %{remote_ip} %{remote_port} %{url_effective}'
+        if [ "$ca" = ca ]; then set -- "$@" --cacert "$dir/ca"; fi
+        while :; do
+            left=$((end - $(date +%s)))
+            if [ "$left" -lt 1 ]; then left=1; fi
+            # -w writes the status, the address and port reached and the last URL, after any
+            # error.
+            got=$(curl "$@" --max-time "$left" "$url" 2>&1) || :
+            last=$(printf '%s\n' "$got" | tail -n 1)
+            code=${last%% *} last=${last#* }
+            reached=${last%% *} last=${last#* }
+            port=${last%% *} final=${last#* }
+            # A proxy on the host, even on the pinned loopback IP, listens on a port of its own.
+            case $code in [1-9][0-9][0-9])
+                if [ "$reached" != "$pin" ] || [ "$port" != "$(port_of "$final")" ]; then
+                    say "health $url curl reached $reached port $port, not the pinned IP (a proxy on the host, or a redirect to another host)"
+                    return 1
+                fi
+                ;;
+            esac
+            case $code in
+            2[0-9][0-9])
+                say "health $url answered $code"
+                return 0
+                ;;
+            [1-9][0-9][0-9]) seen="status $code" ;;
+            *)
+                # curl's error line, `curl: (N) ...`; advice lines may follow it.
+                seen=$(printf '%s\n' "$got" | sed -n '/^curl: (/p' | lastline)
+                if [ -z "$seen" ]; then seen=$(printf '%s\n' "$got" | sed '$d' | lastline); fi
+                ;;
+            esac
+            if [ "$(date +%s)" -ge "$end" ]; then
+                say "health $url ${seen:-no answer}"
+                return 1
             fi
-            ;;
-        esac
-        case $code in
-        2[0-9][0-9])
-            say "health answered $code"
-            exit 0
-            ;;
-        [1-9][0-9][0-9]) seen="status $code" ;;
-        *)
-            # curl's error line, `curl: (N) ...`; advice lines may follow it.
-            seen=$(printf '%s\n' "$got" | sed -n '/^curl: (/p' | lastline)
-            if [ -z "$seen" ]; then seen=$(printf '%s\n' "$got" | sed '$d' | lastline); fi
-            ;;
-        esac
-        if [ "$(date +%s)" -ge "$end" ]; then
-            say "health ${seen:-no answer}"
-            exit 1
+            sleep 0.2 2>/dev/null || sleep 1
+        done
+    }
+    # Each check runs in a subshell of its own and writes its line to a file of its own, which
+    # goes out in the URLs' order, so lines never mix.
+    n=0 url=
+    for arg do
+        if [ -z "$url" ]; then
+            url=$arg
+            continue
         fi
-        sleep 0.2 2>/dev/null || sleep 1
+        n=$((n + 1))
+        ask "$url" "$arg" >"$dir/$n" &
+        pids="$pids$! " url=
     done
+    n=0 url= failed=0
+    for arg do
+        if [ -z "$url" ]; then
+            url=$arg
+            continue
+        fi
+        n=$((n + 1)) pid=${pids%% *}
+        wait "$pid" || failed=1
+        pids=${pids#* }
+        if [ -s "$dir/$n" ]; then
+            cat -- "$dir/$n"
+        else
+            say "health $url the check ended without a result"
+            failed=1
+        fi
+        url=
+    done
+    say checked
+    exit "$failed"
     ;;
 lock) # OWNER [after] [curl]: takes BASE/deploy.lock, so one deploy or rollback at a time
     # changes the host, and removes the .partial directories that an interrupted upload or
