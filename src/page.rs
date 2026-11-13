@@ -803,6 +803,11 @@ impl Page {
         self.routes.routes()
     }
 
+    /// Counts what the routes the page gets from now on do for `attempt` (`route::attempt`).
+    pub fn count_routes_as(&self, attempt: u64) {
+        self.routes.count_as(attempt);
+    }
+
     /// Evaluates an expression in the current document and returns its value, or an error with
     /// whether the script may have run (`evaluate_reached`); in WebKit as a user gesture with
     /// `gesture` (`evaluate_reached_as`). A page found hung never gets it.
@@ -1105,22 +1110,75 @@ pub async fn visit<'a, T>(
     view: View,
     work: impl AsyncFn(&Page) -> Result<T, Stop>,
 ) -> Result<Visit<T>> {
+    visit_until(browser, load, view, async || std::future::pending().await, work).await
+}
+
+/// `visit`, which `stop` ends as soon as it returns, with the error `Stopped`: the page's load
+/// and `work` are left where they are and the tab closes.
+pub async fn visit_until<'a, T>(
+    browser: impl Into<Browser<'a>>,
+    load: &Load,
+    view: View,
+    stop: impl AsyncFn(),
+    work: impl AsyncFn(&Page) -> Result<T, Stop>,
+) -> Result<Visit<T>> {
     let deadline = Instant::now() + load.timeout;
     let work = async |page: &Page, _: &Watch| work(page).await;
     let browser = browser.into();
     let prelude = Prelude::new(&load.url, load.timeout, &load.setup)?;
     let started = Instant::now();
     retry(browser, view, &load.setup, deadline, async |page| {
-        let warnings = prelude.run(page, deadline).await?;
-        // The load takes in each attempt's tab and setup, and the attempts a reload ended.
-        let before = started.elapsed();
-        let mut visit = open(page, load, deadline, &work).await?;
-        visit.warnings.splice(0..0, warnings);
-        visit.timings.load += before;
-        Ok(visit)
+        let visit = async {
+            let warnings = prelude.run(page, deadline).await?;
+            // The load takes in each attempt's tab and setup, and the attempts a reload ended.
+            let before = started.elapsed();
+            let mut visit = open(page, load, deadline, &work).await?;
+            visit.warnings.splice(0..0, warnings);
+            visit.timings.load += before;
+            Ok(visit)
+        };
+        // `retry` closes the tab of an attempt that `stop` ended.
+        until(visit, &stop).await
     })
     .await
 }
+
+/// Runs `work` until `stop` returns, which leaves it where it is and gives the error `Stopped`.
+pub async fn until<T>(
+    work: impl Future<Output = Result<T, Stop>>,
+    stop: &impl AsyncFn(),
+) -> Result<T, Stop> {
+    let stopped = async { stop().await };
+    match futures::future::select(std::pin::pin!(work), std::pin::pin!(stopped)).await {
+        futures::future::Either::Left((result, _)) => result,
+        futures::future::Either::Right(_) => Err(Stop::Failed(Stopped.into())),
+    }
+}
+
+/// Returns once `stopped` holds, checked now and each time `woken` wakes its waiters: the
+/// `stop` of `until` and `visit_until` for views that a state they share ends.
+pub async fn when(woken: &tokio::sync::Notify, stopped: impl Fn() -> bool) {
+    loop {
+        // Registered before the check, so a wake between the check and the wait is not lost.
+        let next = woken.notified();
+        if stopped() {
+            return;
+        }
+        next.await;
+    }
+}
+
+/// The error of a visit that its `stop` ended.
+#[derive(Debug)]
+pub struct Stopped;
+
+impl std::fmt::Display for Stopped {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("stopped")
+    }
+}
+
+impl std::error::Error for Stopped {}
 
 /// `[page] setup` for one view's target, resolved once and run in each attempt's fresh tab
 /// before the target, when that is http or https.

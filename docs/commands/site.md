@@ -231,9 +231,10 @@ bounds the browser slot, each sitemap and each page load.
 `--jobs N` checks up to N views (a page at a width) at once, each in a tab under a browser slot
 of its own, as `kit shot` does: 4 by default, 1 with `[page] setup`, whose page may change what
 another view sees. The output is that of `--jobs 1`, which checks them in order: the widths of a
-page after its error are not loaded, or, when already under way, left out with any mistake of
-the run they met, and a mistake of the run at a width `--jobs 1` reaches, such as a setting the
-browser refuses, starts no more views and exits 2.
+page after its error are not loaded, or, when already under way, stopped with their tabs closed
+and left out with any mistake of the run they met, and a mistake of the run at a width
+`--jobs 1` reaches, such as a setting the browser refuses, starts no more views, stops those
+under way and exits 2.
 
 `--live URL` takes an `https://` URL and checks the site as search engines and link previews
 meet it, with plain HTTP requests and no browser, as `Mozilla/5.0 (compatible; kit/VERSION)`.
