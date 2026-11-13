@@ -336,8 +336,13 @@ fn task_name(main: &Path, template: &str, path: &Path) -> Option<String> {
     if shape.len() != rest.len() {
         return None;
     }
-    let (before, after) = shape[0].split_once("{name}")?;
-    let name = rest[0].strip_prefix(before)?.strip_suffix(after)?;
+    // The first part's literal text fixes the name's length, also with `{name}` in it twice.
+    let (part, found) = (&shape[0], &rest[0]);
+    let times = part.matches("{name}").count();
+    let literal = part.len() - times * "{name}".len();
+    let length = found.len().checked_sub(literal).filter(|n| n % times == 0)? / times;
+    let before = part.find("{name}")?;
+    let name = found.get(before..before + length)?;
     let named = shape.iter().zip(&rest).all(|(part, found)| part.replace("{name}", name) == *found);
     (named && !name.is_empty()).then(|| name.to_owned())
 }
