@@ -183,7 +183,9 @@ kit: problems on 4 of 22 pages
 - `script: TEXT` and `script error: …`: what `[site] script` found, below;
 - `WIDTH ERROR`: the visit at that width failed, and the page's other widths are skipped. The
   error says why: `URL did not load in Ns` when the page did not open within `--timeout`,
-  `URL stopped answering in Ns` when the tab hung before it, `opening URL: net::ERR_...`, `the page reloaded during each of 3 attempts`, or
+  `URL: the page stopped answering: no answer in Ns` when the tab hung while it opened (`URL:
+  the call did not finish in Ns, though the page still answers` when it was only slow),
+  `opening URL: net::ERR_...`, `the page reloaded during each of 3 attempts`, or
   `script failed: ...` when a check's script threw.
 
 After the pages, kit asks TARGET for `/kit-no-such-page-` and 8 random hex digits, which must

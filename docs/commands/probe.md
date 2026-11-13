@@ -122,8 +122,8 @@ Flags:
   the lines from it on have no path, a warning counts every finding shown without a crop,
   those with no box included, as `no crop for 4 of 6 findings at 390px, from a.btn on: …`, and
   the width's measurements stay. A page that stops answering after the crops keeps them too,
-  with the warning `the page stopped answering after kit's work, so a reload could not be
-  ruled out`.
+  with a warning that says why kit could not tell the document, such as `after kit's work,
+  the page stopped answering: no answer in 6s, so a reload could not be ruled out`.
 
 Each finding is a line that starts with its width, and with two engines the engine:
 

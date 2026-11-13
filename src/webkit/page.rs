@@ -31,7 +31,10 @@ impl Tab {
         let mut events = self.events();
         let navigate = json!({ "url": url, "pageProxyId": self.proxy()? });
         let navigate = async |_| self.pipe.call("Playwright.navigate", navigate, deadline).await;
-        let navigated = self.bounded(navigate).await?;
+        // A navigation that runs out at `deadline`, before the bound's end, keeps its own error
+        // and leaves the page's state to the network-idle wait.
+        let navigated = self.bound.run(navigate, |_| false, self.ping(), |why| anyhow!(why));
+        let navigated = navigated.await?;
         let Some(loader) = navigated["loaderId"].as_str() else { return Ok(()) };
         // The navigation's newest provisional target, and the new document's target and main
         // frame: a cross-site one loads in a new target.
@@ -150,8 +153,8 @@ impl Tab {
         };
         if let Err(error) = self.bounded(async |by| self.bootstrap(by).await).await {
             self.state.lock().scripts.retain(|(added, _)| *added != id);
-            // A WebKit or a page that did not answer in time will not answer the rollback either.
-            if !format!("{error:#}").contains(TIMED_OUT) && self.bound.broken().is_none() {
+            // A page that stopped answering will not answer the rollback either.
+            if self.bound.broken().is_none() {
                 let _ = self.bootstrap(Instant::now() + Duration::from_secs(2)).await;
             }
             return Err(error);
@@ -389,7 +392,10 @@ impl Tab {
     pub async fn mouse_down(&self, at: [f64; 2]) -> Result<([f64; 2], Option<[f64; 3]>), Stop> {
         let (at, screen) = self.placed(at).await?;
         self.evaluate(DRAG_WATCH.into()).await.map_err(|(stop, _)| stop)?;
-        self.mouse_event("move", at, false).await?;
+        if let Err(stop) = self.mouse_event("move", at, false).await {
+            let _ = self.evaluate(DRAG_STOP.into()).await;
+            return Err(stop);
+        }
         // A press the bound cut may have landed: the button goes up again.
         if let Err(stop) = self.mouse_event("down", at, true).await {
             let _ = self.mouse_up(at).await;
@@ -552,17 +558,7 @@ impl Tab {
     /// Sends `combo`'s key events. On the Mac a key down also names the editing commands it
     /// runs, as Playwright does there: WebKit on the Mac runs none by itself.
     pub async fn press(&self, combo: &Combo) -> Result<(), Stop> {
-        let events = input::key_events(combo);
-        for (index, event) in events.iter().enumerate() {
-            if let Err(stop) = self.key_event(event).await {
-                // A key down the bound cut may have landed: its key comes up again.
-                for release in input::releases(&events, index) {
-                    let _ = self.key_event(release).await;
-                }
-                return Err(stop);
-            }
-        }
-        Ok(())
+        input::press(combo, async |event: &input::KeyEvent| self.key_event(event).await).await
     }
 
     /// Sends one key event.

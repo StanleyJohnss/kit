@@ -1497,14 +1497,11 @@ async fn open_with<T>(
         Err(Unshown::Failed(stop)) => return Err(value.err().unwrap_or(stop)),
         // A renderer that hangs after the work keeps what the work measured, unless the
         // events already showed another document.
-        Err(Unshown::Silent(_)) => {
+        Err(Unshown::Silent(why)) => {
             let reloaded = watch.pending().is_some();
             if !reloaded && value.is_ok() {
-                watch.warnings.lock().unwrap().push(
-                    "the page stopped answering after kit's work, so a reload could not be \
-                     ruled out"
-                        .into(),
-                );
+                let unsure = "so a reload could not be ruled out";
+                watch.warnings.lock().unwrap().push(format!("after kit's work, {why}, {unsure}"));
             }
             reloaded
         }

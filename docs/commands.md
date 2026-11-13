@@ -277,7 +277,10 @@ transcript study AGENTS.md describes.
   overran its deadline. A call that runs out fails: with `the call
   did not finish in Ns, though the page still answers` when the page answers a trivial script
   within 1 more second, and otherwise with `the page stopped answering: no answer in Ns`, which
-  every later call to that tab repeats at once.
+  every later call to that tab repeats at once. After a call that ran out on a page that still
+  answers, kit undoes what it may have left (keys and the mouse button let go, a touch lifted,
+  request interception turned off), and each of those calls gets up to `--timeout` plus
+  1 second again.
 - Idle shutdown: a command holds a shared flock on `<state>/browser/<hash>/use.lock` while it
   is connected and sets the file's time when it lets go. The keeper checks every second; when
   nobody holds that lock or `launch.lock` and the file's time is `KIT_BROWSER_IDLE` seconds

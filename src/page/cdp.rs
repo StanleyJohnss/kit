@@ -527,17 +527,7 @@ impl Tab {
 
     /// Sends `combo`'s key events.
     pub async fn press(&self, combo: &Combo) -> Result<(), Stop> {
-        let events = input::key_events(combo);
-        for (index, event) in events.iter().enumerate() {
-            if let Err(stop) = self.key_event(event).await {
-                // A key down the bound cut may have landed: its key comes up again.
-                for release in input::releases(&events, index) {
-                    let _ = self.key_event(release).await;
-                }
-                return Err(stop);
-            }
-        }
-        Ok(())
+        input::press(combo, async |event: &input::KeyEvent| self.key_event(event).await).await
     }
 
     /// Sends one key event.
@@ -763,7 +753,9 @@ impl Tab {
 
     /// Adds a script that runs before the page's own in every later document of the tab, and
     /// returns its id for `remove_script`. The call goes on past a bound that cuts it, so a
-    /// script Chromium adds after kit gave up on it is removed again.
+    /// script Chromium adds after kit gave up on it is removed again. kit gives up 5 s before
+    /// chromiumoxide does at the earliest (`browser::call_timeout`), which drops a late answer
+    /// and the id with it.
     pub async fn add_script(&self, source: String) -> Result<String> {
         if let Some(why) = self.bound.broken() {
             return Err(anyhow!(why));
@@ -777,8 +769,11 @@ impl Tab {
                 let _ = page.execute(RemoveScriptToEvaluateOnNewDocumentParams::new(id)).await;
             }
         });
-        let added = async |_| {
-            answered.await.unwrap_or_else(|_| Err(CdpError::msg("the call ended unanswered")))
+        let patience = browser::call_timeout(Duration::ZERO) - Duration::from_secs(5);
+        let added = async |_| match tokio::time::timeout(patience, answered).await {
+            Ok(added) => added.unwrap_or_else(|_| Err(CdpError::msg("the call ended unanswered"))),
+            // The bound tells a slow page from a hung one, as for chromiumoxide's own timeout.
+            Err(_) => Err(CdpError::Timeout),
         };
         let reply = self.bound.run(added, timed_out, ping(&self.page), CdpError::msg).await?;
         Ok(reply.result.identifier.inner().clone())
