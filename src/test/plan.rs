@@ -16,7 +16,9 @@ use anyhow::{Context, Result, anyhow, bail};
 use serde::Serialize;
 
 use super::remote::Host;
-use super::{Args, PORT, Stage, StageResult, default_branch, git, shown, touches, when};
+use super::{
+    Args, PORT, Stage, StageResult, default_branch, git, shown, stood_note, touches, when,
+};
 use crate::checks;
 use crate::output::{cut, print_json};
 use crate::process::{self, End};
@@ -109,6 +111,9 @@ struct Line {
     /// The targets of that result when it was a pass on targets; empty for a full run.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     passed_targets: Vec<String>,
+    /// What a run says of that pass when it stands on it.
+    #[serde(skip)]
+    note: Option<String>,
     targets: Option<String>,
     /// The first lines of its `plan` command.
     plan: Vec<String>,
@@ -278,41 +283,38 @@ impl Plan<'_, '_> {
             head: None,
             log: None,
             passed_targets: Vec::new(),
+            note: None,
             targets: stage.targets.clone(),
             plan: Vec::new(),
         };
         if let Some(code) = self.code {
+            line.state = "never";
+            // The newest result, which a run stands on when it passed. Whether it is on this
+            // code comes from the record: a pass this code stood on keeps the kind of the pass
+            // it came from, so a `carried` one may be on this code. A pass on targets is one on
+            // the same targets.
             let paths = stage.paths.0.as_ref().map(|(patterns, _)| &patterns[..]);
             let name = (self.folder, stage.name.as_str());
             let def = (&*stage.def(), paths);
-            let last = checks::last(self.runs, code, self.machine, name, def, &stage.picked);
-            line.state = "never";
-            if let Some(last) = last {
-                let (state, via) = match last.stage.status.as_str() {
-                    // A pass this code stood on keeps the kind of the pass it came from; a
-                    // pass on targets is one on the same targets.
-                    "ok" | "targeted" => match last.via() {
-                        via if via.kind == "reused" => ("passed", via),
-                        via => ("carried", via),
-                    },
-                    _ => (
-                        "failed",
-                        checks::Via {
-                            kind: String::new(),
-                            time: last.run.time.clone(),
-                            head: last.run.head.clone(),
-                            log: last.stage.log.clone(),
-                            targets: last.stage.targets.clone(),
-                        },
-                    ),
-                };
-                line.state = state;
+            if let Some(last) =
+                checks::last(self.runs, code, self.machine, name, def, &stage.picked)
+            {
                 line.on_this_code = last.same;
-                line.time = Some(via.time);
-                line.head = Some(via.head);
-                line.log = via.log;
-                if line.state != "failed" {
-                    line.passed_targets = via.targets;
+                match last.stage.status.as_str() {
+                    "ok" | "targeted" => {
+                        let via = last.via();
+                        line.state = if via.kind == "reused" { "passed" } else { "carried" };
+                        line.note = Some(stood_note(&via));
+                        (line.time, line.head) = (Some(via.time), Some(via.head));
+                        line.log = via.log;
+                        line.passed_targets = via.targets;
+                    }
+                    _ => {
+                        line.state = "failed";
+                        line.time = Some(last.run.time.clone());
+                        line.head = Some(last.run.head.clone());
+                        line.log = last.stage.log.clone();
+                    }
                 }
             }
         }
@@ -547,15 +549,8 @@ fn text(line: &Line) -> String {
     let at = line.time.as_deref().map(when).unwrap_or_default();
     let head = line.head.as_deref().map(|head| head.get(..7).unwrap_or(head)).unwrap_or_default();
     let log = line.log.as_ref().map_or(String::new(), |log| format!(" (log {})", log.display()));
-    let on = match line.passed_targets.is_empty() {
-        true => String::new(),
-        false => format!(" {}", crate::test::shown(&line.passed_targets)),
-    };
     parts.push(match line.state {
-        "passed" => format!("passed{on} at {at} on this code{log}"),
-        "carried" => {
-            format!("passed{on} on {head} at {at}; nothing under its paths changed since{log}")
-        }
+        "passed" | "carried" => format!("{}{log}", line.note.as_deref().unwrap_or_default()),
         "failed" if line.on_this_code => format!("failed at {at} on this code{log}"),
         "failed" => format!("failed on {head} at {at}{log}"),
         "never" => "never ran on this code".to_owned(),
@@ -620,18 +615,19 @@ pub fn duration(secs: f64) -> String {
     }
 }
 
-/// The commits of this branch: those since `base`, the merge base `--changed` diffed against,
-/// or else the merge base with origin's default branch; None on that branch itself or when git
-/// cannot tell.
-pub fn branch(root: &Path, base: Option<&str>) -> Option<HashSet<String>> {
+/// The commits of this branch up to `head`, the commit `--on` uploads, else HEAD: those since
+/// `base`, the merge base `--changed` diffed against, or else the merge base with origin's
+/// default branch; None on that branch itself or when git cannot tell.
+pub fn branch(root: &Path, base: Option<&str>, head: Option<&str>) -> Option<HashSet<String>> {
+    let head = head.unwrap_or("HEAD");
     let base = match base {
         Some(base) => base.to_owned(),
         None => {
             let name = default_branch(root).ok()?;
-            git(root, &["merge-base", "HEAD", &name]).ok()?.trim().to_owned()
+            git(root, &["merge-base", head, &name]).ok()?.trim().to_owned()
         }
     };
-    let list = git(root, &["rev-list", "--max-count=1000", &format!("{base}..HEAD")]).ok()?;
+    let list = git(root, &["rev-list", "--max-count=1000", &format!("{base}..{head}")]).ok()?;
     let heads: HashSet<String> = list.lines().map(str::to_owned).collect();
     (!heads.is_empty()).then_some(heads)
 }
