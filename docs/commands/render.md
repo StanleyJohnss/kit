@@ -32,7 +32,8 @@ public/og/blog/first-post.png 1200x630 179 KB
   quiet, then for fonts, `window.ready` (a promise, or a function kit calls with the
   parameters) and the fonts it adds, all within `--timeout`; each of these waits gets at least 5 s, even when the network
   or a short `--timeout` has used the time up. Fonts still loading are a warning, and so is
-  a page that stopped answering after the capture, so that a reload could not be ruled out. A
+  a page that stopped answering after the capture, or whose call there did not finish though
+  the page still answers, so that a reload could not be ruled out. A
   `window.ready` that rejects or does not settle, for a headline longer than the card holds,
   fails the command. kit captures the viewport (`--width`, `--height`, `--dpr`) or the element
   `--selector` names, transparent where the template paints no background. `--scheme
