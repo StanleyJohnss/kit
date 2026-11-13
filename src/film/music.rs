@@ -16,7 +16,7 @@ use anyhow::{Result, anyhow};
 use serde::Serialize;
 
 use super::video::{Failed, program, run_read};
-use crate::output::{Fail, print_json, usage};
+use crate::output::{print_json, usage};
 use crate::{Ctx, tools};
 
 #[derive(clap::Args)]
@@ -119,9 +119,7 @@ pub fn measure(ctx: &Ctx, args: Args) -> Result<()> {
         print_json(&entries)?;
     }
     // The worst exit code: 2 when a file the arguments name cannot be measured, else 1.
-    let bad_file =
-        |error: &anyhow::Error| matches!(error.downcast_ref::<Fail>(), Some(Fail::Usage(_)));
-    let usage_failed = failures.iter().any(bad_file);
+    let usage_failed = failures.iter().any(crate::output::is_usage);
     match failures.len() {
         0 => Ok(()),
         1 if !several => Err(failures.remove(0)),
