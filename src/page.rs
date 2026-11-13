@@ -2355,7 +2355,7 @@ mod tests {
             read("{ \"__Secure-a\" = \"v\", \"__HTTP-b\" = \"v\", \"\" = \"v\" }").unwrap();
         let setup = Setup { cookies: config.cookies, ..Setup::default() };
         let error = cookies_for(&setup, Engine::Chromium, "http://example.test/a").err().unwrap();
-        assert!(matches!(error.downcast_ref(), Some(crate::output::Fail::Usage(_))));
+        assert!(crate::output::is_usage(&error));
         let cookies = cookies_for(&setup, Engine::Chromium, "http://127.0.0.1:4321/").unwrap();
         let flags: Vec<_> =
             cookies.iter().map(|cookie| (cookie.secure, cookie.http_only)).collect();

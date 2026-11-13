@@ -1,7 +1,8 @@
 # kit shot --steps — scenarios
 
 `kit shot TARGET --steps FILE` runs a scenario in one tab per width and scheme, prints its
-checks and saves the captures the file names. With two engines it runs whole in each, and
+checks and saves the captures the file names. `kit probe TARGET --steps FILE` runs the same file without
+`shot` and `save-auth` steps and measures the page it leaves ([probe.md](probe.md)). With two engines it runs whole in each, and
 every line names the engine after the view, `OK 390px webkit step 4 (…)`. The file is TOML:
 an optional `on-open` script and a list of `[[steps]]` (or `[[step]]`; a file with both is a
 TOML error), one action or check each. The example is the Mini App screens of a box review
@@ -496,7 +497,8 @@ a steps file says what the file wrote and what kit takes in its place. Every one
 before the browser starts, except a selector the browser cannot parse, and its usage pointer is
 `kit: see kit skill steps`, not the sheet of the command typed. An unknown key names its step
 by the table that holds it (`[[steps]]`, comments and spaces in the header allowed) and its
-line.
+line; a key in a stray top-level table after the steps, such as `[page]`, is named by its line
+alone.
 
 - **Playwright's selector syntax** in any selector of a step (`click`, `wait`, `frame`, `in`, a
   check's selector): `:has-text(`, `:text(`, `:text-is(`, `:text-matches(`, `:contains(`,

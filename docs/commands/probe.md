@@ -96,11 +96,26 @@ Flags:
   device.
 - `--serve` (or `--serve=NAME`) measures a path on the project's dev server, as in `kit shot`:
   `kit probe --serve /pricing`.
+- `--steps FILE` runs a steps file at each width in each engine, with the runner and grammar
+  of `kit shot --steps` ([steps.md](steps.md)), and measures the page its last stage's steps
+  leave: a `route` step with `body-file` answers the app's API requests from a fixture, so
+  `--contrast` and the layout checks run on that state of an app without its backend. A
+  `shot` or `save-auth` step exits 2. The steps' check, value and warning lines print first,
+  then the findings, those of the widths whose lines print; `--json` prints
+  `{"steps": [...], "probes": [...]}`, where each width's `timings` has only `capture`, as the
+  steps run the visit. Every width runs, one at a time when the steps use a route or the
+  clipboard, else up to `--jobs N` (1 by default). A width is measured at the size its
+  `viewport` steps leave; its lines and crops keep the `--width` value, and a size the steps
+  changed follows it, `390 (measured 1024x800) wraps: …`, as `measured` in `--json`. A
+  width whose last stage has a failed step is not measured, one whose run fails after the
+  measuring, as by a reload, lists no findings and keeps none of its crops, and a failed step
+  or check exits 1; a bad `--select`, `--contrast`, `--ax-root` or `--style` stops the run
+  with exit 2. `--cls` counts the shifts since the last page load, the steps' included.
 - `--wait-for`, `--wait-js`, `--settle`, `--timeout` and `--jobs N` work as in `kit shot`:
-  up to N widths are measured at once, 4 by default and 1 with `[page] setup`, and the lines are
-  those of `--jobs 1`, but for the widths a failure finds under way, which are listed too. A `--select`,
-  `--contrast` or `--ax-root` selector the browser cannot parse and an unknown `--style` property
-  exit 2.
+  up to N widths are measured at once, 4 by default and 1 with `[page] setup` or `--steps`,
+  and the lines are those of `--jobs 1`, but for the widths a failure finds under way, which
+  are listed too. A `--select`, `--contrast` or `--ax-root` selector the browser cannot parse
+  and an unknown `--style` property exit 2.
 - `--crops` saves a PNG of each finding line after the measurements, so that an agent sees the
   element without a full-page shot to search: the part of the element's box that its
   scrolling and clipping containers show and 24 CSS px around it, inside the page, up to
