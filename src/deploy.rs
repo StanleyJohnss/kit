@@ -47,9 +47,10 @@ const HEADER: &str = "== kit deploy ";
 /// How often kit checks on a call to the host, and for a signal.
 const POLL: Duration = Duration::from_millis(20);
 /// How long kit waits past the window it gives the pinned health check on the host: for ssh
-/// to connect and for the last curl of each URL, which may end a second past the window. It
-/// stays inside `MARGIN`, so kit has the host's answer while the host waits for the verdict.
-const HEALTH_GRACE: Duration = Duration::from_secs(5);
+/// to connect, up to its ConnectTimeout of 15 s through the proxy, for the second the host adds
+/// to the window, and for the last curl of each URL, which may end a second past it. It stays
+/// inside `MARGIN`, so kit has the host's answer while the host waits for the verdict.
+const HEALTH_GRACE: Duration = Duration::from_secs(25);
 const _: () = assert!(HEALTH_GRACE.as_secs() < MARGIN.as_secs());
 
 /// `[deploy]` in `kit.toml`.
@@ -329,10 +330,9 @@ struct Checked {
 enum Seen {
     /// What it answered, `Ok` with a 2xx status, else why it failed.
     Answer(Result<String, String>),
-    /// A signal ended its check on kit's machine before an answer.
+    /// A signal ended its check, on kit's machine or the host, before an answer.
     Stopped,
-    /// kit has no result of its check: the host gave no line for it, as when ssh failed or a
-    /// signal ended the call.
+    /// kit has no result of its check: the host gave no line for it, as when ssh failed.
     Missing,
 }
 
@@ -1338,8 +1338,10 @@ fn transaction(
             if let Some(health) = &target.health {
                 let checked = remote.health(health, timeout);
                 let mut checks = Vec::new();
-                for ((url, _), seen) in health.urls.iter().zip(checked.seen) {
-                    let seen = match seen {
+                // Every URL, also one a shorter list of results lacks.
+                let mut results = checked.seen.into_iter();
+                for (url, _) in &health.urls {
+                    let seen = match results.next().unwrap_or(Seen::Missing) {
                         Seen::Answer(Ok(seen)) => {
                             say(format!("{url}: {seen}"));
                             Some(seen)
@@ -1577,6 +1579,10 @@ impl fmt::Display for Unsent {
         f.write_str("ssh did not start")
     }
 }
+
+/// What a call to the host returned: its exit code, None when kit killed it, the bytes of input
+/// sent and the stdout.
+type Called = Result<(Option<i32>, u64, String)>;
 
 /// An upload that kit stopped, as no byte went out for the bound, or it ran that long past the
 /// last one.
@@ -1985,9 +1991,8 @@ impl Remote<'_> {
             self.warn(&format!("after a second signal the switch's output stays in {path}"));
             return;
         }
-        let called = append(log).map_err(anyhow::Error::from).and_then(|(file, _)| {
-            self.exchange("output", &[id], None, Some(file), 2, Some(self.limit))
-        });
+        let called = (self.exchange_logged(log, "output", &[id], None, 2, self.limit))
+            .and_then(|(_, called)| called);
         // Not `check`, which would quote the transaction's own output, the call's last lines.
         let error = match called {
             Ok((Some(0), ..)) => return,
@@ -2053,12 +2058,8 @@ impl Remote<'_> {
         };
         if let Some(ip) = health.pin {
             for ((_, url), seen) in health.urls.iter().zip(&mut checked.seen) {
-                if let Seen::Answer(answer) = seen {
-                    let origin = origin(url, ip);
-                    let lead = |seen: &mut String| *seen = format!("{origin}: {seen}");
-                    match answer {
-                        Ok(seen) | Err(seen) => lead(seen),
-                    }
+                if let Seen::Answer(Ok(seen) | Err(seen)) = seen {
+                    *seen = format!("{}: {seen}", origin(url, ip));
                 }
             }
         }
@@ -2078,11 +2079,13 @@ impl Remote<'_> {
     /// deploy.sh's `health` on the host, one call for every URL: curl with `--connect-to` asks
     /// each URL, all at once, every 200 ms until a 2xx answer from `ip` or the window passes.
     /// `pem`, the CA file, goes on stdin into a temporary file on the host, which the check
-    /// removes. The window is the time left until `timeout`, and the call's bound the window
-    /// and `HEALTH_GRACE`, so the host's answer comes before kit ends the call. A call ssh
-    /// failed (255) before the host answered for any URL is tried again after 200 ms, doubling
-    /// up to 2 s, until `timeout`. A signal ends the call at once, and no call starts after
-    /// one. A URL the host gave no line for is `Seen::Missing`.
+    /// removes. The window is the time left until `timeout` in whole seconds rounded up, and
+    /// the call's bound the window and `health_grace`, so the host's answer comes before kit
+    /// ends the call. The host's lines come in any order, and each stands once it came. A call
+    /// ssh failed (255) is tried again for the URLs the host gave no line for yet, after 200
+    /// ms, doubling up to 2 s, until `timeout`. A signal ends the call at once, no call starts
+    /// after one, and the URLs without a line are `Seen::Stopped`; without a signal, a URL the
+    /// host gave no line for is `Seen::Missing`.
     fn host_health(
         &self,
         health: &Health,
@@ -2096,67 +2099,83 @@ impl Remote<'_> {
         let urls: Vec<_> = health.urls.iter().map(|(_, url)| url.to_string()).collect();
         let connects: Vec<_> = health.urls.iter().map(|(_, url)| connect_to(url, ip)).collect();
         let pin = ip.to_string();
-        let missing = |signal, cause| Checked {
-            seen: urls.iter().map(|_| Seen::Missing).collect(),
-            signal,
-            cause,
-        };
+        let ca = if pem.is_some() { "ca" } else { "-" };
+        let grace = self.health_grace();
+        let mut seen: Vec<Option<Seen>> = urls.iter().map(|_| None).collect();
         let mut pause = Duration::from_millis(200);
-        loop {
+        let (signal, cause) = loop {
             if let Some(signal) = self.interrupt() {
-                return missing(Some(signal), None);
+                break (Some(signal), None);
             }
-            let window = deadline.saturating_duration_since(Instant::now()).as_secs().max(1);
+            let left = deadline.saturating_duration_since(Instant::now());
+            let window = (left.as_secs() + u64::from(left.subsec_nanos() > 0)).max(1);
             let seconds = window.to_string();
-            let ca = if pem.is_some() { "ca" } else { "-" };
             let mut args = vec![seconds.as_str(), pin.as_str(), ca];
-            for (url, connect) in urls.iter().zip(&connects) {
-                args.extend([url.as_str(), connect.as_str()]);
+            for ((url, connect), seen) in urls.iter().zip(&connects).zip(&seen) {
+                if seen.is_none() {
+                    args.extend([url.as_str(), connect.as_str()]);
+                }
             }
             let input = pem.map(|pem| Box::new(io::Cursor::new(pem.to_vec())) as Box<_>);
-            let bound = Duration::from_secs(window) + HEALTH_GRACE;
+            let bound = Duration::from_secs(window) + grace;
+            let started = Instant::now();
             let (called, answer) = self.call_logged("health", &args, input, bound);
             // Whole lines only: a signal or a cut may end the last one early.
             let lines = answer.split_inclusive('\n').filter_map(|line| line.strip_suffix('\n'));
-            let lines = lines.filter_map(|line| line.strip_prefix("health ")?.split_once(' '));
-            let mut lines: Vec<(&str, &str)> = lines.collect();
+            for (sent, line) in
+                lines.filter_map(|line| line.strip_prefix("health ")?.split_once(' '))
+            {
+                // The first URL without a line, so a URL kit.toml lists twice takes two.
+                let at = (0..urls.len()).find(|&at| seen[at].is_none() && urls[at] == sent);
+                if let Some(at) = at {
+                    let answered = line.starts_with("answered ");
+                    let line = line.to_owned();
+                    seen[at] = Some(Seen::Answer(if answered { Ok(line) } else { Err(line) }));
+                }
+            }
+            if seen.iter().all(Option::is_some) {
+                break (None, None);
+            }
+            // Only the URLs without a line take a signal.
+            if let Some(signal) = self.interrupt() {
+                break (Some(signal), None);
+            }
             let code = called.as_ref().ok().and_then(|(code, ..)| *code);
             // ssh failed: again after a pause, never past the deadline.
-            if lines.is_empty() && code == Some(255) && self.interrupt().is_none() {
+            if code == Some(255) && Instant::now() < deadline {
                 let until = (Instant::now() + pause).min(deadline);
                 while Instant::now() < until && self.interrupt().is_none() {
                     thread::sleep(POLL);
                 }
                 pause = (pause * 2).min(Duration::from_secs(2));
-                // After a signal, the loop's start returns.
+                // After a signal, the loop's start ends it.
                 if Instant::now() < deadline || self.interrupt().is_some() {
                     continue;
                 }
             }
-            let mut seen = Vec::new();
-            for url in &urls {
-                // The first line for the URL, so a URL kit.toml lists twice takes two.
-                let line = lines.iter().position(|(sent, _)| sent == url);
-                seen.push(match line.map(|at| lines.remove(at).1) {
-                    Some(line) if line.starts_with("answered ") => Seen::Answer(Ok(line.into())),
-                    Some(line) => Seen::Answer(Err(line.into())),
-                    None => Seen::Missing,
-                });
-            }
-            let signal = self.interrupt();
-            let lacks = seen.iter().any(|seen| matches!(seen, Seen::Missing));
             let why = match called {
-                _ if signal.is_some() || !lacks => None,
                 Err(error) if error.downcast_ref::<Stalled>().is_none() => {
-                    Some(format!("failed: {error:#}"))
+                    format!("failed: {error:#}")
                 }
-                Err(_) | Ok((None, ..)) => Some(format!("did not end in {}s", bound.as_secs())),
-                Ok((Some(code), ..)) => Some(format!("exited with {code}{}", self.last_line())),
+                // kit kills ssh at the bound alone, and a signal of its own was handled above.
+                Ok((None, ..)) if started.elapsed() < bound => {
+                    "ended: a signal kit did not send stopped ssh".to_owned()
+                }
+                Err(_) | Ok((None, ..)) => format!("did not end in {}s", bound.as_secs()),
+                Ok((Some(code), ..)) => format!("exited with {code}{}", self.last_line()),
             };
             let host = &self.target.host;
-            let cause = why.map(|why| format!("{host}: the health check on the host {why}"));
-            return Checked { seen, signal, cause };
-        }
+            break (None, Some(format!("{host}: the health check on the host {why}")));
+        };
+        let left = || if signal.is_some() { Seen::Stopped } else { Seen::Missing };
+        let seen = seen.into_iter().map(|seen| seen.unwrap_or_else(left)).collect();
+        Checked { seen, signal, cause }
+    }
+
+    /// `HEALTH_GRACE`, within the margin the host waits for the verdict less a second for the
+    /// verdict's call, as the tests' host waits only 3 s.
+    fn health_grace(&self) -> Duration {
+        HEALTH_GRACE.min(self.margin.saturating_sub(Duration::from_secs(1)))
     }
 
     /// `call` with `kill_at` 1, its stdout appended to the log as it comes and read back from
@@ -2168,27 +2187,38 @@ impl Remote<'_> {
         args: &[&str],
         input: Option<Box<dyn Read + Send>>,
         bound: Duration,
-    ) -> (Result<(Option<i32>, u64, String)>, String) {
+    ) -> (Called, String) {
         let Some(log) = self.log else {
             let called = self.call(action, args, input, 1, Some(bound));
             let stdout = called.as_ref().map_or(String::new(), |(.., stdout)| stdout.clone());
             return (called, stdout);
         };
-        let opened = append(log).and_then(|(file, _)| Ok((file.metadata()?.len(), file)));
-        let (start, file) = match opened {
-            Ok(opened) => opened,
-            Err(error) => {
-                let error =
-                    anyhow::Error::from(error).context(format!("writing {}", log.display()));
-                return (Err(error), String::new());
-            }
+        let (start, called) = match self.exchange_logged(log, action, args, input, 1, bound) {
+            Ok(logged) => logged,
+            Err(error) => return (Err(error), String::new()),
         };
-        let called = self.exchange(action, args, input, Some(file), 1, Some(bound));
         let mut stdout = Vec::new();
         if let Ok(mut file) = File::open(log) {
             let _ = file.seek(SeekFrom::Start(start)).and_then(|_| file.read_to_end(&mut stdout));
         }
         (called, String::from_utf8_lossy(&stdout).into_owned())
+    }
+
+    /// `exchange` with its stdout appended to `log` as it comes. Returns the log's length before
+    /// the call, where its stdout starts, and the call's result; fails when kit cannot open the
+    /// log.
+    fn exchange_logged(
+        &self,
+        log: &Path,
+        action: &str,
+        args: &[&str],
+        input: Option<Box<dyn Read + Send>>,
+        kill_at: u32,
+        bound: Duration,
+    ) -> Result<(u64, Called)> {
+        let opened = append(log).and_then(|(file, _)| Ok((file.metadata()?.len(), file)));
+        let (start, file) = opened.with_context(|| format!("writing {}", log.display()))?;
+        Ok((start, self.exchange(action, args, input, Some(file), kill_at, Some(bound))))
     }
 
     /// Asks each URL from kit's machine with `checks`, each on a thread of its own, all until

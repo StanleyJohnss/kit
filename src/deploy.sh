@@ -545,44 +545,35 @@ verdict) # ID WORD: `ok` or `abort` for the transaction ID, in one rename.
 health) # SECONDS IP ca|- URL HOST::IP: [URL HOST::IP: ...]: asks each URL with curl, all at
     # once, connecting to IP for HOST on any port (--connect-to), every 0.2 s until it answers
     # with a 2xx status or the SECONDS they share pass. Answers `health URL answered CODE`, or
-    # `health URL` and the last status or curl's error, for each URL in their order once its
-    # check and those before it ended, then `checked`; exits 1 when one failed. kit passes each
-    # URL as the url crate writes it, percent-encoded without spaces, so a line stays whole. An
-    # answer from another address than IP, through a proxy on the host or after a redirect to
-    # another host, fails that URL at once. With `ca`, the PEM on stdin goes to a temporary
-    # file for curl's --cacert; the temporary directory goes when the check ends.
-    end=$(($(date +%s) + $1)) pin=$2 ca=$3 dir= pids=
-    shift 3
-    # The checks not waited for yet, whose pids no other process can have taken, then the
-    # directory.
-    trap 'for pid in $pids; do kill "$pid" 2>/dev/null || :; done; if [ -n "$dir" ]; then rm -rf -- "$dir"; fi' EXIT
+    # `health URL` and the last status or curl's error, for each URL as its check ends, in any
+    # order, then `checked` once every check ended; exits 1 when one failed. Each line is one
+    # short printf, one write to the pipe, so lines never mix, and kit keeps those that came
+    # before a cut. kit passes each URL as the url crate writes it, percent-encoded without
+    # spaces, so a line stays whole. An answer from another address than IP, through a proxy
+    # on the host or after a redirect to another host, fails that URL at once. With `ca`, the
+    # PEM on stdin goes to a temporary file for curl's --cacert, removed when the check ends.
+    # A second more, as `date +%s` counts whole seconds.
+    end=$(($(date +%s) + $1 + 1)) pin=$2 ca= main=$$
+    trap 'if [ -n "$ca" ]; then rm -f -- "$ca"; fi' EXIT
     trap 'exit 1' HUP INT TERM PIPE
-    # Says `health URL $1` for each URL of the pairs that follow.
-    each() {
-        line=$1
-        shift
+    if [ "$3" = ca ] &&
+        { ! ca=$(mktemp "${TMPDIR:-/tmp}/kit-health-ca.XXXXXX") || ! cat >"$ca"; }; then
+        shift 3
         while [ $# -ge 2 ]; do
-            say "health $1 $line"
+            say "health $1 writing the CA file in ${TMPDIR:-/tmp} failed"
             shift 2
         done
-    }
-    if ! dir=$(mktemp -d "${TMPDIR:-/tmp}/kit-health.XXXXXX"); then
-        dir=
-        each "making a directory in ${TMPDIR:-/tmp} failed" "$@"
         say checked
         exit 1
     fi
-    if [ "$ca" = ca ] && ! cat >"$dir/ca"; then
-        each "writing the CA file in $dir failed" "$@"
-        say checked
-        exit 1
-    fi
-    # Asks URL $1 through `--connect-to` $2 until it answers or the end, and says what it saw.
+    shift 3
+    # Asks URL $1 through `--connect-to` $2 until it answers or the end, and says what it saw;
+    # stops without a word once this shell is gone.
     ask() {
         url=$1
         set -- -sS -L --max-redirs 10 -o /dev/null --connect-to "$2"
         set -- "$@" -w '%{http_code} %{remote_ip} %{remote_port} %{url_effective}'
-        if [ "$ca" = ca ]; then set -- "$@" --cacert "$dir/ca"; fi
+        if [ -n "$ca" ]; then set -- "$@" --cacert "$ca"; fi
         while :; do
             left=$((end - $(date +%s)))
             if [ "$left" -lt 1 ]; then left=1; fi
@@ -617,37 +608,22 @@ health) # SECONDS IP ca|- URL HOST::IP: [URL HOST::IP: ...]: asks each URL with 
                 say "health $url ${seen:-no answer}"
                 return 1
             fi
+            if ! kill -0 "$main" 2>/dev/null; then return 1; fi
             sleep 0.2 2>/dev/null || sleep 1
         done
     }
-    # Each check runs in a subshell of its own and writes its line to a file of its own, which
-    # goes out in the URLs' order, so lines never mix.
-    n=0 url=
-    for arg do
-        if [ -z "$url" ]; then
-            url=$arg
-            continue
-        fi
-        n=$((n + 1))
-        ask "$url" "$arg" >"$dir/$n" &
-        pids="$pids$! " url=
+    # Each check runs in a subshell of its own and prints its line as it ends. No trap kills
+    # them: a background job has no process group of its own without job control, and while
+    # this shell waits for one check it may reap another that ended, whose pid another process
+    # may take then. A check this shell left stops after its current request.
+    pids= failed=0
+    while [ $# -ge 2 ]; do
+        ask "$1" "$2" &
+        pids="$pids $!"
+        shift 2
     done
-    n=0 url= failed=0
-    for arg do
-        if [ -z "$url" ]; then
-            url=$arg
-            continue
-        fi
-        n=$((n + 1)) pid=${pids%% *}
+    for pid in $pids; do
         wait "$pid" || failed=1
-        pids=${pids#* }
-        if [ -s "$dir/$n" ]; then
-            cat -- "$dir/$n"
-        else
-            say "health $url the check ended without a result"
-            failed=1
-        fi
-        url=
     done
     say checked
     exit "$failed"
