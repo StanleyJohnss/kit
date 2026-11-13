@@ -28,11 +28,14 @@ impl Needle {
     }
 
     /// How a miss of this anchor, called `what`, reads: the closest line of the file, after
-    /// `skip` lines, for a text; a regex has none.
-    fn near(&self, what: &str, source: &str, data: &[u8], skip: usize) -> String {
+    /// `skip` lines, for a text; a regex has none. The flag is true when it holds a line number.
+    fn near(&self, what: &str, source: &str, data: &[u8], skip: usize) -> (String, bool) {
         match self {
-            Needle::Text(_) => format!("; {}", closest_line(what, source, data, skip)),
-            Needle::Regex(_) => String::new(),
+            Needle::Text(_) => {
+                let (why, numbered) = closest_line(what, source, data, skip);
+                (format!("; {why}"), numbered)
+            }
+            Needle::Regex(_) => (String::new(), false),
         }
     }
 }
@@ -71,13 +74,14 @@ impl Span {
         (count, Some(text))
     }
 
-    /// Why `data` holds no span: the anchor that is not found, with the closest line.
-    pub fn explain(&self, data: &[u8]) -> String {
+    /// Why `data` holds no span: the anchor that is not found, with the closest line. The flag
+    /// is true when the message holds a line number.
+    pub fn explain(&self, data: &[u8]) -> (String, bool) {
         let flag = if self.through { "--through" } else { "--until" };
         let quote = crate::replace::name;
         let Some(start) = self.from.find(data, 0) else {
-            let near = self.from.near("--from anchor", &self.from_source, data, 0);
-            return format!("--from {} not found{near}", quote(&self.from_source));
+            let (near, numbered) = self.from.near("--from anchor", &self.from_source, data, 0);
+            return (format!("--from {} not found{near}", quote(&self.from_source)), numbered);
         };
         let line_of = |at: usize| data[..at].iter().filter(|&&byte| byte == b'\n').count() + 1;
         // The line where the --from match ends: the anchor is searched for after it.
@@ -85,19 +89,31 @@ impl Span {
         let until = quote(&self.until_source);
         let what = format!("{flag} anchor");
         // An anchor that is in the file, but ahead of where the span could end; the closest
-        // line after the match is still given, as the real anchor below may hold a typo. When
-        // the anchor sits on the line where the match ends, that line is left out, or it would
-        // be the closest one.
-        if let Some(before) = self.until.find(data, 0) {
+        // line after the match is still given, as the real anchor below may hold a typo. The
+        // last such anchor is named. When it sits on the line where the match ends, that line
+        // is left out, or it would be the closest one.
+        let (mut before, mut at) = (None, 0);
+        while let Some(found) = self.until.find(data, at)
+            && found.start < start.end
+        {
+            at = found.start + 1;
+            before = Some(found);
+        }
+        if let Some(before) = before {
             let seen = line_of(before.start);
             let skip = if seen == line { line } else { line - 1 };
-            let near = self.until.near(&what, &self.until_source, data, skip);
-            return format!(
+            let lines = String::from_utf8_lossy(data).lines().count();
+            let near = match skip < lines {
+                true => self.until.near(&what, &self.until_source, data, skip).0,
+                false => String::new(),
+            };
+            let why = format!(
                 "{flag} {until} is found only at line {seen}, before the end of the --from match \
                  (line {line}){near}"
             );
+            return (why, true);
         }
-        let near = self.until.near(&what, &self.until_source, data, line - 1);
-        format!("{flag} {until} not found after --from at line {line}{near}")
+        let (near, _) = self.until.near(&what, &self.until_source, data, line - 1);
+        (format!("{flag} {until} not found after --from at line {line}{near}"), true)
     }
 }

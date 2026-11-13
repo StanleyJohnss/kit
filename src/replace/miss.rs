@@ -1,6 +1,7 @@
 //! The line of a file that comes closest to a text `kit replace` did not find, so a wrong
 //! space, quote or indent is fixed in one try.
 
+use std::cell::OnceCell;
 use std::collections::{HashMap, HashSet};
 
 use crate::replace::cut;
@@ -42,12 +43,13 @@ impl Asked {
     }
 }
 
-/// A line of the file, squashed, with its length in characters and its character pairs in
-/// order and sorted, worked out once for all the wanted lines.
+/// A line of the file, squashed, with its length in characters and its character pairs
+/// sorted, worked out once for all the wanted lines; its pairs in order are worked out only
+/// for a line worth the scan.
 struct Held {
     flat: String,
     length: usize,
-    pairs: Vec<Pair>,
+    pairs: OnceCell<Vec<Pair>>,
     sorted: Vec<Pair>,
 }
 
@@ -55,10 +57,9 @@ impl Held {
     fn new(line: &str) -> Held {
         let flat = squash(line);
         let length = flat.chars().count();
-        let pairs = pairs(&flat);
-        let mut sorted = pairs.clone();
+        let mut sorted = pairs(&flat);
         sorted.sort_unstable();
-        Held { flat, length, pairs, sorted }
+        Held { flat, length, pairs: OnceCell::new(), sorted }
     }
 }
 
@@ -66,7 +67,8 @@ impl Held {
 /// with its number, or says that no line is close. `what` names the wanted text in the
 /// description, such as "old text" or "--from anchor". A text of several lines is compared
 /// line by line, and the description is of the line that fits worst, as that is the one to fix.
-pub fn closest_line(what: &str, wanted: &str, data: &[u8], skip: usize) -> String {
+/// The flag is true when the description holds the number of a line of the file.
+pub fn closest_line(what: &str, wanted: &str, data: &[u8], skip: usize) -> (String, bool) {
     let text = String::from_utf8_lossy(data);
     let lines: Vec<(usize, &str)> =
         text.lines().enumerate().skip(skip).map(|(index, line)| (index + 1, line)).collect();
@@ -77,19 +79,20 @@ pub fn closest_line(what: &str, wanted: &str, data: &[u8], skip: usize) -> Strin
         .map(|(index, line)| (index + 1, line))
         .collect();
     if asked.is_empty() {
-        return format!("the {what} has no non-blank line");
+        return (format!("the {what} has no non-blank line"), false);
     }
     if lines.is_empty() {
-        return "the file has no line to compare with".to_owned();
+        return ("the file has no line to compare with".to_owned(), false);
     }
     let present: HashSet<&str> = lines.iter().map(|(_, line)| *line).collect();
     let missing: Vec<(usize, &str)> =
         asked.iter().filter(|(_, ask)| !present.contains(ask)).take(MOST_LINES).copied().collect();
     if missing.is_empty() {
-        return format!(
+        let why = format!(
             "every line of the {what} is in the file, but not together as written (check the \
              order, the line breaks and the blank lines between them)"
         );
+        return (why, false);
     }
     let held: Vec<Held> = lines.iter().map(|(_, line)| Held::new(line)).collect();
     let mut have = HashMap::new();
@@ -113,23 +116,25 @@ pub fn closest_line(what: &str, wanted: &str, data: &[u8], skip: usize) -> Strin
             worst = Some((best.0, at, best.1));
         }
     }
-    let Some((score, at, index)) = worst else { return String::new() };
+    let Some((score, at, index)) = worst else { return (String::new(), false) };
     let (ask_number, ask) = missing[at];
     let (number, line) = lines[index];
     let several = asked.len() > 1;
     let who = format!("line {ask_number} of the {what} {:?}", cut(ask, 100));
     if score < SIMILAR {
-        return match several {
+        let why = match several {
             true => format!("{who} has no similar line"),
             false => "no line is close to it".to_owned(),
         };
+        return (why, false);
     }
-    let spacing = if score == 1.0 { " (only the spacing differs)" } else { "" };
+    let spacing = if held[index].flat == squash(ask) { " (only the spacing differs)" } else { "" };
     let found = format!("line {number}: {:?}{spacing}", cut(line, 100));
-    match several {
+    let why = match several {
         true => format!("{who} is closest to {found}"),
         false => format!("closest {found}"),
-    }
+    };
+    (why, true)
 }
 
 /// A line with its runs of white space made single spaces and its ends trimmed.
@@ -164,7 +169,7 @@ fn score(ask: &Asked, line: &Held, floor: f64, have: &mut HashMap<Pair, i32>) ->
     if share < SIMILAR || share < floor - TIE {
         return 0.0;
     }
-    let line = &line.pairs;
+    let line = line.pairs.get_or_init(|| pairs(&line.flat));
     have.clear();
     let (mut now, mut most) = (0, 0);
     for (index, &pair) in line.iter().enumerate() {
