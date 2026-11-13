@@ -212,8 +212,9 @@ only in review.
 
 - A project ties sections to path globs in `[[docs.rule]]` of kit.toml, as `[test.NAME] paths`
   ties test stages to paths: `section` is any REF, `paths` globs from the project root (`*`
-  within a folder, `**` across folders), and `note` an optional line `for` prints with it. As
-  an array of tables, or `rule = [{ ... }, ...]` in `[docs]`:
+  within a folder, `**` across folders, `{a,b}` either, an empty alternate included), and
+  `note` an optional line `for` prints with it. As an array of tables, or
+  `rule = [{ ... }, ...]` in `[docs]`:
 
   ```toml
   [[docs.rule]]
@@ -238,10 +239,11 @@ only in review.
   ```
 
 - `--show` prints their text, as `kit docs show` prints it, under the same limit.
-- Without `[[docs.rule]]` it says so and where they go, and exits 2; a rule whose section
-  names nothing exits 2 when one of its globs matches. When no rule applies it says so and
-  exits 0. `--json` prints `files`, `sections` (`ref`, `bytes`, `note`, `matched` with `mask`
-  and `files`) and `shown`.
+- Without `[[docs.rule]]` it prints `no [[docs.rule]] in kit.toml: this project ties no docs
+  to paths` and exits 0 before it reads the diff (`--json`: `{"rules": 0, "sections": []}`); a
+  rule whose section names nothing exits 2 when one of its globs matches. When no rule applies
+  it says so and exits 0. `--json` prints `rules` (their count), `files`, `sections` (`ref`,
+  `bytes`, `note`, `matched` with `mask` and `files`) and `shown`.
 - toolkit is its first user: each command's module brings up the docs/commands/ file that
   defines the command, which AGENTS.md says changes in the same PR.
 

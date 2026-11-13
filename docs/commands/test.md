@@ -50,7 +50,8 @@ e2e ok 95.4s runtime/kit/test/20261029-200418/e2e.log
   digits, `-` and `_`, and two names that differ only in case exit 2, since their logs would
   be one file on the Mac. `command` is a shell line, run with `sh -c` at the project root, so
   `&&`, variables and redirections work as in the scripts it replaces. `paths` are globs
-  relative to the root: `*` stays within a directory, `**` crosses them, `{a,b}` picks one.
+  relative to the root: `*` stays within a directory, `**` crosses them, `{a,b}` picks one,
+  and an empty alternate counts too (`vite{,.studio}.config.ts` takes `vite.config.ts`).
   Unlike in .gitignore, a pattern without a slash matches from the root: `*.md` takes only
   top-level files, `**/*.md` takes them all.
   Without `paths` any change picks the stage, and `paths = []` leaves it to `--all`. A change
@@ -114,6 +115,9 @@ e2e ok 95.4s runtime/kit/test/20261029-200418/e2e.log
   paths match one of them; without changes or matches it says so and exits 0, and without
   matches it records a run with no stages, so `kit pr merge` knows the diff needs none; with
   `--on` it uploads nothing and records HEAD as clean on that host, as a run there would.
+  With `--on` the files are those of the commit it uploads, read with HEAD before anything
+  else, since its merge base: uncommitted and untracked files pick no stage, and the merge
+  base is the `KIT_TEST_BASE` the stages get.
 - `--all` runs every stage. `--rerun-failed` runs the stages that failed or were skipped in the
   project's runs and have not passed since, kept in `<state>/test/<root hash>.json` (the hash
   of the project root, as `kit dev` names its files, so a sub-project keeps its own): each
@@ -152,8 +156,8 @@ e2e ok 95.4s runtime/kit/test/20261029-200418/e2e.log
   duration, the median of its last 10 full passes that ran on this machine (with `--on`, on that
   host), or `no history`; its state on this code from its newest result with its definition
   (as reuse finds it): `passed … on this code`, a pass that carries (`passed on 3f2a1c9 at …;
-  nothing under its paths changed since`), a pass on the same targets with them (`passed
-  tests/a.py at …`), `failed`, on this code or on older code, `never
+  nothing under its paths changed since`), a pass on the same targets with them, worded as a
+  run words it (`tests/a.py passed at …`), `failed`, on this code or on older code, `never
   ran on this code`, or `code unknown` when git cannot write the code; and its `targets`
   form. Under a stage a run would run come the lines of its `plan` command. With `--json`:
   `base`, `merge_base`, `files` (null without a change list), `folders` (`folder`, `files`),
@@ -190,11 +194,12 @@ e2e ok 95.4s runtime/kit/test/20261029-200418/e2e.log
   a failure as `FAILED` with that run's log. A run that gave no result of the code (cut short
   by a signal or an error in kit, or `not run`, as with busy slots) leaves the stage to this
   one, which gets what is left of the timeout after its wait. With less than 1 s or 5% of the
-  timeout left it does not start the stage, and when the stage runs out of a remainder under
-  90% of the timeout it is cut by the wait: both are `not run`, which says nothing of the code,
-  and so is a wait that runs out. A timeout with more left is a failure, as in any run. The
-  runs meet in `<state>/test/turns/`, a lock and a small result file per stage and code; files
-  older than a week go, a lock only when no run holds it.
+  timeout left it does not start the stage, and when the stage runs out of that remainder
+  after a wait of at least 5% of the timeout it is cut by the wait: both are `not run`, which
+  says nothing of the code and is not handed to runs still waiting, and so is a wait that runs
+  out. A timeout after a shorter wait is a failure, as in any run. The runs meet in `<state>/test/turns/`, a
+  lock and a small result file per stage and code; files older than a week go, a lock only
+  when no run holds it.
 - `--jobs N` runs up to N stages at once, 1 by default. A stage starts when a job is free and
   the stages it needs have passed, the first such in run order; it still waits for its weight
   of test slots, so the slots bound the run as they bound runs in other worktrees. Lines print
@@ -205,7 +210,8 @@ e2e ok 95.4s runtime/kit/test/20261029-200418/e2e.log
   with origin's default branch), in any of the repository's recorded runs of the project, adds
   `e2e ran fully 3 times on this branch since 13:10; to check a fix, pass its targets: kit test
   --stage e2e --target T`, or `once on this branch, at 13:10`. Runs on targets count for
-  neither. Neither prints with `--json`.
+  neither. Both print once the stage starts, after a wait for another kit test, so a stage
+  that takes that run's result prints neither; neither prints with `--json`.
 - `--stage NAME`, repeated for more, runs the named stages, manual ones too, with the stages
   they need, which run fully, a named stage another named stage needs too; a name kit.toml
   lacks exits 2. With `--target T`, repeated for more, each named stage runs its `targets`
@@ -311,15 +317,20 @@ e2e ok 95.4s runtime/kit/test/20261029-200418/e2e.log
   checks HEAD out in it, all within `--timeout`, prints `uploaded HEAD <sha12> to
   ALIAS:<folder>`, and runs each stage over its own ssh in the project's folder of that tree,
   its output in the local log. Output of the host's shell startup files lands in the logs too
-  and does not disturb the upload. Uncommitted changes stay here, with a warning. The repository
+  and does not disturb the upload. Uncommitted and untracked changes stay here: before
+  anything else, with `--plan` and an empty diff too, kit warns `uncommitted changes stay
+  here: commit them to test them on ALIAS` on stderr. The repository
   is a shallow copy at the real HEAD SHA, on HEAD's branch (detached when HEAD is), with
   origin's URL unless it holds a password, or a login in a URL with a scheme other than ssh,
   which may be a token. It holds HEAD and, for `--base` and origin's default branch, whichever
   resolve and also without `--changed`, their ref (`origin/main`, and `origin/HEAD` when the
-  local one points there) and every commit since their merge base with HEAD on both sides, each
-  with its whole tree; `.git/shallow` cuts the history below the merge bases and where a local
-  shallow clone ends. So `git diff origin/main...HEAD`, `git log` down to the merge base, `git
-  rev-parse HEAD` and `KIT_TEST_BASE` work there. The pack is about HEAD's tree plus what both
+  local one points there), their merge bases with HEAD (every best one, as a criss-cross
+  history has several) and every commit since that descends from them on both sides, each
+  with its whole tree; a history merged in that does not descend from
+  the merge base, an unrelated one or a branch forked before it, ships only the commits where
+  it joins. `.git/shallow` cuts the history below the merge bases, at those joins and where a
+  local shallow clone ends. So `git diff origin/main...HEAD`, `git log` down to the merge
+  base, `git rev-parse HEAD` and `KIT_TEST_BASE` work there. The pack is about HEAD's tree plus what both
   sides changed since the merge base: for acme-dashboard 315 MB, where `git archive` was 365 MB;
   a branch far behind origin's default branch also ships what the default branch changed since.
   The host's git checks HEAD out, with its own filters, so `export-ignore` and `export-subst` do
@@ -340,9 +351,9 @@ e2e ok 95.4s runtime/kit/test/20261029-200418/e2e.log
   `XDG_STATE_HOME` from the host's environment or its real HOME. `lock = "project"` runs the
   stage under `flock -w TIMEOUT` on `${TMPDIR:-/tmp}/kit-test-<hash>.lock` on the host, and a
   lock that stays busy fails it with flock's exit 1. A picked stage with `{port}`, `--on`
-  outside git and an ALIAS ssh would read as an option exit 2; no ssh exits 3. After the run kit
-  removes the folder with `rm -rf`, only a path that is absolute and ends in a `kit-test-`
-  folder; a kit killed with SIGKILL leaves the folder and its running stages on the host. The
+  outside git, a HEAD with no commit yet and an ALIAS ssh would read as an option exit 2; no
+  ssh exits 3. After the run kit removes the folder with `rm -rf`, only a path that is
+  absolute and ends in a `kit-test-` folder; a kit killed with SIGKILL leaves the folder and its running stages on the host. The
   run's record names ALIAS as its `machine`, with the tree `clean`.
 - Under a failed stage's line kit prints the first 10 lines of its log that report an error,
   found by the patterns of `kit run`, as `  LINE: text`, each cut to 200 characters. Style
@@ -358,9 +369,13 @@ e2e ok 95.4s runtime/kit/test/20261029-200418/e2e.log
   to `<state>/test/runs-<hash>.jsonl`, keyed by the repository's common git directory, so
   every worktree on the machine writes to one file, under a flock: `time` (UTC), `machine`,
   `project` (the sub-project's folder below the worktree root, empty at the top), the full
-  `head` SHA, `tree` (`clean`, or
+  `head` SHA (the commit HEAD moved to while the stages ran when that commit left the code as
+  it was, as when the tested files are committed during the run, so `kit pr merge` and
+  `--plan` count the run for it), `tree` (`clean`, or
   `dirty` with the start of `code`, or
-  `dirty, changed during the run` when HEAD or the files moved while the stages ran), `code`
+  `dirty, changed during the run` when the files changed while the stages ran, or when git
+  could not hash the tree after them, unless it could not before them either and HEAD did not
+  move), `code`
   (the git tree of the same code, above; left out for a tree that changed during the run), the
   `selection` (`pick`: `changed`, `all`, `rerun-failed`, `stage` or `unaffected`, `profile`,
   `base`), `required` (the
