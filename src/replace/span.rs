@@ -28,14 +28,11 @@ impl Needle {
     }
 
     /// How a miss of this anchor, called `what`, reads: the closest line of the file, after
-    /// `skip` lines, for a text; a regex has none. The flag is true when it holds a line number.
-    fn near(&self, what: &str, source: &str, data: &[u8], skip: usize) -> (String, bool) {
+    /// `skip` lines, for a text; a regex has none.
+    fn near(&self, what: &str, source: &str, data: &[u8], skip: usize) -> String {
         match self {
-            Needle::Text(_) => {
-                let (why, numbered) = closest_line(what, source, data, skip);
-                (format!("; {why}"), numbered)
-            }
-            Needle::Regex(_) => (String::new(), false),
+            Needle::Text(_) => format!("; {}", closest_line(what, source, data, skip)),
+            Needle::Regex(_) => String::new(),
         }
     }
 }
@@ -74,14 +71,18 @@ impl Span {
         (count, Some(text))
     }
 
-    /// Why `data` holds no span: the anchor that is not found, with the closest line. The flag
-    /// is true when the message holds a line number.
-    pub fn explain(&self, data: &[u8]) -> (String, bool) {
+    /// Whether `data` holds a span, without building the edited text.
+    pub fn found(&self, data: &[u8]) -> bool {
+        self.from.find(data, 0).is_some_and(|start| self.until.find(data, start.end).is_some())
+    }
+
+    /// Why `data` holds no span: the anchor that is not found, with the closest line.
+    pub fn explain(&self, data: &[u8]) -> String {
         let flag = if self.through { "--through" } else { "--until" };
         let quote = crate::replace::name;
         let Some(start) = self.from.find(data, 0) else {
-            let (near, numbered) = self.from.near("--from anchor", &self.from_source, data, 0);
-            return (format!("--from {} not found{near}", quote(&self.from_source)), numbered);
+            let near = self.from.near("--from anchor", &self.from_source, data, 0);
+            return format!("--from {} not found{near}", quote(&self.from_source));
         };
         let line_of = |at: usize| data[..at].iter().filter(|&&byte| byte == b'\n').count() + 1;
         // The line where the --from match ends: the anchor is searched for after it.
@@ -102,18 +103,18 @@ impl Span {
         if let Some(before) = before {
             let seen = line_of(before.start);
             let skip = if seen == line { line } else { line - 1 };
-            let lines = String::from_utf8_lossy(data).lines().count();
+            let lines = data.iter().filter(|&&byte| byte == b'\n').count()
+                + usize::from(!data.is_empty() && !data.ends_with(b"\n"));
             let near = match skip < lines {
-                true => self.until.near(&what, &self.until_source, data, skip).0,
+                true => self.until.near(&what, &self.until_source, data, skip),
                 false => String::new(),
             };
-            let why = format!(
+            return format!(
                 "{flag} {until} is found only at line {seen}, before the end of the --from match \
                  (line {line}){near}"
             );
-            return (why, true);
         }
-        let (near, _) = self.until.near(&what, &self.until_source, data, line - 1);
-        (format!("{flag} {until} not found after --from at line {line}{near}"), true)
+        let near = self.until.near(&what, &self.until_source, data, line - 1);
+        format!("{flag} {until} not found after --from at line {line}{near}")
     }
 }

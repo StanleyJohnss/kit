@@ -103,24 +103,22 @@ replacements of each pair, in order.
 
 A miss says what to fix. A text that is not found comes with the closest line of the file
 and its number, found in the text the pair ran on: the file as kit read it with the pairs
-before it applied. When those pairs changed the file and the pair's text is in the file as
-read, the message says `found in the file as read; pair N before it changed it`; otherwise a
-message with a line number ends with `(line numbers after pair 1)` or `(line numbers after
-pairs 1-N)`, since the numbers may not fit the file on disk. For an old text of several
-lines it names the old line that fits worst and its closest line; every line the file lacks is
-compared, up to the first 30 of them. Closeness is the share of
-character pairs two lines have in common after runs of white space become one space, so a
-line equal to it once runs of white space are one space reads `(only the spacing differs)`, and a line
-below 40 percent is no near miss and the message says so. A wanted line shorter than a file
-line is scored against that line's best stretch of its length, so a short text that sits in a
-longer line still shows. A `--regex` old text
-or anchor gets no closest line. A span names the anchor it did not
-find: `--from`, or `--until` or `--through` after the line where the `--from` match ends,
-whose closest line is searched from that line on; an `--until` that exists only before the
-end of the `--from` match names the last place before that end, and still gives the closest
-line after it, past the line of the match when the anchor sits on it, unless no line is left.
-An old text of blank lines
-only says it has no non-blank line.
+before it applied. When those pairs changed the file, the message ends with `(in the text
+after pair 1)` or `(in the text after pairs 1-N)`, as its line numbers may not fit the file on
+disk; when the pair's text is in the file as read, it then adds `found in the file as read;
+pair N before it changed it`, naming the first pair after which the text is gone. For an old
+text of several lines it names the old line that fits worst and its closest line; every line
+the file lacks is compared, up to the first 30 of them. Closeness is the share of character
+pairs two lines have in common after runs of white space become one space, so a line equal to
+it once runs of white space are one space reads `(only the spacing differs)`, and a line below
+40 percent is no near miss and the message says so. A wanted line shorter than a file line is
+scored against that line's best stretch of its length, so a short text that sits in a longer
+line still shows. A `--regex` old text or anchor gets no closest line. A span names the anchor
+it did not find: `--from`, or `--until` or `--through` after the line where the `--from` match
+ends, whose closest line is searched from that line on; an `--until` that exists only before
+the end of the `--from` match names the last place before that end, and still gives the
+closest line after it, past the line of the match when the anchor sits on it, unless no line
+is left. An old text of blank lines only says it has no non-blank line.
 
 ```
 $ kit replace r.rs --old 'let x = "b";' --new z

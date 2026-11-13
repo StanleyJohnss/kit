@@ -67,8 +67,7 @@ impl Held {
 /// with its number, or says that no line is close. `what` names the wanted text in the
 /// description, such as "old text" or "--from anchor". A text of several lines is compared
 /// line by line, and the description is of the line that fits worst, as that is the one to fix.
-/// The flag is true when the description holds the number of a line of the file.
-pub fn closest_line(what: &str, wanted: &str, data: &[u8], skip: usize) -> (String, bool) {
+pub fn closest_line(what: &str, wanted: &str, data: &[u8], skip: usize) -> String {
     let text = String::from_utf8_lossy(data);
     let lines: Vec<(usize, &str)> =
         text.lines().enumerate().skip(skip).map(|(index, line)| (index + 1, line)).collect();
@@ -79,25 +78,25 @@ pub fn closest_line(what: &str, wanted: &str, data: &[u8], skip: usize) -> (Stri
         .map(|(index, line)| (index + 1, line))
         .collect();
     if asked.is_empty() {
-        return (format!("the {what} has no non-blank line"), false);
+        return format!("the {what} has no non-blank line");
     }
     if lines.is_empty() {
-        return ("the file has no line to compare with".to_owned(), false);
+        return "the file has no line to compare with".to_owned();
     }
     let present: HashSet<&str> = lines.iter().map(|(_, line)| *line).collect();
     let missing: Vec<(usize, &str)> =
         asked.iter().filter(|(_, ask)| !present.contains(ask)).take(MOST_LINES).copied().collect();
     if missing.is_empty() {
-        let why = format!(
+        return format!(
             "every line of the {what} is in the file, but not together as written (check the \
              order, the line breaks and the blank lines between them)"
         );
-        return (why, false);
     }
     let held: Vec<Held> = lines.iter().map(|(_, line)| Held::new(line)).collect();
     let mut have = HashMap::new();
-    // For each line the file lacks: its score against the best line, and which line that is.
-    let mut worst: Option<(f64, usize, usize)> = None;
+    // For each line the file lacks: its score against the best line, which line that is, and
+    // the wanted line squashed.
+    let mut worst: Option<(f64, usize, usize, String)> = None;
     for (at, &(_, ask)) in missing.iter().enumerate() {
         let ask = Asked::new(ask);
         let mut best = (-1.0, 0);
@@ -112,29 +111,27 @@ pub fn closest_line(what: &str, wanted: &str, data: &[u8], skip: usize) -> (Stri
                 best = (score, index);
             }
         }
-        if worst.is_none_or(|(score, ..)| best.0 < score) {
-            worst = Some((best.0, at, best.1));
+        if worst.as_ref().is_none_or(|(score, ..)| best.0 < *score) {
+            worst = Some((best.0, at, best.1, ask.flat));
         }
     }
-    let Some((score, at, index)) = worst else { return (String::new(), false) };
+    let Some((score, at, index, flat)) = worst else { return String::new() };
     let (ask_number, ask) = missing[at];
     let (number, line) = lines[index];
     let several = asked.len() > 1;
     let who = format!("line {ask_number} of the {what} {:?}", cut(ask, 100));
     if score < SIMILAR {
-        let why = match several {
+        return match several {
             true => format!("{who} has no similar line"),
             false => "no line is close to it".to_owned(),
         };
-        return (why, false);
     }
-    let spacing = if held[index].flat == squash(ask) { " (only the spacing differs)" } else { "" };
+    let spacing = if held[index].flat == flat { " (only the spacing differs)" } else { "" };
     let found = format!("line {number}: {:?}{spacing}", cut(line, 100));
-    let why = match several {
+    match several {
         true => format!("{who} is closest to {found}"),
         false => format!("closest {found}"),
-    };
-    (why, true)
+    }
 }
 
 /// A line with its runs of white space made single spaces and its ends trimmed.

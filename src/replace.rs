@@ -1,6 +1,7 @@
 //! `kit replace`: replaces text, a regular expression or a Markdown section in files, all or
 //! nothing, without a heredoc, `sed -i` or a scratch script.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::fs::{self, File};
@@ -219,10 +220,10 @@ struct Change {
     /// it, so a failure can say which anchor or text is missing and where its closest line is.
     #[serde(skip)]
     source: Option<Vec<u8>>,
-    /// For each pair that found nothing in a kept file after the pairs before it changed the
-    /// text: its index and the text it ran on.
+    /// The pairs that found nothing in a kept file after a pair before them changed the text;
+    /// the text they ran on is rebuilt only when the run fails.
     #[serde(skip)]
-    ran_on: Vec<(usize, Vec<u8>)>,
+    missed: Vec<usize>,
     #[serde(skip)]
     stamp: Stamp,
     /// The hash of the text kit read, for a write that left the stamp as it was.
@@ -231,34 +232,38 @@ struct Change {
 }
 
 impl Change {
-    /// Why the pair at `index` found nothing in this file, judged on the text it ran on: the
-    /// text kit read with the pairs before it applied. When those pairs changed the text, a
-    /// pair whose text is in the file as read says which pairs changed it, and line numbers
-    /// are of the changed text, which the message says. None when kit kept no text or has no
-    /// more to say.
+    /// Why the pair at `index` found nothing in this file. A pair that ran after earlier pairs
+    /// changed the text is judged on the text it ran on, rebuilt from the file as read, and the
+    /// message says so; when its text is in the file as read, it also names the first pair after
+    /// which the text is gone. None when kit kept no text or has no more to say.
     fn why(&self, pairs: &[Pair], index: usize) -> Option<String> {
         let source = self.source.as_deref()?;
         let edit = &pairs[index].edit;
-        let Some((_, text)) = self.ran_on.iter().find(|(at, _)| *at == index) else {
-            return edit.why(source).map(|(why, _)| why);
-        };
-        if edit.apply(source).0 > 0 {
-            let changed: Vec<String> = (0..index)
-                .filter(|&at| self.pairs[at] > 0)
-                .map(|at| (at + 1).to_string())
-                .collect();
-            let who = if changed.len() == 1 { "pair" } else { "pairs" };
-            let changed = changed.join(", ");
-            return Some(format!(
-                "found in the file as read; {who} {changed} before it changed it"
-            ));
+        if !self.missed.contains(&index) {
+            return edit.why(source);
         }
-        let (why, numbered) = edit.why(text)?;
-        Some(match (numbered, index) {
-            (false, _) => why,
-            (true, 1) => format!("{why} (line numbers after pair 1)"),
-            (true, _) => format!("{why} (line numbers after pairs 1-{index})"),
-        })
+        let in_source = edit.found(source);
+        let mut text = Cow::Borrowed(source);
+        let mut changer = None;
+        for (at, pair) in pairs[..index].iter().enumerate() {
+            if let (_, Some(edited)) = pair.edit.apply(&text) {
+                text = Cow::Owned(edited);
+                if in_source && changer.is_none() && !edit.found(&text) {
+                    changer = Some(at + 1);
+                }
+            }
+        }
+        let after = match index {
+            1 => "pair 1".to_owned(),
+            _ => format!("pairs 1-{index}"),
+        };
+        let own = edit.why(&text).map(|why| format!("{why} (in the text after {after})"));
+        let earlier =
+            changer.map(|at| format!("found in the file as read; pair {at} before it changed it"));
+        match (own, earlier) {
+            (Some(own), Some(earlier)) => Some(format!("{own}; {earlier}")),
+            (own, earlier) => own.or(earlier),
+        }
     }
 }
 
@@ -376,16 +381,17 @@ fn replace(
         let hash = hash(&data);
         let mut counts = Vec::with_capacity(pairs.len());
         let mut text: Option<Vec<u8>> = None;
-        // A failure is explained on a named file or the first one, so only they keep the text
-        // a pair that found nothing ran on, when the pairs before it changed the file.
+        // A failure is explained on a named file or the first one, so only they note the pairs
+        // that found nothing after a pair before them changed the text.
         let keep = target.named || changes.is_empty();
-        let mut ran_on = Vec::new();
+        let (mut missed, mut changed) = (Vec::new(), false);
         for (index, pair) in pairs.iter().enumerate() {
             let now = text.as_deref().unwrap_or(&data);
             let (count, edited) = pair.edit.apply(now);
-            if count == 0 && keep && now != data.as_slice() {
-                ran_on.push((index, now.to_vec()));
+            if count == 0 && keep && changed {
+                missed.push(index);
             }
+            changed |= edited.is_some();
             counts.push(count);
             text = edited.or(text);
         }
@@ -406,7 +412,7 @@ fn replace(
             same_text,
             text,
             source,
-            ran_on,
+            missed,
             stamp,
             hash,
         });
@@ -521,8 +527,8 @@ fn mismatch(changes: &[Change], index: usize, pairs: &[Pair]) -> Option<String> 
         let path = change.path.display();
         let why = change.why(pairs, index);
         return Some(match (why, &pair.edit) {
-            (Some(why), Edit::Text { .. }) => format!("{path}: no match; {why}"),
-            (Some(why), _) => format!("{path}: {why}"),
+            (Some(why), Edit::Span(_)) => format!("{path}: {why}"),
+            (Some(why), _) => format!("{path}: no match; {why}"),
             (None, _) => format!("{path}: no match"),
         });
     }
@@ -740,9 +746,8 @@ fn texts(values: &[Given<String>], files: &[Given<PathBuf>]) -> Result<Vec<Strin
 
 impl Edit {
     /// Why this edit finds nothing in `data`: the anchor or text that is not there and its
-    /// closest line, and whether that holds a line number. None when it has no more to say
-    /// than "no match".
-    fn why(&self, data: &[u8]) -> Option<(String, bool)> {
+    /// closest line. None when it has no more to say than "no match".
+    fn why(&self, data: &[u8]) -> Option<String> {
         match self {
             Edit::Text { old, .. } => {
                 let old = String::from_utf8_lossy(old);
@@ -750,6 +755,17 @@ impl Edit {
             }
             Edit::Span(span) => Some(span.explain(data)),
             Edit::Regex { .. } | Edit::Section { .. } => None,
+        }
+    }
+
+    /// Whether this edit finds anything in `data`, without building the edited text.
+    fn found(&self, data: &[u8]) -> bool {
+        match self {
+            Edit::Text { old, .. } => memmem::find(data, old).is_some(),
+            Edit::Regex { old, .. } => old.is_match(data),
+            Edit::Span(span) => span.found(data),
+            Edit::Section { heading, .. } => std::str::from_utf8(data)
+                .is_ok_and(|text| markdown::outline(text).iter().any(|at| at.named(heading))),
         }
     }
 
@@ -1039,7 +1055,8 @@ mod tests {
         let (_, written, failure) = replace(&targets, &pairs).unwrap();
         assert!(written == Written::None);
         let message = format!("{:#}", failure.unwrap());
-        let hint = "no match; found in the file as read; pair 1 before it changed it";
+        let hint = "no match; closest line 1: \"let a = omega;\" (in the text after pair 1); \
+                    found in the file as read; pair 1 before it changed it";
         assert!(message.contains(hint), "{message}");
         assert_eq!(fs::read_to_string(&a).unwrap(), "let a = alpha;\nlet b = 1;\n");
         fs::remove_dir_all(&dir).unwrap();
