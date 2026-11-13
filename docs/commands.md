@@ -216,12 +216,19 @@ transcript study AGENTS.md describes.
 
   Stored cookies and localStorage go only to the session hosts: the browsed hosts (the
   target, the servers of `--serve` and `--compare`, every page a steps file opens) and their
-  site family, which for a host of three labels or more that is not an IP address or
-  `localhost` is its parent (the host without its first label) and every host under it, so
-  `app.example.com` takes cookies of `example.com` and `api.example.com`. On a three-label
-  public suffix such as `example.co.uk` the family is the whole suffix. A cookie goes in when
-  its domain, without the leading dot, is in that set, an origin's localStorage when its host
-  is; kit leaves out the others with one warning that counts them. Each
+  site family: the hosts that are its parent (the host without its first label) or under
+  that parent and have its registrable domain by the Public Suffix List kit carries. So
+  `app.example.com` takes cookies of `example.com` and `api.example.com`, and `example.com`
+  those of `www.example.com`, while `myapp.vercel.app`, `user.github.io` and
+  `www.amazonaws.com` share nothing with `other.vercel.app`, `github.io` or
+  `bucket.s3.amazonaws.com`. A name the list does not know falls under its last label, so
+  `a.b.localhost` takes cookies of `b.localhost`, and `app.localhost` those of
+  `x.app.localhost`. An IP address, `localhost`, a public suffix and a name with an empty
+  label stand alone. Trailing dots are set aside to find the family, but the browser keeps
+  `app.example.com.` apart from `app.example.com`, so a host joins only with the same
+  trailing dots. A cookie
+  goes in when its domain, without the leading dot, is in that set, an origin's localStorage
+  when its host is; kit leaves out the others with one warning that counts them. Each
   tab gets the cookies once, before its first page, so a cookie the site renews stays
   renewed in that tab. Within one call every new tab starts again from the file, so a site
   that rotates refresh tokens (each refresh replaces the token and revokes the old one) may

@@ -12,7 +12,8 @@ use anyhow::{Result, anyhow};
 use serde_json::{Map, Value};
 
 use super::{
-    Cookie, Engine, HTTP_ONLY_PREFIXES, SECURE_PREFIXES, cookie_problem, host_cookie, prefixed,
+    Cookie, Engine, HTTP_ONLY_PREFIXES, SECURE_PREFIXES, cookie_problem, host_cookie, loopback,
+    prefixed,
 };
 use crate::output::usage;
 
@@ -472,7 +473,9 @@ pub fn listed(cookies: &Value, engine: Engine, hosts: &[String]) -> Result<(Vec<
             let site = key.as_str().or_else(|| key["topLevelSite"].as_str());
             let site = site.and_then(|site| url::Url::parse(site).ok());
             key["hasCrossSiteAncestor"].as_bool() != Some(true)
-                && site.is_some_and(|site| site.host_str().is_some_and(|s| family(sessions(), s)))
+                && site.is_some_and(|site| {
+                    site.host_str().is_some_and(|site| sessions().any(|own| own_site(own, site)))
+                })
         });
         if !own || flag("partitionKeyOpaque") || !family(sessions(), &domain) {
             left += 1;
@@ -607,33 +610,55 @@ pub fn write(path: &Path, saved: &Saved) -> Result<()> {
     Ok(())
 }
 
-/// Whether `host` is one of the `sessions` hosts or of their site family: for a session host
-/// of three labels or more that is not an IP address or localhost, its parent (the host
-/// without its first label) and every host under the parent.
+/// Whether `host` is one of the `sessions` hosts or of their site family: a host in the family
+/// of a session host is under the session's parent (the host without its first label) and has
+/// the session's registrable domain by the Public Suffix List kit carries. A session host that
+/// is an IP address, `localhost`, a public suffix or a name with an empty label stands alone.
+/// Trailing dots are set aside to find the family, and a host belongs to it only with the same
+/// trailing dots as the session host, since the browser keeps `app.example.com.` apart from
+/// `app.example.com`.
 fn family<'a>(sessions: impl IntoIterator<Item = &'a str>, host: &str) -> bool {
     let host = host.trim_start_matches('.').to_ascii_lowercase();
     sessions.into_iter().any(|session| {
         let session = session.to_ascii_lowercase();
-        let labels = session.split('.').count();
-        let named = session.parse::<std::net::IpAddr>().is_err()
-            && !session.starts_with('[')
-            && session != "localhost";
-        let parent = (named && labels >= 3).then(|| session.split_once('.')).flatten();
-        host == session
-            || parent
-                .is_some_and(|(_, parent)| host == parent || host.ends_with(&format!(".{parent}")))
+        host == session || kin(&session, &host)
     })
 }
 
-/// Whether `url`'s host is the machine itself: localhost, a `.localhost` name or a loopback
-/// address.
-fn loopback(url: &url::Url) -> bool {
-    match url.host() {
-        Some(url::Host::Domain(host)) => host == "localhost" || host.ends_with(".localhost"),
-        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
-        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
-        None => false,
+/// Whether `host`, another lower-case host than `session`, is in its site family, as `family`
+/// says.
+fn kin(session: &str, host: &str) -> bool {
+    let (name, other) = (session.trim_end_matches('.'), host.trim_end_matches('.'));
+    if session.len() - name.len() != host.len() - other.len() || !named(name) || !named(other) {
+        return false;
     }
+    let (Some(registrable), Some((_, parent))) = (psl::domain_str(name), name.split_once('.'))
+    else {
+        return false;
+    };
+    (other == parent || other.ends_with(&format!(".{parent}")))
+        && psl::domain_str(other) == Some(registrable)
+}
+
+/// Whether `name`, a host without trailing dots, is a domain name other than `localhost` with
+/// no empty label.
+fn named(name: &str) -> bool {
+    name != "localhost"
+        && !name.split('.').any(str::is_empty)
+        && matches!(url::Host::parse(name), Ok(url::Host::Domain(_)))
+}
+
+/// Whether `site`, a partition key's top-level site, is `session`'s: the session host's
+/// registrable domain by the Public Suffix List kit carries, with the host's trailing dots, as
+/// Chromium computes a site, so a name the list does not know falls under its last two labels
+/// (`app.corp.internal` under `corp.internal`). A host the list gives no registrable domain,
+/// as an IP address, `localhost` or a public suffix, is its own site.
+fn own_site(session: &str, site: &str) -> bool {
+    let (session, site) = (session.to_ascii_lowercase(), site.to_ascii_lowercase());
+    let name = session.trim_end_matches('.');
+    let registrable = named(name).then(|| psl::domain_str(name)).flatten();
+    let registrable = registrable.map(|domain| format!("{domain}{}", &session[name.len()..]));
+    site == session || registrable == Some(site)
 }
 
 impl Auth {
@@ -689,10 +714,9 @@ impl Auth {
     }
 
     /// Whether `host` is one of the session hosts or of their site family: the run's browsed
-    /// hosts (targets, servers, the pages a steps file opens) and, for one of three labels or
-    /// more that is not an IP address or localhost, its parent (the host without its first
-    /// label) and every host under the parent. Stored cookies, localStorage and site check's
-    /// HTTP rules all follow it.
+    /// hosts (targets, servers, the pages a steps file opens) and, as `family` says, the hosts
+    /// under each one's parent that share its registrable domain. Stored cookies,
+    /// localStorage and site check's HTTP rules all follow it.
     pub fn bound(&self, host: &str) -> bool {
         let targets = self.targets.iter().filter_map(|target| target.host_str());
         family(targets.chain(self.opened.iter().map(String::as_str)), host)
@@ -739,7 +763,7 @@ impl Auth {
             .map(|target| target.origin().ascii_serialization())
             .collect();
         let opened = ports.iter().chain(&self.opened_origins).any(|opened| opened == origin);
-        if !loopback(&url) || ports.is_empty() || opened {
+        if !url.host().is_some_and(|host| loopback(&host)) || ports.is_empty() || opened {
             return Some(origin.to_owned());
         }
         let stored = self
@@ -976,5 +1000,15 @@ mod tests {
         std::fs::write(&magic, r#"{"sid": "v"}"#).unwrap();
         assert!(read(&Flag { auth: Some(magic) }).is_err());
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_site_family_stops_at_the_public_suffix() {
+        assert!(family(["app.example.com"], "api.example.com"));
+        assert!(!family(["myapp.vercel.app"], "other.vercel.app"));
+        assert!(!family(["myapp.vercel.app."], "other.vercel.app."));
+        assert!(!family(["www.amazonaws.com"], "bucket.s3.amazonaws.com"));
+        assert!(!own_site("myapp.vercel.app..", "vercel.app.."));
+        assert!(own_site("app.corp.internal", "corp.internal"));
     }
 }
