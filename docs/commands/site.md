@@ -183,7 +183,10 @@ kit: problems on 4 of 22 pages
 - `script: TEXT` and `script error: …`: what `[site] script` found, below;
 - `WIDTH ERROR`: the visit at that width failed, and the page's other widths are skipped. The
   error says why: `URL did not load in Ns` when the page did not open within `--timeout`,
-  `URL stopped answering in Ns` when the tab hung before it, `opening URL: net::ERR_...`, `the page reloaded during each of 3 attempts`, or
+  `URL: the page stopped answering: no answer in Ns` or `opening URL: the page stopped
+  answering: no answer in Ns` when the tab hung while it opened (the same with `the call did
+  not finish in Ns, though the page still answers` when it was only slow),
+  `opening URL: net::ERR_...`, `the page reloaded during each of 3 attempts`, or
   `script failed: ...` when a check's script threw.
 
 After the pages, kit asks TARGET for `/kit-no-such-page-` and 8 random hex digits, which must
@@ -218,7 +221,8 @@ text, as `kit probe` tells it, are left out. Unlike `kit probe`, they do not
 enter shadow roots. A user name and password in TARGET reach the browser and stay out of the
 output. Each problem prints once per page, 20 at most, and a page without problems prints
 `no problems`. Warnings (a busy network, fonts still loading, a page that stopped answering
-after the checks, so that a reload could not be ruled out) print as `warning:` lines and
+after the checks, or whose call there did not finish though the page still answers, so that a
+reload could not be ruled out) print as `warning:` lines and
 leave the exit code alone. Problems on any page exit 1. `--json` prints an array with one
 object per page: `url`, `status`, `problems`, `warnings`, when there are any `notes`, and
 for a `[[site.expect]]` rule `rule: true` and, other than GET, its `method`; `status` is
@@ -231,9 +235,10 @@ bounds the browser slot, each sitemap and each page load.
 `--jobs N` checks up to N views (a page at a width) at once, each in a tab under a browser slot
 of its own, as `kit shot` does: 4 by default, 1 with `[page] setup`, whose page may change what
 another view sees. The output is that of `--jobs 1`, which checks them in order: the widths of a
-page after its error are not loaded, or, when already under way, left out with any mistake of
-the run they met, and a mistake of the run at a width `--jobs 1` reaches, such as a setting the
-browser refuses, starts no more views and exits 2.
+page after its error are not loaded, or, when already under way, stopped with their tabs closed
+and left out with any mistake of the run they met, and a mistake of the run at a width
+`--jobs 1` reaches, such as a setting the browser refuses, starts no more views, stops those
+under way and exits 2.
 
 `--live URL` takes an `https://` URL and checks the site as search engines and link previews
 meet it, with plain HTTP requests and no browser, as `Mozilla/5.0 (compatible; kit/VERSION)`.

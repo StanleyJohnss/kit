@@ -274,11 +274,17 @@ transcript study AGENTS.md describes.
   event, gets what is left of the deadline of the part of the visit that makes it: the load,
   the work after it (captures, checks, scripts), each `--timeout` long, or a step with its own
   limit; while kit sets up a fresh tab, before its page opens, 10 seconds. A call gets at least
-  `--timeout` held between 5 and 10 seconds, plus 1 second, so a page whose renderer hangs
-  costs a command little more than its `--timeout`. A call that runs out fails: with `the call
+  `--timeout`, and no less than 5 seconds, plus 1 second, so a page whose renderer hangs costs
+  a command little more than its `--timeout`, or twice it when the hang comes after work that
+  overran its deadline. A call that runs out fails: with `the call
   did not finish in Ns, though the page still answers` when the page answers a trivial script
   within 1 more second, and otherwise with `the page stopped answering: no answer in Ns`, which
-  every later call to that tab repeats at once.
+  every later call to that tab repeats at once. After a call that ran out on a page that still
+  answers, kit undoes what it may have left (keys and the mouse button let go, a touch lifted,
+  request interception turned off). Each of those calls gets up to `--timeout`, and no less
+  than 5 seconds, plus 1 second again, and 1 more second for the trivial script when it runs
+  out; turning WebKit's interception back off gets a fixed 10 seconds, and taking back a
+  script WebKit added to only some of its targets 2 seconds.
 - Idle shutdown: a command holds a shared flock on `<state>/browser/<hash>/use.lock` while it
   is connected and sets the file's time when it lets go. The keeper checks every second; when
   nobody holds that lock or `launch.lock` and the file's time is `KIT_BROWSER_IDLE` seconds
