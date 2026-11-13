@@ -200,6 +200,15 @@ pub fn key_events(combo: &Combo) -> Vec<KeyEvent> {
     events
 }
 
+/// The events of `key_events` that let go what the events up to `failed`, which failed and may
+/// have landed anyway, pressed: each key down so far comes up, a failed key up is sent again,
+/// in the order `key_events` lets them go. The ups follow the downs in reverse, so these are
+/// the last ones.
+pub fn releases(events: &[KeyEvent], failed: usize) -> &[KeyEvent] {
+    let left = (failed + 1).min(events.len().saturating_sub(failed));
+    &events[events.len() - left..]
+}
+
 /// The key Shift makes of a letter or a symbol on a US keyboard: `a` gives `A`, `1` gives `!`.
 fn shifted(key: &'static KeyDefinition) -> &'static KeyDefinition {
     const PLAIN: &str = "`1234567890-=[]\\;',./";

@@ -719,6 +719,25 @@ pub struct Shown {
     pub document: String,
 }
 
+/// Why `Page::shown` gives no document.
+pub enum Unshown {
+    /// The page did not answer in the time its bound gives the call, or shows no document yet:
+    /// the bound's text, which tells a slow call from a page that stopped answering.
+    Silent(String),
+    /// The call failed otherwise.
+    Failed(Stop),
+}
+
+impl Unshown {
+    /// The error of an open of `load` whose page did not tell its document.
+    fn stop(self, load: &Load) -> Stop {
+        match self {
+            Unshown::Silent(why) => Stop::Failed(anyhow!("{}: {why}", load.bare_url())),
+            Unshown::Failed(stop) => stop,
+        }
+    }
+}
+
 /// A rectangle of the page in CSS pixels, from its top left corner.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Clip {
@@ -779,9 +798,7 @@ impl Page {
     pub async fn shut(&self, browser: Browser<'_>) {
         self.shut.set(true);
         match (&self.driver, browser) {
-            (Driver::Chromium(tab), Browser::Chromium(browser)) => {
-                browser.close_tab(tab.page.clone(), tab.context.clone()).await
-            }
+            (Driver::Chromium(tab), Browser::Chromium(browser)) => tab.close(browser).await,
             (Driver::Webkit(tab), _) => tab.clone().close().await,
             (Driver::Chromium(_), Browser::Webkit(_)) => {}
         }
@@ -846,12 +863,14 @@ impl Page {
         }
     }
 
-    /// The main frame's document, or None when the page does not answer in the time its bound
-    /// gives the call; a hung page is broken then.
-    pub async fn shown(&self) -> Option<Result<Shown, Stop>> {
+    /// The main frame's document, or why the page did not tell it in the time its bound gives
+    /// the call; a hung page is broken then.
+    pub async fn shown(&self) -> Result<Shown, Unshown> {
         match &self.driver {
             Driver::Chromium(tab) => tab.shown().await,
-            Driver::Webkit(tab) => tab.shown(),
+            Driver::Webkit(tab) => {
+                tab.shown().ok_or_else(|| Unshown::Silent("WebKit showed no document".into()))
+            }
         }
     }
 
@@ -910,7 +929,7 @@ impl Page {
         };
         let (at, screen) = tab.placed(at).await?;
         tab.mouse(Kind::MouseMoved, at, false).await?;
-        tab.mouse(Kind::MousePressed, at, true).await?;
+        tab.press_mouse(at).await?;
         Ok((at, screen))
     }
 
@@ -1285,7 +1304,7 @@ impl Prelude {
         // A target that differs from the page shown only by its #fragment is opened anew, so
         // it reflects the setup rather than keeping the setup page's document.
         if !self.entries.is_empty() {
-            let shown = page.shown().await.and_then(Result::ok);
+            let shown = page.shown().await.ok();
             if shown.is_some_and(|shown| same_document(&shown.url, &self.target)) {
                 page.goto("about:blank", deadline).await.map_err(Stop::Failed)?;
             }
@@ -1316,13 +1335,9 @@ async fn settled(page: &Page, watch: &Watch, deadline: Instant) -> Result<i32, S
         match evaluate::<i32>(page, STATUS.into()).await {
             // The frame may show a new document before its events reach kit.
             Ok(status) if watch.pending().is_none() => {
-                let asked = Instant::now();
-                let Some(shown) = page.shown().await else {
-                    let (url, seconds) = (watch.load.bare_url(), asked.elapsed().as_secs());
-                    return Err(Stop::Failed(anyhow!("{url} stopped answering in {seconds}s")));
-                };
+                let shown = page.shown().await.map_err(|unshown| unshown.stop(&watch.load))?;
                 let document = watch.document.lock().unwrap().0.clone();
-                if Some(shown?.document) == document {
+                if Some(shown.document) == document {
                     return Ok(status);
                 }
             }
@@ -1407,12 +1422,7 @@ async fn open_with<T>(
     page.set_cookies(&cookies).await.map_err(Stop::Failed)?;
     // A URL that differs from the shown one only by its #fragment stays in the same document,
     // which sends no lifecycle events and is ready already.
-    let asked = Instant::now();
-    let Some(shown) = page.shown().await else {
-        let (url, seconds) = (load.bare_url(), asked.elapsed().as_secs());
-        return Err(Stop::Failed(anyhow!("{url} stopped answering in {seconds}s")));
-    };
-    let shown = shown?;
+    let shown = page.shown().await.map_err(|unshown| unshown.stop(load))?;
     let same_document = same_document(&shown.url, &load.url);
     // The navigation below is the first document request after these.
     let seen = net.lock().unwrap().requested();
@@ -1468,15 +1478,15 @@ async fn open_with<T>(
     // The document the frame shows now decides whether a reload replaced the one that went
     // idle; a step may have failed on the new one. The events may still be on their way.
     let reloaded = match page.shown().await {
-        Some(Ok(shown)) => {
+        Ok(shown) => {
             let document = watch.document.lock().unwrap().0.clone();
             document != Some(shown.document)
         }
         // A step that failed says more than this.
-        Some(Err(stop)) => return Err(value.err().unwrap_or(stop)),
+        Err(Unshown::Failed(stop)) => return Err(value.err().unwrap_or(stop)),
         // A renderer that hangs after the work keeps what the work measured, unless the
         // events already showed another document.
-        None => {
+        Err(Unshown::Silent(_)) => {
             let reloaded = watch.pending().is_some();
             if !reloaded && value.is_ok() {
                 watch.warnings.lock().unwrap().push(

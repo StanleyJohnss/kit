@@ -41,6 +41,9 @@ impl Tab {
         &self,
         paused: UnboundedSender<Paused>,
     ) -> Result<(Answers, Listening), Stop> {
+        if let Some(why) = self.bound.broken() {
+            return Err(Stop::Failed(anyhow!(why)));
+        }
         let mut events = self.events();
         let proxy = self.proxy()?.to_owned();
         // The targets whose setup kit built before get the calls here, until none is left;
@@ -62,10 +65,14 @@ impl Tab {
                 .flat_map(|target| (0..3).map(move |index| (target.clone(), index)))
                 .collect();
             done.extend(targets);
-            let deadline = self.deadline();
+            let (started, deadline) = (Instant::now(), self.deadline());
             let (taken, failed) = self.turn(&proxy, &calls, true, deadline).await;
             took.extend(taken);
-            let Some(error) = failed else { continue };
+            let Some(mut error) = failed else { continue };
+            // A call that ran out tells a slow page from a hung one, as `bounded` does.
+            if Instant::now() >= deadline || super::target::timed_out(&error) {
+                error = anyhow!(self.bound.ran_out(started, self.ping()).await);
+            }
             // Undoing the calls WebKit took sends on the requests interception paused
             // meanwhile; when that fails too, requests may wait with nothing to answer them,
             // so the page ends.

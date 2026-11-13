@@ -272,8 +272,9 @@ transcript study AGENTS.md describes.
   event, gets what is left of the deadline of the part of the visit that makes it: the load,
   the work after it (captures, checks, scripts), each `--timeout` long, or a step with its own
   limit; while kit sets up a fresh tab, before its page opens, 10 seconds. A call gets at least
-  `--timeout` held between 5 and 10 seconds, plus 1 second, so a page whose renderer hangs
-  costs a command little more than its `--timeout`. A call that runs out fails: with `the call
+  `--timeout`, and no less than 5 seconds, plus 1 second, so a page whose renderer hangs costs
+  a command little more than its `--timeout`, or twice it when the hang comes after work that
+  overran its deadline. A call that runs out fails: with `the call
   did not finish in Ns, though the page still answers` when the page answers a trivial script
   within 1 more second, and otherwise with `the page stopped answering: no answer in Ns`, which
   every later call to that tab repeats at once.

@@ -55,7 +55,7 @@ use super::bound::Bound;
 use super::input::{self, Combo, KeyKind};
 use super::net::{Event, Listening, Net};
 use super::route::{Paused, Preflight, Reply};
-use super::{Area, Clip, Cookie, Engine, Grab, Setup, Shown, Stop};
+use super::{Area, Clip, Cookie, Engine, Grab, Setup, Shown, Stop, Unshown};
 use crate::browser::{self, View};
 use crate::output::usage;
 use crate::tools;
@@ -91,7 +91,7 @@ fn refused<T>(set: Result<T, CdpError>, sign: &str, from: &str, value: &str) -> 
 /// A page and the browser context that only it uses.
 pub struct Tab {
     pub(super) page: Page,
-    pub(super) context: BrowserContextId,
+    context: BrowserContextId,
     /// The frame the tab's scripts and input go to while a step scoped to one runs.
     frame: Mutex<Option<Frame>>,
     /// The time each call to the page gets, shared with its `page::Page`.
@@ -439,8 +439,8 @@ impl Tab {
         Ok(())
     }
 
-    pub async fn close(self, browser: &browser::Browser) {
-        browser.close_tab(self.page, self.context).await;
+    pub async fn close(&self, browser: &browser::Browser) {
+        browser.close_tab(self.page.clone(), self.context.clone()).await;
     }
 
     /// Sets the page's viewport, screen and device pixel ratio to the view's.
@@ -500,8 +500,18 @@ impl Tab {
     /// Clicks the left button at a point of the visual viewport.
     pub async fn click(&self, x: f64, y: f64) -> Result<(), Stop> {
         self.mouse(DispatchMouseEventType::MouseMoved, [x, y], false).await?;
-        self.mouse(DispatchMouseEventType::MousePressed, [x, y], true).await?;
+        self.press_mouse([x, y]).await?;
         self.mouse(DispatchMouseEventType::MouseReleased, [x, y], false).await
+    }
+
+    /// Presses the left button at a point of the visual viewport. A press that fails, which
+    /// the bound may cut after it landed, is followed by a release there.
+    pub async fn press_mouse(&self, at: [f64; 2]) -> Result<(), Stop> {
+        let pressed = self.mouse(DispatchMouseEventType::MousePressed, at, true).await;
+        if pressed.is_err() {
+            let _ = self.mouse(DispatchMouseEventType::MouseReleased, at, false).await;
+        }
+        pressed
     }
 
     /// Moves the mouse to a point of the visual viewport.
@@ -517,33 +527,45 @@ impl Tab {
 
     /// Sends `combo`'s key events.
     pub async fn press(&self, combo: &Combo) -> Result<(), Stop> {
-        for event in input::key_events(combo) {
-            let kind = match event.kind {
-                KeyKind::RawDown => DispatchKeyEventType::RawKeyDown,
-                KeyKind::Down => DispatchKeyEventType::KeyDown,
-                KeyKind::Up => DispatchKeyEventType::KeyUp,
-            };
-            let key = event.key;
-            let mut params = DispatchKeyEventParams::builder()
-                .r#type(kind)
-                .key(key.key)
-                .code(key.code)
-                .windows_virtual_key_code(key.key_code)
-                .native_virtual_key_code(key.key_code)
-                .modifiers(event.modifiers.cdp());
-            if let Some(text) = event.text {
-                params = params.text(text);
+        let events = input::key_events(combo);
+        for (index, event) in events.iter().enumerate() {
+            if let Err(stop) = self.key_event(event).await {
+                // A key down the bound cut may have landed: its key comes up again.
+                for release in input::releases(&events, index) {
+                    let _ = self.key_event(release).await;
+                }
+                return Err(stop);
             }
-            // Chromium takes the commands without the colon and inserts text by the key itself.
-            let commands = event.commands.iter().filter(|command| !command.starts_with("insert"));
-            let commands: Vec<&str> =
-                commands.map(|command| command.trim_end_matches(':')).collect();
-            if !commands.is_empty() {
-                params = params.commands(commands);
-            }
-            let params = params.build().map_err(|error| Stop::Failed(anyhow!(error)))?;
-            self.execute(params).await?;
         }
+        Ok(())
+    }
+
+    /// Sends one key event.
+    async fn key_event(&self, event: &input::KeyEvent) -> Result<(), Stop> {
+        let kind = match event.kind {
+            KeyKind::RawDown => DispatchKeyEventType::RawKeyDown,
+            KeyKind::Down => DispatchKeyEventType::KeyDown,
+            KeyKind::Up => DispatchKeyEventType::KeyUp,
+        };
+        let key = event.key;
+        let mut params = DispatchKeyEventParams::builder()
+            .r#type(kind)
+            .key(key.key)
+            .code(key.code)
+            .windows_virtual_key_code(key.key_code)
+            .native_virtual_key_code(key.key_code)
+            .modifiers(event.modifiers.cdp());
+        if let Some(text) = event.text {
+            params = params.text(text);
+        }
+        // Chromium takes the commands without the colon and inserts text by the key itself.
+        let commands = event.commands.iter().filter(|command| !command.starts_with("insert"));
+        let commands: Vec<&str> = commands.map(|command| command.trim_end_matches(':')).collect();
+        if !commands.is_empty() {
+            params = params.commands(commands);
+        }
+        let params = params.build().map_err(|error| Stop::Failed(anyhow!(error)))?;
+        self.execute(params).await?;
         Ok(())
     }
 
@@ -607,8 +629,8 @@ impl Tab {
                         return Err(Stop::Failed(anyhow!("the page started a drag Chromium kept")));
                     };
                     // Chromium holds the drag now: a DragEnter cut short is cancelled below.
-                    data = Some(event.data.clone());
-                    self.drag_event(DispatchDragEventType::DragEnter, at, &event.data).await?;
+                    let held = data.insert(event.data.clone());
+                    self.drag_event(DispatchDragEventType::DragEnter, at, held).await?;
                 }
                 match end.take() {
                     Some(end) => to = end().await?,
@@ -652,12 +674,19 @@ impl Tab {
             modifiers: None,
             timestamp: None,
         };
-        self.execute(touch(DispatchTouchEventType::TouchStart, from)).await?;
-        for at in moves(from, to) {
-            tokio::time::sleep(Duration::from_millis(16)).await;
-            self.execute(touch(DispatchTouchEventType::TouchMove, at)).await?;
-        }
-        self.execute(TouchEnd { r#type: "touchEnd", touch_points: [] }).await?;
+        let moved = async {
+            self.execute(touch(DispatchTouchEventType::TouchStart, from)).await?;
+            for at in moves(from, to) {
+                tokio::time::sleep(Duration::from_millis(16)).await;
+                self.execute(touch(DispatchTouchEventType::TouchMove, at)).await?;
+            }
+            Ok::<_, CdpError>(())
+        };
+        // A touch start the bound cut may have landed: the finger lifts all the same.
+        let moved = moved.await;
+        let lifted = self.execute(TouchEnd { r#type: "touchEnd", touch_points: [] }).await;
+        moved?;
+        lifted?;
         Ok(())
     }
 
@@ -733,10 +762,25 @@ impl Tab {
     }
 
     /// Adds a script that runs before the page's own in every later document of the tab, and
-    /// returns its id for `remove_script`.
+    /// returns its id for `remove_script`. The call goes on past a bound that cuts it, so a
+    /// script Chromium adds after kit gave up on it is removed again.
     pub async fn add_script(&self, source: String) -> Result<String> {
-        let params = AddScriptToEvaluateOnNewDocumentParams::new(source);
-        let reply = self.execute(params).await?;
+        if let Some(why) = self.bound.broken() {
+            return Err(anyhow!(why));
+        }
+        let (answer, answered) = tokio::sync::oneshot::channel();
+        let page = self.page.clone();
+        tokio::spawn(async move {
+            let added = page.execute(AddScriptToEvaluateOnNewDocumentParams::new(source)).await;
+            if let Err(Ok(reply)) = answer.send(added) {
+                let id = reply.result.identifier.clone();
+                let _ = page.execute(RemoveScriptToEvaluateOnNewDocumentParams::new(id)).await;
+            }
+        });
+        let added = async |_| {
+            answered.await.unwrap_or_else(|_| Err(CdpError::msg("the call ended unanswered")))
+        };
+        let reply = self.bound.run(added, timed_out, ping(&self.page), CdpError::msg).await?;
         Ok(reply.result.identifier.inner().clone())
     }
 
@@ -756,22 +800,22 @@ impl Tab {
             Ok(Ok(_) | Err(CdpError::Timeout)) | Err(_) => Ok(()),
             Ok(Err(error)) => Err(error),
         };
-        Ok(self.bound.run(go, ping(&self.page), CdpError::msg).await?)
+        Ok(self.bound.run(go, timed_out, ping(&self.page), CdpError::msg).await?)
     }
 
-    /// The main frame's document, or None when the page does not answer in the time its bound
-    /// gives the call.
-    pub async fn shown(&self) -> Option<Result<Shown, Stop>> {
+    /// The main frame's document, or why the page did not tell it in the time its bound gives
+    /// the call.
+    pub async fn shown(&self) -> Result<Shown, Unshown> {
         match self.execute(GetFrameTreeParams::default()).await {
             Ok(reply) => {
                 let frame = reply.result.frame_tree.frame;
                 let fragment = frame.url_fragment.as_deref().unwrap_or_default();
                 let url = format!("{}{fragment}", frame.url);
-                Some(Ok(Shown { url, document: frame.loader_id.inner().clone() }))
+                Ok(Shown { url, document: frame.loader_id.inner().clone() })
             }
             // The bound's error comes as a ChromeMessage (`execute`).
-            Err(CdpError::Timeout | CdpError::ChromeMessage(_)) => None,
-            Err(error) => Some(Err(error.into())),
+            Err(CdpError::ChromeMessage(why)) => Err(Unshown::Silent(why)),
+            Err(error) => Err(Unshown::Failed(error.into())),
         }
     }
 
@@ -949,16 +993,26 @@ impl Tab {
 
     /// Pauses every request of the page, after turning its cache off as Playwright does while
     /// routes are on, so cached requests reach the routes too, and reports each to `paused`
-    /// until the returned task stops.
+    /// until the returned task stops. A setup that fails turns both off again.
     pub async fn intercept(
         &self,
         paused: UnboundedSender<Paused>,
     ) -> Result<(Answers, Listening), Stop> {
         let mut events = self.page.event_listener::<EventRequestPaused>().await?;
-        self.execute(SetCacheDisabledParams::new(true)).await?;
         let pattern =
             RequestPattern::builder().url_pattern("*").request_stage(RequestStage::Request);
-        self.execute(fetch::EnableParams::builder().pattern(pattern.build()).build()).await?;
+        let enable = fetch::EnableParams::builder().pattern(pattern.build()).build();
+        let enabled = match self.execute(SetCacheDisabledParams::new(true)).await {
+            Ok(_) => self.execute(enable).await.map(drop),
+            Err(error) => Err(error),
+        };
+        // A call the bound cut may have landed, and requests would then pause with nothing to
+        // answer them.
+        if let Err(error) = enabled {
+            let _ = self.execute(fetch::DisableParams::default()).await;
+            let _ = self.execute(SetCacheDisabledParams::new(false)).await;
+            return Err(error.into());
+        }
         let task = tokio::spawn(async move {
             while let Some(event) = events.next().await {
                 let fragment = event.request.url_fragment.as_deref().unwrap_or_default();
@@ -1046,7 +1100,13 @@ async fn execute<T: Command>(
     bound: &Bound,
     command: T,
 ) -> Result<CommandResponse<T::Response>, CdpError> {
-    bound.run(async |_| page.execute(command).await, ping(page), CdpError::msg).await
+    bound.run(async |_| page.execute(command).await, timed_out, ping(page), CdpError::msg).await
+}
+
+/// Whether chromiumoxide gave up waiting for Chromium's answer, as it does after its own
+/// request timeout, which may come before the bound's end.
+fn timed_out(error: &CdpError) -> bool {
+    matches!(error, CdpError::Timeout)
 }
 
 /// Whether `page` answers a trivial script, with an error too, before chromiumoxide gives up.
