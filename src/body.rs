@@ -2,15 +2,13 @@
 //! picked by heading, under a byte limit that ends at a line, with a last line that says what
 //! is left and how to print it, as `kit docs show` does.
 
-use std::path::Path;
-
 use percent_encoding::percent_decode_str;
 
 use crate::Ctx;
-use crate::docs::{LIMIT, anchor_at, size, titled};
+use crate::docs::{LIMIT, anchor_at, heading_ref, size, titled};
 use crate::markdown::Heading;
 use crate::output::usage;
-use crate::project::Project;
+use crate::project;
 use crate::shell::word;
 
 /// How many unshown headings the last line names, and gives a flag each in its command.
@@ -73,16 +71,14 @@ pub fn pick(headings: &[Heading], wanted: &[String], who: &str) -> anyhow::Resul
 /// at that level, `Title` at any, in any case, or `#anchor`.
 fn find(headings: &[Heading], raw: &str) -> anyhow::Result<Option<usize>> {
     let text = raw.trim();
-    let hashes = text.bytes().take_while(|&byte| byte == b'#').count();
-    let marked = hashes >= 2 || (hashes == 1 && text[1..].starts_with([' ', '\t']));
-    let (title, level) = match marked {
-        true => (text[hashes..].trim(), Some(hashes)),
-        false => (text, None),
-    };
+    let marked = heading_ref(text);
+    let (title, level) = marked.map_or((text, None), |(title, level)| (title, Some(level)));
     if title.is_empty() {
         return Err(usage(format!("--section {raw:?}: no heading text")));
     }
-    if !marked && let Some(anchor) = text.strip_prefix('#') {
+    if marked.is_none()
+        && let Some(anchor) = text.strip_prefix('#')
+    {
         if anchor.is_empty() {
             return Err(usage(format!("--section {raw:?}: no anchor after the #")));
         }
@@ -125,10 +121,9 @@ fn spec(headings: &[Heading], heading: &Heading) -> Option<String> {
 /// directory's own project is another.
 pub fn project_flag(ctx: &Ctx) -> Option<String> {
     let project = ctx.project.as_ref()?;
-    let real = |path: &Path| path.canonicalize().unwrap_or_else(|_| path.to_owned());
     let cwd = std::env::current_dir().ok()?;
-    let here = Project::find(&cwd).map(|found| real(&found.root));
-    (here != Some(real(&project.root)))
+    // Found from the current directory, so a rerun finds it again: no git call needed.
+    (ctx.start != cwd && project::elsewhere(&project.root, &cwd))
         .then(|| format!("--project {}", word(&project.root.to_string_lossy())))
 }
 

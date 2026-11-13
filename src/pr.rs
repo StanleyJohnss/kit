@@ -282,7 +282,8 @@ pub fn run(ctx: &Ctx, command: Command) -> Result<()> {
             };
             let comments = if with_comments { comments(&repo, pr.number)? } else { Vec::new() };
             let description = pr.body.as_deref().unwrap_or_default().trim_end();
-            let headings = markdown::outline(description);
+            // Only a printed body needs its headings.
+            let headings = if with_body { markdown::outline(description) } else { Vec::new() };
             let picks = match select.section.is_empty() {
                 true => None,
                 false => Some(body::pick(&headings, &select.section, &format!("#{}", pr.number))?),

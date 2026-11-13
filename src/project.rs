@@ -192,6 +192,13 @@ pub fn absolute(path: &Path) -> PathBuf {
     folded
 }
 
+/// Whether the project around `cwd` is another than the one at `root`, so that a command rerun
+/// from `cwd` needs `--project`.
+pub fn elsewhere(root: &Path, cwd: &Path) -> bool {
+    let real = |path: &Path| path.canonicalize().unwrap_or_else(|_| path.to_owned());
+    Project::find(cwd).map(|found| real(&found.root)) != Some(real(root))
+}
+
 /// The folders that hold projects besides the current directory's: `--project NAME` finds
 /// `NAME` in each of them, under the home directory.
 const PROJECT_HOMES: [&str; 2] = ["dev", "Documents/Codex"];

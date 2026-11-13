@@ -336,9 +336,7 @@ fn command(docs: &Docs, no_sub: bool, refs: &[String]) -> String {
     if docs.limit != LIMIT {
         words.push(format!("--max-bytes {}", docs.limit));
     }
-    let real = |path: &std::path::Path| path.canonicalize().unwrap_or_else(|_| path.to_owned());
-    let here = crate::project::Project::find(&docs.cwd).map(|project| real(&project.root));
-    if here != Some(real(&docs.root)) {
+    if crate::project::elsewhere(&docs.root, &docs.cwd) {
         words.push(format!("--project {}", quote(&docs.root.to_string_lossy())));
     }
     words.join(" ")
