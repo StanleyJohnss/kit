@@ -240,9 +240,10 @@ transcript study AGENTS.md describes.
   text, `--json`, errors or warnings. A FILE inside a git repository that git does not
   ignore exits 2, and so does one kit cannot ask git about (a broken `.git`, dubious
   ownership, a name that is not UTF-8); without git it exits 3. kit asks git in the file's
-  folder, across filesystems and without the `GIT_DIR`, `GIT_WORK_TREE`, `GIT_INDEX_FILE`
-  and `GIT_CEILING_DIRECTORIES` of its environment, and only git's "not a git repository"
-  lets a file through unasked. Keep it in `runtime/` or the job's tmp folder. A loopback
+  folder, across filesystems and without the variables of its environment that point git at
+  a repository (`GIT_DIR`, `GIT_WORK_TREE`, `GIT_INDEX_FILE`, `GIT_COMMON_DIR`…) or stop
+  its search (`GIT_CEILING_DIRECTORIES`); `GIT_CONFIG_*` settings still apply. Only git's
+  "not a git repository" lets a file through unasked. Keep it in `runtime/` or the job's tmp folder. A loopback
   origin's localStorage that no target or step opens goes to the one loopback target of the same
   host at another port, as a `--serve` run takes a free port; with several, kit leaves it
   out with a warning. A `save-auth` step of `kit shot --steps --save-auth` writes the

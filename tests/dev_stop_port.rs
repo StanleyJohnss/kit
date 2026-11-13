@@ -5,6 +5,7 @@
 use std::io::{Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
 use std::os::unix::process::CommandExt;
+use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -22,8 +23,27 @@ struct Run {
     down: bool,
 }
 
+/// Kills the shell's process group, the server in it too, and removes the test's folder when
+/// the test ends, also when it fails before the stop or the stop fails. `group` is set only
+/// while the shell is not reaped, so its pid, the group's id, cannot belong to another process.
+struct Cleanup {
+    group: Option<i32>,
+    dir: PathBuf,
+}
+
+impl Drop for Cleanup {
+    fn drop(&mut self) {
+        if let Some(group) = self.group {
+            // SAFETY: killpg has no memory effects; a group that is gone gives ESRCH.
+            unsafe { libc::killpg(group, libc::SIGKILL) };
+        }
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
 fn in_shell(name: &str, serve: &str, script: &str) -> Run {
     let dir = std::env::temp_dir().join(format!("kit-{name}-{}", std::process::id()));
+    let mut cleanup = Cleanup { group: None, dir: dir.clone() };
     std::fs::create_dir_all(dir.join("site")).unwrap();
     let port = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap().local_addr().unwrap().port();
     // The shell is the leader of a group of its own, and the server joins it.
@@ -40,6 +60,7 @@ fn in_shell(name: &str, serve: &str, script: &str) -> Run {
         .stdout(Stdio::piped())
         .spawn()
         .unwrap();
+    cleanup.group = Some(shell.id() as i32);
     let until = Instant::now() + Duration::from_secs(20);
     while !listening(port) && Instant::now() < until {
         std::thread::sleep(Duration::from_millis(50));
@@ -48,9 +69,12 @@ fn in_shell(name: &str, serve: &str, script: &str) -> Run {
     shell.stdin.take().unwrap().write_all(b"go\n").unwrap();
     let mut out = String::new();
     shell.stdout.take().unwrap().read_to_string(&mut out).unwrap();
-    shell.wait().unwrap();
     let down = !listening(port);
-    std::fs::remove_dir_all(&dir).unwrap();
+    // The group goes before the shell is reaped, while its id still names it.
+    // SAFETY: killpg has no memory effects; a group that is gone gives ESRCH.
+    unsafe { libc::killpg(shell.id() as i32, libc::SIGKILL) };
+    cleanup.group = None;
+    shell.wait().unwrap();
     Run { out, up, down }
 }
 

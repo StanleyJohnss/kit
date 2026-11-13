@@ -310,7 +310,7 @@ pub fn words(text: &str) -> String {
 }
 
 /// The trimmed output of a git command run in `dir`; None when git fails or prints nothing.
-fn git(dir: &Path, args: &[&str]) -> Option<String> {
+pub(crate) fn git(dir: &Path, args: &[&str]) -> Option<String> {
     let output = Command::new("git").arg("-C").arg(dir).args(args).output().ok()?;
     let text = String::from_utf8(output.stdout).ok()?.trim().to_owned();
     (output.status.success() && !text.is_empty()).then_some(text)
@@ -344,13 +344,35 @@ fn sub_project(top: &Path, prefix: &Path) -> PathBuf {
     found.map(Path::to_path_buf).unwrap_or_default()
 }
 
-/// git run in `dir`, in English, about the repository `dir` is in: without the GIT_DIR,
-/// GIT_WORK_TREE, GIT_INDEX_FILE and GIT_CEILING_DIRECTORIES of kit's environment, and across
+/// The variables that point git at one repository or its parts, which `git rev-parse
+/// --local-env-vars` lists (git 2.43), GIT_NAMESPACE, and GIT_CEILING_DIRECTORIES, which stops
+/// the search for one. The GIT_CONFIG, GIT_CONFIG_PARAMETERS, GIT_CONFIG_COUNT and
+/// GIT_CONFIG_KEY_n/VALUE_n it also lists stay, so `--auth`'s "ignored by git" check sees the
+/// configuration the agent's own git sees (`git -c core.excludesFile=...` included).
+const REPOSITORY_VARS: [&str; 14] = [
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_IMPLICIT_WORK_TREE",
+    "GIT_GRAFT_FILE",
+    "GIT_INDEX_FILE",
+    "GIT_NO_REPLACE_OBJECTS",
+    "GIT_REPLACE_REF_BASE",
+    "GIT_PREFIX",
+    "GIT_SHALLOW_FILE",
+    "GIT_COMMON_DIR",
+    "GIT_NAMESPACE",
+    "GIT_CEILING_DIRECTORIES",
+];
+
+/// git run in `dir`, in English, about the repository `dir` is in: without the variables of
+/// kit's environment that point git at a repository (`REPOSITORY_VARS`), and across
 /// filesystems, so a folder outside every repository on another mount says so plainly.
 pub(crate) fn git_here(dir: &Path) -> Command {
     let mut git = Command::new("git");
     git.current_dir(dir).env("LC_ALL", "C").env("GIT_DISCOVERY_ACROSS_FILESYSTEM", "1");
-    for name in ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_CEILING_DIRECTORIES"] {
+    for name in REPOSITORY_VARS {
         git.env_remove(name);
     }
     // The tests' repositories see no global or system ignore files.
