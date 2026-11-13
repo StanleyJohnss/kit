@@ -493,7 +493,8 @@ a steps file says what the file wrote and what kit takes in its place. Every one
 before the browser starts, except a selector the browser cannot parse, and its usage pointer is
 `kit: see kit skill steps`, not the sheet of the command typed. An unknown key names its step
 by the table that holds it (`[[steps]]`, comments and spaces in the header allowed) and its
-line.
+line; a key in a stray top-level table after the steps, such as `[page]`, is named by its line
+alone.
 
 - **Playwright's selector syntax** in any selector of a step (`click`, `wait`, `frame`, `in`, a
   check's selector): `:has-text(`, `:text(`, `:text-is(`, `:text-matches(`, `:contains(`,
