@@ -296,7 +296,7 @@ fn query(ctx: &Ctx, mut args: QueryArgs) -> Result<()> {
     }
     // A scratch base is a container with its own role and database, and [db] names another.
     if let Some(name) = &args.scratch {
-        let (_, base) = scratch::find(ctx, name, end, false)?;
+        let (_, base) = scratch::find(ctx, name, end)?;
         args.container = Some(base.container);
         args.database = args.database.or(Some(base.database));
         args.user = args.user.or(Some(base.user));

@@ -523,8 +523,19 @@ fn acquire(kind: &str, capacity: usize, count: usize, timeout: Duration) -> Resu
 
 /// The lock on `path`, or None while another process holds it.
 pub fn try_lock(path: &Path) -> Result<Option<File>> {
+    open_lock(path, true)
+}
+
+/// The lock on the file at `path`, which it does not create, as `try_lock` takes it: a missing
+/// file is an error.
+pub fn try_lock_existing(path: &Path) -> Result<Option<File>> {
+    open_lock(path, false)
+}
+
+/// The lock on `path`, opened with `create` as `File::options` takes it.
+fn open_lock(path: &Path, create: bool) -> Result<Option<File>> {
     let lock = File::options()
-        .create(true)
+        .create(create)
         .append(true)
         .open(path)
         .with_context(|| format!("opening {}", path.display()))?;
