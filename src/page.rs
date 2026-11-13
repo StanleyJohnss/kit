@@ -738,6 +738,11 @@ impl Unshown {
     }
 }
 
+/// A point of the tab's visual viewport, in CSS pixels: `place` and `mouse_down` give it for a
+/// point of the frame scripts run in, and `drag` and `mouse_up` act there.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Placed(pub [f64; 2]);
+
 /// A rectangle of the page in CSS pixels, from its top left corner.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Clip {
@@ -921,20 +926,23 @@ impl Page {
     /// Moves the mouse to a point of the visual viewport and presses the left button there.
     /// Gives the point in the tab's visual viewport, where the later moves and the release of
     /// `drag` go, and in a frame that viewport's width, height and scale.
-    pub async fn mouse_down(&self, at: [f64; 2]) -> Result<([f64; 2], Option<[f64; 3]>), Stop> {
+    pub async fn mouse_down(&self, at: [f64; 2]) -> Result<(Placed, Option<[f64; 3]>), Stop> {
         use chromiumoxide::cdp::browser_protocol::input::DispatchMouseEventType as Kind;
         let tab = match &self.driver {
             Driver::Chromium(tab) => tab,
-            Driver::Webkit(tab) => return tab.mouse_down(at).await,
+            Driver::Webkit(tab) => {
+                let (at, screen) = tab.mouse_down(at).await?;
+                return Ok((Placed(at), screen));
+            }
         };
         let (at, screen) = tab.placed(at).await?;
         tab.mouse(Kind::MouseMoved, at, false).await?;
         tab.press_mouse(at).await?;
-        Ok((at, screen))
+        Ok((Placed(at), screen))
     }
 
     /// Lets the button `mouse_down` pressed go at a point of the tab's visual viewport.
-    pub async fn mouse_up(&self, at: [f64; 2]) -> Result<(), Stop> {
+    pub async fn mouse_up(&self, Placed(at): Placed) -> Result<(), Stop> {
         use chromiumoxide::cdp::browser_protocol::input::DispatchMouseEventType as Kind;
         match &self.driver {
             Driver::Chromium(tab) => tab.mouse(Kind::MouseReleased, at, false).await,
@@ -944,11 +952,12 @@ impl Page {
 
     /// A point of the visual viewport as a point of the tab's, which fails for a point of a
     /// frame its parents do not show.
-    pub async fn place(&self, at: [f64; 2]) -> Result<[f64; 2], Stop> {
-        match &self.driver {
-            Driver::Chromium(tab) => tab.place(at).await,
-            Driver::Webkit(tab) => tab.place(at).await,
-        }
+    pub async fn place(&self, at: [f64; 2]) -> Result<Placed, Stop> {
+        let at = match &self.driver {
+            Driver::Chromium(tab) => tab.place(at).await?,
+            Driver::Webkit(tab) => tab.place(at).await?,
+        };
+        Ok(Placed(at))
     }
 
     /// Moves the mouse that `mouse_down` pressed at `from` to the point `end` gives and lets it go
@@ -959,11 +968,13 @@ impl Page {
     /// visual viewport, as `mouse_down` and `place` give them.
     pub async fn drag(
         &self,
-        from: [f64; 2],
-        begin: Option<[f64; 2]>,
-        end: impl AsyncFnOnce() -> Result<[f64; 2], Stop>,
+        Placed(from): Placed,
+        begin: Option<Placed>,
+        end: impl AsyncFnOnce() -> Result<Placed, Stop>,
         deadline: Instant,
     ) -> Result<(), Stop> {
+        let begin = begin.map(|Placed(at)| at);
+        let end = async || end().await.map(|Placed(at)| at);
         match &self.driver {
             Driver::Chromium(tab) => tab.drag(from, begin, end, deadline).await,
             Driver::Webkit(tab) => tab.drag(from, begin, end, deadline).await,
