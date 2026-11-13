@@ -373,12 +373,8 @@ fn query(ctx: &Ctx, mut args: QueryArgs) -> Result<()> {
     check_size(&wrapped(&target, limit.seconds, psql.clone()), room, system)?;
     let stem = match &target {
         Target::Local => "local".to_owned(),
-        Target::Container(name) => {
-            Some(words(name)).filter(|stem| !stem.is_empty()).unwrap_or("container".into())
-        }
-        Target::Host { host, .. } => {
-            Some(words(host)).filter(|stem| !stem.is_empty()).unwrap_or("host".into())
-        }
+        Target::Container(name) => stem(name, "container"),
+        Target::Host { host, .. } => stem(host, "host"),
     };
     let stem = format!("{stem}-{}", stamp(false));
     let (all, input) = started(&target, wrapped(&target, seconds_left(limit.end), psql))?;
@@ -566,6 +562,11 @@ fn remote(words: &[String]) -> String {
 fn line(words: &[String]) -> String {
     let words: Vec<String> = words.iter().map(|word| quote(word)).collect();
     format!("{} </dev/null", words.join(" "))
+}
+
+/// A word of a log's name from `text`, else `fallback`.
+fn stem(text: &str, fallback: &str) -> String {
+    Some(words(text)).filter(|stem| !stem.is_empty()).unwrap_or(fallback.into())
 }
 
 /// The whole seconds until `end`, at least 1: what is left of `--timeout`.

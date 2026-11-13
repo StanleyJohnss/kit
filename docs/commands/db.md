@@ -335,12 +335,12 @@ scratch db: postgresql://acme@127.0.0.1:40575/acme ready after 1.5s, goes at 14:
   socket, so it never counts. kit tries every 0.1 s and checks every second that the container
   still runs; `--timeout` bounds the whole start, a pull included. Only `the database system is
   starting up` (SQLSTATE 57P03), `too many clients` (53300) and a refused or dropped connection
-  count as not yet; any other
-  error from the server exits 1 at once with its message. A container that exits, a server that
-  refuses the session or takes none in time, a worktree gone once `docker run` returned (a
-  `kit task land` that stopped waiting for the start removed it), or a later step that fails,
-  exits 1 after the
-  container's last 20 log lines on stderr, and the container is removed.
+  count as not yet, and a start that runs out of time names the last of those two messages;
+  any other error from the server exits 1 at once with its message. A container that exits, a
+  server that refuses the session or takes none in time, a worktree gone once `docker run`
+  returned (a `kit task land` that stopped waiting for the start removed it), or a later step
+  that fails, exits 1 after the container's last 20 log lines on stderr, and the container is
+  removed.
 - A base goes `--keep` after its last start (`30m`, `4h`, `1d`, `1h30m`; 1m to 7d). `start`,
   `sql` and `stop` first remove the machine's bases whose time is up, with a line
   `kit: removed expired scratch db NAME of WORKTREE` each on stderr; a base another command
@@ -375,8 +375,9 @@ wait for the server and the read.
 `goes: expired` in place of the time for one whose time is up, `(not running)` after one whose
 container stopped, or `no scratch dbs`. **`db scratch stop [NAME] [--timeout 60]`** removes the
 worktree's base, its container and its data, `removed scratch db NAME`; a NAME with no base
-prints `no scratch db NAME in WORKTREE` and exits 0. `--timeout` bounds the wait for another
-command that holds the base.
+prints `no scratch db NAME in WORKTREE` and exits 0, and when no lock file of the base is there
+either, as for a mistyped NAME, takes no lock of the base and leaves none.
+`--timeout` bounds the wait for another command that holds the base.
 
 - kit marks each container with the labels `kit.scratch=NAME`, `kit.worktree=PATH`,
   `kit.expires`, `kit.created` (seconds since the epoch), `kit.port`, `kit.user`,

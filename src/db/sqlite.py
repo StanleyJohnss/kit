@@ -1,6 +1,6 @@
 
 # kit db query --sqlite on a host: reads the database ARGS names through Python's sqlite3 module
-# as kit reads one on its own machine. kit puts `ARGS = """BASE64"""` before this program and
+# as kit reads one on its own machine. kit puts `ARGS = "BASE64"` before this program and
 # feeds both to `python3 -I -` on stdin, so no SQL reaches a command line. Python 3.6 or newer.
 import base64
 import binascii
