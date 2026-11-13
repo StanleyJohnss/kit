@@ -2,7 +2,7 @@
 //! window before, and the scratch scripts that fall in no class.
 
 use std::cmp::Reverse;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::Result;
@@ -11,8 +11,8 @@ use serde::Serialize;
 use serde_json::json;
 
 use super::{
-    Example, Origin, Remote, Scope, Scratch, Since, agent_name, folded, limit, numbers, place,
-    scratch_of, script_files, seconds, session_of, since, sources, wanted,
+    Example, Origin, Remote, Scope, Scratch, Since, agent_name, folded, limit, newer_copy, numbers,
+    place, scratch_of, script_files, seconds, session_of, since, sources, wanted,
 };
 use crate::output::{cut, print_json};
 use crate::transcripts::{self, Role, Source};
@@ -291,9 +291,10 @@ const NODE_STD: [&str; 24] = [
     "fs/promises",
     "querystring",
 ];
-const SHELL_SKIP: [&str; 17] = [
+const SHELL_SKIP: [&str; 30] = [
     "set", "echo", "export", "cd", "printf", "mkdir", "test", "[", "[[", "source", "exit", "true",
-    "trap", "read", "local", "rm", "cat",
+    "false", "trap", "read", "local", "declare", "unset", "shift", "return", "eval", "wait", ":",
+    ".", "rm", "cat", "ln", "cp", "mv", "chmod",
 ];
 
 /// The compiled patterns: the commands of the classes and of their kit commands in one set, the
@@ -308,6 +309,8 @@ struct Patterns {
     writes: Regex,
     stdio: Regex,
     imports: [Regex; 4],
+    /// The functions a shell script defines: `name() {`, `function name`.
+    functions: Regex,
 }
 
 impl Patterns {
@@ -343,6 +346,7 @@ impl Patterns {
                 import(r#"^\+?\s*require\s+['"]([^'"]+)['"]"#),
                 import(r"^\+?\s*use\s+([A-Za-z][A-Za-z0-9_:]*)"),
             ],
+            functions: compile(r"(?m)^\+?\s*(?:function\s+([\w-]+)|([\w-]+)\s*\(\s*\))"),
         }
     }
 
@@ -358,7 +362,8 @@ impl Patterns {
         Content { mask, main }
     }
 
-    /// The first import that is not the language's own library, else the language.
+    /// The first import that is not the language's own library, else the language; for another
+    /// script, the program it runs most (see below), else `sh`.
     fn main(&self, text: &str, path: &str) -> String {
         let ext = path.rsplit_once('.').map_or("", |(_, ext)| ext);
         let first = |at: usize, std: &[&str]| {
@@ -374,14 +379,27 @@ impl Patterns {
             "js" | "mjs" | "cjs" | "ts" | "mts" => ("node", first(1, &NODE_STD)),
             "rb" => ("ruby", first(2, &[])),
             "pl" => ("perl", first(3, &["strict", "warnings", "utf8"])),
+            // The program it runs most, the first of them on a tie: one call of `git` says less
+            // than ten of `curl`. A function the script defines is none.
             _ => {
+                let defined = self.functions.captures_iter(text);
+                let defined = defined.filter_map(|found| found.get(1).or(found.get(2)));
+                let defined = defined.map(|name| name.as_str().to_owned());
+                let defined = defined.collect::<HashSet<_>>();
                 let commands = shell::split(text);
                 let programs = commands.iter().filter_map(|c| shell::program(&c.words));
-                let mut programs = programs.map(|(program, _)| program);
-                let found = programs.find(|program| {
-                    !SHELL_SKIP.contains(&program.as_str()) && !program.starts_with('$')
+                let programs = programs.map(|(program, _)| program).filter(|program| {
+                    !SHELL_SKIP.contains(&program.as_str())
+                        && !program.starts_with('$')
+                        && !defined.contains(program)
                 });
-                ("sh", found)
+                // Each program's count and where it first ran.
+                let mut counts: HashMap<String, (usize, Reverse<usize>)> = HashMap::new();
+                for (at, program) in programs.enumerate() {
+                    counts.entry(program).or_insert((0, Reverse(at))).0 += 1;
+                }
+                let found = counts.into_iter().max_by_key(|(_, rank)| *rank);
+                ("sh", found.map(|(program, _)| program))
             }
         };
         found.unwrap_or_else(|| language.to_owned())
@@ -647,10 +665,9 @@ pub(super) fn run(ctx: &Ctx, args: Args, scope: &Scope) -> Result<()> {
     let mut written = Vec::new();
     for found in seen {
         written.extend(found.scratch);
-        // Of a call's copies in several files the newest is kept, then the first by path.
         if let Some(hit) = found.hit {
             let newer = |kept: &Hit| {
-                (Reverse(&hit.time), &hit.source.path) < (Reverse(&kept.time), &kept.source.path)
+                newer_copy((&hit.time, &hit.source.path), (&kept.time, &kept.source.path))
             };
             if hits.get(&hit.key).is_none_or(newer) {
                 hits.insert(hit.key.clone(), hit);
