@@ -262,6 +262,23 @@ pub fn scan<'a, T: Send>(
     }
     let finders = forms.iter().map(Finder::new).collect::<Vec<_>>();
     let home = home().map(|home| home.to_string_lossy().into_owned()).unwrap_or_default();
+    parallel(sources, |source, kept| {
+        let mut keep = |item| {
+            kept.extend(pick(source, item));
+            true
+        };
+        if let Err(error) = read(source, &finders, &home, only, &mut keep) {
+            eprintln!("kit: {}: {error}", source.path.display());
+        }
+    })
+}
+
+/// Runs `work` on every core, each thread taking the next of `sources` in turn, and returns
+/// what it put in its list, in no order across sources: one source's in the order it was put.
+pub fn parallel<'a, S: Sync, T: Send>(
+    sources: &'a [S],
+    work: impl Fn(&'a S, &mut Vec<T>) + Sync,
+) -> Vec<T> {
     let next = AtomicUsize::new(0);
     let results = Mutex::new(Vec::new());
     let threads = thread::available_parallelism().map_or(4, |count| count.get());
@@ -270,13 +287,7 @@ pub fn scan<'a, T: Send>(
             scope.spawn(|| {
                 let mut kept = Vec::new();
                 while let Some(source) = sources.get(next.fetch_add(1, Ordering::Relaxed)) {
-                    let mut keep = |item| {
-                        kept.extend(pick(source, item));
-                        true
-                    };
-                    if let Err(error) = read(source, &finders, &home, only, &mut keep) {
-                        eprintln!("kit: {}: {error}", source.path.display());
-                    }
+                    work(source, &mut kept);
                 }
                 results.lock().unwrap_or_else(|poison| poison.into_inner()).append(&mut kept);
             });
@@ -599,21 +610,26 @@ fn message(
 }
 
 /// A Unix time in milliseconds as a UTC timestamp, `2026-10-28T21:57:45.864Z`.
+/// The calendar is the C library's, as `journal::local_time`'s is.
 pub fn utc(millis: i64) -> String {
-    let (days, rest) = (millis.div_euclid(86_400_000), millis.rem_euclid(86_400_000));
-    // The civil date of a day since 1970-01-01, after Howard Hinnant's civil_from_days.
-    let days = days + 719_468;
-    let era = days.div_euclid(146_097);
-    let of_era = days - era * 146_097;
-    let year_of_era = (of_era - of_era / 1460 + of_era / 36_524 - of_era / 146_096) / 365;
-    let of_year = of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
-    let shifted = (5 * of_year + 2) / 153;
-    let day = of_year - (153 * shifted + 2) / 5 + 1;
-    let month = if shifted < 10 { shifted + 3 } else { shifted - 9 };
-    let year = year_of_era + era * 400 + i64::from(month <= 2);
-    let (hour, minute) = (rest / 3_600_000, rest / 60_000 % 60);
-    let (second, milli) = (rest / 1000 % 60, rest % 1000);
-    format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}.{milli:03}Z")
+    let time = millis.div_euclid(1000) as libc::time_t;
+    // SAFETY: tm is plain data, so all zeros is a valid value, and gmtime_r writes only into
+    // the tm it is given.
+    let tm = unsafe {
+        let mut tm: libc::tm = std::mem::zeroed();
+        libc::gmtime_r(&time, &mut tm);
+        tm
+    };
+    format!(
+        "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}.{:03}Z",
+        tm.tm_year + 1900,
+        tm.tm_mon + 1,
+        tm.tm_mday,
+        tm.tm_hour,
+        tm.tm_min,
+        tm.tm_sec,
+        millis.rem_euclid(1000)
+    )
 }
 
 /// A zstd file decoded to its end. ruzstd's `StreamingDecoder` stops after the first frame,

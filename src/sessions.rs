@@ -7,13 +7,11 @@ use std::env;
 use std::fs;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io::{self, Write};
-use std::num::NonZero;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, PoisonError};
-use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
@@ -98,11 +96,6 @@ enum Start {
 struct Since {
     start: u64,
     value: String,
-}
-
-/// The Unix time of a `--since`.
-fn start_of(since: Option<&Since>) -> Option<u64> {
-    since.map(|since| since.start)
 }
 
 #[derive(clap::Args)]
@@ -388,16 +381,17 @@ fn sources(since: Option<u64>) -> Result<Vec<transcripts::Source>> {
 enum Piece<'a> {
     Call { key: String, file: &'a Path, call: Call },
     Found { key: String, found: Found<'a> },
-    Edit { key: String, file: &'a Path, agent: u64, time: Option<u64> },
+    Edit { key: String, file: &'a Path, agent: u64, alias: Option<u64>, time: Option<u64> },
     Result { key: String, error: bool, bytes: usize, time: Option<u64> },
 }
 
 /// A shell call, for `cmds` without `--match`.
 struct Call {
     programs: Vec<(String, Option<String>)>,
-    /// The agent that made it (see `agent_of`), the Unix time in milliseconds, and a hash of the
-    /// whole call's text.
+    /// The agent that made it and its file's id (see `agent_of`), the Unix time in
+    /// milliseconds, and a hash of the whole call's text.
     agent: u64,
+    alias: Option<u64>,
     time: Option<u64>,
     text: u64,
     /// Whether one of its commands changes files.
@@ -527,12 +521,16 @@ const GIT_EDITS: [&str; 12] = [
     "am",
 ];
 
+/// Package runners that start a formatter: `npx prettier`, `pnpm exec prettier`.
+const RUNNERS: [&str; 7] = ["npx", "pnpx", "bunx", "npm", "pnpm", "yarn", "bun"];
+
 /// Whether a shell command changes files: a redirection to a file (`>`, `>>`, `&>`, a heredoc's
 /// among them; not to `/dev/` or a scratch place, and not a comparison inside `[[ ]]`),
-/// `kit replace`, `sed -i`, `perl -i`, `patch`, `cp`, `mv`, `rm`, `tee FILE` (not into
-/// `/dev/` or a scratch place), `mkdir`, `touch`, a formatter that writes (`cargo fmt`,
-/// `prettier --write`, `ruff format`, `black`, `gofmt -w`), or a git subcommand that changes
-/// the working tree.
+/// `kit replace`, `sed -i`, `perl -i`, `patch`, `cp` or `mv` into a file, `mv` or `rm` of one,
+/// `mkdir` or `touch` of one, `tee FILE` (a file is not in `/dev/` or a scratch place), a
+/// formatter that writes (`cargo fmt`, `rustfmt`, `ruff format` and `black` without `--check`
+/// or `--diff`, `prettier --write` directly or through a package runner, `go fmt`,
+/// `gofmt -w`), or a git subcommand that changes the working tree.
 fn edits(command: &shell::Simple) -> bool {
     let program = shell::program(&command.words);
     let file = |target: &str| !target.starts_with("/dev/") && !scratch(target);
@@ -543,12 +541,24 @@ fn edits(command: &shell::Simple) -> bool {
     let Some((program, sub)) = program else { return false };
     let words = &command.words;
     let has = |flag: &str| words.iter().any(|word| word == flag);
+    let mut operands = after(words, &program).filter(|word| !word.starts_with('-'));
+    let prettier = program == "prettier"
+        || RUNNERS.contains(&program.as_str())
+            && words.iter().any(|word| word.rsplit('/').next() == Some("prettier"));
     match (program.as_str(), sub.as_deref()) {
-        ("kit", Some("replace")) | ("patch" | "cp" | "mv" | "rm" | "mkdir" | "touch", _) => true,
-        ("cargo", Some("fmt")) | ("ruff", Some("format")) | ("black", _) => !has("--check"),
-        ("prettier", _) | (_, Some("prettier")) => has("--write") || has("-w"),
+        ("kit", Some("replace")) | ("patch", _) | ("go", Some("fmt")) => true,
+        // The last operand is the destination, unless `-t DIR` names it.
+        ("cp", _) => match words.iter().position(|word| word == "-t") {
+            Some(at) => words.get(at + 1).is_some_and(|dir| file(dir)),
+            None => operands.last().is_some_and(|target| file(target)),
+        },
+        ("mv" | "rm" | "mkdir" | "touch" | "tee", _) => operands.any(|target| file(target)),
+        ("cargo", Some("fmt")) | ("ruff", Some("format")) | ("black", _) => {
+            !has("--check") && !has("--diff")
+        }
+        ("rustfmt", _) => !has("--check"),
+        _ if prettier => has("--write") || has("-w"),
         ("gofmt", _) => has("-w"),
-        ("tee", _) => after(words, "tee").any(|word| !word.starts_with('-') && file(word)),
         ("git", Some(sub)) => GIT_EDITS.contains(&sub),
         ("sed" | "perl", _) => in_place(&program, words),
         _ => false,
@@ -567,7 +577,8 @@ fn after<'a>(words: &'a [String], program: &str) -> impl Iterator<Item = &'a Str
 /// `-I`) takes the rest of its cluster, or the next word when the cluster ends with it; perl's
 /// `-M`, `-m`, `-x`, `-d`, `-D`, `-C` and `-F` take only the rest of their cluster, and its `-l`
 /// and `-0` take digits. GNU sed's `-l N` is read as BSD's `-l`, which takes none: a number
-/// never looks like an option.
+/// never looks like an option. Perl's options end at its first word that is not one, the
+/// script's name, as sed's do not.
 fn in_place(program: &str, words: &[String]) -> bool {
     let (valued, attached, editing) =
         if program == "sed" { ("ef", "", "iI") } else { ("eEI", "MmxdDCF", "i") };
@@ -580,6 +591,9 @@ fn in_place(program: &str, words: &[String]) -> bool {
             return true;
         }
         let Some(cluster) = word.strip_prefix('-').filter(|rest| !rest.starts_with('-')) else {
+            if program == "perl" {
+                break;
+            }
             continue;
         };
         let mut chars = cluster.chars();
@@ -604,16 +618,53 @@ fn in_place(program: &str, words: &[String]) -> bool {
     false
 }
 
-/// The agent behind an item, hashed: a Claude subagent's file (in `subagents/` or a
-/// workflow's folder under it) or an OpenCode session, else the session.
-fn agent_of(source: &transcripts::Source, item: &Item) -> u64 {
+fn hashed(value: impl Hash) -> u64 {
     let mut hasher = DefaultHasher::new();
-    if own_agent(source) {
-        source.path.hash(&mut hasher);
-    } else {
-        item.session.hash(&mut hasher);
-    }
+    value.hash(&mut hasher);
     hasher.finish()
+}
+
+/// The agent behind an item, hashed: a Claude subagent's file (in `subagents/` or a
+/// workflow's folder under it) or an OpenCode session, else the session the item names. For a
+/// session's own file also the file's id, which `join` makes one agent with every session its
+/// items name: a resumed session's file holds the lines it copied under the old session's id.
+fn agent_of(source: &transcripts::Source, item: &Item) -> (u64, Option<u64>) {
+    if own_agent(source) {
+        return (hashed(&source.path), None);
+    }
+    (hashed(&item.session), Some(hashed(session_id(&source.path))))
+}
+
+/// Makes each session's own file one agent with the sessions its items name (see `agent_of`),
+/// so the calls of a resumed session are one agent's however many files it was resumed into.
+fn join(pieces: &mut [Piece]) {
+    fn root(parents: &HashMap<u64, u64>, mut at: u64) -> u64 {
+        while let Some(&parent) = parents.get(&at) {
+            at = parent;
+        }
+        at
+    }
+    fn agent<'a>(piece: &'a mut Piece) -> Option<(&'a mut u64, Option<u64>)> {
+        match piece {
+            Piece::Call { call, .. } => Some((&mut call.agent, call.alias)),
+            Piece::Edit { agent, alias, .. } => Some((agent, *alias)),
+            _ => None,
+        }
+    }
+    let mut parents = HashMap::new();
+    for piece in pieces.iter_mut() {
+        let Some((&mut agent, Some(alias))) = agent(piece) else { continue };
+        let (a, b) = (root(&parents, agent), root(&parents, alias));
+        // The smaller root wins, so no loop forms.
+        if a != b {
+            parents.insert(a.max(b), a.min(b));
+        }
+    }
+    for piece in pieces {
+        if let Some((agent, _)) = agent(piece) {
+            *agent = root(&parents, *agent);
+        }
+    }
 }
 
 /// Whether a source is one agent's alone: a Claude subagent's file or an OpenCode session,
@@ -631,32 +682,30 @@ fn repeats<'a>(
     calls: &'a HashMap<String, Call>,
     changes: &'a HashMap<String, (u64, u64, i32)>,
 ) -> HashSet<&'a str> {
-    // Each agent's calls: time, place after the last timed call, key, the shell call's text,
+    // Each agent's calls: their place (time, place after the last timed call, the call a
+    // patch belongs to, whether it is a shell call with a time, key), the shell call's text,
     // and whether it changes files.
-    type Calls<'a> = Vec<(u64, i32, &'a str, Option<u64>, bool)>;
-    let mut agents: HashMap<u64, Calls> = HashMap::new();
-    for (key, call) in calls {
-        let Some(time) = call.time else { continue };
-        agents.entry(call.agent).or_default().push((time, 0, key, Some(call.text), call.edits));
-    }
-    for (key, &(agent, time, after)) in changes {
-        agents.entry(agent).or_default().push((time, after, key, None, true));
-    }
+    type Calls<'a> = Vec<((u64, i32, &'a str, bool, &'a str), Option<u64>, bool)>;
     let call = |key: &'a str| match key.rsplit_once(":patch") {
         Some((call, n)) if n.bytes().all(|c| c.is_ascii_digit()) => call,
         _ => key,
     };
+    let mut agents: HashMap<u64, Calls> = HashMap::new();
+    for (key, shell) in calls {
+        let Some(time) = shell.time else { continue };
+        let place = (time, 0, call(key), true, key.as_str());
+        agents.entry(shell.agent).or_default().push((place, Some(shell.text), shell.edits));
+    }
+    for (key, &(agent, time, after)) in changes {
+        let place = (time, after, call(key), false, key.as_str());
+        agents.entry(agent).or_default().push((place, None, true));
+    }
     let mut repeated = HashSet::new();
     for calls in agents.values_mut() {
-        calls.sort_unstable_by(|a, b| {
-            let rank = |c: &(u64, i32, &'a str, Option<u64>, bool)| {
-                (c.0, c.1, call(c.2), c.3.is_some(), c.2)
-            };
-            rank(a).cmp(&rank(b))
-        });
+        calls.sort_unstable_by_key(|call| call.0);
         let mut change = None;
         let mut last = HashMap::new();
-        for (at, &(_, _, key, text, edits)) in calls.iter().enumerate() {
+        for (at, &((.., key), text, edits)) in calls.iter().enumerate() {
             if let Some(text) = text
                 && last
                     .insert(text, at)
@@ -677,6 +726,7 @@ fn repeats<'a>(
 /// since a file's items come in order and another file's clock says nothing of this one's. A
 /// call without a time before the file's first timed call takes that call's time and a place
 /// before it (…, -2, -1; the timed call is 0), as the file's other times are all we know of it.
+/// A timed call with the time of calls without one before it goes after them.
 /// `clocks` holds each agent's and file's last time and the count of calls without a time since;
 /// a file's start is set by `lead`.
 fn order<'a>(
@@ -686,6 +736,7 @@ fn order<'a>(
 ) -> (u64, i32) {
     let clock = clocks.entry(at).or_default();
     *clock = match time {
+        Some(time) if time == clock.0 && clock.1 > 0 => (time, clock.1 + 1),
         Some(time) => (time, 0),
         None => (clock.0, clock.1 + 1),
     };
@@ -722,13 +773,27 @@ fn lead<'a>(pieces: &[Piece<'a>]) -> HashMap<(u64, &'a Path), (u64, i32)> {
 /// one. With `--match` it counts the commands the regex finds instead, per day and project.
 fn cmds(ctx: &Ctx, args: CmdsArgs, scope: &Scope) -> Result<()> {
     let CmdsArgs { count: args, matching } = args;
-    let since = start_of(args.since.as_ref());
+    let since = args.since.as_ref().map(|since| since.start);
     let sources = sources(since)?;
-    let pieces = transcripts::scan(&sources, None, scope.only(), |source, item| {
-        if !wanted(&item, scope, since) {
+    let mut pieces = transcripts::scan(&sources, None, scope.only(), |source, item| {
+        // Under `--since` a call without a time is not counted, as it may be older, but a change
+        // it makes still ends the agent's repeats, as it does without `--since`.
+        let unsure = since.is_some()
+            && seconds(&item.time).is_none()
+            && scope.name().is_none_or(|name| name == item.project);
+        if !unsure && !wanted(&item, scope, since) {
             return None;
         }
+        let (agent, alias) = agent_of(source, &item);
+        let change = |item: Item| {
+            let (key, file, time) = (item.key, &source.path, millis(&item.time));
+            Some(Piece::Edit { key, file, agent, alias, time })
+        };
         match item.role {
+            Role::Command if item.shell && unsure => {
+                let edits = shell::split(&item.text).iter().any(edits);
+                if edits && matching.is_none() { change(item) } else { None }
+            }
             Role::Command if item.shell => {
                 let commands = shell::split(&item.text);
                 if let Some(regex) = &matching {
@@ -753,13 +818,12 @@ fn cmds(ctx: &Ctx, args: CmdsArgs, scope: &Scope) -> Result<()> {
                     });
                 }
                 let programs = commands.iter().filter_map(|command| shell::program(&command.words));
-                let mut hasher = DefaultHasher::new();
-                item.text.trim().hash(&mut hasher);
                 let call = Call {
                     programs: programs.collect(),
-                    agent: agent_of(source, &item),
+                    agent,
+                    alias,
                     time: millis(&item.time),
-                    text: hasher.finish(),
+                    text: hashed(item.text.trim()),
                     edits: commands.iter().any(edits),
                 };
                 Some(Piece::Call { key: item.key, file: &source.path, call })
@@ -767,9 +831,9 @@ fn cmds(ctx: &Ctx, args: CmdsArgs, scope: &Scope) -> Result<()> {
             Role::Command
                 if item.tool.as_deref().is_some_and(|tool| EDIT_TOOLS.contains(&tool)) =>
             {
-                let (agent, time) = (agent_of(source, &item), millis(&item.time));
-                Some(Piece::Edit { key: item.key, file: &source.path, agent, time })
+                change(item)
             }
+            _ if unsure => None,
             Role::Output => Some(Piece::Result {
                 key: item.key,
                 error: item.error,
@@ -781,6 +845,7 @@ fn cmds(ctx: &Ctx, args: CmdsArgs, scope: &Scope) -> Result<()> {
     });
     let (mut calls, mut results, mut found) = (HashMap::new(), HashMap::new(), HashMap::new());
     let mut changes = HashMap::new();
+    join(&mut pieces);
     let mut clocks = lead(&pieces);
     for piece in pieces {
         match piece {
@@ -791,18 +856,15 @@ fn cmds(ctx: &Ctx, args: CmdsArgs, scope: &Scope) -> Result<()> {
                 }
                 calls.insert(key, call);
             }
-            // Of a call's copies in several files the newest is kept, then the first by path,
-            // as `grep` keeps one.
             Piece::Found { key, found: call } => {
                 let newer = |kept: &Found| {
-                    (Reverse(&call.time), &call.source.path)
-                        < (Reverse(&kept.time), &kept.source.path)
+                    newer_copy((&call.time, &call.source.path), (&kept.time, &kept.source.path))
                 };
                 if found.get(&key).is_none_or(newer) {
                     found.insert(key, call);
                 }
             }
-            Piece::Edit { key, file, agent, time } => {
+            Piece::Edit { key, file, agent, time, .. } => {
                 let (time, after) = order(&mut clocks, (agent, file), time);
                 changes.insert(key, (agent, time, after));
             }
@@ -969,6 +1031,13 @@ fn matched(
     let more = if rest > 0 { format!("; {rest} more rows, raise --limit") } else { String::new() };
     println!("{total} commands in {} calls, {}{more}", found.len(), scope.read(files));
     Ok(())
+}
+
+/// Whether an item's copy goes before another's: of an item's copies in several files (a resumed
+/// session's file copies the lines before it) the newest is kept, then the first by path. `grep`
+/// orders its matches by the same rule.
+fn newer_copy(copy: (&str, &Path), kept: (&str, &Path)) -> bool {
+    (Reverse(copy.0), copy.1) < (Reverse(kept.0), kept.1)
 }
 
 /// The first `limit` rows and the count of the rest.
@@ -1174,7 +1243,7 @@ fn script_files(found: Vec<Scratch>) -> Vec<Script> {
 /// agent's shell commands that name its file name, one that writes or patches a script of
 /// that name only when it names it twice.
 fn scripts(ctx: &Ctx, args: CountArgs, scope: &Scope) -> Result<()> {
-    let since = start_of(args.since.as_ref());
+    let since = args.since.as_ref().map(|since| since.start);
     let sources = sources(since)?;
     let found = transcripts::scan(&sources, None, scope.only(), |source, mut item| {
         if !wanted(&item, scope, since) || item.role != Role::Command {
@@ -1312,7 +1381,7 @@ fn grep(ctx: &Ctx, args: GrepArgs, scope: &Scope) -> Result<()> {
     if args.pattern.is_empty() {
         return Err(usage("the pattern is empty"));
     }
-    let since = start_of(args.since.as_ref());
+    let since = args.since.as_ref().map(|since| since.start);
     let sources = sources(since)?;
     let limit = usize::try_from(args.limit).unwrap_or(usize::MAX);
     let found = Mutex::new(Kept { best: HashMap::new(), top: BTreeMap::new() });
@@ -1420,7 +1489,7 @@ struct Subagent {
 /// `--from`, or `--entry` whole. With `--subagents`, a Claude session's subagent files or an
 /// OpenCode session's child sessions instead.
 fn show(ctx: &Ctx, args: ShowArgs) -> Result<()> {
-    let source = find(&args.session)?;
+    let (source, opencode) = find(&args.session)?;
     let id = session_id(&source.path);
     // A subagent's lines hold its parent's session id.
     let agent = agent_name(&source);
@@ -1464,7 +1533,7 @@ fn show(ctx: &Ctx, args: ShowArgs) -> Result<()> {
         None => format!("session {session}, project {project}, {total} entries: {file}"),
     };
     if args.subagents {
-        let subagents = subagents(&source);
+        let subagents = subagents(&source, opencode);
         if ctx.json {
             return print_json(&json!({
                 "session": session, "agent": agent, "project": project, "file": source.path,
@@ -1570,24 +1639,28 @@ fn print_entry(entry: &Entry, whole: bool) {
 }
 
 /// The transcript SESSION names: its path (an OpenCode session's is its database's and its id),
-/// or the one file or OpenCode session whose id starts with it.
-fn find(session: &str) -> Result<transcripts::Source> {
+/// or the one file or OpenCode session whose id starts with it; and the OpenCode sessions read
+/// on the way, which `subagents` takes rather than read the database again (none when SESSION
+/// is a file's path).
+fn find(session: &str) -> Result<(transcripts::Source, Vec<transcripts::Source>)> {
     if session.is_empty() {
         return Err(usage("the session is empty"));
     }
     let path = Path::new(session);
     if let Some(db) = path.parent().filter(|db| db.is_file()) {
         let path = fs::canonicalize(db)?.join(path.file_name().unwrap_or_default());
-        let found = transcripts::opencode(None).into_iter().find(|source| source.path == path);
-        return found.ok_or_else(|| usage(format!("{session}: no such OpenCode session")));
+        let opencode = transcripts::opencode(None);
+        let found = opencode.iter().find(|source| source.path == path).cloned();
+        let found = found.ok_or_else(|| usage(format!("{session}: no such OpenCode session")))?;
+        return Ok((found, opencode));
     }
     if session.contains('/') || session.ends_with(".jsonl") || session.ends_with(".jsonl.zst") {
         let source = transcripts::source(Path::new(session));
-        return source.map_err(|error| usage(format!("{session}: {error}")));
+        return Ok((source.map_err(|error| usage(format!("{session}: {error}")))?, Vec::new()));
     }
     let sources = transcripts::sources(None)?;
-    let found = sources.into_iter().filter(|source| session_id(&source.path).starts_with(session));
-    let mut found = found.collect::<Vec<_>>();
+    let found = sources.iter().filter(|source| session_id(&source.path).starts_with(session));
+    let mut found = found.cloned().collect::<Vec<_>>();
     // A whole id wins over the longer ids it starts.
     if found.iter().any(|source| session_id(&source.path) == session) {
         found.retain(|source| session_id(&source.path) == session);
@@ -1605,11 +1678,13 @@ fn find(session: &str) -> Result<transcripts::Source> {
             paths.join(", ")
         )));
     }
-    found.into_iter().next().ok_or_else(|| {
+    let found = found.into_iter().next().ok_or_else(|| {
         usage(format!(
             "no transcript of session {session} on this machine (transcripts are per machine)"
         ))
-    })
+    })?;
+    let opencode = sources.into_iter().filter(|source| source.kind == transcripts::Kind::OpenCode);
+    Ok((found, opencode.collect()))
 }
 
 /// The numbers `show` gives the wanted entries, each named by its file, part and key: its place
@@ -1626,31 +1701,22 @@ fn numbers<'a, P: AsRef<Path>>(
     }
     let files = sources.iter().filter(|source| keys.contains_key(&source.path));
     let files = files.collect::<Vec<_>>();
-    let (next, numbers) = (AtomicUsize::new(0), Mutex::new(HashMap::new()));
-    let threads = thread::available_parallelism().map_or(4, NonZero::get);
-    thread::scope(|scope| {
-        for _ in 0..threads.min(files.len()) {
-            scope.spawn(|| {
-                while let Some(source) = files.get(next.fetch_add(1, Ordering::Relaxed)) {
-                    let mut left = keys[&source.path].clone();
-                    let (mut n, mut found) = (0, Vec::new());
-                    let read = transcripts::until(source, &mut |item| {
-                        n += 1;
-                        let id = (item.role, item.key);
-                        if left.remove(&id) {
-                            found.push(((source.path.clone(), id.0, id.1), n));
-                        }
-                        !left.is_empty()
-                    });
-                    if let Err(error) = read {
-                        eprintln!("kit: {}: {error}", source.path.display());
-                    }
-                    numbers.lock().unwrap_or_else(PoisonError::into_inner).extend(found);
-                }
-            });
+    let numbers = transcripts::parallel(&files, |source, found| {
+        let mut left = keys[&source.path].clone();
+        let mut n = 0;
+        let read = transcripts::until(source, &mut |item| {
+            n += 1;
+            let id = (item.role, item.key);
+            if left.remove(&id) {
+                found.push(((source.path.clone(), id.0, id.1), n));
+            }
+            !left.is_empty()
+        });
+        if let Err(error) = read {
+            eprintln!("kit: {}: {error}", source.path.display());
         }
     });
-    numbers.into_inner().unwrap_or_else(PoisonError::into_inner)
+    numbers.into_iter().collect()
 }
 
 /// The session of an entry, as `show` opens it with the entry's number: its file's own id, which
@@ -1712,14 +1778,14 @@ fn session_id(path: &Path) -> &str {
 /// A Claude session's subagent files under `<session>/subagents/`, workflows' folders
 /// included, in the order they started, with `agentType` and `description` from each one's
 /// `agent-<id>.meta.json`; or an OpenCode session's child sessions and theirs, with their agent
-/// and title. Codex sessions have none.
-fn subagents(source: &transcripts::Source) -> Vec<Subagent> {
+/// and title, from `opencode`, the database's sessions. Codex sessions have none.
+fn subagents(source: &transcripts::Source, opencode: Vec<transcripts::Source>) -> Vec<Subagent> {
     if source.kind == transcripts::Kind::Codex {
         return Vec::new();
     }
     let files = match &source.session {
         Some(own) => {
-            let children = transcripts::opencode(None).into_iter().filter(|child| {
+            let children = opencode.into_iter().filter(|child| {
                 child.session.as_ref().is_some_and(|child| child.parents.contains(&own.id))
             });
             children.collect()
