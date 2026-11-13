@@ -586,7 +586,7 @@ fn marker() -> String {
 /// message.
 fn check_psql(target: &Target, file: &Path, limit: &Limit) -> Result<()> {
     let (code, text) = probe(target, file, version_words(), limit)?;
-    let first = text.lines().find(|line| !line.trim().is_empty()).unwrap_or("").trim();
+    let first = tools::first_line(&text);
     match (code, target) {
         (Some(0), _) => {}
         // docker exec's codes for a program it cannot start, and timeout's.
