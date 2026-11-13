@@ -276,14 +276,14 @@ recently updated one in any state, and
   worktree's project root), gets a `kept` line saying how to stop it, and keeps the worktree;
   a worktree that stays for any reason keeps its servers;
 - removes, once those servers stopped, the worktree's scratch dbs (`kit db scratch`), found by
-  the labels kit marked them with, under their locks (waiting up to 10 s for the worktree's
-  mark, then up to 60 s in all for the starts and stops of them), which it holds until the
-  worktree is gone, with a line `stopped scratch db NAME` each; one land cannot remove gets a
-  line `stays scratch db NAME: another kit db scratch command holds it` or `stays scratch db NAME: MESSAGE; finish with docker rm -f -v ID` (in
-  `--json` a step `stays` with `id` when docker listed it), which neither keeps the worktree
-  nor makes the command fail, and its `--keep` ends it later. docker is asked only when the
-  worktree's mark, which a start writes before it takes a base's lock, is in kit's state
-  directory; without docker or an answering daemon there are none;
+  the labels kit marked them with, under their locks (waiting up to 60 s in all for the starts
+  and stops of them), with a line `stopped scratch db NAME` each; one land cannot remove gets a
+  line `stays scratch db NAME: another kit db scratch command holds it` or `stays scratch db
+  NAME: MESSAGE; finish with docker rm -f -v ID` (in `--json` a step `stays` with `id` when
+  docker listed it), which neither keeps the worktree nor makes the command fail, and its
+  `--keep` ends it later. docker is asked only when the worktree's mark, which a start writes
+  before it creates a base, is in kit's state directory; without docker or an answering daemon
+  there are none;
 - keeps any other worktree with the branch checked out, at whatever path, with a `kept` line
   naming it, and then keeps the local branch and `runtime/NAME/` too;
 - deletes the local branch only after `git merge-base --is-ancestor` finds it in

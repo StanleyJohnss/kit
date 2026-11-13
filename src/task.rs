@@ -1269,12 +1269,8 @@ fn remove_stopped(
         });
     }
     // A scratch db that docker could not remove leaves the worktree; its time ends it later.
-    // The bases' locks stay held until the worktree is gone, so no start makes a base meanwhile.
-    let mut scratch_locks = None;
     if running.is_empty() {
-        let (removals, locks) = crate::db::scratch::remove_under(path);
-        scratch_locks = Some(locks);
-        for removal in removals {
+        for removal in crate::db::scratch::remove_under(path) {
             let what = format!("scratch db {}", removal.name);
             steps.push(match removal.error {
                 None => step("stopped", what, None),
@@ -1296,7 +1292,6 @@ fn remove_stopped(
             "its dev server {running} did not stop: stop it as its line says, then run this again"
         ))
     };
-    drop(scratch_locks);
     stopping.finish();
     removed
 }
