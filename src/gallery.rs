@@ -10,7 +10,7 @@ use anyhow::Result;
 use base64::Engine;
 use serde::{Deserialize, Serialize};
 
-use crate::film::video::quick_media;
+use crate::film::video::{Media, quick_media};
 use crate::img::{self, Format};
 use crate::output::{print_json, size, usage};
 use crate::project::{default_out, words};
@@ -199,6 +199,7 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
     let mut order: Vec<usize> = (0..files.len()).collect();
     let rank = |index: usize| metas.options[index].rank;
     order.sort_by_key(|&index| (rank(index).is_none(), rank(index)));
+    let mut probes = probe_videos(ffprobe.as_deref(), &files);
     let mut cards = String::new();
     for (index, &option) in order.iter().enumerate() {
         let (file, name) = (&files[option], &names[option]);
@@ -207,7 +208,7 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
         hash(name.as_bytes());
         hash(&bytes);
         let meta = &metas.options[option];
-        let body = body(file, &bytes, &css, ffprobe.is_some())?;
+        let body = body(file, &bytes, &css, probes[option].take())?;
         cards.push_str(&card(&label(index), name, &body, meta, args.avatar));
     }
     // An avatar page shows no wordmark, so it carries and counts no wordmark font.
@@ -221,29 +222,39 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
     if !css.is_empty() {
         hash(css.as_bytes());
     }
-    let page = format!(
+    let head = format!(
         "<!doctype html>\n<html lang=\"ru\" data-key=\"{key:016x}\">\n<meta charset=\"utf-8\">\n\
          {GENERATOR}\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n\
          <title>{title}</title>\n<style>\n{CSS}{fonts}</style>\n<div class=\"wrap\">\n\
          <header class=\"top\"><h1>{title}</h1><p>Вариантов: {count}</p>\
          <button type=\"button\" class=\"btn\" id=\"theme\">Переключить тему</button></header>\n\
-         <div class=\"list\">{cards}</div>\n\
-         <div class=\"bar\" role=\"status\"><p><span id=\"choice\" data-prefix=\"Вариант\" \
-         data-empty=\"Выберите вариант\"></span><small>Скопируйте строку и отправьте её в чат\
-         </small></p><button type=\"button\" class=\"btn\" id=\"copy\" data-idle=\"Скопировать\" \
-         data-done=\"Скопировано\">Скопировать</button></div>\n</div>\n<script>\n{SCRIPT}</script>\n",
+         <div class=\"list\">",
         title = escape(&title),
         count = files.len(),
         fonts = metas.fonts,
     );
-    if page.len() as u64 > HEAVY {
-        let shown = size(page.len() as u64);
+    let tail = format!(
+        "</div>\n\
+         <div class=\"bar\" role=\"status\"><p><span id=\"choice\" data-prefix=\"Вариант\" \
+         data-empty=\"Выберите вариант\"></span><small>Скопируйте строку и отправьте её в чат\
+         </small></p><button type=\"button\" class=\"btn\" id=\"copy\" data-idle=\"Скопировать\" \
+         data-done=\"Скопировано\">Скопировать</button></div>\n</div>\n<script>\n{SCRIPT}</script>\n"
+    );
+    // The cards, which hold the options' bytes, are written as they are, not copied into a page.
+    let length = (head.len() + cards.len() + tail.len()) as u64;
+    if length > HEAVY {
+        let shown = size(length);
         eprintln!(
             "kit: warning: the page is {shown}, over {}: a phone opens it slowly",
             size(HEAVY)
         );
     }
-    let bytes = img::write_file(&path, |mut file| Ok(file.write_all(page.as_bytes())?))?;
+    let bytes = img::write_file(&path, |mut file| {
+        for part in [&head, &cards, &tail] {
+            file.write_all(part.as_bytes())?;
+        }
+        Ok(())
+    })?;
     let written = Page { path, options: files.len(), bytes };
     if ctx.json {
         return print_json(&written);
@@ -251,6 +262,33 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
     let noun = if written.options == 1 { "option" } else { "options" };
     println!("{} {} {noun} {}", written.path.display(), written.options, size(written.bytes));
     Ok(())
+}
+
+/// What ffprobe reads of each video among `files`, a few at a time, in the files' order; `None`
+/// for the other files, and for all of them without ffprobe.
+fn probe_videos(ffprobe: Option<&Path>, files: &[PathBuf]) -> Vec<Option<Result<Media>>> {
+    let mut probes: Vec<Option<Result<Media>>> = files.iter().map(|_| None).collect();
+    let Some(ffprobe) = ffprobe else { return probes };
+    let videos: Vec<usize> = (0..files.len())
+        .filter(|&index| matches!(kind(&files[index]), Some(Kind::Video(_))))
+        .collect();
+    let workers = std::thread::available_parallelism().map_or(1, |n| n.get()).clamp(1, 4);
+    for batch in videos.chunks(workers) {
+        let read: Vec<(usize, Result<Media>)> = std::thread::scope(|scope| {
+            let handles: Vec<_> = batch
+                .iter()
+                .map(|&index| (index, scope.spawn(move || quick_media(ffprobe, &files[index]))))
+                .collect();
+            handles
+                .into_iter()
+                .map(|(index, handle)| (index, handle.join().expect("an ffprobe thread panicked")))
+                .collect()
+        });
+        for (index, media) in read {
+            probes[index] = Some(media);
+        }
+    }
+    probes
 }
 
 /// The files to show, in order: a folder gives its images, videos and HTML files by name, counting
@@ -493,8 +531,8 @@ fn names(files: &[PathBuf]) -> Vec<String> {
 }
 
 /// `css` is the `--css` stylesheets, which an HTML fragment gets before its own styles;
-/// `probe` reads a video's duration and size with ffprobe, which kit found.
-fn body(path: &Path, bytes: &[u8], css: &str, probe: bool) -> Result<Body> {
+/// `probe` is what ffprobe read of a video, when kit found ffprobe.
+fn body(path: &Path, bytes: &[u8], css: &str, probe: Option<Result<Media>>) -> Result<Body> {
     let bad = |what: &str| usage(format!("{}: not {what}", path.display()));
     match kind(path) {
         Some(Kind::Gif) => {
@@ -510,8 +548,7 @@ fn body(path: &Path, bytes: &[u8], css: &str, probe: bool) -> Result<Body> {
                 })
                 .filter(|&(width, height)| width > 0 && height > 0);
             let Some((width, height)) = size else { return Err(bad("a GIF")) };
-            let data = base64::engine::general_purpose::STANDARD.encode(bytes);
-            let uri = format!("data:image/gif;base64,{data}");
+            let uri = data_uri("image/gif", bytes);
             if width.max(height) <= ICON {
                 Ok(Body::Icon { light: uri, dark: None })
             } else {
@@ -538,10 +575,10 @@ fn body(path: &Path, bytes: &[u8], css: &str, probe: bool) -> Result<Body> {
             }
             let mut facts = Vec::new();
             let mut dimensions = None;
-            if probe {
+            if let Some(video) = probe {
                 // A file ffprobe rejects exits 2, a broken ffprobe 1, as in `kit film`. A length
                 // it does not find, as in a one-frame video, is left off the card.
-                let video = quick_media(path)?;
+                let video = video?;
                 dimensions = Some((video.width, video.height));
                 facts.push(format!("{}\u{d7}{}", video.width, video.height));
                 if video.duration.is_finite() && video.duration > 0.0 {
@@ -549,9 +586,8 @@ fn body(path: &Path, bytes: &[u8], css: &str, probe: bool) -> Result<Body> {
                 }
             }
             facts.push(size(bytes.len() as u64));
-            let data = base64::engine::general_purpose::STANDARD.encode(bytes);
             Ok(Body::Video {
-                uri: format!("data:{mime};base64,{data}"),
+                uri: data_uri(mime, bytes),
                 facts: facts.join(" \u{b7} "),
                 dimensions,
             })
@@ -587,8 +623,7 @@ fn body(path: &Path, bytes: &[u8], css: &str, probe: bool) -> Result<Body> {
                 Format::Webp(_) => "image/webp",
                 Format::Png | Format::Png8 => "image/png",
             };
-            let data = base64::engine::general_purpose::STANDARD.encode(bytes);
-            let uri = format!("data:{mime};base64,{data}");
+            let uri = data_uri(mime, bytes);
             if width.max(height) <= ICON {
                 Ok(Body::Icon { light: uri, dark: None })
             } else {
@@ -599,8 +634,17 @@ fn body(path: &Path, bytes: &[u8], css: &str, probe: bool) -> Result<Body> {
 }
 
 fn svg_uri(svg: &str) -> String {
-    let data = base64::engine::general_purpose::STANDARD.encode(svg);
-    format!("data:image/svg+xml;base64,{data}")
+    data_uri("image/svg+xml", svg.as_bytes())
+}
+
+/// A data address of `bytes`, encoded straight into the address's own string.
+fn data_uri(mime: &str, bytes: &[u8]) -> String {
+    let mut uri = String::with_capacity(mime.len() + 13 + bytes.len().div_ceil(3) * 4);
+    uri.push_str("data:");
+    uri.push_str(mime);
+    uri.push_str(";base64,");
+    base64::engine::general_purpose::STANDARD.encode_string(bytes, &mut uri);
+    uri
 }
 
 /// The SVG with an ink for `currentColor`, which is also the fill of a mark that sets none, and
@@ -741,17 +785,18 @@ fn card(label: &str, name: &str, body: &Body, meta: &Meta, avatar: bool) -> Stri
 }
 
 /// A video that starts on its own, muted and looped, and plays inline on an iPhone. `uri` is
-/// the video's bytes, which the page's script turns into a blob address that WebKit plays and
-/// seeks where it would not a data address; without `uri` the script gives it that address from
-/// another video of the same option. Its size, when known, reserves the card's room as the video
-/// loads; the page's styles give the box the picture's proportions.
+/// its source, the video's bytes as a data address, which the page's script turns into a blob
+/// address that WebKit plays and seeks where it would not a data address; without `uri` the
+/// script gives it that address from another video of the same option. Its size, when known,
+/// reserves the card's room as the video loads; the page's styles give the box the picture's
+/// proportions.
 fn video(uri: Option<&str>, class: &str, dimensions: Option<(u32, u32)>) -> String {
     let size = dimensions
         .map(|(width, height)| {
             format!(" width=\"{width}\" height=\"{height}\" style=\"--w: {width}; --h: {height}\"")
         })
         .unwrap_or_default();
-    let data = uri.map(|uri| format!(" data-src=\"{uri}\"")).unwrap_or_default();
+    let data = uri.map(|uri| format!(" src=\"{uri}\"")).unwrap_or_default();
     format!(
         "<video{class}{size}{data} autoplay muted loop playsinline \
          preload=\"auto\" disablepictureinpicture></video>"

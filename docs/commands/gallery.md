@@ -56,8 +56,8 @@ models are `design/brand/tools/{assemble.py,preview.mjs}` in appdock, vaultly an
   image does, and plays on its own, muted and looped, inline (`playsinline`, so it plays in
   Telegram on an iPhone); until it plays, it shows its first frame. Only the videos on screen
   play, the others are paused: on the first frame until they have played, where they stopped
-  after. The page's script plays a video from a blob address made from its bytes, since WebKit
-  does not reliably play or seek an MP4 from a data address, and its size from ffprobe keeps its
+  after. A video carries its bytes as its source, so a capture without the script shows it, and
+  the page's script plays it from a blob address made from them, since WebKit does not reliably play or seek an MP4 from a data address, and its size from ffprobe keeps its
   card from changing height as it loads, in the picture's proportions (a portrait video is as
   tall as 80% of the window at most, not as wide as the card). Its card gives its size,
   duration and bytes (`800×800 · 6.0 s · 1.5 MB`); the size and duration come from one ffprobe

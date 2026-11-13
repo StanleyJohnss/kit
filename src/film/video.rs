@@ -924,15 +924,19 @@ fn write_staged(
 
 /// A local file's size and length from one ffprobe run, with no pass over its packets. A length
 /// ffprobe does not find, as in a one-frame video, is 0 rather than an error.
-pub(crate) fn quick_media(path: &Path) -> Result<Media> {
-    media(path, None, true)
+pub(crate) fn quick_media(ffprobe: &Path, path: &Path) -> Result<Media> {
+    media_with(ffprobe, path, None, true)
 }
 
 /// The first video stream, the length and the first audio stream, from ffprobe. A file that is
 /// not a video exits with 2. `remote` is given for a URL, which only `look` takes. `quick` skips
 /// the pass over the packets, as a URL always does.
 fn media(path: &Path, remote: Option<&Remote>, quick: bool) -> Result<Media> {
-    let ffprobe = program("ffprobe")?;
+    media_with(&program("ffprobe")?, path, remote, quick)
+}
+
+/// `media` with the ffprobe kit found.
+fn media_with(ffprobe: &Path, path: &Path, remote: Option<&Remote>, quick: bool) -> Result<Media> {
     let timeout = remote.map(|remote| remote.timeout);
     if timeout.is_none() && self::remote(path).is_some() {
         let message = "the command reads a local file; kit film look takes a URL";
@@ -944,7 +948,7 @@ fn media(path: &Path, remote: Option<&Remote>, quick: bool) -> Result<Media> {
     // A URL's warnings name the context of an HTTP error, which tells the server from the proxy.
     let level = if timeout.is_some() { "warning" } else { "error" };
     let probe = |args: &[&str]| {
-        let mut command = Process::new(&ffprobe);
+        let mut command = Process::new(ffprobe);
         command.args(["-v", level]).args(args);
         input(&mut command, path, remote)?;
         run(&mut command, None).map_err(|error| probe_error(path, remote.is_some(), error))
