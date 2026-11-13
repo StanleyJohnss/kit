@@ -4,8 +4,6 @@ use std::fmt;
 use std::io::Write;
 use std::path::PathBuf;
 use std::process::ExitCode;
-use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use serde::Serialize;
@@ -15,16 +13,28 @@ use crate::process;
 /// Errors with exit codes of their own; any other error exits with 1.
 #[derive(Debug)]
 pub enum Fail {
-    /// Exit 2: bad arguments, or a file or setting they point to.
-    Usage(String),
+    /// Exit 2: bad arguments, or a file or setting they point to; `sheet` says where the
+    /// pointer after the message leads.
+    Usage { message: String, sheet: Sheet },
     /// Exit 3: a program kit needs is missing.
     Missing(String),
+}
+
+/// The sheet a usage error points to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Sheet {
+    /// The sheet of the command typed.
+    Command,
+    /// `kit skill steps`: the error is about a steps file.
+    Steps,
+    /// None: the error is about the project or its kit.toml, which no sheet explains.
+    Project,
 }
 
 impl fmt::Display for Fail {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Fail::Usage(message) | Fail::Missing(message) => f.write_str(message),
+            Fail::Usage { message, .. } | Fail::Missing(message) => f.write_str(message),
         }
     }
 }
@@ -32,31 +42,37 @@ impl fmt::Display for Fail {
 impl std::error::Error for Fail {}
 
 pub fn usage(message: impl Into<String>) -> anyhow::Error {
-    Fail::Usage(message.into()).into()
+    Fail::Usage { message: message.into(), sheet: Sheet::Command }.into()
 }
-
-/// Set when the error is about a steps file, whose usage pointer leads to the steps sheet.
-static STEPS_ERROR: AtomicBool = AtomicBool::new(false);
 
 /// A usage error about a steps file: the pointer after it names `kit skill steps`, not the
 /// sheet of the command typed.
 pub fn usage_steps(message: impl Into<String>) -> anyhow::Error {
-    STEPS_ERROR.store(true, Ordering::Relaxed);
-    usage(message)
+    Fail::Usage { message: message.into(), sheet: Sheet::Steps }.into()
+}
+
+/// A usage error about the project or its kit.toml, which ends with no pointer.
+pub fn usage_project(message: impl Into<String>) -> anyhow::Error {
+    Fail::Usage { message: message.into(), sheet: Sheet::Project }.into()
 }
 
 pub fn missing(message: impl Into<String>) -> anyhow::Error {
     Fail::Missing(message.into()).into()
 }
 
-/// The sheet of the call's top-level command, which its usage errors point to; unset until kit
-/// has found the project, so a broken `kit.toml` or `--project` gets no pointer.
-static SHEET: OnceLock<Option<&'static str>> = OnceLock::new();
+/// Whether `error` exits with 2: a mistake in the arguments or what they name, rather than a
+/// failure of the work.
+pub fn is_usage(error: &anyhow::Error) -> bool {
+    matches!(error.downcast_ref(), Some(Fail::Usage { .. }))
+}
 
-/// Sets the sheet usage errors point to: the command's, or None for a call that names no
-/// command kit knows, whose errors point to the core.
-pub fn point_to(sheet: Option<&'static str>) {
-    let _ = SHEET.set(sheet);
+/// An error saying `message` in place of `error`, with its exit code and pointer.
+pub fn reworded(error: &anyhow::Error, message: String) -> anyhow::Error {
+    match error.downcast_ref() {
+        Some(Fail::Usage { sheet, .. }) => Fail::Usage { message, sheet: *sheet }.into(),
+        Some(Fail::Missing(_)) => missing(message),
+        None => anyhow::anyhow!(message),
+    }
 }
 
 /// The line that ends a usage error about the arguments of a call naming `sheet`; kit skill's
@@ -97,8 +113,10 @@ pub fn deadline(timeout: Duration) -> anyhow::Result<Instant> {
 
 /// Exit 0 on success. A check that found problems returns an error after printing its
 /// results, so it exits with 1 like a failed operation. An error after a signal that
-/// `process::catch_signals` caught exits with 128 + the signal.
-pub fn exit(result: anyhow::Result<()>) -> ExitCode {
+/// `process::catch_signals` caught exits with 128 + the signal. A usage error ends with the
+/// pointer to `sheet`, the sheet of the command typed, when it is about the arguments, or to the
+/// core when the call names no sheet.
+pub fn exit(result: anyhow::Result<()>, sheet: Option<&str>) -> ExitCode {
     let code = match result {
         Ok(()) => 0,
         Err(_) if process::interrupted() != 0 => {
@@ -109,11 +127,11 @@ pub fn exit(result: anyhow::Result<()>) -> ExitCode {
         Err(error) => {
             eprintln!("kit: {error:#}");
             match error.downcast_ref::<Fail>() {
-                Some(Fail::Usage(_)) => {
-                    if STEPS_ERROR.load(Ordering::Relaxed) {
-                        print_pointer(Some("steps"));
-                    } else if let Some(sheet) = SHEET.get() {
-                        print_pointer(*sheet);
+                Some(Fail::Usage { sheet: own, .. }) => {
+                    match own {
+                        Sheet::Steps => print_pointer(Some("steps")),
+                        Sheet::Command => print_pointer(sheet),
+                        Sheet::Project => {}
                     }
                     2
                 }

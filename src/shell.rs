@@ -190,9 +190,35 @@ impl Parser {
                 self.at -= 1;
                 self.parens();
             }
+            // An arithmetic command, `(( n > 5 ))` or `for ((…))`, holds no redirection.
+            '(' if !self.started && self.arithmetic() => {
+                self.at -= 1;
+                self.parens();
+                self.word.clear();
+                self.started = false;
+            }
             '&' | ';' | '(' | ')' => self.end_command(),
             c => self.push(c),
         }
+    }
+
+    /// Whether the `(` just taken and the next one open an arithmetic command: the inner one
+    /// closes right before the outer one, `(( … ))`. In `((cmd) > f)` it does not, so those are
+    /// two subshells.
+    fn arithmetic(&self) -> bool {
+        if self.peek() != Some('(') {
+            return false;
+        }
+        let mut depth = 1;
+        for (at, &c) in self.chars.iter().enumerate().skip(self.at) {
+            match c {
+                '(' => depth += 1,
+                ')' if depth == 2 => return self.chars.get(at + 1) == Some(&')'),
+                ')' => depth -= 1,
+                _ => {}
+            }
+        }
+        false
     }
 
     /// After `>`: `>&2` and `>&-` duplicate a descriptor, anything else names a file.
