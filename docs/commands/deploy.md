@@ -31,7 +31,7 @@ build = "pnpm build"            # run locally in the project root before the upl
 shared = [".env", "data"]       # links in each release to the same paths in shared/
 keep = 5                        # releases kept, the default
 after = "systemctl reload app"  # run on the host in current after a switch
-health = "https://app.example/health"
+health = "https://app.example/health"  # or a list: ["https://app.example/health", "https://admin.example/health"]
 # health_resolve = "127.0.0.1"  # check on the host, app.example pinned to this IP as the host sees it
 # health_cacert = "origin-ca.pem"  # CA file beside the platform's; pinned, curl may trust it alone
 ```
@@ -87,8 +87,14 @@ removed old release 20261027T110312Z-0c9a7e1
    the lock kit reads the archive's headers up to its first file: `paths` that together select
    no file, such as `["app", ":!app"]` or a folder whose files are all `export-ignore`, exit 2,
    and so do a pathspec git archive refuses, such as a glob that matches nothing, and, without
-   `paths`, a HEAD whose files are all `export-ignore`; another failure of git archive exits 1. `paths` and `publish` together exit 2, and so does a `publish` or
-   `shared` path that is absolute or holds `.` or `..`.
+   `paths`, a HEAD whose files are all `export-ignore`; another failure of git archive exits 1.
+   Once kit read a file's header it stops git's group and goes on. This git archive runs in a
+   group of its own with `LC_ALL=C`, so a refusal is told apart in any locale, with
+   `GIT_TERMINAL_PROMPT=0` and ssh in batch mode, so it never prompts, and under `--timeout`
+   or 60 seconds, whichever is longer, as git may fetch blobs in a partial clone: past it kit
+   stops git and exits 1 with `git archive HEAD did not end in Ns`, and a signal stops git and
+   kit with `kit: interrupted` and 128 + the signal. `paths` and `publish` together exit 2,
+   and so does a `publish` or `shared` path that is absolute or holds `.` or `..`.
 4. The switch is a transaction that runs on the host on its own. kit starts it with one call,
    and the host runs it detached from the connection: in a background subshell that ignores
    SIGHUP, as `nohup` does, with stdin from `/dev/null` and its output in `runs/ID.out`, where
@@ -165,39 +171,70 @@ removed old release 20261027T110312Z-0c9a7e1
    own line, `== kit deploy after output` or `== kit deploy back-after output`, to its log with
    one call; when that call fails, kit warns that the output stays in `runs/ID.out`, `.after`
    and `.back-after` on the host until a later deploy, on stderr and in the log, and when kit
-   stops following without it, its message names those files. Once the host is
-   ready, the health URL must answer with a 2xx status, asked every 200 ms (from kit's own
-   machine every 25 ms in the first second) until `--timeout`,
-   following redirects. Without `health_resolve`, kit asks it from its own machine through
-   the proxy, as `kit wait` does; `health_cacert` (a PEM file, relative to the project root,
-   under `~/` or absolute) then adds its CA certificates to the platform's, such as a
-   Cloudflare Origin CA. `health_resolve` (an IPv4 or IPv6 address, IPv6 bare or in
-   brackets) checks an origin behind a CDN: a proxy picks the address by the host's name,
-   and from box it covers every public IP, so the deploy host asks instead, over ssh, with
-   `curl --connect-to HOST::IP:` (IP for HOST on any port); an ssh call that fails is tried
-   again after 200 ms, doubling up to 2 s, until `--timeout`. The IP is the origin as the host sees it: `127.0.0.1`
-   is the host's own server. An answer counts only from IP on the port of the URL it came
-   from: a proxy that the host's environment sets, which curl follows, or a redirect to
-   another host fails the check at once, `curl reached 127.0.0.1 port 3128, not the pinned
-   IP (a proxy on the host, or a redirect to another host)`, and the host switches back as
-   for any failed check: redirects must stay on the pinned host. With `health_cacert` too, kit sends the CA file to the host, which
-   keeps it in a temporary file for curl's `--cacert` until the check ends. Some curl builds
-   (OpenSSL's among them) then trust that file alone instead of the default bundle, so it
-   must hold every root the pinned host's chain needs. The
-   line, the log and `health` in `--json` then start with
+   stops following without it, its message names those files. Once the host is ready, the
+   health URL must answer with a 2xx status, asked every 200 ms (from kit's own machine every
+   25 ms in the first second) until `--timeout`, following redirects. `health` may be a list
+   of URLs, such as one for each public hostname: kit asks
+   them all at once, each until it answers or the same `--timeout` runs out, prints a line for
+   each that passed in kit.toml's order, and any that fails fails the check, its reason
+   `URL: no 2xx answer in Ns: SEEN`, or `URL: kit has no result of its check` for a pinned URL
+   the host gave no line for; a signal during the check keeps the passes and failures seen
+   before it, and the reason ends with `interrupted by SIGNAL`. `health_resolve` and
+   `health_cacert` apply to every URL. Lines, kit's `== kit deploy health` note in the log and
+   `--json` name each URL as kit.toml writes it. In `--json`, `health` holds what the one URL
+   saw, or with a list `URL: SEEN` for each URL kit checked, failed ones included, joined with
+   `; `; `health_checks` holds `{"url": URL, "seen": SEEN}` for each configured URL, one or a
+   list, in kit.toml's order, with `seen` null for a URL kit did not ask, as when the deploy
+   stopped before the check, whose check a signal ended, or that kit has no result of; it is
+   empty without `health`. Without `health_resolve`, kit asks each URL from its own machine
+   through the proxy, as `kit wait` does, with one client; `health_cacert` (a PEM file,
+   relative to the project root, under `~/` or absolute, read once) then adds its CA
+   certificates to the platform's, such as a Cloudflare Origin CA. `health_resolve` (an IPv4
+   or IPv6 address, IPv6 bare or in brackets) checks an origin behind a CDN: a proxy picks the
+   address by the host's name, and from box it covers every public IP, so the deploy host asks
+   instead, every URL at once in one ssh call, with `curl --connect-to HOST::IP:` (IP for HOST
+   on any port). The host gets `--timeout` in whole seconds rounded up for all of them, and a
+   second more as it counts whole seconds; it answers `health URL SEEN` for each URL as its
+   check ends, in any order, the URL percent-encoded as kit sent it, `health URL the check
+   ended without a result` for a check that ended early, on an error or a signal, then
+   `checked` once all ended. The checks and their curl run in a process group of their own,
+   made with `setsid` or perl's `setpgrp`, which the host's shell ends at once on a SIGHUP,
+   SIGINT or SIGTERM, and once ssh is gone: while the checks run it writes an empty line about
+   once a second, which kit skips, and the first after kit ended the call (a signal, or the
+   bound below) fails, as sshd sends no SIGHUP to a call without a terminal. On a host with
+   neither `setsid` nor perl, the checks run on to their end. kit bounds the call by that time
+   and 25 seconds more, for ssh to connect, so the answer comes at least 30 seconds before the
+   host stops waiting for the verdict, room for the verdict's attempts. A line the host gave
+   stands, also when a signal
+   ends the call: the URLs without a line then count as ended by the signal. A call ssh fails
+   (exit 255) is not tried again, as the checks it started on the host may still run: the
+   URLs without a line fail. When the answer lacks a URL and no signal ended the call, the
+   reason ends with why, such as `HOST: the health check on the host exited with 255: LINE`,
+   `exited with 1, without a line for every URL`, or `ended: a signal kit did not send
+   stopped ssh`. The call's output
+   goes into the log under its `== kit deploy health` header. The IP is the origin as the host
+   sees it: `127.0.0.1` is the host's own server. An answer counts only from IP on the port of
+   the URL it came from: a proxy that the host's environment sets, which curl follows, or a
+   redirect to another host fails the check at once, `curl reached 127.0.0.1 port 3128, not
+   the pinned IP (a proxy on the host, or a redirect to another host)`, and the host switches
+   back as for any failed check: redirects must stay on the pinned host. With `health_cacert`
+   too, kit sends the CA file to the host, which keeps it in a temporary file for curl's
+   `--cacert` until the check ends. Some curl builds (OpenSSL's among them) then trust that
+   file alone instead of the default bundle, so it must hold every root the pinned host's
+   chain needs. The line, the log and `health` in `--json` then start with
    `origin HOST at IP (on the host)`:
    `https://app.example/health: origin app.example at 127.0.0.1 (on the host): answered 200`.
    A host without curl 7.49 or newer, the first with `--connect-to`, refuses a pinned deploy
    or rollback at the lock call (step 1), before the build, and kit exits 3 with
    `health_resolve needs curl 7.49 or newer on the host, …; it has curl 7.29`. When kit.toml is
-   read, a `health` that is not an http(s) URL, a `health_resolve` that is not an IP or whose
-   URL has an IP for a host, either key without `health` and `health_cacert` with an
-   `http://` URL exit 2; a CA file that cannot be read, holds no certificate or a bad one
-   exits 2 when a deploy or rollback starts, before any step, and `deploy list` and
-   `deploy unlock` never read it. kit then
-   writes `ok`, or `abort` when the check
-   failed, and `ok` without a `health` URL; a write that fails is tried again every second
-   while the host waits for it, and one whose connection dropped after the host took it
+   read, a `health` URL that is not http(s), an empty `health` list, a `health_resolve` that
+   is not an IP or comes with a `health` URL whose host is an IP, either key without `health`,
+   and `health_cacert` with an `http://` URL exit 2; a CA file that cannot be read, holds no
+   certificate or a bad one exits 2 when a deploy or rollback starts, before any step, and
+   `deploy list` and `deploy unlock` never read it. kit then writes `ok`, or `abort` when the
+   check failed, and `ok` without a `health` URL; a write that fails is tried again every second
+   while the host waits for it, each try bounded by what remains of that wait (a second at
+   least) or by the call's bound below, whichever is shorter, and one whose connection dropped after the host took it
    counts as written. Then kit waits for the final line and prints what the host did: the
    host's final state is what kit reports, also in `--json`. kit waits for `ready` as long
    as `after` and `after` for the release switched back to may take, each `--timeout` and 5
@@ -299,7 +336,8 @@ needs:
 - `mv -T`, which GNU coreutils and BusyBox have and BSD `mv` lacks, except on macOS, where kit
   uses `mv -h`;
 - `setsid` (util-linux, BusyBox) or perl when `after` is set, to stop `after` past
-  `--timeout`;
+  `--timeout`, and with `health_resolve`, to stop the host's health checks when kit ends
+  their call;
 - curl 7.49 or newer when `health_resolve` is set, to ask the pinned health URL;
 - processes that outlive the ssh session: sshd leaves them, but systemd-logind with
   `KillUserProcesses=yes` kills the transaction with the session, and kit then reports that it
@@ -315,18 +353,21 @@ bound, or the host has not finished that long after the last: kit then removes t
 `HOST: the upload stalled for Ns`, and `current` stays as it was. The bound counts from kit's
 last write into ssh's pipe, and ssh and TCP hold a few megabytes besides, so a link that
 needs longer than the bound to send them can trip it: raise `--timeout` on a slow link. ssh's
-keepalives end a dead connection too. The build's output, the host's stderr, the transaction's output with `after`'s
-among it, and kit's last line go to `deploy/HOST-YYYYMMDD-HHMMSS-deploy.log`
+keepalives end a dead connection too. The build's output, the host's stderr, the
+transaction's output with `after`'s among it, the pinned health check's answer, what each
+health URL answered and kit's last line go to
+`deploy/HOST-YYYYMMDD-HHMMSS-deploy.log`
 (`-rollback.log`) in kit's output directory, named in local time with `-2`, `-3` added for a
 second run in the same second, and an error quotes its last line. `--json` prints, also when
 the deploy fails before the switch, `release` (null before kit named one), `bytes`,
-`uncommitted`, `warning` (null without one), `previous`, `health`, `failure`, `live` (null when kit cannot tell, or nothing
-is live), `rolled_back`, `removed` (the old releases, or the failed one after a switch back),
-`error`, `interrupted` (the signal's name, or null), `settled` (false when kit left the
-transaction to the host, or the lock call failed) and `log`; for `rollback`, `release`
-(null when it picked none), `previous`, `health`, `failure`, `live`, `rolled_back`, `error`,
-`interrupted`, `settled` and `log`; for `list`, `live`, `rollback` (the release a bare rollback picks, or null), `history`
-(oldest first) and `releases`; for `unlock`,
-`unlocked`. Settings missing or wrong exit 2.
+`uncommitted`, `warning` (null without one), `previous`, `health`, `health_checks` (step 5),
+`failure`, `live` (null when kit cannot tell, or nothing is live), `rolled_back`, `removed`
+(the old releases, or the failed one after a switch back), `error`, `interrupted` (the
+signal's name, or null), `settled` (false when kit left the transaction to the host, or the
+lock call failed) and `log`; for `rollback`, `release`
+(null when it picked none), `previous`, `health`, `health_checks`, `failure`, `live`,
+`rolled_back`, `error`, `interrupted`, `settled` and `log`; for `list`, `live`, `rollback`
+(the release a bare rollback picks, or null), `history` (oldest first) and `releases`; for
+`unlock`, `unlocked`. Settings missing or wrong exit 2.
 
 Only the owner runs a deploy; a merge needs a review at `xhigh` first.

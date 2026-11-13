@@ -184,10 +184,20 @@ fn pin(url: &Url, resolve: &str) -> Result<IpAddr> {
 /// every platform; a file kit cannot read, or one without a certificate, exits 2 too. `name`,
 /// the flag or setting, leads the error.
 pub(crate) fn certificates(path: &Path, name: &str) -> Result<Vec<CertificateDer<'static>>> {
+    let bytes = std::fs::read(path);
+    let bytes = bytes.map_err(|error| usage(format!("{name} {}: {error}", path.display())))?;
+    certificates_in(&bytes, path, name)
+}
+
+/// `certificates` of the PEM `bytes` kit read from `path`.
+pub(crate) fn certificates_in(
+    bytes: &[u8],
+    path: &Path,
+    name: &str,
+) -> Result<Vec<CertificateDer<'static>>> {
     let invalid =
         |error: &dyn std::fmt::Display| usage(format!("{name} {}: {error}", path.display()));
-    let bytes = std::fs::read(path).map_err(|error| invalid(&error))?;
-    let roots: Result<Vec<_>, _> = CertificateDer::pem_slice_iter(&bytes).collect();
+    let roots: Result<Vec<_>, _> = CertificateDer::pem_slice_iter(bytes).collect();
     let roots = roots.map_err(|error| invalid(&error))?;
     if roots.is_empty() {
         return Err(invalid(&"no PEM certificate"));

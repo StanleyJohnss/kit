@@ -9,9 +9,22 @@ base=$2
 shift 2
 runs=$base/runs
 
-# Prints its arguments and a newline as they are: dash's echo reads backslashes, and lines
-# carry paths and the output of `after`.
-say() { printf '%s\n' "$*"; }
+# Helpers that the process group of the health checks runs too (see `health`), so they are
+# text that this shell evaluates and that group's `sh -c` gets. `say` prints its arguments and
+# a newline as they are: dash's echo reads backslashes, and lines carry paths and the output
+# of `after`. `lastline` prints the last line on stdin that is not blank.
+helpers='
+say() { printf "%s\n" "$*"; }
+
+lastline() {
+    said=
+    while IFS= read -r line || [ -n "$line" ]; do
+        case $line in *[![:space:]]*) said=$line ;; esac
+    done
+    printf "%s" "$said"
+}
+'
+eval "$helpers"
 
 # The release `current` links to, or nothing.
 live() {
@@ -164,26 +177,6 @@ switching() {
         fi
     done
     return 1
-}
-
-# The last line on stdin that is not blank.
-lastline() {
-    said=
-    while IFS= read -r line || [ -n "$line" ]; do
-        case $line in *[![:space:]]*) said=$line ;; esac
-    done
-    printf '%s' "$said"
-}
-
-# The port of the http(s) URL $1, else its scheme's.
-port_of() {
-    authority=${1#*://}
-    authority=${authority%%[/?#]*}
-    authority=${authority##*@}
-    case $authority in
-    *\]:* | [!\[]*:*) say "${authority##*:}" ;;
-    *) case $1 in https:*) say 443 ;; *) say 80 ;; esac ;;
-    esac
 }
 
 # Waits up to $1 seconds or until the file $2 exists; fractions of a second where `sleep`
@@ -542,60 +535,165 @@ verdict) # ID WORD: `ok` or `abort` for the transaction ID, in one rename.
     printf '%s\n' "$2" >"$runs/$1.verdict.next"
     mv -f -- "$runs/$1.verdict.next" "$runs/$1.verdict"
     ;;
-health) # SECONDS URL HOST::IP: IP [ca]: asks URL with curl, connecting to IP for HOST on any
-    # port (--connect-to), every 0.2 s until it answers with a 2xx status or SECONDS pass.
-    # Answers `health answered CODE`, or exits 1 with `health` and the last status or curl's
-    # error. An answer from another address than IP, through a proxy on the host or after a
-    # redirect to another host, fails at once. With `ca`, the PEM on stdin goes to a temporary
-    # file for curl's --cacert, removed when the check ends.
-    seconds=$1 url=$2 connect=$3 pin=$4 ca=
+health) # SECONDS IP ca|- URL HOST::IP: [URL HOST::IP: ...]: asks each URL with curl, all at
+    # once, connecting to IP for HOST on any port (--connect-to), every 0.2 s until it answers
+    # with a 2xx status or the SECONDS they share pass. Answers `health URL answered CODE`, or
+    # `health URL` and the last status or curl's error, for each URL as its check ends, in any
+    # order, then `checked` once every check ended; exits 1 when one failed. Each line is one
+    # short printf, one write to the pipe, so lines never mix, and kit keeps those that came
+    # before a cut. kit passes each URL as the url crate writes it, percent-encoded without
+    # spaces, so a line stays whole. An answer from another address than IP, through a proxy
+    # on the host or after a redirect to another host, fails that URL at once. With `ca`, the
+    # PEM on stdin goes to a temporary file for curl's --cacert, removed when the check ends.
+    # A second more, as `date +%s` counts whole seconds.
+    end=$(($(date +%s) + $1 + 1)) pin=$2 ca= group=
     trap 'if [ -n "$ca" ]; then rm -f -- "$ca"; fi' EXIT
-    trap 'exit 1' HUP INT TERM PIPE
-    if [ "${5-}" = ca ]; then
-        if ! ca=$(mktemp "${TMPDIR:-/tmp}/kit-health-ca.XXXXXX") || ! cat >"$ca"; then
-            say "health writing the CA file in ${TMPDIR:-/tmp} failed"
-            exit 1
+    # Ends the checks and their curl at once. They run in a process group of their own, which
+    # this shell made (below), led by `$!`, unset before; the leader goes first, by its pid, so
+    # one that has not made the group yet makes none, then the group. This shell signals no
+    # other group, ignores the signals from then on and removes the CA file as it exits.
+    stop() {
+        trap '' HUP INT TERM PIPE
+        if [ -n "${!:-}" ]; then
+            kill -TERM "$!" 2>/dev/null || :
+            if [ -n "$group" ]; then kill -TERM "-$!" 2>/dev/null || :; fi
         fi
+        exit 1
+    }
+    trap stop HUP INT TERM PIPE
+    if [ "$3" = ca ] &&
+        { ! ca=$(mktemp "${TMPDIR:-/tmp}/kit-health-ca.XXXXXX") || ! cat >"$ca"; }; then
+        shift 3
+        while [ $# -ge 2 ]; do
+            say "health $1 writing the CA file in ${TMPDIR:-/tmp} failed"
+            shift 2
+        done
+        say checked
+        exit 1
     fi
-    set -- -sS -L --max-redirs 10 -o /dev/null --connect-to "$connect"
-    set -- "$@" -w '%{http_code} %{remote_ip} %{remote_port} %{url_effective}'
+    shift 3
+    # The checks, run by `sh -c` as END PIN CA URL HOST::IP: [URL HOST::IP: ...]: each in a
+    # subshell of its own that prints its line as it ends, then `checked` once all ended; exits
+    # 1 when one failed.
+    checks='
+set -eu
+end=$1 pin=$2 ca=$3
+shift 3
+
+# The port of the http(s) URL $1, else the port of its scheme.
+port_of() {
+    authority=${1#*://}
+    authority=${authority%%[/?#]*}
+    authority=${authority##*@}
+    case $authority in
+    *\]:* | [!\[]*:*) say "${authority##*:}" ;;
+    *) case $1 in https:*) say 443 ;; *) say 80 ;; esac ;;
+    esac
+}
+
+# Asks URL $1 through `--connect-to` $2 until it answers or the end, and says what it saw.
+ask() {
+    url=$1
+    set -- -sS -L --max-redirs 10 -o /dev/null --connect-to "$2"
+    set -- "$@" -w "%{http_code} %{remote_ip} %{remote_port} %{url_effective}"
     if [ -n "$ca" ]; then set -- "$@" --cacert "$ca"; fi
-    end=$(($(date +%s) + seconds))
     while :; do
         left=$((end - $(date +%s)))
         if [ "$left" -lt 1 ]; then left=1; fi
-        # -w writes the status, the address and port reached and the last URL, after any error.
+        # -w writes the status, the address and port reached and the last URL, after any
+        # error.
         got=$(curl "$@" --max-time "$left" "$url" 2>&1) || :
-        last=$(printf '%s\n' "$got" | tail -n 1)
+        last=$(printf "%s\n" "$got" | tail -n 1)
         code=${last%% *} last=${last#* }
         reached=${last%% *} last=${last#* }
         port=${last%% *} final=${last#* }
         # A proxy on the host, even on the pinned loopback IP, listens on a port of its own.
         case $code in [1-9][0-9][0-9])
             if [ "$reached" != "$pin" ] || [ "$port" != "$(port_of "$final")" ]; then
-                say "health curl reached $reached port $port, not the pinned IP (a proxy on the host, or a redirect to another host)"
-                exit 1
+                open=
+                say "health $url curl reached $reached port $port, not the pinned IP (a proxy on the host, or a redirect to another host)"
+                return 1
             fi
             ;;
         esac
         case $code in
         2[0-9][0-9])
-            say "health answered $code"
-            exit 0
+            open=
+            say "health $url answered $code"
+            return 0
             ;;
         [1-9][0-9][0-9]) seen="status $code" ;;
         *)
-            # curl's error line, `curl: (N) ...`; advice lines may follow it.
-            seen=$(printf '%s\n' "$got" | sed -n '/^curl: (/p' | lastline)
-            if [ -z "$seen" ]; then seen=$(printf '%s\n' "$got" | sed '$d' | lastline); fi
+            # The error line of curl, `curl: (N) ...`; advice lines may follow it.
+            seen=$(printf "%s\n" "$got" | sed -n "/^curl: (/p" | lastline)
+            if [ -z "$seen" ]; then seen=$(printf "%s\n" "$got" | sed "\$d" | lastline); fi
             ;;
         esac
         if [ "$(date +%s)" -ge "$end" ]; then
-            say "health ${seen:-no answer}"
-            exit 1
+            open=
+            say "health $url ${seen:-no answer}"
+            return 1
         fi
         sleep 0.2 2>/dev/null || sleep 1
     done
+}
+
+# A check that ends without its line, on an error or a signal, says so on its way out, so
+# each URL gets a line.
+ended() {
+    if [ -n "$open" ]; then say "health $open the check ended without a result"; fi
+}
+
+# ask for URL $1 through $2.
+check() {
+    open=$1
+    trap ended EXIT
+    trap "exit 1" HUP TERM
+    ask "$1" "$2"
+}
+
+pids= failed=0
+while [ $# -ge 2 ]; do
+    check "$1" "$2" &
+    pids="$pids $!"
+    shift 2
+done
+for pid in $pids; do
+    wait "$pid" || failed=1
+done
+say checked
+exit "$failed"
+'
+    # The group is made with `setsid`, or else perl's setpgrp, the way `after` makes its own.
+    # Without either the checks run in the group of this shell, and a signal leaves them to run
+    # to their end.
+    if command -v setsid >/dev/null 2>&1; then
+        group=setsid
+        setsid sh -c "$helpers$checks" kit "$end" "$pin" "$ca" "$@" &
+    elif command -v perl >/dev/null 2>&1; then
+        group=perl
+        perl -e 'setpgrp(0, 0); exec @ARGV' sh -c "$helpers$checks" kit "$end" "$pin" "$ca" "$@" &
+    else
+        sh -c "$helpers$checks" kit "$end" "$pin" "$ca" "$@" &
+    fi
+    # While the checks run, an empty line about once a second, which kit skips. Once kit ends
+    # the call, on a signal or at its bound, and its ssh with it, the first line after fails,
+    # with SIGPIPE or a write error, and ends the checks at once: sshd sends no SIGHUP to a
+    # call without a terminal.
+    beat=
+    while kill -0 "$!" 2>/dev/null; do
+        now=$(date +%s)
+        if [ "$now" != "$beat" ]; then
+            beat=$now
+            say "" 2>/dev/null || stop
+        fi
+        sleep 0.2 2>/dev/null || sleep 1
+    done
+    # The checks ended: a signal now ends this shell alone.
+    trap 'exit 1' HUP INT TERM PIPE
+    failed=0
+    wait "$!" || failed=1
+    exit "$failed"
     ;;
 lock) # OWNER [after] [curl]: takes BASE/deploy.lock, so one deploy or rollback at a time
     # changes the host, and removes the .partial directories that an interrupted upload or
