@@ -149,6 +149,11 @@ impl Browser {
     }
 }
 
+/// Whether a call failed because WebKit did not answer it by its deadline.
+pub(super) fn timed_out(error: &anyhow::Error) -> bool {
+    format!("{error:#}").contains(super::page::TIMED_OUT)
+}
+
 /// A page and the browser context only it uses.
 #[derive(Clone)]
 pub struct Tab {
@@ -171,11 +176,11 @@ impl Tab {
         &self,
         call: impl AsyncFnOnce(Instant) -> Result<T>,
     ) -> Result<T> {
-        self.bound.run(call, self.ping(), |why| anyhow!(why)).await
+        self.bound.run(call, timed_out, self.ping(), |why| anyhow!(why)).await
     }
 
     /// Whether the current target answers a trivial script, with an error too, within 1 s.
-    async fn ping(&self) -> bool {
+    pub(super) async fn ping(&self) -> bool {
         let (Ok(proxy), Some(target)) = (self.proxy(), self.state.lock().current.clone()) else {
             return true;
         };
@@ -183,7 +188,7 @@ impl Tab {
         let answer = self.pipe.call_target(proxy, &target, "Runtime.evaluate", expression, until);
         match answer.await {
             Ok(_) => true,
-            Err(error) => !format!("{error:#}").contains(super::page::TIMED_OUT),
+            Err(error) => !timed_out(&error),
         }
     }
 

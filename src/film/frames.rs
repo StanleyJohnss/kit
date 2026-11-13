@@ -140,12 +140,14 @@ pub struct Scan {
 pub struct Seam {
     step: f64,
     median: f64,
+    /// The last frame's path.
+    last: PathBuf,
 }
 
 impl Seam {
     /// The result line's text for a seam within the limit, or the problem the seam is.
-    pub fn verdict(&self, last: &Path) -> Result<String, String> {
-        let last = last.file_name().map(|n| n.to_string_lossy()).unwrap_or_default();
+    pub fn verdict(&self) -> Result<String, String> {
+        let last = self.last.file_name().map(|n| n.to_string_lossy()).unwrap_or_default();
         if self.step < REPEAT {
             return Err(format!("loop: the last frame {last} repeats the first: drop it"));
         }
@@ -168,16 +170,21 @@ impl Seam {
 /// What one worker found in its run of frames.
 struct Part {
     transparent: bool,
-    /// The step from each frame of the run to the one before it, with its index.
-    steps: Vec<(usize, f64)>,
+    /// The step from each frame of the run to the one before it.
+    steps: Vec<f64>,
     first: Option<Vec<u8>>,
     last: Option<Vec<u8>>,
 }
 
-/// Opens every frame: all must be the first frame's size, and transparent ones need `bg`. With
-/// `looped` (and at least two frames) it also measures the steps. Runs of frames go to a few threads of their own.
-pub fn scan(paths: &[PathBuf], bg: Option<Rgba<u8>>, looped: bool) -> Result<Scan> {
-    let (width, height) = dimensions(&paths[0])?;
+/// Opens every frame: all must be `(width, height)`, the first frame's size, and transparent
+/// ones need `bg`. With `looped` (and at least two frames) it also measures the steps. Runs of
+/// frames go to a few threads of their own.
+pub fn scan(
+    paths: &[PathBuf],
+    (width, height): (u32, u32),
+    bg: Option<Rgba<u8>>,
+    looped: bool,
+) -> Result<Scan> {
     let workers = thread::available_parallelism().map_or(1, |n| n.get()).clamp(1, 4);
     let run = paths.len().div_ceil(workers);
     let parts: Vec<Result<Part>> = thread::scope(|scope| {
@@ -192,14 +199,13 @@ pub fn scan(paths: &[PathBuf], bg: Option<Rgba<u8>>, looped: bool) -> Result<Sca
     let mut parts = parts.into_iter().collect::<Result<Vec<_>>>()?;
     let transparent = parts.iter().any(|part| part.transparent);
     let seam = if looped {
-        let mut steps: Vec<(usize, f64)> =
-            parts.iter_mut().flat_map(|part| std::mem::take(&mut part.steps)).collect();
-        steps.sort_by_key(|&(index, _)| index);
-        let steps: Vec<f64> = steps.into_iter().map(|(_, step)| step).collect();
+        // The median takes the steps in any order.
+        let steps: Vec<f64> = parts.iter().flat_map(|part| part.steps.iter().copied()).collect();
         let first = parts.first_mut().and_then(|part| part.first.take());
         let last = parts.last_mut().and_then(|part| part.last.take());
         let (first, last) = first.zip(last).expect("a looped scan keeps both ends");
-        Some(Seam { step: difference(&last, &first), median: median(&steps) })
+        let path = paths.last().expect("a scan has frames").clone();
+        Some(Seam { step: difference(&last, &first), median: median(&steps), last: path })
     } else {
         None
     };
@@ -227,7 +233,7 @@ fn part(
         part.transparent |= frame.transparent;
         if let Some(pixels) = frame.pixels {
             if let Some(previous) = &previous {
-                part.steps.push((index, difference(previous, &pixels)));
+                part.steps.push(difference(previous, &pixels));
             }
             if index == 0 {
                 part.first = Some(pixels.clone());
@@ -296,7 +302,7 @@ fn load(path: &Path, size: (u32, u32), bg: Option<Rgba<u8>>, pixels: bool) -> Re
     }
     let image = DynamicImage::from_decoder(decoder)
         .map_err(|e| usage(format!("{}: {e}", path.display())))?;
-    let transparent = alpha && image.to_rgba8().pixels().any(|pixel| pixel[3] < u8::MAX);
+    let transparent = alpha && !opaque(&image);
     let Some(bg) = bg.filter(|_| transparent) else {
         if transparent {
             return Err(usage(format!(
@@ -309,6 +315,20 @@ fn load(path: &Path, size: (u32, u32), bg: Option<Rgba<u8>>, pixels: bool) -> Re
     };
     let flat = img::flatten(&image, bg);
     Ok(Frame { transparent, pixels: pixels.then(|| flat.to_rgb8().into_raw()) })
+}
+
+/// Whether every pixel of `image` is opaque, read from its own buffer: the PNG decoder gives
+/// grey or RGB with alpha, at 8 or 16 bits.
+fn opaque(image: &DynamicImage) -> bool {
+    // A 16-bit alpha this high rounds to 255 at 8 bits, and counts as opaque.
+    const OPAQUE16: u16 = 65407;
+    match image {
+        DynamicImage::ImageRgba8(buffer) => buffer.pixels().all(|pixel| pixel[3] == u8::MAX),
+        DynamicImage::ImageLumaA8(buffer) => buffer.pixels().all(|pixel| pixel[1] == u8::MAX),
+        DynamicImage::ImageRgba16(buffer) => buffer.pixels().all(|pixel| pixel[3] >= OPAQUE16),
+        DynamicImage::ImageLumaA16(buffer) => buffer.pixels().all(|pixel| pixel[1] >= OPAQUE16),
+        other => other.to_rgba8().pixels().all(|pixel| pixel[3] == u8::MAX),
+    }
 }
 
 /// The mean absolute difference of two frames' bytes, 0 to 255.

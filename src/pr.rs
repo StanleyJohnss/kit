@@ -132,14 +132,14 @@ pub struct MergeArgs {
 
 /// The fields of a Gitea pull request kit uses.
 #[derive(Deserialize, Serialize)]
-struct Pull {
-    number: u64,
+pub(crate) struct Pull {
+    pub(crate) number: u64,
     #[serde(default)]
     title: String,
-    state: String,
-    merged: bool,
+    pub(crate) state: String,
+    pub(crate) merged: bool,
     #[serde(default)]
-    mergeable: bool,
+    pub(crate) mergeable: bool,
     #[serde(default)]
     draft: bool,
     additions: Option<u64>,
@@ -157,6 +157,16 @@ struct Pull {
 }
 
 impl Pull {
+    /// Whether the PR is from `branch`, also after Gitea moved `ref` of a deleted branch.
+    pub(crate) fn is_from(&self, branch: &str) -> bool {
+        self.head.name == branch || self.head.branch() == branch
+    }
+
+    /// Whether the PR is from a branch of `repo` itself, not of a fork.
+    fn is_in(&self, repo: &Repo) -> bool {
+        self.head.repo.as_ref().is_some_and(|r| r.full_name.eq_ignore_ascii_case(&repo.slug))
+    }
+
     /// How the PR ended: "merged", or its state such as "closed"; None while it is open.
     fn ended(&self) -> Option<&str> {
         if self.merged {
@@ -272,7 +282,8 @@ pub fn run(ctx: &Ctx, command: Command) -> Result<()> {
             };
             let comments = if with_comments { comments(&repo, pr.number)? } else { Vec::new() };
             let description = pr.body.as_deref().unwrap_or_default().trim_end();
-            let headings = markdown::outline(description);
+            // Only a printed body needs its headings.
+            let headings = if with_body { markdown::outline(description) } else { Vec::new() };
             let picks = match select.section.is_empty() {
                 true => None,
                 false => Some(body::pick(&headings, &select.section, &format!("#{}", pr.number))?),
@@ -777,7 +788,7 @@ pub fn latest(repo: &Repo, branch: &str) -> Result<Option<Landing>> {
 /// The open PR from `branch` of this repository, or else the most recently updated one in any
 /// state.
 fn of_branch(repo: &Repo, branch: &str) -> Result<Option<Pull>> {
-    let from = |pr: &Pull| pr.head.name == branch || pr.head.label.as_deref() == Some(branch);
+    let from = |pr: &Pull| pr.is_from(branch);
     match find(repo, "open", from)? {
         Some(pr) => Ok(Some(pr)),
         None => find(repo, "all", from),
@@ -837,14 +848,26 @@ fn find(repo: &Repo, state: &str, matches: impl Fn(&Pull) -> bool) -> Result<Opt
         if pulls.is_empty() {
             break;
         }
-        let here = |pr: &Pull| {
-            pr.head.repo.as_ref().is_some_and(|r| r.full_name.eq_ignore_ascii_case(&repo.slug))
-        };
-        if let Some(pr) = pulls.into_iter().find(|pr| here(pr) && matches(pr)) {
+        if let Some(pr) = pulls.into_iter().find(|pr| pr.is_in(repo) && matches(pr)) {
             return Ok(Some(pr));
         }
     }
     Ok(None)
+}
+
+/// The PRs a batch read takes in one state: the most Gitea lists on a page by default.
+pub(crate) const RECENT: usize = 50;
+
+/// The `RECENT` most recently updated PRs in `state` (`open`, `closed`), or all when fewer, from
+/// more than one page when the server lists fewer on one, kept to this repository's own branches;
+/// and whether the server has `RECENT` or more, so that more may lie beyond.
+pub(crate) fn recent(repo: &Repo, state: &str) -> Result<(Vec<Pull>, bool)> {
+    let endpoint = format!("repos/{{owner}}/{{repo}}/pulls?state={state}&sort=recentupdate");
+    let mut pulls: Vec<Pull> = repo.pages_up_to(&endpoint, Some(RECENT), |_| true)?;
+    let full = pulls.len() >= RECENT;
+    pulls.truncate(RECENT);
+    pulls.retain(|pr| pr.is_in(repo));
+    Ok((pulls, full))
 }
 
 fn update(ctx: &Ctx, repo: &Repo, args: UpdateArgs) -> Result<()> {

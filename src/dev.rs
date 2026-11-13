@@ -8,10 +8,11 @@ use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::Write;
 use std::os::unix::ffi::OsStrExt;
+use std::panic::{self, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::process::{Command as Process, Stdio};
-use std::sync::mpsc::{self, RecvTimeoutError};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::mpsc;
+use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -37,12 +38,6 @@ const START_TIMEOUT: u64 = 120;
 
 /// How long a server may take to end after SIGTERM before it gets SIGKILL.
 const GRACE: Duration = Duration::from_secs(5);
-
-/// How often kit checks whether a server answers during the first `FAST_FOR` of the wait.
-const FAST_POLL: Duration = Duration::from_millis(25);
-
-/// How long kit checks every `FAST_POLL` before it checks every `wait::POLL`.
-const FAST_FOR: Duration = Duration::from_secs(1);
 
 /// Seconds a server `--serve` started stays up after the last kit command used it, unless
 /// `KIT_DEV_IDLE` says otherwise.
@@ -506,24 +501,9 @@ fn group_others(_me: i32) -> bool {
 /// with the group it leads, or None when it joined a group it does not lead.
 #[cfg(target_os = "linux")]
 fn strays(me: i32) -> Vec<(i32, Option<i32>)> {
-    let Ok(entries) = fs::read_dir("/proc") else { return Vec::new() };
-    let mut found = Vec::new();
-    for entry in entries.flatten() {
-        let Some(pid) = entry.file_name().to_str().and_then(|name| name.parse::<i32>().ok()) else {
-            continue;
-        };
-        let Ok(stat) = fs::read_to_string(format!("/proc/{pid}/stat")) else { continue };
-        // After the command name in parentheses: the state, the parent and the group.
-        let Some((_, rest)) = stat.rsplit_once(')') else { continue };
-        let mut fields = rest.split_whitespace().skip(1).map(|field| field.parse::<i32>().ok());
-        let (Some(Some(parent)), Some(Some(group))) = (fields.next(), fields.next()) else {
-            continue;
-        };
-        if parent == me && group != me {
-            found.push((pid, (group == pid).then_some(group)));
-        }
-    }
-    found
+    let stats = process::stats().into_iter();
+    let found = stats.filter(|(_, stat)| stat.parent == me && stat.group != me);
+    found.map(|(pid, stat)| (pid, (stat.group == pid).then_some(stat.group))).collect()
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -1026,8 +1006,8 @@ fn ready_or_stop(
 
 /// Waits until `url` answers 200, while the server runs. A request may take all the time left,
 /// since a page compiled on its first request can take longer than kit wait's 5 seconds. A
-/// server that is `starting` is checked every `FAST_POLL` in its first `FAST_FOR`; one that
-/// answered before and fails now is not probed that often.
+/// server that is `starting` is checked as often as `wait::poll_after` says; one that answered
+/// before and fails now is checked every `wait::POLL`.
 fn until_ready(
     key: &str,
     record: &Record,
@@ -1036,11 +1016,11 @@ fn until_ready(
     timeout: u64,
     starting: bool,
 ) -> Result<()> {
-    let target = Arc::new(wait::Target::url(url.to_owned(), Some(200), vec![])?);
+    let checker = Checker::new(wait::Target::url(url.to_owned(), Some(200), vec![])?);
     let begun = Instant::now();
     loop {
         let left = deadline.saturating_duration_since(Instant::now());
-        let checked = check(&target, left);
+        let checked = checker.check(left).map_err(|panicked| anyhow!("{url}: {panicked}"))?;
         // Also after a request that succeeded: the signal came while it ran.
         if process::interrupted() != 0 {
             bail!("{url}: interrupted");
@@ -1062,27 +1042,62 @@ fn until_ready(
         if Instant::now() >= deadline {
             bail!("{url}: gave up after {timeout}s: {seen}");
         }
-        // A fast server answers within its first second, and a check every `wait::POLL` would
-        // add up to 200 ms to its start.
-        let fast = starting && begun.elapsed() < FAST_FOR;
-        let poll = if fast { FAST_POLL } else { wait::POLL };
+        let poll = if starting { wait::poll_after(begun) } else { wait::POLL };
         thread::sleep(poll.min(deadline.saturating_duration_since(Instant::now())));
     }
 }
 
-/// `target.check(limit)` on a thread of its own, so a signal ends the wait within `wait::POLL`
+/// The name of the thread that runs a wait's checks.
+pub(crate) const CHECKER: &str = "kit-wait-check";
+
+/// One thread that runs the checks of a wait, so a signal ends the wait within `wait::POLL`
 /// instead of after a request that can take all the time left; that request runs on until kit
-/// exits.
-fn check(target: &Arc<wait::Target>, limit: Duration) -> Result<String, String> {
-    let (sender, receiver) = mpsc::channel();
-    let request = Arc::clone(target);
-    thread::spawn(move || sender.send(request.check(limit)));
-    loop {
-        match receiver.recv_timeout(wait::POLL) {
-            Ok(seen) => return seen,
-            Err(RecvTimeoutError::Timeout) if process::interrupted() == 0 => {}
-            Err(RecvTimeoutError::Timeout) => return Err("interrupted".into()),
-            Err(RecvTimeoutError::Disconnected) => return Err("the request failed".into()),
+/// exits. The thread ends once its last check is done and the `Checker` is gone, or after a
+/// check that panicked.
+struct Checker {
+    asks: mpsc::Sender<Duration>,
+    /// A check's result, or the line that says the check panicked.
+    answers: mpsc::Receiver<Result<Result<String, String>, String>>,
+}
+
+impl Checker {
+    fn new(target: wait::Target) -> Checker {
+        let (asks, asked) = mpsc::channel::<Duration>();
+        let (answer, answers) = mpsc::channel();
+        // The panic hook in main.rs prints nothing for this thread's panics: the wait's own
+        // line says the check panicked.
+        thread::Builder::new()
+            .name(CHECKER.into())
+            .spawn(move || {
+                for limit in asked {
+                    // A check that panics fails the wait: asking again would panic again.
+                    let checked = panic::catch_unwind(AssertUnwindSafe(|| target.check(limit)));
+                    let panicked = checked.is_err();
+                    let checked = checked.map_err(|payload| {
+                        let text = payload.downcast_ref::<&str>().map(|text| text.to_string());
+                        let text = text.or_else(|| payload.downcast_ref::<String>().cloned());
+                        let text = text.as_deref().and_then(|text| text.lines().next());
+                        format!("the check panicked: {}", text.unwrap_or("-"))
+                    });
+                    if answer.send(checked).is_err() || panicked {
+                        break;
+                    }
+                }
+            })
+            .expect("spawn the thread of a wait's checks");
+        Checker { asks, answers }
+    }
+
+    /// `target.check(limit)` on the thread; Err with one line when the check panicked.
+    fn check(&self, limit: Duration) -> Result<Result<String, String>, String> {
+        if self.asks.send(limit).is_err() {
+            return Ok(Err("the request failed".into()));
+        }
+        let interrupted = || (process::interrupted() != 0).then_some("interrupted".to_owned());
+        match wait::answer(&self.answers, wait::POLL, interrupted) {
+            Ok(Some(checked)) => checked,
+            Ok(None) => Ok(Err("the request failed".into())),
+            Err(reason) => Ok(Err(reason)),
         }
     }
 }
@@ -1145,13 +1160,13 @@ fn stop_port(ctx: &Ctx, port: u16, force: bool) -> Result<()> {
     let (mut names, mut keys) = (BTreeMap::new(), BTreeMap::new());
     for key in process::list(PREFIX)? {
         let Some(record) = process::read(&key)?.filter(Record::running) else { continue };
-        names.insert(record.pgid, key.get(PREFIX.len() + 17..).unwrap_or(&key).to_owned());
+        names.insert(record.pgid, name_of(&key).to_owned());
         keys.insert(record.pgid, key);
     }
     let here = ctx.project.as_ref().map(Project::repo_root);
     let request = port::Request { port, force, here, json: ctx.json };
-    let listeners = listen::listeners(&names)?;
-    let relist = || listen::listeners(&names);
+    let listeners = listen::listeners(&names, Some(port))?;
+    let relist = || listen::listeners(&names, Some(port));
     port::run(&request, listeners, &keys, |key| stop_server(key).map(drop), relist)
 }
 
@@ -1191,7 +1206,7 @@ fn ls(ctx: &Ctx, all: bool) -> Result<()> {
         }
         servers.push(server);
     }
-    let listeners = if all { Some(listen::listeners(&groups)?) } else { None };
+    let listeners = if all { Some(listen::listeners(&groups, None)?) } else { None };
     if ctx.json {
         return match listeners {
             Some(listeners) => print_json(&serde_json::json!({
@@ -1254,6 +1269,12 @@ fn project(ctx: &Ctx) -> Result<&Project> {
     let project = ctx.project.as_ref();
     project
         .ok_or_else(|| usage_project("kit dev runs in a git worktree or a directory with kit.toml"))
+}
+
+/// The server name of a pidfile name `dev-<root hash>-NAME`, as `key` makes it; the hash is 16
+/// hex digits.
+fn name_of(key: &str) -> &str {
+    key.get(PREFIX.len() + 17..).unwrap_or(key)
 }
 
 /// The pidfile name of server `name` of the project at `root`: `dev-<root hash>-NAME`.

@@ -25,7 +25,7 @@ use serde::de::{self, MapAccess, Visitor};
 use serde::{Deserialize, Serialize};
 
 use crate::Ctx;
-use crate::capture::{self, ErrorLine};
+use crate::capture::{self, Found};
 use crate::journal::local_time;
 use crate::output::{print_json, usage, usage_project};
 use crate::process::End;
@@ -446,9 +446,10 @@ struct StageResult {
     /// short, `not run` for one whose slots stayed busy.
     #[serde(skip)]
     recorded: Option<&'static str>,
-    /// A failed stage's first error lines in its log.
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    errors: Vec<ErrorLine>,
+    /// A failed stage's first error lines in its log, how many more kit counted and where it
+    /// stopped checking.
+    #[serde(flatten)]
+    errors: Found,
     /// The pass a `reused` or `carried` stage stands on.
     #[serde(skip)]
     via: Option<checks::Via>,
@@ -969,7 +970,7 @@ pub fn run(ctx: &Ctx, mut args: Args) -> Result<()> {
                         if !waited.is_zero() && waited >= timeout / 20 && result.timed_out {
                             result.note = Some(short("ran out of the"));
                             result.recorded = Some("not run");
-                            result.errors.clear();
+                            result.errors = Found::default();
                         }
                         if let (Some(turn), Some(_lock)) = (&turn, mine) {
                             leave(turn, &result, head);
@@ -997,7 +998,7 @@ pub fn run(ctx: &Ctx, mut args: Args) -> Result<()> {
                     error.get_or_insert(stage_error);
                     let name = stages[index].name.clone();
                     // Not printed: the run ends with the error.
-                    let errors = Vec::new();
+                    let errors = Found::default();
                     let log = Some(log);
                     let cut = if process::interrupted() != 0 { "interrupted" } else { "error" };
                     let recorded = Some(cut);
@@ -1206,7 +1207,7 @@ fn unaffected(ctx: &Ctx, project: &Project, args: &Args, all: &[Stage]) -> Resul
             log: None,
             note: Some(reason.to_owned()),
             recorded: None,
-            errors: Vec::new(),
+            errors: Found::default(),
             via: None,
             targets: Vec::new(),
             ..Default::default()
@@ -1370,8 +1371,11 @@ fn print_stage(result: &StageResult, enough: Option<&str>) {
         line.push_str(&notes.join("; "));
     }
     let _ = writeln!(out, "{line}");
-    for error in &result.errors {
+    for error in &result.errors.errors {
         let _ = writeln!(out, "  {}: {}", error.line, error.text);
+    }
+    if let Some(note) = result.log.as_deref().and_then(|log| result.errors.note(log)) {
+        let _ = writeln!(out, "  {note}");
     }
     let _ = out.flush();
 }
@@ -1388,7 +1392,7 @@ fn stood_on(stage: &Stage, via: checks::Via) -> StageResult {
         log: via.log.clone(),
         note: Some(stood_note(&via)),
         recorded: None,
-        errors: Vec::new(),
+        errors: Found::default(),
         via: Some(via),
         targets,
         ..Default::default()
@@ -1544,7 +1548,7 @@ fn not_run(stage: &Stage, log: &Path, seconds: f64, note: String) -> StageResult
         log: Some(log.to_owned()),
         note: Some(note),
         recorded: Some("not run"),
-        errors: Vec::new(),
+        errors: Found::default(),
         via: None,
         targets: stage.picked.clone(),
         ..Default::default()
@@ -1596,7 +1600,7 @@ fn leave(turn: &Path, result: &StageResult, head: &str) {
 
 fn skipped(stage: &Stage, note: Option<String>) -> StageResult {
     let (name, seconds, recorded) = (stage.name.clone(), 0.0, None);
-    let (log, errors, via) = (None, Vec::new(), None);
+    let (log, errors, via) = (None, Found::default(), None);
     let targets = stage.picked.clone();
     StageResult {
         name,
@@ -1840,7 +1844,7 @@ fn run_stage(
         log: Some(log.to_owned()),
         note,
         recorded: None,
-        errors: Vec::new(),
+        errors: Found::default(),
         via: None,
         targets: stage.picked.clone(),
         ..Default::default()
@@ -1971,7 +1975,7 @@ fn outcome(
         log: Some(log.to_owned()),
         note,
         recorded: None,
-        errors: Vec::new(),
+        errors: Found::default(),
         via: None,
         targets: stage.picked.clone(),
         ..Default::default()
@@ -2167,7 +2171,7 @@ mod tests {
             log: None,
             note: None,
             recorded: Some(recorded),
-            errors: Vec::new(),
+            errors: Found::default(),
             via: None,
             targets: Vec::new(),
             ..Default::default()

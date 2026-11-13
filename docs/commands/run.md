@@ -26,8 +26,9 @@ the agent to run the build again.
   line naming the file, each line cut to 200 characters, then a summary line. When the
   program failed (an exit other than 0, a signal or the timeout), kit prints under the line
   that names the file the cut lines that report an error, with their line numbers in the file
-  (`  1234: error[E0425]: ...`), at most a quarter of `--lines` and at least 10, each with
-  the `-->` location that follows it, then `[N more error lines in FILE]` for the rest. kit
+  (`  1234: error[E0425]: ...`): at most a quarter of `--lines` and at least 10 errors, each
+  with the `-->` location that follows it as a line of its own that the limit does not count,
+  then `[N more error lines in FILE]`, the errors past the limit in the whole cut middle. kit
   strips terminal escape sequences (colours, charset switches) from every line it prints, and
   from error lines before it matches them. The patterns cover cargo and rustc (`error:`,
   `error[E…]:`, the `--> file:line` right after one, `panicked at`), Python (`Traceback`,

@@ -382,12 +382,10 @@ enum Source {
 pub fn web(ctx: &Ctx, args: WebArgs) -> Result<()> {
     let ffmpeg = program("ffmpeg")?;
     let is_frames = frames::is_frames(&args.input);
-    if !is_frames {
-        let given = [("--fps", args.fps.is_some()), ("--bg", args.bg.is_some())];
-        let given = given.into_iter().chain([("--loop", args.looped)]);
-        if let Some((flag, _)) = given.into_iter().find(|&(_, given)| given) {
-            return Err(usage(format!("{flag} is for a folder or pattern of frames, not an MP4")));
-        }
+    let given =
+        [("--fps", args.fps.is_some()), ("--bg", args.bg.is_some()), ("--loop", args.looped)];
+    if let Some((flag, _)) = given.into_iter().find(|&(_, given)| given && !is_frames) {
+        return Err(usage(format!("{flag} is for a folder or pattern of frames, not an MP4")));
     }
     // An MP4 carries no alpha: the colour is opaque.
     let bg = args.bg.map(|bg| image::Rgba([bg[0], bg[1], bg[2], 255]));
@@ -472,13 +470,12 @@ pub fn web(ctx: &Ctx, args: WebArgs) -> Result<()> {
     // Held through the poster too, a frame next to the encode.
     let (threads, _video) = slot::video(Duration::from_secs(args.timeout))?;
     // Every frame is decoded here, in the slot, once the arguments passed their cheap checks.
-    let (list, scan) = match &source {
-        Source::Frames { paths, fps, .. } => {
-            (Some(frames::list(paths, *fps)?), Some(frames::scan(paths, bg, args.looped)?))
+    let (list, frames::Scan { transparent, seam }) = match &source {
+        Source::Frames { paths, size, fps } => {
+            (Some(frames::list(paths, *fps)?), frames::scan(paths, *size, bg, args.looped)?)
         }
-        Source::Video(_) => (None, None),
+        Source::Video(_) => (None, frames::Scan { transparent: false, seam: None }),
     };
-    let transparent = scan.as_ref().is_some_and(|scan| scan.transparent);
     let encode = |crf: u8| -> Result<(img::Staged, u64)> {
         if process::interrupted() != 0 {
             bail!("interrupted");
@@ -539,10 +536,8 @@ pub fn web(ctx: &Ctx, args: WebArgs) -> Result<()> {
     if source_width < width {
         warnings.push(format!("upscaled from {source_width}x{source_height}"));
     }
-    if let Source::Frames { paths, .. } = &source
-        && let Some(seam) = scan.as_ref().and_then(|scan| scan.seam.as_ref())
-    {
-        match seam.verdict(paths.last().expect("a scan has frames")) {
+    if let Some(seam) = &seam {
+        match seam.verdict() {
             Ok(text) => warnings.push(text),
             Err(problem) => problems.push(problem),
         }

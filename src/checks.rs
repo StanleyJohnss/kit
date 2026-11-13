@@ -1052,7 +1052,7 @@ pub fn put_section(body: &str, section: &str) -> String {
         Some((from, _)) => line_ending(body[from..].split_inclusive('\n').next().unwrap_or("")),
         None => line_ending(&body[..body.rfind('\n').map_or(0, |at| at + 1)]),
     };
-    let section = section.replace("\r\n", "\n").replace('\n', eol);
+    let section = markdown::with_ending(section, eol);
     if let Some((from, to)) = found {
         let gap = if to < body.len() { eol } else { "" };
         return format!("{}{section}{gap}{}", &body[..from], &body[to..]);
