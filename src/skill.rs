@@ -54,14 +54,19 @@ struct Sheet<'a> {
     text: &'static str,
 }
 
+/// The name and text of the sheet called `name`: a top-level command, or `steps`.
+fn entry(name: &str) -> Option<(&'static str, &'static str)> {
+    SHEETS.iter().find(|(sheet, _)| *sheet == name).copied()
+}
+
 /// The sheet called `name`: a top-level command, or `steps`.
 pub fn sheet(name: &str) -> Option<&'static str> {
-    SHEETS.iter().find(|(sheet, _)| *sheet == name).map(|(_, text)| *text)
+    entry(name).map(|(_, text)| text)
 }
 
 /// The names of the sheets.
-pub fn names() -> Vec<&'static str> {
-    SHEETS.iter().map(|(name, _)| *name).collect()
+pub fn names() -> impl Iterator<Item = &'static str> {
+    SHEETS.iter().map(|(name, _)| *name)
 }
 
 /// The sheet of the top-level command in kit's arguments, the first word that is neither a
@@ -73,7 +78,7 @@ pub fn command_of(args: impl IntoIterator<Item = OsString>) -> Option<&'static s
         if arg == "--project" {
             args.next();
         } else if !arg.starts_with('-') {
-            return SHEETS.iter().map(|(name, _)| *name).find(|name| *name == arg);
+            return entry(arg).map(|(name, _)| name);
         }
     }
     None
@@ -113,9 +118,10 @@ mod tests {
 
     /// Every session that loads the skill reads all of the core, and the sheets of the commands
     /// it uses.
-    const CORE_BYTES: usize = 9_000;
-    const SHEET_BYTES: usize = 8_000;
-    const STEPS_BYTES: usize = 10_000;
+    /// The caps sit a little above the sizes, so that growth is a choice made here.
+    const CORE_BYTES: usize = 6_000;
+    const SHEET_BYTES: usize = 7_000;
+    const STEPS_BYTES: usize = 8_500;
 
     /// Each visible command path, `kit pr merge`, with its long flags but the shared ones; a
     /// group such as `kit pr` only when it runs without a subcommand, as `kit deploy` does, or
@@ -223,6 +229,35 @@ mod tests {
             }
         }
         found
+    }
+
+    /// The flags whose item is copied into the sheet of each command its head names. Other
+    /// items that name several commands, as `--jobs` and `--auth` do, differ on purpose.
+    const COPIED: [&str; 3] = ["--wait-for", "--clock", "--engine"];
+
+    /// The item of a `COPIED` flag stands word for word in the sheet of each command its head
+    /// names, `kit shot`, `kit probe` and `kit site check` for `--clock`.
+    #[test]
+    fn copied_items_stay_equal() {
+        let mut wrong = Vec::new();
+        let mut seen = BTreeSet::new();
+        for (name, text) in SHEETS {
+            for line in text.lines() {
+                let Some(item) = line.strip_prefix("- ") else { continue };
+                let first = spans(item).next().and_then(|span| flags(span).next());
+                let Some(flag) = first.filter(|flag| COPIED.contains(flag)) else { continue };
+                seen.insert(flag);
+                let tops = spans(head(item)).filter_map(|span| span.strip_prefix("kit "));
+                for top in tops.filter_map(|rest| rest.split(' ').next()) {
+                    let sheet = super::sheet(top).unwrap_or_default();
+                    if !sheet.lines().any(|other| other == line) {
+                        wrong.push(format!("src/skill/{top}.md lacks {name}.md's {flag} item"));
+                    }
+                }
+            }
+        }
+        assert_eq!(seen.len(), COPIED.len(), "an item of {COPIED:?} is gone");
+        assert!(wrong.is_empty(), "copies differ:\n{}", wrong.join("\n"));
     }
 
     #[test]

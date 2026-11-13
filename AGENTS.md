@@ -129,7 +129,7 @@ the affected tests. Fresh numbers come from `kit sessions`.
   split a doc by topic rather than raise a limit.
 - A new or changed command or flag goes into its sheet, `src/skill/<command>.md`, which
   `kit skill COMMAND` prints, in the PR that makes it, instead of into agent-config;
-  `cargo test` fails on a command or flag the sheet and the core lack.
+  `cargo test` fails on a command or flag its sheet lacks.
 - The check of kit's adoption against the 2026-10-29 baseline is #234, due on 2026-11-12.
 
 ## Code

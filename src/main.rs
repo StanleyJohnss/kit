@@ -256,12 +256,11 @@ fn kit_main() -> ExitCode {
     // The steps hint and the steps sheet need no project, and a broken kit.toml around the
     // directory must not stop them; they leave no journal entry either.
     if let Some(result) = steps_help(&cli) {
-        return output::exit(result);
+        return output::exit(result, sheet);
     }
     let ctx = Ctx::new(&cli);
-    if ctx.is_ok() {
-        output::point_to(sheet);
-    }
+    // A broken kit.toml or --project gets no pointer.
+    let sheet = sheet.filter(|_| ctx.is_ok());
     // The journal feeds kit issue file --last, so that call stays out of it; the keepers are not
     // calls of an agent's.
     if !matches!(
@@ -301,7 +300,7 @@ fn kit_main() -> ExitCode {
         Command::Docs(command) => docs::run(&ctx, command),
         Command::Steps { .. } | Command::ShotSteps { .. } => unreachable!("answered above"),
     });
-    output::exit(result)
+    output::exit(result, sheet)
 }
 
 /// The answer to `kit steps`, `kit shot-steps` and `--help-steps` on `shot` and `site`, if the
@@ -309,7 +308,7 @@ fn kit_main() -> ExitCode {
 fn steps_help(cli: &Cli) -> Option<anyhow::Result<()>> {
     match &cli.command {
         Command::Steps { .. } | Command::ShotSteps { .. } => Some(Err(shot::not_a_steps_command())),
-        Command::Shot(args) if args.help_steps => Some(skill::run(cli.json, Some("steps"))),
+        Command::Shot(args) if args.help.help_steps => Some(skill::run(cli.json, Some("steps"))),
         Command::Site(group) => match group.wants_steps_help() {
             Ok(true) => Some(skill::run(cli.json, Some("steps"))),
             Ok(false) => None,

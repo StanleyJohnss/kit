@@ -3067,7 +3067,7 @@ exit "$code"
         // Each pathspec matches alone, and git archive would pack an empty release.
         for empty in [&["app", ":!app"][..], &["docs"]] {
             let error = check_head(&repo, &paths(empty), &|_| {}).unwrap_err();
-            assert!(matches!(error.downcast_ref::<Fail>(), Some(Fail::Usage(_))), "{error:#}");
+            assert!(crate::output::is_usage(&error), "{error:#}");
             assert!(error.to_string().ends_with("select no file of HEAD"), "{error:#}");
         }
         fs::remove_dir_all(&bench.dir).unwrap();

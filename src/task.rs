@@ -124,12 +124,7 @@ fn check_folder(path: &Path, target: &str, folder: &Folder) -> Result<()> {
 
 /// `error` followed by `note`, as a new message with the error's exit code.
 fn noted(error: anyhow::Error, note: &str) -> anyhow::Error {
-    let message = format!("{error:#}; {note}");
-    match error.downcast_ref() {
-        Some(crate::output::Fail::Usage(_)) => usage(message),
-        Some(crate::output::Fail::Missing(_)) => crate::output::missing(message),
-        None => anyhow!(message),
-    }
+    crate::output::reworded(&error, format!("{error:#}; {note}"))
 }
 
 /// A failed `prepare`: before the bootstrap, when nothing of the task is in the worktree yet,
@@ -2335,9 +2330,7 @@ pub(crate) mod tests {
         let (root, dir) = (&fixture.task.root, &fixture.dir);
         let path = dir.join("state/candidate/t1");
         let (text, plain) = (path.to_str().unwrap(), dir.join("plain"));
-        let usage = |error: anyhow::Error| {
-            matches!(error.downcast_ref(), Some(crate::output::Fail::Usage(_)))
-        };
+        let usage = |error: anyhow::Error| crate::output::is_usage(&error);
         // A folder that is no worktree, or a worktree with a branch, is not kit's candidate.
         fs::create_dir_all(&path).unwrap();
         fs::write(path.join("keep"), "x").unwrap();

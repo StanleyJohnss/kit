@@ -19,7 +19,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
 
 use crate::Ctx;
-use crate::output::{deadline, missing, print_json, usage};
+use crate::output::{deadline, missing, print_json, usage, usage_project};
 use crate::process::{self, Record};
 use crate::project::{Project, root_hash, state_dir};
 use crate::{listen, page, serve, shell, slot, tools, wait};
@@ -1251,7 +1251,8 @@ fn server(name: &str, record: &Record) -> Server {
 
 fn project(ctx: &Ctx) -> Result<&Project> {
     let project = ctx.project.as_ref();
-    project.ok_or_else(|| usage("kit dev runs in a git worktree or a directory with kit.toml"))
+    project
+        .ok_or_else(|| usage_project("kit dev runs in a git worktree or a directory with kit.toml"))
 }
 
 /// The pidfile name of server `name` of the project at `root`: `dev-<root hash>-NAME`.

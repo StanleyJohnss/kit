@@ -24,11 +24,14 @@ A usage error (exit 2) ends with a pointer to the sheet: `kit: see kit skill rep
 reads the top-level command from its arguments before clap parses them (the first word that is
 neither a flag nor the value of `--project`), so the pointer follows clap's own errors, an
 unknown flag or subcommand or a missing argument, and every `output::usage` error of a
-command, a new one included. A first word that names no sheet points to the core,
-`kit: see kit skill`; `kit steps` points to `kit skill steps`. `kit skill`'s own errors end
-with the list of the sheets instead. An error about `--project` or a `kit.toml` that does not
-parse has no pointer, since the sheet says nothing about it, and the pointer goes straight to
-stderr, so it stays out of the journal and of `kit issue file --last`. `--help` and
+command, a new one included. A first word that names no command points clap's errors to the
+core, `kit: see kit skill`; `kit steps` and an error about a steps file point to
+`kit skill steps` (`output::usage_steps`). `kit skill`'s own errors end with the list of the
+sheets instead. An error about `--project`, a `kit.toml` that does not parse, or a project or
+setting a command needs (`output::usage_project`, as `kit test` with no stages) has no
+pointer, since the sheet says nothing about it. The error carries where its pointer leads, and
+the pointer goes straight to stderr, so it stays out of the journal and of
+`kit issue file --last`. `--help` and
 `--version` print and exit as clap makes them.
 
 The skill file in agent-config keeps its front matter, whose description decides when the
@@ -49,11 +52,14 @@ reads the code spans of the core and of each command's sheet line by line and fa
   Other flag spans and prose document nothing, so a line about several commands, such as the
   `--clock` line of `kit shot`, `kit probe` and `kit site check`, stands in each of their
   sheets;
+- the `--wait-for`, `--clock` or `--engine` item differs between the sheets of the commands its
+  head names, or one of them lacks it;
 - a visible top-level command has no sheet, or a sheet but `steps` names no visible command;
 - a line of the core or a sheet has an odd number of backticks (a span that wraps, or a fence,
   which the text does without; it uses no double backticks either);
-- the core reaches 9,000 bytes, a sheet 8,000, or the steps sheet 10,000: every session that
-  loads the skill reads the core, and the sheets of the commands it uses.
+- the core reaches 6,000 bytes, a sheet 7,000, or the steps sheet 8,500: every session that
+  loads the skill reads the core, and the sheets of the commands it uses. The caps sit a little
+  above the sizes, so a sheet grows by a choice made in the test.
 
 `--help`, `--version`, `--json`, `--project`, `--out` and `--timeout`, which most commands
 share, are named once in the core. Hidden commands and aliases are left out, and so are
