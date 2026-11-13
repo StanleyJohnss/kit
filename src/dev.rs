@@ -1142,16 +1142,47 @@ fn stop(ctx: &Ctx, name: Option<&str>) -> Result<()> {
     let name = name.unwrap_or(DEFAULT);
     let key = key(&project.root, name)?;
     let running = process::read(&key)?.is_some_and(|record| record.running());
-    let record = stop_server(&key)?.filter(|_| running);
+    let found = stop_server(&key)?;
+    // A keeper that ended with its command may have left a detached server on the port.
+    let left = found.as_ref().and_then(still_listening);
+    let record = found.filter(|_| running);
     if ctx.json {
         let pid = record.as_ref().map(|record| record.pid);
-        return print_json(&serde_json::json!({ "name": name, "stopped": running, "pid": pid }));
+        let listening = left.as_ref().and_then(|(_, listener)| listener.pid);
+        let stopped = serde_json::json!({
+            "name": name, "stopped": running, "pid": pid, "still_listening": listening,
+        });
+        print_json(&stopped)?;
+    } else {
+        match &record {
+            Some(record) => println!("{name} stopped, pid {}", record.pid),
+            None => println!("{name} is not running in {}", project.root.display()),
+        }
     }
-    match record {
-        Some(record) => println!("{name} stopped, pid {}", record.pid),
-        None => println!("{name} is not running in {}", project.root.display()),
+    if let Some((port, listener)) = left {
+        let pid = listener.pid.map_or("-".to_owned(), |pid| pid.to_string());
+        let command = listener.command.as_deref().unwrap_or("-");
+        let folder = listener.worktree.map_or("-".into(), |folder| folder.display().to_string());
+        bail!(
+            "port {port} still listens after the stop: pid {pid} {command} in {folder}, outside \
+             the server's process group; kit dev stop --port {port} stops it"
+        );
     }
     Ok(())
+}
+
+/// The listener left on the port of the stopped server `record` in the server's worktree, with
+/// the port. On the Mac, which has no subreaper, a process of the server that left its group
+/// (`setsid`, a detached child) survives the stop and keeps the port. Another worktree's
+/// listener is a server that took the port after this one ended.
+fn still_listening(record: &Record) -> Option<(u16, listen::Listener)> {
+    let port = url::Url::parse(record.url.as_deref()?).ok()?.port()?;
+    let home = listen::worktree(&record.cwd.canonicalize().unwrap_or_else(|_| record.cwd.clone()));
+    let listeners = listen::listeners(&BTreeMap::new(), Some(port)).ok()?;
+    let ours = |listener: &listen::Listener| {
+        listener.port == port && listener.worktree.as_ref() == Some(&home)
+    };
+    listeners.into_iter().find(ours).map(|listener| (port, listener))
 }
 
 /// `kit dev stop --port`: stops the listeners of loopback port `port`.
