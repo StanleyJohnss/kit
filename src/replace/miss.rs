@@ -14,11 +14,16 @@ const MOST_LINES: usize = 30;
 /// differs in spacing alone.
 const CONTAINING: f64 = 0.99;
 
+/// Scores closer than this are equal, so the line nearer in length wins.
+const TIE: f64 = 1e-9;
+
 type Pair = (char, char);
 
-/// A wanted line, squashed, with its character pairs sorted and counted.
+/// A wanted line, squashed, with its length in characters and its character pairs sorted
+/// and counted.
 struct Asked {
     flat: String,
+    length: usize,
     sorted: Vec<Pair>,
     counts: HashMap<Pair, i32>,
 }
@@ -26,13 +31,34 @@ struct Asked {
 impl Asked {
     fn new(line: &str) -> Asked {
         let flat = squash(line);
+        let length = flat.chars().count();
         let mut sorted = pairs(&flat);
         sorted.sort_unstable();
         let mut counts = HashMap::new();
         for &pair in &sorted {
             *counts.entry(pair).or_insert(0) += 1;
         }
-        Asked { flat, sorted, counts }
+        Asked { flat, length, sorted, counts }
+    }
+}
+
+/// A line of the file, squashed, with its length in characters and its character pairs in
+/// order and sorted, worked out once for all the wanted lines.
+struct Held {
+    flat: String,
+    length: usize,
+    pairs: Vec<Pair>,
+    sorted: Vec<Pair>,
+}
+
+impl Held {
+    fn new(line: &str) -> Held {
+        let flat = squash(line);
+        let length = flat.chars().count();
+        let pairs = pairs(&flat);
+        let mut sorted = pairs.clone();
+        sorted.sort_unstable();
+        Held { flat, length, pairs, sorted }
     }
 }
 
@@ -65,29 +91,21 @@ pub fn closest_line(what: &str, wanted: &str, data: &[u8], skip: usize) -> Strin
              order, the line breaks and the blank lines between them)"
         );
     }
-    let squashed: Vec<String> = lines.iter().map(|(_, line)| squash(line)).collect();
-    let sorted: Vec<Vec<Pair>> = squashed
-        .iter()
-        .map(|line| {
-            let mut grams = pairs(line);
-            grams.sort_unstable();
-            grams
-        })
-        .collect();
+    let held: Vec<Held> = lines.iter().map(|(_, line)| Held::new(line)).collect();
+    let mut have = HashMap::new();
     // For each line the file lacks: its score against the best line, and which line that is.
     let mut worst: Option<(f64, usize, usize)> = None;
     for (at, &(_, ask)) in missing.iter().enumerate() {
         let ask = Asked::new(ask);
         let mut best = (-1.0, 0);
-        // The distance in length from the wanted line, to prefer the nearer of equal scores.
-        let apart = |index: usize| squashed[index].len().abs_diff(ask.flat.len());
-        for index in 0..lines.len() {
-            let score = if squashed[index] == ask.flat {
-                1.0
-            } else {
-                score(&ask, &squashed[index], &sorted[index], best.0)
-            };
-            if score > best.0 || (score == best.0 && apart(index) < apart(best.1)) {
+        // The distance in characters from the wanted line, to prefer the nearer of equal
+        // scores.
+        let apart = |index: usize| held[index].length.abs_diff(ask.length);
+        for (index, line) in held.iter().enumerate() {
+            let score =
+                if line.flat == ask.flat { 1.0 } else { score(&ask, line, best.0, &mut have) };
+            let tie = (score - best.0).abs() < TIE;
+            if (score > best.0 && !tie) || (tie && apart(index) < apart(best.1)) {
                 best = (score, index);
             }
         }
@@ -129,24 +147,25 @@ fn pairs(line: &str) -> Vec<Pair> {
 /// scored by the Dice coefficient, 2 * common / total, of their character pairs. A longer line
 /// by the share of the wanted pairs in its best stretch of that length, so a short text that
 /// is part of a long line (`foo(bar, 1)` in `let r = foo(bar,1).unwrap();`) still shows.
-/// A longer line that cannot beat `floor` scores 0.
-fn score(ask: &Asked, flat: &str, sorted: &[Pair], floor: f64) -> f64 {
-    let (wanted, held) = (ask.sorted.len(), sorted.len());
+/// A longer line that cannot reach `floor` scores 0; `have` is scratch space for the scan.
+fn score(ask: &Asked, line: &Held, floor: f64, have: &mut HashMap<Pair, i32>) -> f64 {
+    let (wanted, held) = (ask.sorted.len(), line.sorted.len());
     if wanted == 0 || held == 0 {
         return 0.0;
     }
-    let all = common(&ask.sorted, sorted);
+    let all = common(&ask.sorted, &line.sorted);
     if held <= wanted {
         return 2.0 * all as f64 / (wanted + held) as f64;
     }
     // No stretch holds more of the wanted pairs than the whole line, so a line that cannot
-    // beat the best so far or the near-miss bar is not worth the scan.
+    // reach the best so far or the near-miss bar is not worth the scan. One that can only
+    // tie the best is scanned, as it may be nearer in length.
     let share = all as f64 / wanted as f64;
-    if share < SIMILAR || share <= floor {
+    if share < SIMILAR || share < floor - TIE {
         return 0.0;
     }
-    let line = pairs(flat);
-    let mut have: HashMap<Pair, i32> = HashMap::new();
+    let line = &line.pairs;
+    have.clear();
     let (mut now, mut most) = (0, 0);
     for (index, &pair) in line.iter().enumerate() {
         let held = have.entry(pair).or_insert(0);
