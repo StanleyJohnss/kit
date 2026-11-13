@@ -279,8 +279,10 @@ transcript study AGENTS.md describes.
   within 1 more second, and otherwise with `the page stopped answering: no answer in Ns`, which
   every later call to that tab repeats at once. After a call that ran out on a page that still
   answers, kit undoes what it may have left (keys and the mouse button let go, a touch lifted,
-  request interception turned off), and each of those calls gets up to `--timeout` plus
-  1 second again.
+  request interception turned off). Each of those calls gets up to `--timeout`, and no less
+  than 5 seconds, plus 1 second again, and 1 more second for the trivial script when it runs
+  out; turning WebKit's interception back off gets a fixed 10 seconds, and taking back a
+  script WebKit added to only some of its targets 2 seconds.
 - Idle shutdown: a command holds a shared flock on `<state>/browser/<hash>/use.lock` while it
   is connected and sets the file's time when it lets go. The keeper checks every second; when
   nobody holds that lock or `launch.lock` and the file's time is `KIT_BROWSER_IDLE` seconds

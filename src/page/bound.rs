@@ -42,6 +42,12 @@ impl Bound {
         *self.until.lock().unwrap() = (deadline, timeout.max(LEAST));
     }
 
+    /// The least time a call gets: the command's `--timeout`, at least 5 s, or 10 s before an
+    /// open set it.
+    pub fn least(&self) -> Duration {
+        self.until.lock().unwrap().1
+    }
+
     /// Why the page is of no more use, once a call found it hung.
     pub fn broken(&self) -> Option<String> {
         self.broken.lock().unwrap().clone()

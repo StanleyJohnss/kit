@@ -754,8 +754,8 @@ impl Tab {
     /// Adds a script that runs before the page's own in every later document of the tab, and
     /// returns its id for `remove_script`. The call goes on past a bound that cuts it, so a
     /// script Chromium adds after kit gave up on it is removed again. kit gives up 5 s before
-    /// chromiumoxide does at the earliest (`browser::call_timeout`), which drops a late answer
-    /// and the id with it.
+    /// chromiumoxide does for the command's `--timeout` (`browser::call_timeout`), which drops
+    /// a late answer and the id with it.
     pub async fn add_script(&self, source: String) -> Result<String> {
         if let Some(why) = self.bound.broken() {
             return Err(anyhow!(why));
@@ -769,7 +769,7 @@ impl Tab {
                 let _ = page.execute(RemoveScriptToEvaluateOnNewDocumentParams::new(id)).await;
             }
         });
-        let patience = browser::call_timeout(Duration::ZERO) - Duration::from_secs(5);
+        let patience = browser::call_timeout(self.bound.least()) - Duration::from_secs(5);
         let added = async |_| match tokio::time::timeout(patience, answered).await {
             Ok(added) => added.unwrap_or_else(|_| Err(CdpError::msg("the call ended unanswered"))),
             // The bound tells a slow page from a hung one, as for chromiumoxide's own timeout.

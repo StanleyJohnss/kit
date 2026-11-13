@@ -30,9 +30,13 @@ impl Tab {
     pub async fn goto(&self, url: &str, deadline: Instant) -> Result<()> {
         let mut events = self.events();
         let navigate = json!({ "url": url, "pageProxyId": self.proxy()? });
-        let navigate = async |_| self.pipe.call("Playwright.navigate", navigate, deadline).await;
-        // A navigation that runs out at `deadline`, before the bound's end, keeps its own error
-        // and leaves the page's state to the network-idle wait.
+        // A navigation that runs out at `deadline`, before the bound's end, is no error, as
+        // Chromium's goto: the network-idle wait decides, so both engines report a hang alike.
+        let navigate =
+            async |_| match self.pipe.call("Playwright.navigate", navigate, deadline).await {
+                Err(error) if super::target::timed_out(&error) => Ok(Value::Null),
+                answer => answer,
+            };
         let navigated = self.bound.run(navigate, |_| false, self.ping(), |why| anyhow!(why));
         let navigated = navigated.await?;
         let Some(loader) = navigated["loaderId"].as_str() else { return Ok(()) };
@@ -391,7 +395,13 @@ impl Tab {
     /// as `placed` does.
     pub async fn mouse_down(&self, at: [f64; 2]) -> Result<([f64; 2], Option<[f64; 3]>), Stop> {
         let (at, screen) = self.placed(at).await?;
-        self.evaluate(DRAG_WATCH.into()).await.map_err(|(stop, _)| stop)?;
+        // A watch that failed may have started all the same: it stops again.
+        if let Err((stop, ran)) = self.evaluate(DRAG_WATCH.into()).await {
+            if ran {
+                let _ = self.evaluate(DRAG_STOP.into()).await;
+            }
+            return Err(stop);
+        }
         if let Err(stop) = self.mouse_event("move", at, false).await {
             let _ = self.evaluate(DRAG_STOP.into()).await;
             return Err(stop);

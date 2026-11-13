@@ -183,8 +183,9 @@ kit: problems on 4 of 22 pages
 - `script: TEXT` and `script error: …`: what `[site] script` found, below;
 - `WIDTH ERROR`: the visit at that width failed, and the page's other widths are skipped. The
   error says why: `URL did not load in Ns` when the page did not open within `--timeout`,
-  `URL: the page stopped answering: no answer in Ns` when the tab hung while it opened (`URL:
-  the call did not finish in Ns, though the page still answers` when it was only slow),
+  `URL: the page stopped answering: no answer in Ns` or `opening URL: the page stopped
+  answering: no answer in Ns` when the tab hung while it opened (the same with `the call did
+  not finish in Ns, though the page still answers` when it was only slow),
   `opening URL: net::ERR_...`, `the page reloaded during each of 3 attempts`, or
   `script failed: ...` when a check's script threw.
 
@@ -220,7 +221,8 @@ text, as `kit probe` tells it, are left out. Unlike `kit probe`, they do not
 enter shadow roots. A user name and password in TARGET reach the browser and stay out of the
 output. Each problem prints once per page, 20 at most, and a page without problems prints
 `no problems`. Warnings (a busy network, fonts still loading, a page that stopped answering
-after the checks, so that a reload could not be ruled out) print as `warning:` lines and
+after the checks, or whose call there did not finish though the page still answers, so that a
+reload could not be ruled out) print as `warning:` lines and
 leave the exit code alone. Problems on any page exit 1. `--json` prints an array with one
 object per page: `url`, `status`, `problems`, `warnings`, when there are any `notes`, and
 for a `[[site.expect]]` rule `rule: true` and, other than GET, its `method`; `status` is

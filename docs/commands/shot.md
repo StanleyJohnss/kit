@@ -414,10 +414,12 @@ Each capture:
 
 The warnings on a file's line are page errors, console errors, horizontal overflow, a network
 still busy at the timeout, fonts still loading then (kit gives them at least 5 seconds) and a
-page that stopped answering after the captures, so that a reload could not be ruled out. A
-page with no document by the timeout, a tab that stopped answering while the page opened
-(`URL: the page stopped answering: no answer in Ns`, or `URL: the call did not finish in Ns,
-though the page still answers` for one that was only slow) or later (`the page stopped
+page that stopped answering after the captures, or whose call there did not finish though
+the page still answers, so that a reload could not be ruled out. A page with no document by
+the timeout, a tab that stopped answering while the page opened (`URL: the page stopped
+answering: no answer in Ns` or `opening URL: the page stopped answering: no answer in Ns`, or
+the same with `the call did not finish in Ns, though the page still answers` for one that was
+only slow) or later (`the page stopped
 answering: no answer in Ns`), a page that failed to load (with Chromium's network error
 such as `net::ERR_EMPTY_RESPONSE`), a `--wait-for` element that does not show up, a
 `--wait-js` expression that throws or stays false, a

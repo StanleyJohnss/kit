@@ -66,18 +66,26 @@ impl Tab {
                 .collect();
             done.extend(targets);
             let (started, deadline) = (Instant::now(), self.deadline());
-            let (taken, failed) = self.turn(&proxy, &calls, true, deadline).await;
+            let (taken, refused, timed) = self.turn(&proxy, &calls, true, deadline).await;
             took.extend(taken);
-            let Some(mut error) = failed else { continue };
-            // A call that ran out tells a slow page from a hung one, as `bounded` does; a
-            // refusal WebKit sent first says more.
-            if super::target::timed_out(&error) {
-                error = anyhow!(self.bound.ran_out(started, self.ping()).await);
-            }
+            // A call that ran out tells a slow page from a hung one, as `bounded` does, even
+            // when another target refused; the error tells both.
+            let ran_out = match timed {
+                Some(_) => Some(self.bound.ran_out(started, self.ping()).await),
+                None => None,
+            };
+            let error = match (refused, ran_out) {
+                (None, None) => continue,
+                (Some(refused), None) => refused,
+                (None, Some(why)) => anyhow!(why),
+                (Some(refused), Some(why)) => anyhow!("{refused:#}; {why}"),
+            };
             // Undoing the calls WebKit took sends on the requests interception paused
             // meanwhile; when that fails too, requests may wait with nothing to answer them,
             // so the page ends.
-            let (_, undo) = self.turn(&proxy, &took, false, Instant::now() + ANSWER).await;
+            let (_, refused, timed) =
+                self.turn(&proxy, &took, false, Instant::now() + ANSWER).await;
+            let undo = refused.or(timed);
             return Err(match undo {
                 None => error.into(),
                 Some(undo) => Stop::Failed(anyhow!(
@@ -108,34 +116,33 @@ impl Tab {
     }
 
     /// Sends each target the call of `interception(on)` at its index, and returns the calls
-    /// WebKit took, with the first failure but that of a target that went meanwhile, which has
-    /// no requests left; a refusal WebKit sent comes before a call that ran out.
+    /// WebKit took, the first refusal WebKit sent and the first call that ran out, leaving out
+    /// the failure of a target that went meanwhile, which has no requests left.
     async fn turn(
         &self,
         proxy: &str,
         calls: &[(String, usize)],
         on: bool,
         deadline: Instant,
-    ) -> (Vec<(String, usize)>, Option<anyhow::Error>) {
+    ) -> (Vec<(String, usize)>, Option<anyhow::Error>, Option<anyhow::Error>) {
         let sent = calls.iter().map(|(target, index)| {
             let (method, params) = interception(on)[*index].clone();
             self.pipe.call_target(proxy, target, method, params, deadline)
         });
-        let (mut took, mut failure) = (Vec::new(), None);
+        let (mut took, mut refused, mut timed) = (Vec::new(), None, None);
         for (call, result) in calls.iter().zip(join_all(sent).await) {
             match result {
                 Ok(_) => took.push(call.clone()),
-                Err(error) if !format!("{error:#}").contains(MISSING) => {
-                    let refused = !super::target::timed_out(&error);
-                    if failure.as_ref().is_none_or(|kept| refused && super::target::timed_out(kept))
-                    {
-                        failure = Some(error);
-                    }
+                Err(error) if format!("{error:#}").contains(MISSING) => {}
+                Err(error) if super::target::timed_out(&error) => {
+                    timed.get_or_insert(error);
                 }
-                Err(_) => {}
+                Err(error) => {
+                    refused.get_or_insert(error);
+                }
             }
         }
-        (took, failure)
+        (took, refused, timed)
     }
 }
 
