@@ -80,8 +80,7 @@ pub fn reworded(error: &anyhow::Error, message: String) -> anyhow::Error {
 fn pointer(sheet: Option<&str>) -> String {
     match sheet {
         Some("skill") => {
-            let names: Vec<&str> = crate::skill::names().collect();
-            format!("kit: see kit skill NAME, one of: {}", names.join(", "))
+            format!("kit: see kit skill NAME, one of: {}", crate::skill::names().join(", "))
         }
         Some(sheet) => format!("kit: see kit skill {sheet}"),
         None => "kit: see kit skill".to_owned(),
@@ -115,8 +114,8 @@ pub fn deadline(timeout: Duration) -> anyhow::Result<Instant> {
 /// Exit 0 on success. A check that found problems returns an error after printing its
 /// results, so it exits with 1 like a failed operation. An error after a signal that
 /// `process::catch_signals` caught exits with 128 + the signal. A usage error ends with the
-/// pointer to `sheet`, the sheet of the command typed, when it is about the arguments; a call
-/// that names no sheet gets none.
+/// pointer to `sheet`, the sheet of the command typed, when it is about the arguments, or to the
+/// core when the call names no sheet.
 pub fn exit(result: anyhow::Result<()>, sheet: Option<&str>) -> ExitCode {
     let code = match result {
         Ok(()) => 0,
@@ -131,8 +130,8 @@ pub fn exit(result: anyhow::Result<()>, sheet: Option<&str>) -> ExitCode {
                 Some(Fail::Usage { sheet: own, .. }) => {
                     match own {
                         Sheet::Steps => print_pointer(Some("steps")),
-                        Sheet::Command if sheet.is_some() => print_pointer(sheet),
-                        Sheet::Command | Sheet::Project => {}
+                        Sheet::Command => print_pointer(sheet),
+                        Sheet::Project => {}
                     }
                     2
                 }

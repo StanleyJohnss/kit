@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use crate::Ctx;
 use crate::gitea::{Done, NoAnswer, Repo, fetch, git};
 use crate::merge;
-use crate::output::{print_json, usage};
+use crate::output::{print_json, usage, usage_project};
 use crate::pr::{self, Landing};
 use crate::process;
 use crate::project::{self, root_hash, state_dir};
@@ -170,23 +170,25 @@ fn prepare(
 pub fn run(ctx: &Ctx, command: Command) -> Result<()> {
     match command {
         Command::Start { name, from, sparse } => {
-            let project = ctx.project.as_ref().ok_or_else(|| usage("not in a git repository"))?;
+            let project =
+                ctx.project.as_ref().ok_or_else(|| usage_project("not in a git repository"))?;
             let base = Base::find(project.repo_root(), &project.config.task)?;
             start(ctx, &base, &name, from.as_deref(), &sparse)
         }
         Command::Ls { all, timeout } => {
             let project = ctx.project.as_ref().filter(|project| project.git);
-            let project = project.ok_or_else(|| usage("not in a git repository"))?;
+            let project = project.ok_or_else(|| usage_project("not in a git repository"))?;
             ls::run(ctx, project, all, timeout)
         }
         Command::Candidate { name, onto } => {
             let project = ctx.project.as_ref().filter(|project| project.git);
-            let project = project.ok_or_else(|| usage("not in a git repository"))?;
+            let project = project.ok_or_else(|| usage_project("not in a git repository"))?;
             let base = Base::find(project.repo_root(), &project.config.task)?;
             candidate(ctx, &base, name.as_deref(), onto.as_deref())
         }
         Command::Land { name, drop } => {
-            let project = ctx.project.as_ref().ok_or_else(|| usage("not in a git repository"))?;
+            let project =
+                ctx.project.as_ref().ok_or_else(|| usage_project("not in a git repository"))?;
             let (root, config) = (project.repo_root(), &project.config.task);
             let base = Base::find(root, config)?;
             let origin = matches!(base, Base::Origin);
@@ -221,7 +223,8 @@ pub fn run(ctx: &Ctx, command: Command) -> Result<()> {
             }
         }
         Command::Sync { targets, check: true, onto } => {
-            let project = ctx.project.as_ref().ok_or_else(|| usage("not in a git repository"))?;
+            let project =
+                ctx.project.as_ref().ok_or_else(|| usage_project("not in a git repository"))?;
             let (root, config) = (project.repo_root(), &project.config.task);
             let base = Base::find(root, config)?;
             let config = project.config_path.is_some().then_some(config);
@@ -238,7 +241,8 @@ pub fn run(ctx: &Ctx, command: Command) -> Result<()> {
             }
         }
         Command::Sync { targets, check: false, .. } => {
-            let project = ctx.project.as_ref().ok_or_else(|| usage("not in a git repository"))?;
+            let project =
+                ctx.project.as_ref().ok_or_else(|| usage_project("not in a git repository"))?;
             let dir = match targets.as_slice() {
                 [] => project.repo_root().to_owned(),
                 [name] => {
@@ -484,7 +488,7 @@ struct Started {
 }
 
 fn start(ctx: &Ctx, base: &Base, name: &str, from: Option<&str>, sparse: &[String]) -> Result<()> {
-    let project = ctx.project.as_ref().ok_or_else(|| usage("not in a git repository"))?;
+    let project = ctx.project.as_ref().ok_or_else(|| usage_project("not in a git repository"))?;
     let task = Task::new(project.repo_root(), &project.dir, &project.config.task, name)?;
     let root = &task.root.clone();
     // The worktree's path comes from the local kit.toml only, so it is checked before origin.
@@ -1986,7 +1990,7 @@ struct Candidate {
 /// exit 1.
 fn candidate(ctx: &Ctx, base: &Base, name: Option<&str>, onto: Option<&str>) -> Result<()> {
     let project = ctx.project.as_ref().filter(|project| project.git);
-    let project = project.ok_or_else(|| usage("not in a git repository"))?;
+    let project = project.ok_or_else(|| usage_project("not in a git repository"))?;
     let (root, config) = (project.repo_root(), &project.config.task);
     let branch = current_branch(root);
     let name = match (name, &branch) {

@@ -24,7 +24,7 @@ use url::Url;
 
 use crate::Ctx;
 use crate::gitea::{git, git_raw};
-use crate::output::{Fail, missing, print_json, short, size, usage};
+use crate::output::{Fail, missing, print_json, short, size, usage, usage_project};
 use crate::project::{default_out, new_log, stamp, words};
 use crate::shell::quote;
 use crate::ssh::host_name;
@@ -299,7 +299,7 @@ impl Outcome {
 
 pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
     let project = ctx.project.as_ref().filter(|project| project.git);
-    let project = project.ok_or_else(|| usage("kit deploy runs in a git repository"))?;
+    let project = project.ok_or_else(|| usage_project("kit deploy runs in a git repository"))?;
     // In a sub-project git runs in its folder, so `paths`, the archive of HEAD and the check
     // for changes cover that folder alone, relative to it.
     let mut target = Target::new(&project.config.deploy, &project.root)?;

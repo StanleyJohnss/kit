@@ -24,7 +24,7 @@ use serde::{Deserialize, Serialize};
 use crate::Ctx;
 use crate::capture::{ended, open_out, read_capped, settle, signalled};
 use crate::doctor::install_hint;
-use crate::output::{deadline, missing, print_json, size, usage, usage_project};
+use crate::output::{deadline, missing, print_json, size, usage};
 use crate::process::{self, End, Stop};
 use crate::project::{stamp, words};
 use crate::run::Program;
@@ -305,10 +305,10 @@ fn query(ctx: &Ctx, mut args: QueryArgs) -> Result<()> {
     let config = config.filter(|_| args.scratch.is_none());
     if let Some(db) = config {
         if db.container.is_some() && db.host.is_some() {
-            return Err(usage_project("kit.toml: [db] has both host and container: keep one"));
+            return Err(usage("kit.toml: [db] has both host and container: keep one"));
         }
         if db.os_user.is_some() && db.host.is_none() {
-            return Err(usage_project("kit.toml: [db] os_user needs host in [db]"));
+            return Err(usage("kit.toml: [db] os_user needs host in [db]"));
         }
     }
     // A flag that names where psql runs replaces both keys that do, and os_user with them.

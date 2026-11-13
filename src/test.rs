@@ -548,7 +548,7 @@ pub fn run(ctx: &Ctx, mut args: Args) -> Result<()> {
     let all = &project.config.test.stages;
     if all.is_empty() {
         let kit_toml = root.join("kit.toml");
-        return Err(usage_project(format!("{}: no [test.NAME] stages", kit_toml.display())));
+        return Err(usage(format!("{}: no [test.NAME] stages", kit_toml.display())));
     }
     // A manual stage runs only through a profile that lists it.
     let mut stages: Vec<&Stage> = match &args.profile {

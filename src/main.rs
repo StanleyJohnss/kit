@@ -259,8 +259,6 @@ fn kit_main() -> ExitCode {
         return output::exit(result, sheet);
     }
     let ctx = Ctx::new(&cli);
-    // A broken kit.toml or --project gets no pointer.
-    let sheet = sheet.filter(|_| ctx.is_ok());
     // The journal feeds kit issue file --last, so that call stays out of it; the keepers are not
     // calls of an agent's.
     if !matches!(
@@ -335,7 +333,7 @@ impl Ctx {
             Some(dir) if !dir.is_dir() => match dir.to_str() {
                 Some(name) => project::named_dir(name)?,
                 None => {
-                    return Err(output::usage(format!(
+                    return Err(output::usage_project(format!(
                         "--project {}: not a directory",
                         dir.display()
                     )));
@@ -370,7 +368,7 @@ impl Ctx {
                 | Command::Film(_) => {
                     eprintln!("kit: warning: {}: {error}; not read here", path.display());
                 }
-                _ => return Err(output::usage(format!("{}: {error}", path.display()))),
+                _ => return Err(output::usage_project(format!("{}: {error}", path.display()))),
             }
         }
         Ok(Ctx { json: cli.json, project, start })

@@ -65,8 +65,8 @@ pub fn sheet(name: &str) -> Option<&'static str> {
 }
 
 /// The names of the sheets.
-pub fn names() -> impl Iterator<Item = &'static str> {
-    SHEETS.iter().map(|(name, _)| *name)
+pub fn names() -> Vec<&'static str> {
+    SHEETS.iter().map(|(name, _)| *name).collect()
 }
 
 /// The sheet of the top-level command in kit's arguments, the first word that is neither a
@@ -116,11 +116,14 @@ mod tests {
     /// Flags the text names once for every command.
     const SHARED: [&str; 6] = ["help", "version", "json", "project", "out", "timeout"];
 
-    /// Every session that loads the skill reads all of the core, and the sheets of the commands
-    /// it uses.
-    /// The caps sit a little above the sizes, so that growth is a choice made here.
+    // Every session that loads the skill reads all of the core, and the sheets of the commands
+    // it uses. The caps sit a little above the sizes, so that growth is a choice made here.
+
+    /// The cap on the core's bytes.
     const CORE_BYTES: usize = 6_000;
+    /// The cap on a command sheet's bytes.
     const SHEET_BYTES: usize = 7_000;
+    /// The cap on the steps sheet's bytes.
     const STEPS_BYTES: usize = 8_500;
 
     /// Each visible command path, `kit pr merge`, with its long flags but the shared ones; a
@@ -243,6 +246,7 @@ mod tests {
         let mut seen = BTreeSet::new();
         for (name, text) in SHEETS {
             for line in text.lines() {
+                let line = line.trim_start();
                 let Some(item) = line.strip_prefix("- ") else { continue };
                 let first = spans(item).next().and_then(|span| flags(span).next());
                 let Some(flag) = first.filter(|flag| COPIED.contains(flag)) else { continue };
@@ -250,7 +254,7 @@ mod tests {
                 let tops = spans(head(item)).filter_map(|span| span.strip_prefix("kit "));
                 for top in tops.filter_map(|rest| rest.split(' ').next()) {
                     let sheet = super::sheet(top).unwrap_or_default();
-                    if !sheet.lines().any(|other| other == line) {
+                    if !sheet.lines().any(|other| other.trim_start() == line) {
                         wrong.push(format!("src/skill/{top}.md lacks {name}.md's {flag} item"));
                     }
                 }

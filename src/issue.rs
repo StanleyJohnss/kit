@@ -17,7 +17,7 @@ use crate::gitea::{
     git, minute, optional_text, read_body_file, replaced,
 };
 use crate::markdown;
-use crate::output::{print_json, usage};
+use crate::output::{print_json, usage, usage_project};
 use crate::shell::word;
 use crate::{journal, slot};
 
@@ -663,7 +663,7 @@ const SHOWN: usize = 3;
 
 /// The current project's name and its failed kit calls on this machine, newest first.
 fn failures(ctx: &Ctx) -> Result<(&str, impl Iterator<Item = Last>)> {
-    let project = ctx.project.as_ref().ok_or_else(|| usage("--last: not in a project"))?;
+    let project = ctx.project.as_ref().ok_or_else(|| usage_project("--last: not in a project"))?;
     let entries = journal::failures(project).context("reading kit's journal")?;
     let name = project.name.as_str();
     Ok((name, entries.into_iter().map(move |entry| Last::new(name, entry))))

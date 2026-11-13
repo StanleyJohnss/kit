@@ -27,9 +27,11 @@ unknown flag or subcommand or a missing argument, and every `output::usage` erro
 command, a new one included. A first word that names no command points clap's errors to the
 core, `kit: see kit skill`; `kit steps` and an error about a steps file point to
 `kit skill steps` (`output::usage_steps`). `kit skill`'s own errors end with the list of the
-sheets instead. An error about `--project`, a `kit.toml` that does not parse, or a project or
-setting a command needs (`output::usage_project`, as `kit test` with no stages) has no
-pointer, since the sheet says nothing about it. The error carries where its pointer leads, and
+sheets instead. An error that says there is no project here, or about `--project` or a
+`kit.toml` that cannot be read or does not parse (`output::usage_project`), has no pointer,
+since the sheet says nothing about it; an error about a setting or about stages, such as
+`[db]` with both host and container or a `kit.toml` with no `[test.NAME]` stages, keeps the
+pointer, since the sheets document those exits. The error carries where its pointer leads, and
 the pointer goes straight to stderr, so it stays out of the journal and of
 `kit issue file --last`. `--help` and
 `--version` print and exit as clap makes them.

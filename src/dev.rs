@@ -675,8 +675,9 @@ pub fn stand_in(path: &str) -> Result<String> {
 /// define, so a command checks them before it makes anything.
 pub fn served_project<'a>(ctx: &'a Ctx, name: &str) -> Result<&'a Project> {
     let project = ctx.project.as_ref();
-    let project = project
-        .ok_or_else(|| usage("--serve runs in a git worktree or a directory with kit.toml"))?;
+    let project = project.ok_or_else(|| {
+        usage_project("--serve runs in a git worktree or a directory with kit.toml")
+    })?;
     spec(project, name)?;
     Ok(project)
 }
