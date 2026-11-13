@@ -617,24 +617,28 @@ pub fn run(ctx: &Ctx, mut args: Args) -> Result<()> {
     // passes it reuses and the record all name the commit the stages run on.
     let mut dirty_here = false;
     let mut before = None;
+    // The commit `--on` uploads, which `--changed` and the plan diff too.
+    let mut uploads = None;
     if project.git && host.is_none() {
         before = checks::state(project.repo_root(), true).ok();
     } else if project.git {
-        let head = git(root, &["rev-parse", "HEAD"])?.trim().to_owned();
-        let tree = git(root, &["rev-parse", &format!("{head}^{{tree}}")]);
+        let head = remote::head(root)?;
+        let tree = git(root, &["rev-parse", &format!("{}^{{tree}}", head.sha)]);
         let code = tree.ok().map(|tree| tree.trim().to_owned());
-        before = Some(checks::State::clean(head, code));
+        before = Some(checks::State::clean(head.sha.clone(), code));
         let status = git(root, &["status", "--porcelain", "--untracked-files=normal"]);
         dirty_here = status.is_ok_and(|status| !status.trim().is_empty());
+        uploads = Some(head);
     }
-    // The commit `--changed` diffs against.
+    let commit = uploads.as_ref().map(|head| head.sha.as_str());
+    // `--changed`'s base and the commit it diffs against.
     let mut diffed = None;
     // What the plan shows of the change: with --changed the files it picks by, else those
     // since origin's default branch where git tells them.
     let mut changes = None;
     if args.changed {
-        let (base, merge_base, files) = changed(root, args.base.as_deref())?;
-        diffed = Some(merge_base.clone());
+        let (base, merge_base, files) = changed(root, args.base.as_deref(), commit)?;
+        diffed = Some(remote::Base { name: base.clone(), merge_base: merge_base.clone() });
         stages.retain(|stage| touches(stage.paths.0.as_ref().map(|(_, set)| set), &files));
         if args.plan {
             changes = Some((base, merge_base, files));
@@ -677,10 +681,10 @@ pub fn run(ctx: &Ctx, mut args: Args) -> Result<()> {
     let vars: Vec<(&str, Option<OsString>)> = vec![
         ("KIT_TEST_MODE", Some(args.pick().into())),
         ("KIT_TEST_PROFILE", args.profile.clone().map(Into::into)),
-        ("KIT_TEST_BASE", diffed.clone().map(Into::into)),
+        ("KIT_TEST_BASE", diffed.as_ref().map(|base| (&base.merge_base).into())),
     ];
     if args.plan && changes.is_none() && project.git {
-        changes = changed(root, None).ok();
+        changes = changed(root, None, commit).ok();
     }
     let chosen = stages.clone();
     // The stages --stage or --rerun-failed name run on their targets, except a stage another
@@ -770,7 +774,7 @@ pub fn run(ctx: &Ctx, mut args: Args) -> Result<()> {
         .iter()
         .zip(&earlier)
         .any(|(stage, found)| stage.targets.is_some() && stage.picked.is_empty() && found.is_none())
-        .then(|| plan::branch(root, diffed.as_deref()))
+        .then(|| plan::branch(root, diffed.as_ref().map(|base| base.merge_base.as_str())))
         .flatten();
     let notes: Vec<Option<String>> = stages
         .iter()
@@ -798,19 +802,19 @@ pub fn run(ctx: &Ctx, mut args: Args) -> Result<()> {
     };
     // Caught for the whole run, so a signal between stages also ends it with 128 + the signal.
     process::catch_signals();
-    let upload = match &host {
-        Some(host) if !idle => {
-            // Read above with `?`: --on needs a git checkout.
-            let head = before.as_ref().map(|state| state.head.as_str()).context("no HEAD")?;
+    let upload = match (&host, &uploads) {
+        (Some(host), Some(head)) if !idle => {
             let timeout = Duration::from_secs(args.timeout.unwrap_or(TIMEOUT));
             // The copy holds `--base` and origin's default branch, whichever resolve, also
-            // without `--changed`: a stage may diff against either itself.
-            let mut bases: Vec<remote::Base> = Vec::new();
-            for name in [args.base.clone(), default_branch(root).ok()].into_iter().flatten() {
-                if bases.iter().any(|base| base.name == name) {
-                    continue;
-                }
-                if let Ok(merge_base) = git(root, &["merge-base", head, &name]) {
+            // without `--changed`: a stage may diff against either itself. `--changed` found
+            // its base's merge base already, origin's default branch's without `--base`.
+            let mut bases: Vec<remote::Base> = diffed.iter().cloned().collect();
+            if args.base.is_some() || diffed.is_none() {
+                let name =
+                    default_branch(root).ok().filter(|name| Some(name) != args.base.as_ref());
+                if let Some(name) = name
+                    && let Ok(merge_base) = git(root, &["merge-base", &head.sha, &name])
+                {
                     bases.push(remote::Base { name, merge_base: merge_base.trim().to_owned() });
                 }
             }
@@ -1741,20 +1745,29 @@ fn dirs(base: &Path) -> io::Result<Vec<RunDir>> {
 }
 
 /// The base, its merge base with HEAD and the files changed against that: commits, staged and
-/// unstaged changes (both names of a rename) and untracked files, relative to the root.
-pub fn changed(root: &Path, base: Option<&str>) -> Result<(String, String, Vec<String>)> {
+/// unstaged changes (both names of a rename) and untracked files, relative to the root. With
+/// `commit`, the commit `--on` uploads, only the files that commit changed since the merge base.
+pub fn changed(
+    root: &Path,
+    base: Option<&str>,
+    commit: Option<&str>,
+) -> Result<(String, String, Vec<String>)> {
     let base = match base {
         Some(base) => base.to_owned(),
         None => default_branch(root)?,
     };
-    let merge_base = git(root, &["merge-base", "HEAD", &base])
+    let merge_base = git(root, &["merge-base", commit.unwrap_or("HEAD"), &base])
         .map_err(|error| usage(format!("no merge base with {base}: {error:#}")))?
         .trim()
         .to_owned();
     // Both lists are relative to the root, a sub-project's folder, and hold only its files.
-    let diff =
-        git(root, &["diff", "--name-only", "--relative", "--no-renames", "-z", &merge_base])?;
-    let untracked = git(root, &["ls-files", "--others", "--exclude-standard", "-z"])?;
+    let mut diff = vec!["diff", "--name-only", "--relative", "--no-renames", "-z", &merge_base];
+    diff.extend(commit);
+    let diff = git(root, &diff)?;
+    let untracked = match commit {
+        Some(_) => String::new(),
+        None => git(root, &["ls-files", "--others", "--exclude-standard", "-z"])?,
+    };
     let mut files: Vec<String> = [diff, untracked]
         .iter()
         .flat_map(|list| list.split('\0'))

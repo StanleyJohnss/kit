@@ -115,6 +115,9 @@ e2e ok 95.4s runtime/kit/test/20261029-200418/e2e.log
   paths match one of them; without changes or matches it says so and exits 0, and without
   matches it records a run with no stages, so `kit pr merge` knows the diff needs none; with
   `--on` it uploads nothing and records HEAD as clean on that host, as a run there would.
+  With `--on` the files are those of the commit it uploads, read with HEAD before anything
+  else, since its merge base: uncommitted and untracked files pick no stage, and the merge
+  base is the `KIT_TEST_BASE` the stages get.
 - `--all` runs every stage. `--rerun-failed` runs the stages that failed or were skipped in the
   project's runs and have not passed since, kept in `<state>/test/<root hash>.json` (the hash
   of the project root, as `kit dev` names its files, so a sub-project keeps its own): each
@@ -317,10 +320,12 @@ e2e ok 95.4s runtime/kit/test/20261029-200418/e2e.log
   origin's URL unless it holds a password, or a login in a URL with a scheme other than ssh,
   which may be a token. It holds HEAD and, for `--base` and origin's default branch, whichever
   resolve and also without `--changed`, their ref (`origin/main`, and `origin/HEAD` when the
-  local one points there) and every commit since their merge base with HEAD on both sides, each
-  with its whole tree; `.git/shallow` cuts the history below the merge bases and where a local
-  shallow clone ends. So `git diff origin/main...HEAD`, `git log` down to the merge base, `git
-  rev-parse HEAD` and `KIT_TEST_BASE` work there. The pack is about HEAD's tree plus what both
+  local one points there), their merge base with HEAD and every commit since that descends from
+  it on both sides, each with its whole tree; a history merged in that does not descend from
+  the merge base, an unrelated one or a branch forked before it, ships only the commits where
+  it joins. `.git/shallow` cuts the history below the merge bases, at those joins and where a
+  local shallow clone ends. So `git diff origin/main...HEAD`, `git log` down to the merge
+  base, `git rev-parse HEAD` and `KIT_TEST_BASE` work there. The pack is about HEAD's tree plus what both
   sides changed since the merge base: for acme-dashboard 315 MB, where `git archive` was 365 MB;
   a branch far behind origin's default branch also ships what the default branch changed since.
   The host's git checks HEAD out, with its own filters, so `export-ignore` and `export-subst` do
@@ -341,9 +346,9 @@ e2e ok 95.4s runtime/kit/test/20261029-200418/e2e.log
   `XDG_STATE_HOME` from the host's environment or its real HOME. `lock = "project"` runs the
   stage under `flock -w TIMEOUT` on `${TMPDIR:-/tmp}/kit-test-<hash>.lock` on the host, and a
   lock that stays busy fails it with flock's exit 1. A picked stage with `{port}`, `--on`
-  outside git and an ALIAS ssh would read as an option exit 2; no ssh exits 3. After the run kit
-  removes the folder with `rm -rf`, only a path that is absolute and ends in a `kit-test-`
-  folder; a kit killed with SIGKILL leaves the folder and its running stages on the host. The
+  outside git, a HEAD with no commit yet and an ALIAS ssh would read as an option exit 2; no
+  ssh exits 3. After the run kit removes the folder with `rm -rf`, only a path that is
+  absolute and ends in a `kit-test-` folder; a kit killed with SIGKILL leaves the folder and its running stages on the host. The
   run's record names ALIAS as its `machine`, with the tree `clean`.
 - Under a failed stage's line kit prints the first 10 lines of its log that report an error,
   found by the patterns of `kit run`, as `  LINE: text`, each cut to 200 characters. Style

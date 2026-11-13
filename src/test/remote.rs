@@ -50,6 +50,24 @@ pub fn host(alias: &str, git: bool) -> Result<Host> {
     Ok(Host { alias: alias.to_owned(), ssh })
 }
 
+/// The commit `--on` uploads: HEAD's full SHA and its branch, read together before anything
+/// else of the run, so the stage selection, `KIT_TEST_BASE`, the copy and the record all name it.
+pub struct Head {
+    pub sha: String,
+    /// `refs/heads/NAME`; None when HEAD is detached.
+    pub branch: Option<String>,
+}
+
+/// Reads HEAD for `--on`: a HEAD with no commit yet has nothing to upload.
+pub fn head(root: &Path) -> Result<Head> {
+    let read = git(root, &["rev-parse", "HEAD", "--symbolic-full-name", "HEAD"])
+        .map_err(|_| usage("--on uploads HEAD's commit, and HEAD has none yet"))?;
+    let mut lines = read.lines().map(str::trim);
+    let sha = lines.next().unwrap_or_default().to_owned();
+    let branch = lines.next().filter(|name| name.starts_with("refs/")).map(str::to_owned);
+    Ok(Head { sha, branch })
+}
+
 /// HEAD checked out on the host: `dir` holds `tree/` and the stages' pidfiles and HOMEs,
 /// and goes when this is dropped, unless a stage there may still run.
 pub struct Upload<'a> {
@@ -64,6 +82,7 @@ pub struct Upload<'a> {
 }
 
 /// The base the run compares with: its name as given and its merge base with HEAD.
+#[derive(Clone)]
 pub struct Base {
     pub name: String,
     pub merge_base: String,
@@ -79,22 +98,27 @@ struct Copy {
 }
 
 impl Copy {
-    /// HEAD and, for each of `bases`, every commit since its merge base with HEAD on both
-    /// sides, each with its whole tree, cut below the merge bases by `.git/shallow`; so `git
-    /// diff BASE...HEAD` and `git log` work there, and the pack holds about one tree and the
-    /// changes since.
-    fn of(repo: &Path, head: &str, bases: &[Base]) -> Result<Copy> {
+    /// HEAD and, for each of `bases`, its merge base with HEAD and every commit since that
+    /// descends from it on both sides, each with its whole tree, cut below the merge bases by
+    /// `.git/shallow`; so `git diff BASE...HEAD` and `git log` work there, and the pack holds
+    /// about one tree and the changes since. A history merged in that does not descend from the
+    /// merge base, an unrelated one or a branch forked before it, ships only the commits where
+    /// it joins, each cut at itself, so a merge base at a root commit ships no other root's
+    /// history.
+    fn of(repo: &Path, head: &Head, bases: &[Base]) -> Result<Copy> {
         let mut setup = String::new();
-        let mut listed = git(repo, &["rev-list", "--parents", "--no-walk", head])?;
+        let mut listed = git(repo, &["rev-list", "--parents", "--no-walk", &head.sha])?;
+        // The commits since the merge bases, whose parents outside the list are joins.
+        let mut since = String::new();
         let origin_head = git(repo, &["symbolic-ref", "-q", "refs/remotes/origin/HEAD"]);
         let origin_head = origin_head.unwrap_or_default();
         for base in bases {
             let tip = format!("{}^{{commit}}", base.name);
             let tip = git(repo, &["rev-parse", "--verify", "--quiet", &tip])?.trim().to_owned();
-            let parents = git(repo, &["rev-parse", &format!("{}^@", base.merge_base)])?;
-            let mut args = vec!["rev-list", "--parents", head, &tip, "--not"];
-            args.extend(parents.lines());
-            listed.push_str(&git(repo, &args)?);
+            let bottom = format!("^{}", base.merge_base);
+            let args = ["rev-list", "--parents", "--ancestry-path", &head.sha, &tip, &bottom];
+            since.push_str(&git(repo, &args)?);
+            listed.push_str(&git(repo, &["rev-list", "--parents", "--no-walk", &base.merge_base])?);
             let full = git(repo, &["rev-parse", "--symbolic-full-name", &base.name])?;
             let full = full.trim();
             if full.starts_with("refs/") && !full.contains('\n') {
@@ -105,6 +129,24 @@ impl Copy {
                 }
             }
         }
+        // A parent of a commit since a merge base that the list lacks is where another history
+        // joins: it ships, so every commit since keeps its parents, and is cut at itself below.
+        let mut joins: Vec<&str> = {
+            let lines = listed.lines().chain(since.lines());
+            let known: HashSet<&str> =
+                lines.filter_map(|line| line.split_whitespace().next()).collect();
+            let parents = since.lines().flat_map(|line| line.split_whitespace().skip(1));
+            parents.filter(|parent| !known.contains(parent)).collect()
+        };
+        joins.sort_unstable();
+        joins.dedup();
+        if !joins.is_empty() {
+            let mut args = vec!["rev-list", "--parents", "--no-walk"];
+            args.extend(joins);
+            let joined = git(repo, &args)?;
+            listed.push_str(&joined);
+        }
+        listed.push_str(&since);
         let commits: Vec<Vec<&str>> =
             listed.lines().map(|line| line.split_whitespace().collect()).collect();
         let shipped: HashSet<&str> =
@@ -134,14 +176,15 @@ impl Copy {
                 quote(url.trim())
             );
         }
-        match git(repo, &["symbolic-ref", "-q", "HEAD"]) {
-            Ok(branch) => {
-                let branch = quote(branch.trim());
+        let sha = &head.sha;
+        match &head.branch {
+            Some(branch) => {
+                let branch = quote(branch);
                 let _ = write!(setup, "git symbolic-ref HEAD {branch} && ");
-                let _ = write!(setup, "git update-ref {branch} {head} && ");
+                let _ = write!(setup, "git update-ref {branch} {sha} && ");
             }
-            Err(_) => {
-                let _ = write!(setup, "git update-ref --no-deref HEAD {head} && ");
+            None => {
+                let _ = write!(setup, "git update-ref --no-deref HEAD {sha} && ");
             }
         }
         // Also sha1, as the host's git may default to sha256.
@@ -185,19 +228,20 @@ impl Host {
 
     /// Streams a pack of the commit `head`, which kit read as HEAD, and the commits since its
     /// merge bases with `bases` into a new git repository on the host and checks `head` out
-    /// there, within `timeout`; `project` is the project's folder below the repository root.
+    /// there, on its branch, within `timeout`; `project` is the project's folder below the
+    /// repository root.
     pub fn upload(
         &self,
         repo: &Path,
         project: &Path,
-        head: &str,
+        head: &Head,
         bases: &[Base],
         timeout: Duration,
     ) -> Result<Upload<'_>> {
         let started = Instant::now();
         let deadline = started + timeout;
-        let head = head.to_owned();
-        let copy = Copy::of(repo, &head, bases)?;
+        let copy = Copy::of(repo, head, bases)?;
+        let head = head.sha.clone();
         // rev-list reads the whole list before it writes, so the list goes in before the pack.
         let mut list = Command::new("git");
         list.args(["rev-list", "--objects", "--no-walk", "--stdin"]).current_dir(repo);
