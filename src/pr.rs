@@ -858,16 +858,14 @@ fn find(repo: &Repo, state: &str, matches: impl Fn(&Pull) -> bool) -> Result<Opt
 /// The PRs a batch read takes in one state: the most Gitea lists on a page by default.
 pub(crate) const RECENT: usize = 50;
 
-/// The `RECENT` most recently updated PRs in `state` (`open`, `closed`), or all when fewer, in
-/// one request, kept to this repository's own branches; and whether the page came back full,
-/// so that more may lie beyond.
+/// The `RECENT` most recently updated PRs in `state` (`open`, `closed`), or all when fewer, from
+/// more than one page when the server lists fewer on one, kept to this repository's own branches;
+/// and whether the server has `RECENT` or more, so that more may lie beyond.
 pub(crate) fn recent(repo: &Repo, state: &str) -> Result<(Vec<Pull>, bool)> {
-    let endpoint = format!(
-        "repos/{{owner}}/{{repo}}/pulls?state={state}&sort=recentupdate&limit={RECENT}&page=1"
-    );
-    let list = repo.get(&endpoint)?;
-    let mut pulls: Vec<Pull> = serde_json::from_value(list).context("reading the pull requests")?;
+    let endpoint = format!("repos/{{owner}}/{{repo}}/pulls?state={state}&sort=recentupdate");
+    let mut pulls: Vec<Pull> = repo.pages_up_to(&endpoint, Some(RECENT), |_| true)?;
     let full = pulls.len() >= RECENT;
+    pulls.truncate(RECENT);
     pulls.retain(|pr| pr.is_in(repo));
     Ok((pulls, full))
 }

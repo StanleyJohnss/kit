@@ -88,19 +88,21 @@ NAME  BRANCH  +AHEAD -BEHIND  clean|N uncommitted  2026-11-07 12:24 +0200 SUBJEC
   subject cut to 72 characters. (`kit pr ls` prints Gitea's times in the server's time zone.)
 - The PR is the branch's PR from this repository (not a fork's): the open one, else the most
   recently updated: `#N open mergeable`, `#N open not mergeable`, `#N merged` or `#N closed`.
-  kit reads one page of the 50 most recently updated open PRs and, only when a branch has no open
-  PR there, one of the 50 most recently updated closed and merged ones, so a branch whose PR
-  closed long ago and fell out of those shows `no recent PR`, not a certain "none" (`git log` or
-  `kit pr show` finds the older one). With 50 or more open PRs kit warns once on stderr, `50 or
-  more open PRs: only the newest 50 read`, and a branch with no open PR in what it read shows `PR
-  unknown`, or its closed PR followed by `(open PR unknown)`, since its open PR may lie beyond.
-  The base branch (origin's default branch, the configured `[task] base`, `main` and `master`) is
-  not looked up and shows nothing in that column; a detached HEAD and a repository without an
-  origin show nothing either, and when no branch needs a lookup kit asks Gitea nothing (and needs
-  no tea). `--timeout` (30 s) is checked before the open and before the closed PRs are asked for,
-  and each request ends when the time left runs out, so a run takes no longer. If the time runs
-  out or Gitea cannot be asked, kit warns on stderr and shows the PRs it has; a branch the failed
-  request could have answered for shows `PR unknown`, while one matched by an open PR keeps it.
+  kit reads the 50 most recently updated open PRs and, only when a branch has no open PR there,
+  the 50 most recently updated closed and merged ones (over several pages when the server lists
+  fewer on one), so a branch whose PR closed long ago and fell out of those shows `no recent
+  PR`, not a certain "none" (`git log` or `kit pr show` finds the older one). With 50 or more
+  open PRs kit warns once on stderr, `50 or more open PRs: only the newest 50 read`, and a branch
+  with no open PR in what it read shows `PR unknown`, or its closed PR followed by `(open PR
+  unknown)`, since its open PR may lie beyond. The base branch (origin's default branch, the
+  configured `[task] base`, `main` and `master`) is not looked up and shows nothing in that
+  column; a detached HEAD and a repository without an origin show nothing either, and when no
+  branch needs a lookup kit asks Gitea nothing (and needs no tea). `--timeout` (30 s) bounds the
+  PR lookup only, not the git reads of each worktree: it is checked before the open and before
+  the closed PRs are asked for, and each request to Gitea ends when the time left runs out. If
+  the time runs out or Gitea cannot be asked, kit warns on stderr and shows the PRs it has; a
+  branch the failed request could have answered for shows `PR unknown`, while one matched by an
+  open PR keeps it.
 - A worktree git still lists whose folder is gone shows `stale: the folder is gone` and its PR;
   `git worktree prune` removes it.
 - No worktree to list prints `no task worktrees in DIR` (`[]` in `--json`).
@@ -108,10 +110,10 @@ NAME  BRANCH  +AHEAD -BEHIND  clean|N uncommitted  2026-11-07 12:24 +0200 SUBJEC
 `--json` prints a list of `{name, path, branch, main, stale, ahead, behind, uncommitted,
 committed, subject, pr, pr_looked_up, pr_recent_only, pr_unknown}`, where `pr` is
 `{number, state, mergeable}` or null. `pr_looked_up` is false where Gitea was not asked about
-the branch (see above), `pr_recent_only` is true where the branch was looked up and has no PR in
-the pages read, so an older closed one may exist, and `pr_unknown` is true where the branch
-has no open PR in what was read but a request failed or 50 or more PRs are open, so `pr`, null
-or a closed one, may be wrong. The counts, `committed` and `subject` are null where they could
+the branch (see above), `pr_recent_only` is true where the branch was looked up and has no PR
+among the 50 open and 50 closed and merged ones read, so an older closed one may exist, and
+`pr_unknown` is true where the branch has no open PR in what was read but a request failed or 50
+or more PRs are open, so `pr`, null or a closed one, may be wrong. The counts, `committed` and `subject` are null where they could
 not be read.
 
 **`kit task start NAME [--from REF] [--sparse PATTERN]...`**

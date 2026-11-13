@@ -86,8 +86,9 @@ impl Repo {
 
     /// The items of a list `endpoint` that `keep` accepts, page by page in the server's order,
     /// until `limit` of them are in hand; the pages are `limit` items long when that is under 50.
-    /// A server may cap the page size below what kit asks for, so a short page ends the list only
-    /// when an earlier page was longer; otherwise the next page, which may be empty, decides.
+    /// The list ends at an empty page or once as many items as Gitea's X-Total-Count are read, so
+    /// a server that caps its pages below the size asked for is read on; without that header a
+    /// page shorter than asked ends it.
     pub fn pages_up_to<T: DeserializeOwned>(
         &self,
         endpoint: &str,
@@ -96,13 +97,15 @@ impl Repo {
     ) -> Result<Vec<T>> {
         let size = limit.map_or(50, |n| n.clamp(1, 50));
         let mut all = Vec::new();
-        let mut longest = 0;
+        let mut seen = 0;
         for page in 1.. {
-            let list = self.get(&format!("{endpoint}&limit={size}&page={page}"))?;
+            let page = format!("{endpoint}&limit={size}&page={page}");
+            let (list, total) = self.request("GET", &page, None)?;
             let items: Vec<T> =
                 serde_json::from_value(list).with_context(|| format!("reading {endpoint}"))?;
-            let last = items.is_empty() || items.len() < longest;
-            longest = longest.max(items.len());
+            let got = items.len();
+            seen += got;
+            let last = got == 0 || total.map_or(got < size, |total| seen >= total);
             all.extend(items.into_iter().filter(&keep));
             if last || limit.is_some_and(|n| all.len() >= n) {
                 break;
@@ -115,16 +118,29 @@ impl Repo {
     /// comes from the response line `-i` writes to stderr. A GET that stalls is tried once more
     /// while the deadline allows; a write never is, since it may have gone through.
     fn call(&self, method: &str, endpoint: &str, body: Option<&Value>) -> Result<Value> {
+        Ok(self.request(method, endpoint, body)?.0)
+    }
+
+    /// `call`, with the X-Total-Count header Gitea sends with a list.
+    fn request(
+        &self,
+        method: &str,
+        endpoint: &str,
+        body: Option<&Value>,
+    ) -> Result<(Value, Option<usize>)> {
         let stalled =
             format!("{method} {endpoint}: tea gave no answer in {}s", TEA_TIMEOUT.as_secs());
+        let timed_out = || self.deadline.is_some_and(|deadline| Instant::now() >= deadline);
         let answer = match self.tea(method, endpoint, body)? {
             Some(answer) => answer,
-            None if self.deadline.is_some_and(|deadline| Instant::now() >= deadline) => {
-                bail!("{method} {endpoint}: --timeout reached")
-            }
+            None if timed_out() => bail!("{method} {endpoint}: --timeout reached"),
             None if method == "GET" => {
                 eprintln!("kit: {stalled}; trying once more");
-                self.tea(method, endpoint, body)?.ok_or_else(|| anyhow!("{stalled}, twice"))?
+                match self.tea(method, endpoint, body)? {
+                    Some(answer) => answer,
+                    None if timed_out() => bail!("{method} {endpoint}: --timeout reached"),
+                    None => bail!("{stalled}, twice"),
+                }
             }
             None => bail!("{stalled}"),
         };
@@ -132,6 +148,10 @@ impl Repo {
         let status = stderr.lines().find_map(|line| {
             let mut words = line.strip_prefix("HTTP/")?.split_whitespace().skip(1);
             Some((words.next()?.parse::<u16>().ok()?, words.collect::<Vec<_>>().join(" ")))
+        });
+        let total = stderr.lines().find_map(|line| {
+            let (name, value) = line.split_once(':')?;
+            name.trim().eq_ignore_ascii_case("x-total-count").then(|| value.trim().parse().ok())?
         });
         let text = String::from_utf8_lossy(&stdout);
         let value = serde_json::from_str::<Value>(&text);
@@ -148,10 +168,11 @@ impl Repo {
                 if let Some(error) = written {
                     bail!("{method} {endpoint}: writing the body to tea: {error}");
                 }
-                match value {
-                    _ if text.trim().is_empty() => Ok(Value::Null),
-                    value => value.with_context(|| format!("{method} {endpoint}: not JSON")),
-                }
+                let value = match value {
+                    _ if text.trim().is_empty() => Value::Null,
+                    value => value.with_context(|| format!("{method} {endpoint}: not JSON"))?,
+                };
+                Ok((value, total))
             }
             // tea failed after a good status line, or without one: what it said is the cause.
             _ => bail!("tea api {method} {endpoint}: {exit}: {}", said(&stderr)),
@@ -707,15 +728,20 @@ fn replace_in(body: &str, old: &str, new: &str, number: u64, flag: &str) -> Resu
     match lf.matches(old.as_str()).count() {
         0 => {}
         1 => {
-            // An offset of `lf` in `body`: each CRLF before it adds its CR. The LF of the i-th
-            // CRLF, at `k` in `body`, is at `k - i` in `lf`.
-            let at = |offset: usize| {
-                let crlfs = body.match_indices("\r\n").enumerate();
-                offset + crlfs.take_while(|(i, (k, _))| k - i < offset).count()
-            };
+            // The match's offsets in `body`: each CRLF before an offset of `lf` adds its CR. The
+            // LF of the i-th CRLF, at `k` in `body`, is at `k - i` in `lf`. One pass counts both.
             let bytes = body.as_bytes();
             let from = lf.find(old.as_str()).unwrap_or_default();
-            let (start, end) = (at(from), at(from + old.len()));
+            let to = from + old.len();
+            let (mut start, mut end) = (from, to);
+            for (i, (k, _)) in body.match_indices("\r\n").enumerate() {
+                match k - i {
+                    lf_at if lf_at < from => start += 1,
+                    lf_at if lf_at < to => {}
+                    _ => break,
+                }
+                end += 1;
+            }
             let after = body[start..].find('\n').map(|n| start + n);
             let eol = match after.or_else(|| body[..start].rfind('\n')) {
                 Some(n) if n > 0 && bytes[n - 1] == b'\r' => "\r\n",
