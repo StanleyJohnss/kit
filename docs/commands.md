@@ -54,8 +54,9 @@ transcript study AGENTS.md describes.
 - Exit code 1 means a check found problems or the operation failed; the message is on stderr.
   A usage error (exit 2), clap's or kit's, ends with `kit: see kit skill CMD`, the sheet of
   the command typed (`kit steps` points to `kit skill steps`), or `kit: see kit skill` when
-  kit knows no such command. An error about `--project` or a `kit.toml` that does not parse
-  has no pointer.
+  kit knows no such command. An error that says there is no project here, or about
+  `--project` or a `kit.toml` that cannot be read or does not parse, has no pointer; an error
+  about a setting or about stages keeps it.
   When the reader of stdout goes away (`kit … | head`), kit ends quietly by SIGPIPE, as `grep`
   does: status 141 in the shell.
 - `kit.toml` is TOML. A file that does not parse or has an unknown key stops every command with
@@ -272,11 +273,17 @@ transcript study AGENTS.md describes.
   event, gets what is left of the deadline of the part of the visit that makes it: the load,
   the work after it (captures, checks, scripts), each `--timeout` long, or a step with its own
   limit; while kit sets up a fresh tab, before its page opens, 10 seconds. A call gets at least
-  `--timeout` held between 5 and 10 seconds, plus 1 second, so a page whose renderer hangs
-  costs a command little more than its `--timeout`. A call that runs out fails: with `the call
+  `--timeout`, and no less than 5 seconds, plus 1 second, so a page whose renderer hangs costs
+  a command little more than its `--timeout`, or twice it when the hang comes after work that
+  overran its deadline. A call that runs out fails: with `the call
   did not finish in Ns, though the page still answers` when the page answers a trivial script
   within 1 more second, and otherwise with `the page stopped answering: no answer in Ns`, which
-  every later call to that tab repeats at once.
+  every later call to that tab repeats at once. After a call that ran out on a page that still
+  answers, kit undoes what it may have left (keys and the mouse button let go, a touch lifted,
+  request interception turned off). Each of those calls gets up to `--timeout`, and no less
+  than 5 seconds, plus 1 second again, and 1 more second for the trivial script when it runs
+  out; turning WebKit's interception back off gets a fixed 10 seconds, and taking back a
+  script WebKit added to only some of its targets 2 seconds.
 - Idle shutdown: a command holds a shared flock on `<state>/browser/<hash>/use.lock` while it
   is connected and sets the file's time when it lets go. The keeper checks every second; when
   nobody holds that lock or `launch.lock` and the file's time is `KIT_BROWSER_IDLE` seconds

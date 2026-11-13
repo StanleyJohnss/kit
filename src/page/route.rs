@@ -4,6 +4,8 @@
 //! answers through the engine's `Answers`: a mocked response, a network error, or the request
 //! sent on, each after the route's delay. A request with no matching route goes on at once.
 
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
@@ -20,9 +22,15 @@ pub struct Route {
     pattern: regex::Regex,
     reply: Option<Reply>,
     delay: Option<Duration>,
-    /// What it did, and the attempt that counts: `rewind` starts another, and the hits of a
-    /// page that got the route in an earlier one no longer count.
-    tally: Mutex<(Tally, u64)>,
+    /// What it did in each attempt that counts, a view's run in its tabs (`attempt`): views
+    /// that run at once each count their own, and `forget` drops an attempt kit started over.
+    tallies: Mutex<HashMap<u64, Tally>>,
+}
+
+/// A fresh attempt for `Page::count_routes_as`, whose routes count apart from every other's.
+pub fn attempt() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
 }
 
 /// What a route did: whether a page got it, and how many requests it answered or delayed.
@@ -41,7 +49,7 @@ impl Route {
         delay: Option<Duration>,
     ) -> Result<Route, String> {
         let pattern = regex::Regex::new(pattern).map_err(crate::output::regex_error)?;
-        Ok(Route { pattern, reply, delay, tally: Mutex::default() })
+        Ok(Route { pattern, reply, delay, tallies: Mutex::default() })
     }
 
     /// Whether the route answers with a redirect status (301, 302, 303, 307 or 308), which
@@ -50,35 +58,43 @@ impl Route {
         matches!(self.reply, Some(Reply::Fulfill { status: 301..=303 | 307 | 308, .. }))
     }
 
-    /// What the route did so far.
+    /// What the route did in the attempts that count, summed: whether a page of one got it,
+    /// and the requests they answered or delayed.
     pub fn tally(&self) -> Tally {
-        self.tally.lock().unwrap().0
+        let tallies = self.tallies.lock().unwrap();
+        tallies.values().fold(Tally::default(), |sum, tally| Tally {
+            ran: sum.ran || tally.ran,
+            hits: sum.hits + tally.hits,
+        })
     }
 
-    /// Sets what the route did back to `tally` and starts another attempt, as when kit drops
-    /// an attempt and starts over.
-    pub fn rewind(&self, tally: Tally) {
-        let mut state = self.tally.lock().unwrap();
-        *state = (tally, state.1 + 1);
+    /// Drops what the route did in `attempt`, which kit started over or a run before this one
+    /// made; the hits that its pages still answer no longer count.
+    pub fn forget(&self, attempt: u64) {
+        self.tallies.lock().unwrap().remove(&attempt);
     }
 
-    fn attempt(&self) -> u64 {
-        self.tally.lock().unwrap().1
+    /// Drops what the route did in every attempt, for another engine's run.
+    pub fn reset(&self) {
+        self.tallies.lock().unwrap().clear();
+    }
+
+    /// Starts counting for `attempt`, before a page of it gets the route.
+    fn counts(&self, attempt: u64) {
+        self.tallies.lock().unwrap().entry(attempt).or_default();
     }
 
     /// Notes that a page of `attempt` got the route.
     fn ran(&self, attempt: u64) {
-        let mut state = self.tally.lock().unwrap();
-        if state.1 == attempt {
-            state.0.ran = true;
+        if let Some(tally) = self.tallies.lock().unwrap().get_mut(&attempt) {
+            tally.ran = true;
         }
     }
 
     /// Counts a request a page of `attempt` answered or delayed with the route.
     fn hit(&self, attempt: u64) {
-        let mut state = self.tally.lock().unwrap();
-        if state.1 == attempt {
-            state.0.hits += 1;
+        if let Some(tally) = self.tallies.lock().unwrap().get_mut(&attempt) {
+            tally.hits += 1;
         }
     }
 }
@@ -185,6 +201,8 @@ impl Answers {
 #[derive(Default)]
 pub struct Routing {
     shared: Arc<Mutex<Shared>>,
+    /// The attempt the page's routes count for (`attempt`); 0 until `count_as` sets it.
+    attempt: AtomicU64,
     answering: Mutex<Option<(Listening, Listening)>>,
 }
 
@@ -207,9 +225,15 @@ impl Routing {
     /// Adds a route before the engine pauses the page's requests, so none finds it missing,
     /// and returns the attempt it counts for, for `ran` or `remove`.
     pub fn add(&self, route: Arc<Route>) -> u64 {
-        let attempt = route.attempt();
+        let attempt = self.attempt.load(Ordering::Relaxed);
+        route.counts(attempt);
         self.shared.lock().unwrap().routes.push((route, attempt));
         attempt
+    }
+
+    /// Counts what the page's routes do, from the next one added, for `attempt`.
+    pub fn count_as(&self, attempt: u64) {
+        self.attempt.store(attempt, Ordering::Relaxed);
     }
 
     /// Notes that the route `add` added for `attempt` ran, once the engine pauses requests.

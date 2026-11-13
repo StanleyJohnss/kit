@@ -30,8 +30,15 @@ impl Tab {
     pub async fn goto(&self, url: &str, deadline: Instant) -> Result<()> {
         let mut events = self.events();
         let navigate = json!({ "url": url, "pageProxyId": self.proxy()? });
-        let navigate = async |_| self.pipe.call("Playwright.navigate", navigate, deadline).await;
-        let navigated = self.bounded(navigate).await?;
+        // A navigation that runs out at `deadline`, before the bound's end, is no error, as
+        // Chromium's goto: the network-idle wait decides, so both engines report a hang alike.
+        let navigate =
+            async |_| match self.pipe.call("Playwright.navigate", navigate, deadline).await {
+                Err(error) if super::target::timed_out(&error) => Ok(Value::Null),
+                answer => answer,
+            };
+        let navigated = self.bound.run(navigate, |_| false, self.ping(), |why| anyhow!(why));
+        let navigated = navigated.await?;
         let Some(loader) = navigated["loaderId"].as_str() else { return Ok(()) };
         // The navigation's newest provisional target, and the new document's target and main
         // frame: a cross-site one loads in a new target.
@@ -150,8 +157,8 @@ impl Tab {
         };
         if let Err(error) = self.bounded(async |by| self.bootstrap(by).await).await {
             self.state.lock().scripts.retain(|(added, _)| *added != id);
-            // A WebKit or a page that did not answer in time will not answer the rollback either.
-            if !format!("{error:#}").contains(TIMED_OUT) && self.bound.broken().is_none() {
+            // A page that stopped answering will not answer the rollback either.
+            if self.bound.broken().is_none() {
                 let _ = self.bootstrap(Instant::now() + Duration::from_secs(2)).await;
             }
             return Err(error);
@@ -179,10 +186,10 @@ impl Tab {
     }
 
     /// The document the current target's main frame shows, as kit last heard of it.
-    pub fn shown(&self) -> Option<Result<Shown, Stop>> {
+    pub fn shown(&self) -> Option<Shown> {
         let inner = self.state.lock();
         let document = inner.documents.get(inner.current.as_ref()?)?;
-        Some(Ok(Shown { url: document.url.clone(), document: document.loader.clone() }))
+        Some(Shown { url: document.url.clone(), document: document.loader.clone() })
     }
 
     /// Evaluates a script in the current document, or the frame's that `enter` chose, and
@@ -350,8 +357,18 @@ impl Tab {
     /// Chromium's arm and Playwright do.
     pub async fn click(&self, x: f64, y: f64) -> Result<(), Stop> {
         self.mouse_event("move", [x, y], false).await?;
-        self.mouse_event("down", [x, y], true).await?;
+        self.press_mouse([x, y]).await?;
         self.mouse_event("up", [x, y], false).await
+    }
+
+    /// Presses the left button at a point of the visual viewport. A press that fails, which
+    /// the bound may cut after it landed, is followed by a release there.
+    async fn press_mouse(&self, at: [f64; 2]) -> Result<(), Stop> {
+        let pressed = self.mouse_event("down", at, true).await;
+        if pressed.is_err() {
+            let _ = self.mouse_event("up", at, false).await;
+        }
+        pressed
     }
 
     /// Moves the mouse to a point of the visual viewport.
@@ -378,9 +395,22 @@ impl Tab {
     /// as `placed` does.
     pub async fn mouse_down(&self, at: [f64; 2]) -> Result<([f64; 2], Option<[f64; 3]>), Stop> {
         let (at, screen) = self.placed(at).await?;
-        self.evaluate(DRAG_WATCH.into()).await.map_err(|(stop, _)| stop)?;
-        self.mouse_event("move", at, false).await?;
-        self.mouse_event("down", at, true).await?;
+        // A watch that failed may have started all the same: it stops again.
+        if let Err((stop, ran)) = self.evaluate(DRAG_WATCH.into()).await {
+            if ran {
+                let _ = self.evaluate(DRAG_STOP.into()).await;
+            }
+            return Err(stop);
+        }
+        if let Err(stop) = self.mouse_event("move", at, false).await {
+            let _ = self.evaluate(DRAG_STOP.into()).await;
+            return Err(stop);
+        }
+        // A press the bound cut may have landed: the button goes up again.
+        if let Err(stop) = self.mouse_event("down", at, true).await {
+            let _ = self.mouse_up(at).await;
+            return Err(stop);
+        }
         Ok((at, screen))
     }
 
@@ -463,7 +493,7 @@ impl Tab {
     }
 
     /// Touches the screen at `from`, moves the finger to `to` in steps a frame (16 ms) apart and
-    /// lifts it there.
+    /// lifts it there, or where it got to when a touch failed.
     pub async fn swipe(&self, from: [f64; 2], to: [f64; 2]) -> Result<(), Stop> {
         let (from, to) = (self.place(from).await?, self.place(to).await?);
         // One finger, the same touch through the gesture.
@@ -471,12 +501,20 @@ impl Tab {
             let point = json!({ "x": x.round() as i64, "y": y.round() as i64, "id": 0 });
             json!({ "type": kind, "touchPoints": [point], "modifiers": 0 })
         };
-        self.call_proxy("Input.dispatchTouchEvent", touch("touchStart", from)).await?;
-        for at in moves(from, to) {
-            tokio::time::sleep(Duration::from_millis(16)).await;
-            self.call_proxy("Input.dispatchTouchEvent", touch("touchMove", at)).await?;
-        }
-        self.call_proxy("Input.dispatchTouchEvent", touch("touchEnd", to)).await
+        let mut last = from;
+        let moved = async {
+            self.call_proxy("Input.dispatchTouchEvent", touch("touchStart", from)).await?;
+            for at in moves(from, to) {
+                tokio::time::sleep(Duration::from_millis(16)).await;
+                last = at;
+                self.call_proxy("Input.dispatchTouchEvent", touch("touchMove", at)).await?;
+            }
+            Ok(())
+        };
+        // A touch the bound cut may have landed: the finger lifts where it got to.
+        let moved = moved.await;
+        let lifted = self.call_proxy("Input.dispatchTouchEvent", touch("touchEnd", last)).await;
+        moved.and(lifted)
     }
 
     /// Sets `files`, absolute paths, as the files of the file input `expression` gives in the
@@ -530,33 +568,36 @@ impl Tab {
     /// Sends `combo`'s key events. On the Mac a key down also names the editing commands it
     /// runs, as Playwright does there: WebKit on the Mac runs none by itself.
     pub async fn press(&self, combo: &Combo) -> Result<(), Stop> {
-        for event in input::key_events(combo) {
-            let key = event.key;
-            let kind = if event.kind == KeyKind::Up { "keyUp" } else { "keyDown" };
-            let mut params = json!({
-                "type": kind,
-                "modifiers": event.modifiers.webkit(),
-                "key": key.key,
-                "code": key.code,
-                "windowsVirtualKeyCode": key.key_code,
-                "isKeypad": key.code.starts_with("Numpad"),
-            });
-            if let Some(text) = event.text {
-                params["text"] = text.into();
-                params["unmodifiedText"] = text.into();
-            }
-            if cfg!(target_os = "macos") && event.kind != KeyKind::Up {
-                let shortcut = format!("{}{}", event.modifiers.prefix(), key.code);
-                let commands = MAC_COMMANDS.lines().find_map(|line| {
-                    let mut words = line.split(' ');
-                    (words.next() == Some(&shortcut)).then(|| words.collect::<Vec<_>>())
-                });
-                if let Some(commands) = commands {
-                    params["macCommands"] = commands.into();
-                }
-            }
-            self.call_proxy("Input.dispatchKeyEvent", params).await?;
+        input::press(combo, async |event: &input::KeyEvent| self.key_event(event).await).await
+    }
+
+    /// Sends one key event.
+    async fn key_event(&self, event: &input::KeyEvent) -> Result<(), Stop> {
+        let key = event.key;
+        let kind = if event.kind == KeyKind::Up { "keyUp" } else { "keyDown" };
+        let mut params = json!({
+            "type": kind,
+            "modifiers": event.modifiers.webkit(),
+            "key": key.key,
+            "code": key.code,
+            "windowsVirtualKeyCode": key.key_code,
+            "isKeypad": key.code.starts_with("Numpad"),
+        });
+        if let Some(text) = event.text {
+            params["text"] = text.into();
+            params["unmodifiedText"] = text.into();
         }
+        if cfg!(target_os = "macos") && event.kind != KeyKind::Up {
+            let shortcut = format!("{}{}", event.modifiers.prefix(), key.code);
+            let commands = MAC_COMMANDS.lines().find_map(|line| {
+                let mut words = line.split(' ');
+                (words.next() == Some(&shortcut)).then(|| words.collect::<Vec<_>>())
+            });
+            if let Some(commands) = commands {
+                params["macCommands"] = commands.into();
+            }
+        }
+        self.call_proxy("Input.dispatchKeyEvent", params).await?;
         Ok(())
     }
 

@@ -106,7 +106,8 @@ same rule; they speak only for the stages `--all` runs, so another stage keeps t
 records on the head's code give it. An `error`, a stage an error in kit cut short, says nothing
 of the code: kit leaves it out of all this, and when the head's code has no other record of the
 stage, adds a note, `- unit: kit error at 14:02 UTC, rerun; log PATH`, which stands for the
-stage's line when nothing else decides it. Each
+stage's line when nothing else decides it, also over a later `skipped`, `interrupted` or
+`not run`. Each
 line ends with the log of the run it names, ` (log PATH)`, where there is one. The others that
 have no result go on one line,
 `Not needed by the diff: fmt, clippy, test.` A `--changed` run that matched no stage records

@@ -17,7 +17,7 @@ use crate::db::DbConfig;
 use crate::deploy::DeployConfig;
 use crate::dev::DevConfig;
 use crate::docs::DocsConfig;
-use crate::output::usage;
+use crate::output::usage_project;
 use crate::page::PageConfig;
 use crate::shot::ShotConfig;
 use crate::site::SiteConfig;
@@ -211,7 +211,7 @@ const PROJECT_HOMES: [&str; 2] = ["dev", "Documents/Codex"];
 /// Exits 2 for a name that is no folder there, with the closest names.
 pub fn named_dir(name: &str) -> Result<PathBuf> {
     let home = home()?;
-    let not_found = |why: &str| usage(format!("--project {name}: {why}"));
+    let not_found = |why: &str| usage_project(format!("--project {name}: {why}"));
     if name.is_empty() || name.contains('/') || name.starts_with('.') {
         return Err(not_found("not a directory"));
     }

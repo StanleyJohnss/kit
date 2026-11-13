@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::Ctx;
-use crate::output::{missing, print_json, usage};
+use crate::output::{missing, print_json, usage, usage_project};
 use crate::{markdown, process, tools};
 
 /// The Gitea repository of the project's origin.
@@ -28,7 +28,8 @@ pub struct Repo {
 impl Repo {
     /// The project's repository; exits 2 outside git or without an origin, 3 without tea.
     pub fn find(ctx: &Ctx) -> Result<Repo> {
-        let project = ctx.project.as_ref().ok_or_else(|| usage("not in a git repository"))?;
+        let project =
+            ctx.project.as_ref().ok_or_else(|| usage_project("not in a git repository"))?;
         let slug = project.slug.clone().ok_or_else(|| {
             let root = project.repo_root().display();
             usage(format!("{root}: no origin remote to take OWNER/REPO from"))
