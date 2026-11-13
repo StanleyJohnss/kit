@@ -351,10 +351,13 @@ scratch db: postgresql://acme@127.0.0.1:40575/acme ready after 1.5s, goes at 14:
   scratch db NAME of WORKTREE stays: MESSAGE; finish with docker rm -f -v ID` and the command
   goes on. `ls` and `kit db query --scratch` read and remove nothing. `kit task land` and
   `--drop` remove the bases of the worktree they remove. A start writes the worktree's mark
-  (`scratch/worktree-HASH` in kit's state directory) before it takes the base's lock, and land
-  asks docker only when the mark is there; only a stop, a land or a start whose worktree went
-  removes it, under its lock, once no other command holds a lock of the worktree's bases and
-  docker lists none of them.
+  (`scratch/worktree-HASH` in kit's state directory) and holds the mark's lock only while it
+  makes the base's lock file; it waits for the base's lock without the mark, so a start a busy
+  base holds up keeps no other start of the worktree waiting. Land asks docker only when the
+  mark is there, and reads the names of the worktree's lock files under the mark's lock
+  (waiting up to 10 s for it), so it finds the lock file of every start that wrote the mark.
+  Only a stop, a land or a start whose worktree went removes the mark, under its lock, once no
+  other command holds a lock of the worktree's bases and docker lists none of them.
 
 **`db scratch sql [NAME] (--sql SQL | --file F) [--out F] [--timeout 60] [--lines 80]`** runs SQL
 in the base as its superuser, through `docker exec -i ... psql -X -w -v ON_ERROR_STOP=1`, the
@@ -380,8 +383,9 @@ wait for the server and the read.
 container stopped, or `no scratch dbs`. **`db scratch stop [NAME] [--timeout 60]`** removes the
 worktree's base, its container and its data, `removed scratch db NAME`; a NAME with no base
 prints `no scratch db NAME in WORKTREE` and exits 0, and when no lock file of the base is there
-either, as for a mistyped NAME, takes no lock and leaves none. `--timeout` bounds the wait for
-another command that holds the base.
+either, as for a mistyped NAME, takes no lock of the base and leaves none; it takes the mark's
+lock only to remove a stale mark, when its docker listing has no base of the worktree.
+`--timeout` bounds the wait for another command that holds the base.
 
 - kit marks each container with the labels `kit.scratch=NAME`, `kit.worktree=PATH`,
   `kit.expires`, `kit.created` (seconds since the epoch), `kit.port`, `kit.user`,

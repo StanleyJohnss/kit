@@ -494,11 +494,20 @@ fn find_in(
     Ok((docker, base))
 }
 
+/// How a lock file is opened and locked: `slot::try_lock`, which creates it, or
+/// `slot::try_lock_existing`, which does not.
+type Open = fn(&Path) -> Result<Option<fs::File>>;
+
 /// The lock at `path`, when nobody holds it, as the file now at that path: a sweep may remove
 /// the file between its opening and its lock.
 fn try_lock(path: &Path) -> Result<Option<fs::File>> {
+    try_open(path, slot::try_lock)
+}
+
+/// The lock at `path` as `try_lock` takes it, the file opened with `open`.
+fn try_open(path: &Path, open: Open) -> Result<Option<fs::File>> {
     loop {
-        match slot::try_lock(path)? {
+        match open(path)? {
             Some(lock) if slot::still_at(&lock, path) => return Ok(Some(lock)),
             Some(_) => continue,
             None => return Ok(None),
@@ -508,8 +517,13 @@ fn try_lock(path: &Path) -> Result<Option<fs::File>> {
 
 /// The lock at `path`, taken by `until`, or None when another process holds it until then.
 fn wait_lock(path: &Path, until: Instant) -> Result<Option<fs::File>> {
+    wait_open(path, until, slot::try_lock)
+}
+
+/// The lock at `path` as `wait_lock` takes it, the file opened with `open`.
+fn wait_open(path: &Path, until: Instant, open: Open) -> Result<Option<fs::File>> {
     loop {
-        if let Some(lock) = try_lock(path)? {
+        if let Some(lock) = try_open(path, open)? {
             return Ok(Some(lock));
         }
         if Instant::now() >= until || process::interrupted() != 0 {
@@ -534,6 +548,21 @@ fn lock(container: &str, name: &str, until: Instant) -> Result<fs::File> {
     Ok(lock)
 }
 
+/// Makes the lock file of the container `container`, or touches the one there, without taking
+/// its lock: a start does it under the worktree's mark, so a land that reads the names of the
+/// lock files under the mark finds it, and a sweep listing from before keeps it.
+fn lock_file(container: &str) -> Result<()> {
+    let dir = state()?;
+    fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
+    let path = dir.join(format!("{container}.lock"));
+    fs::File::options()
+        .create(true)
+        .append(true)
+        .open(&path)
+        .and_then(|file| file.set_modified(SystemTime::now()))
+        .with_context(|| format!("making {}", path.display()))
+}
+
 /// The mark of the worktree at `root`, `<state>/scratch/worktree-HASH`: a start writes it
 /// before it takes a base's lock, and `kit task land` asks docker only when it is there. Only a
 /// stop, a land and a start whose worktree went remove it (`forget`); a sweep leaves it.
@@ -541,9 +570,9 @@ fn mark_path(root: &Path) -> Result<PathBuf> {
     Ok(state()?.join(format!("worktree-{}", &root_hash(root)[..8])))
 }
 
-/// Writes the mark of the worktree at `root` and returns its lock, which a start holds until it
-/// has its base's lock, `forget` while it checks that the worktree has no base, and a land while
-/// it reads the names of the worktree's base locks.
+/// Writes the mark of the worktree at `root` and returns its lock, which a start holds while it
+/// makes its base's lock file, `forget` while it checks that the worktree has no base, and a
+/// land while it reads the names of the worktree's base locks.
 fn mark(root: &Path, until: Instant) -> Result<fs::File> {
     let dir = state()?;
     fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
@@ -560,8 +589,9 @@ fn gone(name: &str, root: &Path) -> anyhow::Error {
 
 /// Removes the mark of the worktree at `root`, under its lock, when no other command holds a
 /// lock of the worktree's bases (this one holds those in `held`, file names) and docker then
-/// lists none of them; otherwise the mark stays and costs a later land one listing.
-fn forget(docker: &Path, root: &Path, held: &[String]) {
+/// lists none of them, or `listed`, a listing the caller made just before, has none; otherwise
+/// the mark stays and costs a later land one listing.
+fn forget(docker: &Path, root: &Path, held: &[String], listed: Option<Vec<Base>>) {
     let (Ok(dir), Ok(path)) = (state(), mark_path(root)) else { return };
     // Locked without creating, so a file another command removed stays gone; a lock that fails
     // for any reason keeps the mark.
@@ -587,7 +617,8 @@ fn forget(docker: &Path, root: &Path, held: &[String]) {
             return;
         }
     }
-    if list(docker).is_ok_and(|bases| !bases.iter().any(|base| same_dir(&base.worktree, root))) {
+    let bases = listed.map_or_else(|| list(docker), Ok);
+    if bases.is_ok_and(|bases| !bases.iter().any(|base| same_dir(&base.worktree, root))) {
         let _ = fs::remove_file(&path);
     }
 }
@@ -615,22 +646,25 @@ fn start(ctx: &Ctx, args: StartArgs) -> Result<()> {
     if !root.exists() {
         return Err(gone(name, &root));
     }
-    // The mark goes before the base's lock, and its lock stays until this start has the base's
-    // lock file: a land reads the names of the lock files under the mark's lock, so one that
-    // finds no mark finds no lock of this start to wait for, and one that finds the mark finds
-    // this start's lock file and waits for it.
+    // The mark goes before the base's lock, and this start holds the mark's lock only while it
+    // makes the base's lock file: a land reads the names of the lock files under the mark's
+    // lock, so one that finds no mark finds no lock of this start to wait for, and one that
+    // finds the mark finds this start's lock file and waits for it. The wait for the base's
+    // lock goes without the mark, so a start a busy base holds up keeps no other start of the
+    // worktree waiting, and a land's `forget` can take the mark meanwhile.
+    let container = container_name(&root, name);
     let marked = mark(&root, until)?;
-    let locked = lock(&container_name(&root, name), name, until);
-    // `forget` takes the mark's lock.
+    let filed = lock_file(&container);
     drop(marked);
-    let made = locked.and_then(|_lock| {
+    let made = filed.and_then(|()| lock(&container, name, until)).and_then(|_lock| {
         make(&args, &docker, &root, name, &image, user, database, now() + keep, until)
     });
-    // A start that failed once its worktree went, as a land removed it meanwhile, leaves no
-    // mark, unless the worktree has another base.
+    // A start that failed once its worktree went, as a land removed it meanwhile (one that held
+    // the base's lock past this start's `--timeout` among them), leaves no mark, unless the
+    // worktree has another base.
     let base = made.inspect_err(|_| {
         if !root.exists() {
-            forget(&docker, &root, &[]);
+            forget(&docker, &root, &[], None);
         }
     })?;
     if ctx.json {
@@ -1037,10 +1071,13 @@ fn stop(ctx: &Ctx, args: StopArgs) -> Result<()> {
     };
     // A name with no lock file and no container, such as a mistyped one, has no base: this stop
     // says so and makes no lock file. It only reads, so a start that comes after the reads
-    // simply begins after this stop; a mark a start left goes.
-    if !state()?.join(&file).exists() && mine(list(&docker)?, &root, name).is_none() {
-        forget(&docker, &root, &[]);
-        return none();
+    // simply begins after this stop; a mark a start left goes, judged by this listing.
+    if !state()?.join(&file).exists() {
+        let bases = list(&docker)?;
+        if !bases.iter().any(|base| base.name == name && same_dir(&base.worktree, &root)) {
+            forget(&docker, &root, &[], Some(bases));
+            return none();
+        }
     }
     let _lock = lock(&container, name, until)?;
     let bases = sweep(&docker)?;
@@ -1048,7 +1085,7 @@ fn stop(ctx: &Ctx, args: StopArgs) -> Result<()> {
     if let Some(base) = &found {
         remove_base(&docker, base)?;
     }
-    forget(&docker, &root, &[file]);
+    forget(&docker, &root, &[file], None);
     let Some(base) = found else { return none() };
     if ctx.json {
         return print_json(
@@ -1072,6 +1109,10 @@ pub struct Removal {
 /// them together.
 const LAND_WAIT: Duration = Duration::from_secs(60);
 
+/// How long `kit task land` waits for the worktree's mark, which a start holds only while it
+/// makes its base's lock file and `forget` while it lists docker.
+const MARK_WAIT: Duration = Duration::from_secs(10);
+
 /// The base locks `remove_under` took, held until it is dropped: `kit task land` drops it once
 /// the worktree is gone, so a start that waited for a lock finds no worktree to make a base for.
 #[derive(Default)]
@@ -1080,9 +1121,10 @@ pub struct Locks {
 }
 
 /// Removes the scratch bases of the worktree at `path`, for `kit task land`, under their locks,
-/// all taken within one `LAND_WAIT`, and returns what it did with the locks it took. docker is
-/// asked only when the worktree's mark is there, which a start writes before it takes a base's
-/// lock; without docker, or with a daemon that does not answer, there are none.
+/// all taken within one `LAND_WAIT` after the mark's own `MARK_WAIT`, and returns what it did
+/// with the locks it took. docker is asked only when the worktree's mark is there, which a start
+/// writes before it takes a base's lock; without docker, or with a daemon that does not answer,
+/// there are none.
 pub fn remove_under(path: &Path) -> (Vec<Removal>, Locks) {
     let root = fs::canonicalize(path).unwrap_or(path.to_path_buf());
     let (Ok(dir), Ok(mark)) = (state(), mark_path(&root)) else {
@@ -1094,8 +1136,24 @@ pub fn remove_under(path: &Path) -> (Vec<Removal>, Locks) {
     let Some(docker) = tools::on_path("docker") else {
         return (Vec::new(), Locks::default());
     };
-    let until = Instant::now() + LAND_WAIT;
     let prefix = container_name(&root, "");
+    // Read under the mark's lock, which a start holds while it makes its base's lock file, so
+    // the lock file of every start that wrote the mark is here. The mark is opened without
+    // creating it, so one a concurrent stop removed stays gone; without it the names are read
+    // all the same.
+    let marked = wait_open(&mark, Instant::now() + MARK_WAIT, slot::try_lock_existing);
+    let names: Vec<String> = fs::read_dir(&dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|entry| {
+            let file = entry.file_name().to_string_lossy().into_owned();
+            Some(file.strip_prefix(&prefix)?.strip_suffix(".lock")?.to_owned())
+        })
+        .collect();
+    // `forget` takes the mark's lock.
+    drop(marked);
+    let until = Instant::now() + LAND_WAIT;
     let file = |name: &str| format!("{prefix}{name}.lock");
     // The locks taken, by file name.
     let mut held: Vec<(String, fs::File)> = Vec::new();
@@ -1111,21 +1169,6 @@ pub fn remove_under(path: &Path) -> (Vec<Removal>, Locks) {
             Err(error) => Err(format!("{error:#}")),
         }
     };
-    // Read under the mark's lock, which a start holds from before it makes its base's lock file
-    // until it has the lock, so the lock file of every start that wrote the mark is here; one
-    // that holds the mark past the wait is waiting for its base's lock, whose file it made.
-    let marked = wait_lock(&mark, until);
-    let names: Vec<String> = fs::read_dir(&dir)
-        .into_iter()
-        .flatten()
-        .flatten()
-        .filter_map(|entry| {
-            let file = entry.file_name().to_string_lossy().into_owned();
-            Some(file.strip_prefix(&prefix)?.strip_suffix(".lock")?.to_owned())
-        })
-        .collect();
-    // `forget` takes the mark's lock.
-    drop(marked);
     let mut busy = Vec::new();
     for name in &names {
         if let Err(error) = take(name) {
@@ -1150,7 +1193,7 @@ pub fn remove_under(path: &Path) -> (Vec<Removal>, Locks) {
             removals.push(Removal { name: base.name, id, error });
         }
         let files: Vec<String> = held.iter().map(|(file, _)| file.clone()).collect();
-        forget(&docker, &root, &files);
+        forget(&docker, &root, &files, None);
     }
     // A lock another command holds keeps its base, which docker may not list yet.
     let busy = busy.into_iter().map(|(name, error)| Removal { name, id: None, error: Some(error) });
