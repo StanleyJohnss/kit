@@ -70,7 +70,7 @@ in place of a loop of `git -C .claude/worktrees/X log` and `status`. It only rea
 checkout first. A line each:
 
 ```
-NAME  BRANCH  +AHEAD -BEHIND  clean|N uncommitted  2026-11-07 12:24 SUBJECT  #12 open mergeable
+NAME  BRANCH  +AHEAD -BEHIND  clean|N uncommitted  2026-11-07 12:24 +0200 SUBJECT  #12 open mergeable
 ```
 
 - NAME is the task's name, taken from the worktree's path by the shape of `[task] worktrees`
@@ -84,24 +84,23 @@ NAME  BRANCH  +AHEAD -BEHIND  clean|N uncommitted  2026-11-07 12:24 SUBJECT  #12
   `main`, `master`). With no such ref the line above the worktrees says so and the counts are
   left out; run `git fetch` (or any `kit task` command that fetches) to get them.
 - `N uncommitted` is the number of files `git status` lists: modified, staged and untracked.
-- The time is the last commit's, in local time as `kit pr ls` shows times, then its subject cut
-  to 72 characters.
+- The time is the last commit's, in the machine's local time with its UTC offset, then its
+  subject cut to 72 characters. (`kit pr ls` prints Gitea's times in the server's time zone.)
 - The PR is the branch's PR from this repository (not a fork's): the open one, else the most
   recently updated: `#N open mergeable`, `#N open not mergeable`, `#N merged` or `#N closed`.
-  kit reads the 50 most recently updated open PRs and, only when a branch has no open PR there,
-  the 50 most recently updated closed and merged ones (over several pages when the server lists
-  fewer on one), so a branch whose PR closed long ago and fell out of those shows `no recent
-  PR`, not a certain "none" (`git log` or `kit pr show` finds the older one). With 50 or more
-  open PRs kit warns once on stderr, `50 or more open PRs: only the newest 50 read`, and a branch
-  with no open PR in what it read shows `PR unknown`, or its closed PR followed by `(open PR
-  unknown)`, since its open PR may lie beyond. The base
-  branch (origin's default branch, the configured `[task] base`, `main` and `master`) is not
-  looked up and shows nothing in that column; a detached HEAD and a repository without an origin show nothing
-  either, and when no branch needs a lookup kit asks Gitea nothing (and needs no tea).
-  `--timeout` (30 s) is checked before each request, so a run can take longer: a request ends
-  after 60 s, and a stalled GET is tried once more, up to 120 s. If the time runs out or Gitea
-  cannot be asked, kit warns on stderr and shows the PRs it has; a branch the failed request
-  could have answered for shows `PR unknown`, while one matched by an open PR keeps it.
+  kit reads one page of the 50 most recently updated open PRs and, only when a branch has no open
+  PR there, one of the 50 most recently updated closed and merged ones, so a branch whose PR
+  closed long ago and fell out of those shows `no recent PR`, not a certain "none" (`git log` or
+  `kit pr show` finds the older one). With 50 or more open PRs kit warns once on stderr, `50 or
+  more open PRs: only the newest 50 read`, and a branch with no open PR in what it read shows `PR
+  unknown`, or its closed PR followed by `(open PR unknown)`, since its open PR may lie beyond.
+  The base branch (origin's default branch, the configured `[task] base`, `main` and `master`) is
+  not looked up and shows nothing in that column; a detached HEAD and a repository without an
+  origin show nothing either, and when no branch needs a lookup kit asks Gitea nothing (and needs
+  no tea). `--timeout` (30 s) is checked before the open and before the closed PRs are asked for,
+  and each request ends when the time left runs out, so a run takes no longer. If the time runs
+  out or Gitea cannot be asked, kit warns on stderr and shows the PRs it has; a branch the failed
+  request could have answered for shows `PR unknown`, while one matched by an open PR keeps it.
 - A worktree git still lists whose folder is gone shows `stale: the folder is gone` and its PR;
   `git worktree prune` removes it.
 - No worktree to list prints `no task worktrees in DIR` (`[]` in `--json`).

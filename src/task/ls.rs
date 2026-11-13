@@ -158,15 +158,16 @@ struct Read {
 
 /// The PRs of this repository that can be the `branches`': the open ones (the newest 50), then,
 /// only when a branch has no open PR, the most recently updated closed and merged ones (50).
-/// Nothing is asked when `branches` is empty. A request that fails or finds `deadline` passed
-/// (checked before each state) leaves `complete` false, with a warning on stderr.
+/// Nothing is asked when `branches` is empty. `deadline` is checked before each state and ends
+/// each request; a request that fails or finds it passed leaves `complete` false, with a warning
+/// on stderr.
 fn pulls(ctx: &Ctx, branches: &[&str], deadline: Instant) -> Read {
     let mut read = Read { found: Vec::new(), open_full: false, complete: true };
     if branches.is_empty() {
         return read;
     }
     let mut ask = || -> Result<()> {
-        let repo = Repo::find(ctx)?;
+        let repo = Repo::find(ctx)?.until(deadline);
         for state in ["open", "closed"] {
             if state == "closed" {
                 let open = |branch: &&str| read.found.iter().any(|pull| pull.is_from(branch));
@@ -247,8 +248,9 @@ fn row(
     row.uncommitted = status.map(|text| text.lines().count() as u64);
     let last = git(path, &["log", "-1", "--format=%ct\t%s"]).ok();
     if let Some((time, subject)) = last.as_deref().and_then(|text| text.split_once('\t')) {
-        row.committed =
-            time.parse().ok().map(|secs| crate::journal::local_time(secs)[..16].to_owned());
+        // Local time to the minute with its UTC offset: `YYYY-MM-DD HH:MM +HHMM`.
+        let minute = |time: String| format!("{}{}", &time[..16], &time[19..]);
+        row.committed = time.parse().ok().map(|secs| minute(crate::journal::local_time(secs)));
         row.subject = Some(subject.to_owned());
     }
     row

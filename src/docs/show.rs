@@ -336,7 +336,7 @@ fn command(docs: &Docs, no_sub: bool, refs: &[String]) -> String {
     if docs.limit != LIMIT {
         words.push(format!("--max-bytes {}", docs.limit));
     }
-    if crate::project::elsewhere(&docs.root, &docs.cwd) {
+    if crate::project::elsewhere(&docs.root, &docs.start, &docs.cwd) {
         words.push(format!("--project {}", quote(&docs.root.to_string_lossy())));
     }
     words.join(" ")

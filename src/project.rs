@@ -192,9 +192,13 @@ pub fn absolute(path: &Path) -> PathBuf {
     folded
 }
 
-/// Whether the project around `cwd` is another than the one at `root`, so that a command rerun
-/// from `cwd` needs `--project`.
-pub fn elsewhere(root: &Path, cwd: &Path) -> bool {
+/// Whether the project around `cwd` is another than the one at `root`, found from `start`, so
+/// that a command rerun from `cwd` needs `--project`. A project found from `cwd` itself is found
+/// again with no git call.
+pub fn elsewhere(root: &Path, start: &Path, cwd: &Path) -> bool {
+    if start == cwd {
+        return false;
+    }
     let real = |path: &Path| path.canonicalize().unwrap_or_else(|_| path.to_owned());
     Project::find(cwd).map(|found| real(&found.root)) != Some(real(root))
 }

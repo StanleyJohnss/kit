@@ -122,8 +122,7 @@ fn spec(headings: &[Heading], heading: &Heading) -> Option<String> {
 pub fn project_flag(ctx: &Ctx) -> Option<String> {
     let project = ctx.project.as_ref()?;
     let cwd = std::env::current_dir().ok()?;
-    // Found from the current directory, so a rerun finds it again: no git call needed.
-    (ctx.start != cwd && project::elsewhere(&project.root, &cwd))
+    project::elsewhere(&project.root, &ctx.start, &cwd)
         .then(|| format!("--project {}", word(&project.root.to_string_lossy())))
 }
 

@@ -35,8 +35,7 @@ transcript study AGENTS.md describes.
 
 - `--project DIR|NAME` finds the project from DIR instead of the current directory. A value
   that is no directory is a project name, a folder of `~/dev` or else of `~/Documents/Codex`:
-  `--project toolkit` works from anywhere, with a note on stderr naming the folder it took, since
-  a mistyped relative DIR may match a project. A name found in neither exits 2 with the closest
+  `--project toolkit` works from anywhere. A name found in neither exits 2 with the closest
   names. `kit sessions` also takes the name of a project with no folder: its `grep`, `cmds`, `scripts` and `gaps` read the transcripts of that
   project, else of the project around the current directory, and with `--all` (or outside any
   project) of every project. `--json` prints the results as JSON. Both go before or after the

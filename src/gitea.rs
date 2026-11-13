@@ -21,6 +21,8 @@ pub struct Repo {
     pub slug: String,
     pub root: PathBuf,
     tea: PathBuf,
+    /// When set, no request runs past it: a stalled one is killed then and not tried again.
+    deadline: Option<Instant>,
 }
 
 impl Repo {
@@ -52,7 +54,12 @@ impl Repo {
         let tea = tools::on_path("tea").ok_or_else(|| {
             missing("tea is not on PATH: install it and set up the selfhost login (kit doctor)")
         })?;
-        Ok(Repo { slug, root, tea })
+        Ok(Repo { slug, root, tea, deadline: None })
+    }
+
+    /// The repository with every request ending by `deadline`.
+    pub(crate) fn until(self, deadline: Instant) -> Repo {
+        Repo { deadline: Some(deadline), ..self }
     }
 
     pub fn get(&self, endpoint: &str) -> Result<Value> {
@@ -105,13 +112,16 @@ impl Repo {
     }
 
     /// One request, `{owner}/{repo}` filled in by tea. tea exits 0 on HTTP errors, so the status
-    /// comes from the response line `-i` writes to stderr. A GET that stalls is tried once more;
-    /// a write never is, since it may have gone through.
+    /// comes from the response line `-i` writes to stderr. A GET that stalls is tried once more
+    /// while the deadline allows; a write never is, since it may have gone through.
     fn call(&self, method: &str, endpoint: &str, body: Option<&Value>) -> Result<Value> {
         let stalled =
             format!("{method} {endpoint}: tea gave no answer in {}s", TEA_TIMEOUT.as_secs());
         let answer = match self.tea(method, endpoint, body)? {
             Some(answer) => answer,
+            None if self.deadline.is_some_and(|deadline| Instant::now() >= deadline) => {
+                bail!("{method} {endpoint}: --timeout reached")
+            }
             None if method == "GET" => {
                 eprintln!("kit: {stalled}; trying once more");
                 self.tea(method, endpoint, body)?.ok_or_else(|| anyhow!("{stalled}, twice"))?
@@ -148,8 +158,8 @@ impl Repo {
         }
     }
 
-    /// One run of `tea api`, or None when it gave no answer in `TEA_TIMEOUT` and was killed. The
-    /// body goes as JSON on stdin, so text keeps its type and newlines.
+    /// One run of `tea api`, or None when it gave no answer in `TEA_TIMEOUT`, or by the deadline,
+    /// and was killed. The body goes as JSON on stdin, so text keeps its type and newlines.
     fn tea(&self, method: &str, endpoint: &str, body: Option<&Value>) -> Result<Option<Answer>> {
         let mut command = Command::new(&self.tea);
         command.args(["api", "--login", "selfhost", "--repo", &self.slug, "-i", "-X", method]);
@@ -183,7 +193,8 @@ impl Repo {
         };
         let stdout = drain(child.stdout.take().map(|pipe| Box::new(pipe) as _));
         let stderr = drain(child.stderr.take().map(|pipe| Box::new(pipe) as _));
-        let deadline = Instant::now() + TEA_TIMEOUT;
+        let limit = Instant::now() + TEA_TIMEOUT;
+        let deadline = self.deadline.map_or(limit, |deadline| deadline.min(limit));
         let exit = loop {
             if let Some(exit) = child.try_wait().context("running tea")? {
                 break Some(exit);
@@ -696,17 +707,15 @@ fn replace_in(body: &str, old: &str, new: &str, number: u64, flag: &str) -> Resu
     match lf.matches(old.as_str()).count() {
         0 => {}
         1 => {
-            // Where each byte of `lf` is in `body`: the LF of a CRLF stands at its CR.
+            // An offset of `lf` in `body`: each CRLF before it adds its CR. The LF of the i-th
+            // CRLF, at `k` in `body`, is at `k - i` in `lf`.
+            let at = |offset: usize| {
+                let crlfs = body.match_indices("\r\n").enumerate();
+                offset + crlfs.take_while(|(i, (k, _))| k - i < offset).count()
+            };
             let bytes = body.as_bytes();
-            let mut at = Vec::with_capacity(lf.len() + 1);
-            let mut i = 0;
-            while i < bytes.len() {
-                at.push(i);
-                i += if bytes[i..].starts_with(b"\r\n") { 2 } else { 1 };
-            }
-            at.push(bytes.len());
             let from = lf.find(old.as_str()).unwrap_or_default();
-            let (start, end) = (at[from], at[from + old.len()]);
+            let (start, end) = (at(from), at(from + old.len()));
             let after = body[start..].find('\n').map(|n| start + n);
             let eol = match after.or_else(|| body[..start].rfind('\n')) {
                 Some(n) if n > 0 && bytes[n - 1] == b'\r' => "\r\n",

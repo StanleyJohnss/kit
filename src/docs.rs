@@ -127,6 +127,8 @@ pub fn run(ctx: &Ctx, command: Command) -> Result<()> {
 pub struct Docs {
     /// The project root, or the current directory outside a project.
     root: PathBuf,
+    /// Where kit looked for the project, which `--project` may have moved from `cwd`.
+    start: PathBuf,
     cwd: PathBuf,
     git: bool,
     /// The commit `--at` names, as given and as a SHA.
@@ -182,7 +184,16 @@ impl Docs {
         }
         let exclude = crate::test::glob_set(&patterns)
             .map_err(|error| usage(format!("[docs] exclude: {error}")))?;
-        let mut docs = Docs { root, cwd, git, at: None, paths, exclude, limit: common.max_bytes };
+        let mut docs = Docs {
+            root,
+            start: ctx.start.clone(),
+            cwd,
+            git,
+            at: None,
+            paths,
+            exclude,
+            limit: common.max_bytes,
+        };
         if let Some(at) = &common.at {
             if !git {
                 return Err(usage(format!("--at {at}: the project is not in git")));
