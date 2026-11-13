@@ -297,9 +297,10 @@ seconds (30 by default):
   (`ControlMaster=auto`, its socket in `/tmp/kit-UID-ssh/`, one per wait) that ends when the
   wait does (`ssh -O exit`, stopped after 5 seconds), or 10 seconds after its last check. A
   check cut short by the time left or a signal kills its ssh alone, so the master and its
-  ProxyCommand stay; an ssh killed by a signal kit did not send is one failed check. Each ssh
-  call writes a pidfile while it runs and first stops the ssh of reads a killed kit left, as
-  `kit ssh read` does.
+  ProxyCommand stay; an ssh killed by a signal kit did not send is one failed check. The wait
+  first stops the ssh of reads a killed kit left, once; then each check's ssh writes a
+  pidfile while it runs, as `kit ssh read`'s does, except a run of `--until`, whose program
+  may write, so no later kit stops it.
   The host needs curl for `--url` (sent as given, with `-g`; a request takes at most 5
   seconds), bash's `/dev/tcp` or `nc -z` for `--port` (its 127.0.0.1 or ::1; nc also when
   bash was built without `/dev/tcp`), awk, `tail`, `head`, `wc` and `cksum` for markers,
@@ -321,8 +322,10 @@ seconds (30 by default):
   Each word goes to the host's `sh -s` single-quoted, as `kit ssh run ALIAS -- PROGRAM` sends
   it, so the host runs it without a shell (`sh -c '…'` gives one), in the ssh user's home
   directory, in the host's own environment and with stdin from `/dev/null`; a word need not be
-  UTF-8. The program is an executable file, found as `$PATH` finds it or by a path with `/`,
-  so a shell builtin without one, such as `exit` or `cd`, is no program. A program the host
+  UTF-8, but a program name with a newline exits 2. The program is an executable file, found
+  as `$PATH` finds it (an empty field, leading, trailing or doubled `:`, is the current
+  directory) or by a path with `/`, so a shell builtin without one, such as `exit` or `cd`,
+  is no program. A program the host
   does not have exits with 3 until a run has started it, then counts as a failed run. The
   line names the run, as a local one does (`exit 1 on run 4, last line: …`, the last line of
   what the program printed, its stdout and stderr together), and an ssh that could not run it

@@ -296,10 +296,17 @@ fn grouped(command: &[u8]) -> Vec<u8> {
     [b"{ ", command, b"\n}\n"].concat()
 }
 
+/// Whether an ssh call of `sh` writes a pidfile, by which the next kit stops the ssh a killed
+/// kit left (see `spawn_ssh`): a read's may, a write's never does.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Pidfile {
+    Write,
+    Skip,
+}
+
 /// Runs `command`, POSIX sh, on `host` through `sh -s`, as `kit ssh read` runs
 /// the commands it builds, with `options` such as `ControlMaster` before the host; see
-/// `exchange`. A timeout or a signal kills ssh alone, never a ControlMaster it forked. A `read`
-/// stops the ssh that a killed kit left and gets a pidfile, as `call`'s does; otherwise the
+/// `exchange`. A timeout or a signal kills ssh alone, never a ControlMaster it forked. The
 /// caller sweeps once (`sweep`) and bounds each call. Returns ssh's exit code and its stdout
 /// and stderr together, the last MiB, or Err with how a signal killed ssh; None when `limit`
 /// passed first.
@@ -308,10 +315,11 @@ pub fn sh(
     host: &str,
     options: &[String],
     command: &[u8],
-    read: bool,
+    pidfile: Pidfile,
     limit: Duration,
 ) -> Result<Option<Result<(i32, String), String>>> {
     let input = bytes_input(command)?;
+    let read = pidfile == Pidfile::Write;
     let answer = exchange(ssh, host, options, "sh -s", input, true, read, limit, Stop::Leader)?;
     Ok(answer.map(|answer| match answer.status.code() {
         Some(code) => Ok((code, String::from_utf8_lossy(&answer.stdout).into_owned())),
@@ -348,6 +356,12 @@ pub fn sweep() -> Result<()> {
     process::stop_orphan_leaders(PREFIX)
 }
 
+/// `words` as one line of POSIX sh, each word single-quoted, which sh reads back byte for byte.
+pub fn command_line(words: &[OsString]) -> Vec<u8> {
+    let words: Vec<Vec<u8>> = words.iter().map(|word| quote_bytes(word.as_bytes())).collect();
+    words.join(&b' ')
+}
+
 fn run_script(ctx: &Ctx, args: RunArgs) -> Result<()> {
     if !host_name(&args.alias) {
         return Err(usage(format!("{:?}: not a host", args.alias)));
@@ -359,11 +373,9 @@ fn run_script(ctx: &Ctx, args: RunArgs) -> Result<()> {
             (interpreter, input, None)
         }
         None => {
-            // Each word single-quoted, which sh reads back byte for byte. The words go through
-            // stdin, so the login shell, which parses the remote command, never sees them.
-            let words: Vec<Vec<u8>> =
-                args.command.iter().map(|word| quote_bytes(word.as_bytes())).collect();
-            let line = words.join(&b' ');
+            // The words go through stdin, so the login shell, which parses the remote command,
+            // never sees them.
+            let line = command_line(&args.command);
             let text = String::from_utf8_lossy(&line).into_owned();
             ("sh -s".to_string(), grouped(&[cd.as_bytes(), &line].concat()), Some(text))
         }
@@ -1171,6 +1183,9 @@ pub(crate) fn call(
     note: &str,
 ) -> Result<Answer> {
     let limit = Duration::from_secs(timeout);
+    if read {
+        sweep()?;
+    }
     let answer = exchange(ssh, host, &[], command, input, merge, read, limit, Stop::Kill)?;
     let answer =
         answer.ok_or_else(|| anyhow::anyhow!("{at}: ssh stopped after {timeout}s{note}"))?;
@@ -1181,8 +1196,8 @@ pub(crate) fn call(
 }
 
 /// `call` with `options` before the host, its time `limit` and how a timeout or a signal stops
-/// ssh; None when the limit passed. An ssh killed by a signal kit did not send has a `status`
-/// without a code, and `code` -1.
+/// ssh, without the sweep: a `read` gets a pidfile; None when the limit passed. An ssh killed
+/// by a signal kit did not send has a `status` without a code, and `code` -1.
 #[allow(clippy::too_many_arguments, reason = "the options of one ssh call")]
 fn exchange(
     ssh: &Path,
@@ -1204,9 +1219,6 @@ fn exchange(
         streams.push((reader.with_context(|| format!("reading {}", path.display()))?, file, path));
     }
     let signals = process::Signals::catch();
-    if read {
-        process::stop_orphan_leaders(PREFIX)?;
-    }
     if process::interrupted() != 0 {
         bail!("interrupted");
     }

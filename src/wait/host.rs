@@ -133,6 +133,10 @@ impl Remote {
         let check = if let Some(pattern) = args.gone {
             Check::Gone(pattern)
         } else if args.until {
+            // A newline would break the `kit:` line that names a program the host lacks.
+            if args.command[0].as_bytes().contains(&b'\n') {
+                return Err(usage("--until: a program name with a newline"));
+            }
             Check::Until(args.command)
         } else if let Some(url) = args.url {
             Check::Url { url, status: args.status.unwrap_or(200) }
@@ -149,6 +153,8 @@ impl Remote {
             Check::Pid(args.pid.unwrap_or_default())
         };
         let ssh = tools::on_path("ssh").ok_or_else(|| missing("ssh is not on PATH"))?;
+        // The ssh of a killed kit's checks is stopped here, once.
+        ssh::sweep()?;
         // One connection serves every check: the first ssh starts a master that the next ones
         // use and that ends 10 seconds after the last, or at `close`. The socket is this wait's
         // own, so another wait for the host keeps its master.
@@ -156,7 +162,8 @@ impl Remote {
         let control = socket_dir().ok().map(|dir| dir.join(socket));
         let nanos = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap_or_default();
         let mark = format!("kit:exit:{:x}{:x} ", std::process::id(), nanos.as_nanos());
-        Ok(Remote { ssh, host, check, tail: args.tail, control, mark, seen: Mutex::default() })
+        let (tail, seen) = (args.tail, Mutex::default());
+        Ok(Remote { ssh, host, check, tail, control, mark, seen })
     }
 
     /// The options of every ssh call: the control socket, when kit has a directory for it.
@@ -237,9 +244,11 @@ impl Remote {
         let mut options = self.options();
         options
             .extend(["-o".into(), format!("ConnectTimeout={}", limit.as_secs().clamp(1, CONNECT))]);
-        // Each call gets a pidfile, so the next kit stops an ssh this one left when killed.
+        // A read gets a pidfile, so the next kit stops an ssh this one left when killed; the
+        // program of --until may write, so no later kit stops it.
+        let pidfile = if until { ssh::Pidfile::Skip } else { ssh::Pidfile::Write };
         let result =
-            ssh::sh(&self.ssh, &self.host, &options, &script, true, limit).and_then(|answer| {
+            ssh::sh(&self.ssh, &self.host, &options, &script, pidfile, limit).and_then(|answer| {
                 answer
                     .map(|answer| match answer {
                         Ok((code, output)) => self.read(&mut seen, code, &output),
@@ -383,8 +392,7 @@ impl Remote {
     /// /dev/null, while `sh -c` sends the program's stderr with its stdout.
     fn until(&self, words: &[OsString], timeout: Option<bool>, limit: Duration) -> Vec<u8> {
         let program = words[0].as_bytes();
-        let line: Vec<Vec<u8>> = words.iter().map(|word| quote_bytes(word.as_bytes())).collect();
-        let line = line.join(&b' ');
+        let line = ssh::command_line(words);
         let missing = [b"kit: --until: ", program, b": no such program on the host"].concat();
         let wrap = format!("timeout {} sh -c 'exec \"$@\" 2>&1' sh ", limit.as_secs() + 2);
         let timed = [wrap.as_bytes(), &line, b" </dev/null 2>/dev/null"].concat();
@@ -405,11 +413,12 @@ impl Remote {
         [
             &b"w="[..],
             &quote_bytes(program),
-            b"\nf() ( set -f; case $w in */*) [ -f \"$w\" ] && [ -x \"$w\" ]; exit ;; esac\n\
-              IFS=:; for d in $PATH; do [ -f \"${d:-.}/$w\" ] && [ -x \"${d:-.}/$w\" ] && exit; \
-              done; exit 1 )\nf || { printf '%s\\n' ",
+            b"\nkit_found() ( set -f; case $w in */*) [ -f \"$w\" ] && [ -x \"$w\" ]; exit ;; \
+              esac\nIFS=:; p=$PATH:; for d in $p; do [ -f \"${d:-.}/$w\" ] && \
+              [ -x \"${d:-.}/$w\" ] && exit; done; exit 1 )\n\
+              kit_found || { printf '%s\\n' ",
             &quote_bytes(&missing),
-            b"; exit 69; }\n",
+            b"; exit 69; }\nunset -f kit_found\n",
             &run,
             b"\nprintf '\\n%s%s\\n' ",
             &quote_bytes(self.mark.as_bytes()),

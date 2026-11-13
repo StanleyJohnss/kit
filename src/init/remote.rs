@@ -242,7 +242,7 @@ fn folder(name: &str) -> String {
 /// code.
 fn call(ssh: &Path, script: &str, limit: Duration) -> Result<Result<Vec<String>, String>> {
     let options = ["-o".to_owned(), format!("ConnectTimeout={CONNECT}")];
-    Ok(match ssh::sh(ssh, HOST, &options, script.as_bytes(), false, limit)? {
+    Ok(match ssh::sh(ssh, HOST, &options, script.as_bytes(), ssh::Pidfile::Skip, limit)? {
         None => Err(format!("no answer from {HOST} in {}s", limit.as_secs())),
         Some(Err(killed)) => Err(killed),
         Some(Ok((0, output))) => Ok(output.lines().map(str::to_owned).collect()),
