@@ -192,16 +192,20 @@ removed old release 20261027T110312Z-0c9a7e1
    or IPv6 address, IPv6 bare or in brackets) checks an origin behind a CDN: a proxy picks the
    address by the host's name, and from box it covers every public IP, so the deploy host asks
    instead, every URL at once in one ssh call, with `curl --connect-to HOST::IP:` (IP for HOST
-   on any port). The host gets the time left until `--timeout` in whole seconds rounded up for
-   all of them, and a second more as it counts whole seconds; it answers `health URL SEEN` for
-   each URL as its check ends, in any order, the URL percent-encoded as kit sent it, then
-   `checked` once all ended. kit bounds the call by that time and 25 seconds more, for ssh to
-   connect, so the answer comes while the host still waits for the verdict. A line the host
-   gave stands, also when a signal ends the call: the URLs without a line then count as ended
-   by the signal. A call ssh fails (exit 255) is tried again for the URLs without a line after
-   200 ms, doubling up to 2 s, until `--timeout`. When the answer lacks a URL and no signal
-   ended the call, the reason ends with why, such as `HOST: the health check on the host
-   exited with 1: LINE`, or `ended: a signal kit did not send stopped ssh`. The call's output
+   on any port). The host gets `--timeout` in whole seconds rounded up for all of them, and a
+   second more as it counts whole seconds; it answers `health URL SEEN` for each URL as its
+   check ends, in any order, the URL percent-encoded as kit sent it, `health URL the check
+   ended without a result` for a check that ended early, on an error or a signal, then
+   `checked` once all ended. A SIGHUP, SIGINT or SIGTERM to the host's side of the call ends
+   every check and its curl at once. kit bounds the call by that time and 25 seconds more, for
+   ssh to connect, so the answer comes at least 30 seconds before the host stops waiting for
+   the verdict, room for the verdict's attempts. A line the host gave stands, also when a signal
+   ends the call: the URLs without a line then count as ended by the signal. A call ssh fails
+   (exit 255) is not tried again, as the checks it started on the host may still run: the
+   URLs without a line fail. When the answer lacks a URL and no signal ended the call, the
+   reason ends with why, such as `HOST: the health check on the host exited with 255: LINE`,
+   `exited with 1, without a line for every URL`, or `ended: a signal kit did not send
+   stopped ssh`. The call's output
    goes into the log under its `== kit deploy health` header. The IP is the origin as the host
    sees it: `127.0.0.1` is the host's own server. An answer counts only from IP on the port of
    the URL it came from: a proxy that the host's environment sets, which curl follows, or a
@@ -223,7 +227,8 @@ removed old release 20261027T110312Z-0c9a7e1
    certificate or a bad one exits 2 when a deploy or rollback starts, before any step, and
    `deploy list` and `deploy unlock` never read it. kit then writes `ok`, or `abort` when the
    check failed, and `ok` without a `health` URL; a write that fails is tried again every second
-   while the host waits for it, and one whose connection dropped after the host took it
+   while the host waits for it, each try bounded by what remains of that wait (a second at
+   least) or by the call's bound below, whichever is shorter, and one whose connection dropped after the host took it
    counts as written. Then kit waits for the final line and prints what the host did: the
    host's final state is what kit reports, also in `--json`. kit waits for `ready` as long
    as `after` and `after` for the release switched back to may take, each `--timeout` and 5

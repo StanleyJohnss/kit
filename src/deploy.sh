@@ -553,9 +553,12 @@ health) # SECONDS IP ca|- URL HOST::IP: [URL HOST::IP: ...]: asks each URL with 
     # on the host or after a redirect to another host, fails that URL at once. With `ca`, the
     # PEM on stdin goes to a temporary file for curl's --cacert, removed when the check ends.
     # A second more, as `date +%s` counts whole seconds.
-    end=$(($(date +%s) + $1 + 1)) pin=$2 ca= main=$$
+    end=$(($(date +%s) + $1 + 1)) pin=$2 ca=
     trap 'if [ -n "$ca" ]; then rm -f -- "$ca"; fi' EXIT
-    trap 'exit 1' HUP INT TERM PIPE
+    # A signal ends the checks at once: they and their curl share this shell's process group,
+    # this call's own, as sshd starts each session in a group of its own, and this shell
+    # ignores the kill it sends there, then removes the CA file.
+    trap 'trap "" HUP INT TERM PIPE; kill -TERM 0 2>/dev/null || :; exit 1' HUP INT TERM PIPE
     if [ "$3" = ca ] &&
         { ! ca=$(mktemp "${TMPDIR:-/tmp}/kit-health-ca.XXXXXX") || ! cat >"$ca"; }; then
         shift 3
@@ -567,8 +570,7 @@ health) # SECONDS IP ca|- URL HOST::IP: [URL HOST::IP: ...]: asks each URL with 
         exit 1
     fi
     shift 3
-    # Asks URL $1 through `--connect-to` $2 until it answers or the end, and says what it saw;
-    # stops without a word once this shell is gone.
+    # Asks URL $1 through `--connect-to` $2 until it answers or the end, and says what it saw.
     ask() {
         url=$1
         set -- -sS -L --max-redirs 10 -o /dev/null --connect-to "$2"
@@ -587,6 +589,7 @@ health) # SECONDS IP ca|- URL HOST::IP: [URL HOST::IP: ...]: asks each URL with 
             # A proxy on the host, even on the pinned loopback IP, listens on a port of its own.
             case $code in [1-9][0-9][0-9])
                 if [ "$reached" != "$pin" ] || [ "$port" != "$(port_of "$final")" ]; then
+                    open=
                     say "health $url curl reached $reached port $port, not the pinned IP (a proxy on the host, or a redirect to another host)"
                     return 1
                 fi
@@ -594,6 +597,7 @@ health) # SECONDS IP ca|- URL HOST::IP: [URL HOST::IP: ...]: asks each URL with 
             esac
             case $code in
             2[0-9][0-9])
+                open=
                 say "health $url answered $code"
                 return 0
                 ;;
@@ -605,20 +609,25 @@ health) # SECONDS IP ca|- URL HOST::IP: [URL HOST::IP: ...]: asks each URL with 
                 ;;
             esac
             if [ "$(date +%s)" -ge "$end" ]; then
+                open=
                 say "health $url ${seen:-no answer}"
                 return 1
             fi
-            if ! kill -0 "$main" 2>/dev/null; then return 1; fi
             sleep 0.2 2>/dev/null || sleep 1
         done
     }
-    # Each check runs in a subshell of its own and prints its line as it ends. No trap kills
-    # them: a background job has no process group of its own without job control, and while
-    # this shell waits for one check it may reap another that ended, whose pid another process
-    # may take then. A check this shell left stops after its current request.
+    # ask for URL $1 through $2; a check that ends without its line, on an error or a signal,
+    # says so on its way out, so each URL gets a line.
+    check() {
+        open=$1
+        trap 'if [ -n "$open" ]; then say "health $open the check ended without a result"; fi' EXIT
+        trap 'exit 1' HUP TERM
+        ask "$1" "$2"
+    }
+    # Each check runs in a subshell of its own and prints its line as it ends.
     pids= failed=0
     while [ $# -ge 2 ]; do
-        ask "$1" "$2" &
+        check "$1" "$2" &
         pids="$pids $!"
         shift 2
     done
