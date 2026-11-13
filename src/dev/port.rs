@@ -347,7 +347,7 @@ fn programs(pids: &[i32]) -> BTreeMap<i32, Vec<String>> {
     found
 }
 
-/// ps's `comm`, the last column, so a path with spaces stays whole. Unverified on a Mac.
+/// ps's `comm`, the last column, so a path with spaces stays whole.
 #[cfg(target_os = "macos")]
 fn programs(pids: &[i32]) -> BTreeMap<i32, Vec<String>> {
     let list: Vec<String> = pids.iter().map(i32::to_string).collect();
@@ -492,7 +492,7 @@ fn table() -> Vec<Entry> {
     process::stats().into_iter().map(entry).collect()
 }
 
-/// Every process of the machine from ps. Unverified on a Mac.
+/// Every process of the machine from ps.
 #[cfg(target_os = "macos")]
 fn table() -> Vec<Entry> {
     let output = Command::new("ps").args(["-axo", "pid=,ppid=,pgid=,stat="]).output();

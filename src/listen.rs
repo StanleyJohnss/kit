@@ -228,7 +228,7 @@ pub fn described(pids: &[i32]) -> BTreeMap<i32, Process> {
 }
 
 /// The listening TCP sockets from lsof, which shows a user only their own processes' sockets;
-/// only those on `port` when it is given. Unverified on a Mac.
+/// only those on `port` when it is given.
 #[cfg(target_os = "macos")]
 fn sockets(port: Option<u16>) -> Result<Vec<Socket>> {
     use std::net::{Ipv4Addr, Ipv6Addr};
@@ -266,7 +266,7 @@ fn sockets(port: Option<u16>) -> Result<Vec<Socket>> {
 
 /// The output of lsof with `args`. lsof exits 1 when it finds nothing, and when one of the
 /// pids asked for has ended while it still prints the others, so exit 1 with output, or with
-/// none and only warnings, counts; any other failure is an error. Unverified on a Mac.
+/// none and only warnings, counts; any other failure is an error.
 #[cfg(target_os = "macos")]
 fn lsof(args: &[&str]) -> Result<String> {
     use anyhow::{Context, bail};
@@ -284,8 +284,8 @@ fn lsof(args: &[&str]) -> Result<String> {
     Ok(String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
-/// The command lines of processes `pids` from ps, and their directories from one lsof.
-/// Unverified on a Mac.
+/// The command lines of processes `pids` from ps, another user's too, and their directories
+/// from one lsof.
 #[cfg(target_os = "macos")]
 pub fn described(pids: &[i32]) -> BTreeMap<i32, Process> {
     use crate::output::short;
@@ -298,6 +298,26 @@ pub fn described(pids: &[i32]) -> BTreeMap<i32, Process> {
     for listed in process::listing(process::user()).unwrap_or_default() {
         if let Some(process) = described.get_mut(&listed.pid) {
             process.command = Some(short(&String::from_utf8_lossy(&listed.command)));
+        }
+    }
+    // Another user's process, such as launchd as a restarted server's parent: ps shows its
+    // command, and lsof below its folder only to root.
+    let others: Vec<String> = described
+        .values()
+        .filter(|process| process.command.is_none())
+        .map(|process| process.pid.to_string())
+        .collect();
+    if !others.is_empty() {
+        let ps = std::process::Command::new("ps")
+            .args(["-o", "pid=,args=", "-p", &others.join(",")])
+            .stdin(std::process::Stdio::null())
+            .output();
+        for line in ps.map(|ps| ps.stdout).unwrap_or_default().split(|&byte| byte == b'\n') {
+            let line = String::from_utf8_lossy(line);
+            let Some((pid, command)) = line.trim_start().split_once(' ') else { continue };
+            if let Some(process) = pid.parse().ok().and_then(|pid| described.get_mut(&pid)) {
+                process.command = Some(short(command.trim()));
+            }
         }
     }
     let list: Vec<String> = pids.iter().map(i32::to_string).collect();
