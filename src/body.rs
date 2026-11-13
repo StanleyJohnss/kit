@@ -277,8 +277,8 @@ pub fn render(input: &Input) -> Printed {
     }
 
     // The rest command names the headings left, outermost first. A heading whose first line
-    // printed is partly shown: its unshown subsections are named instead, and it itself only
-    // when it has none, with room to reach its end.
+    // printed is partly shown: when all its own text printed, its unshown subsections are named
+    // instead; otherwise, or when it has none, it itself, with room to reach its end.
     let started =
         |heading: &Heading| shown.iter().any(|&(a, b)| a <= heading.start && heading.start < b);
     let inside =
@@ -288,6 +288,10 @@ pub fn render(input: &Input) -> Printed {
     while let Some(heading) = todo.pop() {
         if !started(heading) {
             named.push((heading, false));
+            continue;
+        }
+        if unshown(heading.start, heading.own_end) {
+            named.push((heading, true));
             continue;
         }
         let inner: Vec<&Heading> = candidates
