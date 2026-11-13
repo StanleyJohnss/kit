@@ -6,9 +6,12 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 /// The least time a call gets once its deadline is near or past: `--timeout`, but at least 5 s,
-/// which a busy renderer answers in, and at most 10 s, the most a tab's calls get before an
-/// open sets the visit's deadline.
-const LEAST: (Duration, Duration) = (Duration::from_secs(5), Duration::from_secs(10));
+/// which a busy renderer answers in, so that slow work late in a long run, such as a large
+/// capture, gets what the command allows a call.
+const LEAST: Duration = Duration::from_secs(5);
+
+/// The least time a tab's calls get before an open sets the visit's deadline.
+const FRESH: Duration = Duration::from_secs(10);
 
 /// The time a call gets past the rest of its deadline, so that a wait inside the page that ends
 /// at the deadline answers before the call runs out.
@@ -26,17 +29,23 @@ pub struct Bound {
     broken: Mutex<Option<String>>,
 }
 
-/// A tab's bound while it is created: each call gets the most least time.
+/// A tab's bound while it is created: each call gets 10 s (`FRESH`).
 impl Default for Bound {
     fn default() -> Bound {
-        Bound { until: Mutex::new((Instant::now(), LEAST.1)), broken: Mutex::default() }
+        Bound { until: Mutex::new((Instant::now(), FRESH)), broken: Mutex::default() }
     }
 }
 
 impl Bound {
     /// Bounds each later call by `deadline`, for a command whose `--timeout` is `timeout`.
     pub fn set(&self, deadline: Instant, timeout: Duration) {
-        *self.until.lock().unwrap() = (deadline, timeout.clamp(LEAST.0, LEAST.1));
+        *self.until.lock().unwrap() = (deadline, timeout.max(LEAST));
+    }
+
+    /// The least time a call gets: the command's `--timeout`, at least 5 s, or 10 s before an
+    /// open set it.
+    pub fn least(&self) -> Duration {
+        self.until.lock().unwrap().1
     }
 
     /// Why the page is of no more use, once a call found it hung.
@@ -51,13 +60,13 @@ impl Bound {
         deadline.max(Instant::now() + least) + GRACE
     }
 
-    /// Runs `call`, which gets the end `end` gives it, until that end. A call that runs out, or
-    /// fails at its end as one sent with that deadline does, fails with `error` of why; when
-    /// the page then does not answer `ping` (true for an answer) within 1 s either, it is
-    /// broken, and this and every later call fail with the same text, at once.
+    /// Runs `call`, which gets the end `end` gives it, until that end. A call that runs out,
+    /// fails at its end as one sent with that deadline does, or fails as `slow` says a call
+    /// that ran out of time of its own does, fails with `error` of why (`ran_out`).
     pub async fn run<T, E>(
         &self,
         call: impl AsyncFnOnce(Instant) -> Result<T, E>,
+        slow: impl FnOnce(&E) -> bool,
         ping: impl Future<Output = bool>,
         error: impl FnOnce(String) -> E,
     ) -> Result<T, E> {
@@ -67,17 +76,22 @@ impl Bound {
         let (started, end) = (Instant::now(), self.end());
         match tokio::time::timeout_at(end.into(), call(end)).await {
             Ok(Ok(value)) => return Ok(value),
-            Ok(Err(failed)) if Instant::now() < end => return Err(failed),
+            Ok(Err(failed)) if Instant::now() < end && !slow(&failed) => return Err(failed),
             _ => {}
         }
-        let seconds = end.duration_since(started).as_secs();
+        Err(error(self.ran_out(started, ping).await))
+    }
+
+    /// Why a call that started at `started` ran out of time: when the page does not answer
+    /// `ping` (true for an answer) within 1 s either, it is broken, and every later call fails
+    /// with the same text, at once.
+    pub async fn ran_out(&self, started: Instant, ping: impl Future<Output = bool>) -> String {
+        let seconds = started.elapsed().as_secs();
         if tokio::time::timeout(PING, ping).await == Ok(true) {
-            return Err(error(format!(
-                "the call did not finish in {seconds}s, though the page still answers"
-            )));
+            return format!("the call did not finish in {seconds}s, though the page still answers");
         }
         let why = format!("the page stopped answering: no answer in {seconds}s");
         *self.broken.lock().unwrap() = Some(why.clone());
-        Err(error(why))
+        why
     }
 }

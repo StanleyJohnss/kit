@@ -200,6 +200,34 @@ pub fn key_events(combo: &Combo) -> Vec<KeyEvent> {
     events
 }
 
+/// Sends `combo`'s key events through `send`. An event that fails, which the bound may cut
+/// after it landed, is followed by the `releases` of what was pressed so far, whose own
+/// failures are left out, and its failure is returned.
+pub async fn press<E>(
+    combo: &Combo,
+    send: impl AsyncFn(&KeyEvent) -> Result<(), E>,
+) -> Result<(), E> {
+    let events = key_events(combo);
+    for (index, event) in events.iter().enumerate() {
+        if let Err(error) = send(event).await {
+            for release in releases(&events, index) {
+                let _ = send(release).await;
+            }
+            return Err(error);
+        }
+    }
+    Ok(())
+}
+
+/// The events of `key_events` that let go what the events up to `failed`, which failed and may
+/// have landed anyway, pressed: each key down so far comes up, a failed key up is sent again,
+/// in the order `key_events` lets them go. The ups follow the downs in reverse, so these are
+/// the last ones.
+fn releases(events: &[KeyEvent], failed: usize) -> &[KeyEvent] {
+    let left = (failed + 1).min(events.len().saturating_sub(failed));
+    &events[events.len() - left..]
+}
+
 /// The key Shift makes of a letter or a symbol on a US keyboard: `a` gives `A`, `1` gives `!`.
 fn shifted(key: &'static KeyDefinition) -> &'static KeyDefinition {
     const PLAIN: &str = "`1234567890-=[]\\;',./";

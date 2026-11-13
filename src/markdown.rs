@@ -13,6 +13,11 @@ pub fn line_ending(line: &str) -> &'static str {
     if line.ends_with("\r\n") { "\r\n" } else { "\n" }
 }
 
+/// `text` with every line break, CRLF or LF, written as `eol`.
+pub fn with_ending(text: &str, eol: &str) -> String {
+    text.replace("\r\n", "\n").replace('\n', eol)
+}
+
 /// The level and title of `text`, a line without its indent and trailing spaces, when it is
 /// an ATX heading: one to six `#`s, then a space or tab before the title, whose closing `#`s
 /// are left out.
@@ -113,8 +118,7 @@ pub fn fill(template: &str, body: &str) -> (String, Vec<String>) {
         Some(&body[given[at].from..given[at].to])
     };
     // `text` without its trailing blank lines, in `eol` lines, the last one ended too.
-    let lines =
-        |text: &str, eol: &str| text.trim_end().replace("\r\n", "\n").replace('\n', eol) + eol;
+    let lines = |text: &str, eol: &str| with_ending(text.trim_end(), eol) + eol;
     let parts = split(template);
     let (mut out, mut missing) = (String::new(), Vec::new());
     for (at, part) in parts.iter().enumerate() {
