@@ -138,10 +138,11 @@ NAME` for a container labelled `kit.scratch=NAME`; without a container from dock
 forwarder and says to stop the container with the tool that runs it. All checks run before the
 first signal, so a refusal stops nothing. A group that fails to stop exits 1 after the lines of
 the groups already stopped; with `--json` it then prints an object `{"stopped": [...],
-"error": "..."}` instead of the array. After the stop kit looks at the port once more,
-for 1 second (a supervisor such as nodemon, npm, `cargo watch` or a service manager may start
-the server again); a dev server of kit, whose keeper starts nothing again, needs no look: if
-anything listens on PORT again it exits 1 with one line, `port N listens
+"error": "..."}` instead of the array. After the stop kit looks at the port once more for
+1 second, since a supervisor such as nodemon, npm, `cargo watch` or a service manager may start
+the server again. It skips the look when every group it stopped is a dev server its pidfiles
+register, whose keeper starts nothing again. If anything listens on PORT again, it exits 1 with
+one line, `port N listens
 again: pid X CMD in FOLDER, parent pid Y CMD`, with `(another worktree's)` after the folder when
 it is in a worktree other than the current one, so that `--force` does not stop another agent's
 server by mistake. The line does not say whether that is a restart or another process. NAME and `--port` exclude each other.

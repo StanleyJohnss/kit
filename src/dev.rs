@@ -1019,7 +1019,7 @@ fn until_ready(
     let begun = Instant::now();
     loop {
         let left = deadline.saturating_duration_since(Instant::now());
-        let checked = checker.check(left);
+        let checked = checker.check(left).map_err(|panicked| anyhow!("{url}: {panicked}"))?;
         // Also after a request that succeeded: the signal came while it ran.
         if process::interrupted() != 0 {
             bail!("{url}: interrupted");
@@ -1048,10 +1048,12 @@ fn until_ready(
 
 /// One thread that runs the checks of a wait, so a signal ends the wait within `wait::POLL`
 /// instead of after a request that can take all the time left; that request runs on until kit
-/// exits. The thread ends once its last check is done and the `Checker` is gone.
+/// exits. The thread ends once its last check is done and the `Checker` is gone, or after a
+/// check that panicked.
 struct Checker {
     asks: mpsc::Sender<Duration>,
-    answers: mpsc::Receiver<Result<String, String>>,
+    /// A check's result, or the line that says the check panicked.
+    answers: mpsc::Receiver<Result<Result<String, String>, String>>,
 }
 
 impl Checker {
@@ -1060,10 +1062,15 @@ impl Checker {
         let (answer, answers) = mpsc::channel();
         thread::spawn(move || {
             for limit in asked {
-                // A check that panics fails this check, and the thread serves the next one.
+                // A check that panics fails the wait: asking again would panic again.
                 let checked = panic::catch_unwind(AssertUnwindSafe(|| target.check(limit)));
-                let checked = checked.unwrap_or_else(|_| Err("the check panicked".into()));
-                if answer.send(checked).is_err() {
+                let panicked = checked.is_err();
+                let checked = checked.map_err(|payload| {
+                    let text = payload.downcast_ref::<&str>().map(|text| text.to_string());
+                    let text = text.or_else(|| payload.downcast_ref::<String>().cloned());
+                    format!("the check panicked: {}", text.unwrap_or_else(|| "-".into()))
+                });
+                if answer.send(checked).is_err() || panicked {
                     break;
                 }
             }
@@ -1071,14 +1078,17 @@ impl Checker {
         Checker { asks, answers }
     }
 
-    /// `target.check(limit)` on the thread.
-    fn check(&self, limit: Duration) -> Result<String, String> {
+    /// `target.check(limit)` on the thread; Err with one line when the check panicked.
+    fn check(&self, limit: Duration) -> Result<Result<String, String>, String> {
         if self.asks.send(limit).is_err() {
-            return Err("the request failed".into());
+            return Ok(Err("the request failed".into()));
         }
         let interrupted = || (process::interrupted() != 0).then_some("interrupted".to_owned());
-        let seen = wait::answer(&self.answers, wait::POLL, interrupted)?;
-        seen.unwrap_or_else(|| Err("the request failed".into()))
+        match wait::answer(&self.answers, wait::POLL, interrupted) {
+            Ok(Some(checked)) => checked,
+            Ok(None) => Ok(Err("the request failed".into())),
+            Err(reason) => Ok(Err(reason)),
+        }
     }
 }
 
