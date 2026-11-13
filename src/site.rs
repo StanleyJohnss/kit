@@ -694,11 +694,12 @@ fn browse(
                 if failed[at].get() < nth {
                     return Ok(());
                 }
-                // A view under way when an earlier width of its page fails stops there and
-                // closes its tab; the fold drops what it gives.
+                // A view under way when an earlier width of its page fails, or when a mistake of
+                // the run stops the fold, stops there and closes its tab; the fold drops what it
+                // gives.
                 let stop = async || loop {
                     let next = folded.notified();
-                    if failed[at].get() < nth {
+                    if failed[at].get() < nth || fold.borrow().stopped {
                         break;
                     }
                     next.await;
@@ -772,7 +773,7 @@ fn browse(
                     if index >= fold.next {
                         fold.seen[index] = Some(seen);
                     }
-                    fold.drain(&urls, &widths, &live, &failed)
+                    fold.drain(&urls, &widths, &live)
                 };
                 folded.notify_waiters();
                 drained
@@ -862,13 +863,7 @@ impl Fold {
     /// Folds the views that ended, in order, up to the first still under way; the widths after
     /// a page's error need none. A mistake of the run that one view after the other would have
     /// met ends the run with it.
-    fn drain(
-        &mut self,
-        urls: &[Url],
-        widths: &[u32],
-        live: &[String],
-        failed: &[Cell<usize>],
-    ) -> Result<()> {
+    fn drain(&mut self, urls: &[Url], widths: &[u32], live: &[String]) -> Result<()> {
         while !self.stopped && self.next < self.seen.len() {
             let (at, nth) = (self.next / widths.len(), self.next % widths.len());
             let page = self.page.get_or_insert_with(|| Folding::new(&urls[at], live));
@@ -879,9 +874,6 @@ impl Fold {
                 if let Err(error) = page.add(widths[nth], seen) {
                     self.stopped = true;
                     return Err(error);
-                }
-                if page.ended {
-                    failed[at].set(failed[at].get().min(nth));
                 }
             }
             self.next += 1;

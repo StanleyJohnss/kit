@@ -162,9 +162,9 @@ The actions:
   a file input, shown or not, once it is enabled; the input gets its input and change events.
   Several files need its `multiple`, or the step fails.
 - `clipboard = "..."` writes the text to the clipboard, which a paste then types:
-  `press = "Control+V"` on Linux, `press = "Meta+V"` on the Mac. A file with `clipboard` or
-  `expect-clipboard` lets its pages read and write the clipboard, as a user who allowed it
-  would, and empties it at the start of each view. The browser has one clipboard for all its
+  `press = "Control+V"` on Linux, `press = "Meta+V"` on the Mac. A run whose steps or scripts reach
+  the clipboard (the list is under `--jobs` below) lets its pages read and write it, as a user
+  who allowed it would, and empties it at the start of each view. The browser has one clipboard for all its
   tabs, so another kit run in the same browser at the same time may overwrite it. WebKit lets
   only a script run from a user gesture use the clipboard, so there only `clipboard`,
   `expect-clipboard` and a `js` step or `on-open` whose script contains `clipboard` run as
@@ -335,14 +335,17 @@ see the views' changes in the middle of its steps. Every view runs then, as with
 and the lines, files, warnings and exit code are those of `--jobs 1 --keep-going`, in the
 views' order. The views that start together each check the selectors first, so a bad one
 stops them before any writes a capture. An error that stops the run, as a bad selector, ends
-the list before its view, as with `--jobs 1 --keep-going`, and kit deletes the captures of the
-views that ran beside it, which the list leaves out. Without `--jobs` the views take turns, as
-`--jobs 1`. Steps that use the clipboard, which the tabs share, take their views one at a time
-and still run every view, with a note on stderr: a `clipboard` step, an `expect-clipboard`
-check, a `press` that copies, cuts or pastes (Control or Meta with C, V or X, Shift or Control
-with Insert, Shift with Delete), and a `js` step or `on-open` that names `clipboard` (as
-`navigator.clipboard`) or calls `execCommand` with `copy`, `cut` or `paste`. A page's copy button
-or own script reaches the clipboard without such a step: give such a scenario `--jobs 1`. Each
+the list before its view, as with `--jobs 1 --keep-going`: the views after it that are under
+way stop and close their tabs, and kit deletes the captures of those that ran beside it, which
+the list leaves out, with a warning naming a file it could not delete. Without `--jobs` the
+views take turns, as `--jobs 1`. A run that uses the clipboard, which the tabs share, takes its
+views one at a time and still runs every view, with a note on stderr: a `clipboard` step, an
+`expect-clipboard` check, a `press` that copies, cuts or pastes (Control or Meta with C, V or X,
+Shift or Control with Insert, Shift with Delete), and a script that names `clipboard` (as
+`navigator.clipboard`) or calls `execCommand` with `copy`, `cut` or `paste`: a `js` step,
+`on-open`, `--wait-js`, `[page] init` or `init_file`, or a script kit adds to every page, such
+as `[page] storage`'s. A page's copy button or own script reaches the clipboard without such a
+step: give such a scenario `--jobs 1`. Each
 view counts its own route hits, so `route` steps run at once too.
 
 Two engines run each in turn, and a failure in the first does not keep the second from

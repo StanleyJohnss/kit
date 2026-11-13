@@ -1138,13 +1138,21 @@ pub async fn visit_until<'a, T>(
             Ok(visit)
         };
         // `retry` closes the tab of an attempt that `stop` ended.
-        let stopped = async { stop().await };
-        match futures::future::select(std::pin::pin!(visit), std::pin::pin!(stopped)).await {
-            futures::future::Either::Left((visit, _)) => visit,
-            futures::future::Either::Right(_) => Err(Stop::Failed(Stopped.into())),
-        }
+        until(visit, &stop).await
     })
     .await
+}
+
+/// Runs `work` until `stop` returns, which leaves it where it is and gives the error `Stopped`.
+pub async fn until<T>(
+    work: impl Future<Output = Result<T, Stop>>,
+    stop: &impl AsyncFn(),
+) -> Result<T, Stop> {
+    let stopped = async { stop().await };
+    match futures::future::select(std::pin::pin!(work), std::pin::pin!(stopped)).await {
+        futures::future::Either::Left((result, _)) => result,
+        futures::future::Either::Right(_) => Err(Stop::Failed(Stopped.into())),
+    }
 }
 
 /// The error of a visit that its `stop` ended.

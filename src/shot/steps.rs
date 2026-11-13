@@ -302,11 +302,11 @@ pub struct Steps {
     stages: Vec<Stage>,
     /// Whether a step takes a capture, so the run needs an output directory.
     pub shoots: bool,
-    /// Whether a step writes or reads the clipboard, which each tab then lets its pages do.
+    /// Whether a step, `on-open` or a script of the run (`scripts`) writes or reads the
+    /// clipboard, which each tab then lets its pages do and empties before the first step.
     clipboard: bool,
-    /// Whether the views take turns with `--jobs` above 1 too: a step uses the clipboard, which
-    /// all the browser's tabs share, a key copies, cuts or pastes, or a `js` step or `on-open`
-    /// reaches the clipboard.
+    /// Whether the views take turns with `--jobs` above 1 too: they use the clipboard, which
+    /// all the browser's tabs share, or a key copies, cuts or pastes.
     serial: bool,
     /// Whether a `save-auth` step writes a session file, which `--save-auth` must allow.
     pub saves_auth: bool,
@@ -324,12 +324,20 @@ impl Steps {
         let every = keep_going || jobs > 1;
         if jobs > 1 && self.serial {
             eprintln!(
-                "kit: --jobs left out: the steps use the clipboard, which the views share; \
-                 every view still runs"
+                "kit: --jobs left out: the steps or scripts use the clipboard, which the views \
+                 share; every view still runs"
             );
             return (1, every);
         }
         (jobs, every)
+    }
+
+    /// Notes the run's own scripts, `--wait-js`, `[page] init` and the setup's scripts: one
+    /// that reaches the clipboard (`copies`) gets it as a clipboard step does.
+    pub fn scripts<'a>(&mut self, scripts: impl IntoIterator<Item = &'a str>) {
+        if scripts.into_iter().any(copies) {
+            (self.clipboard, self.serial) = (true, true);
+        }
     }
 
     /// The URLs the steps open, in their order.
@@ -474,9 +482,9 @@ pub fn read(path: &Path, flag: &str, target: &str, slice: bool, mobile: bool) ->
             timeout,
             frame: frame.clone(),
         };
-        clipboard |= matches!(action, Action::Clipboard(_) | Action::Check(Check::Clipboard(..)));
+        clipboard |= matches!(action, Action::Clipboard(_) | Action::Check(Check::Clipboard(..)))
+            || matches!(&action, Action::Js(body) if copies(body));
         serial |= clipboard
-            || matches!(&action, Action::Js(body) if copies(body))
             || matches!(&action, Action::Press(key, _)
                 if Combo::parse(key).is_some_and(|combo| combo.uses_clipboard()));
         match action {
@@ -558,7 +566,8 @@ pub fn read(path: &Path, flag: &str, target: &str, slice: bool, mobile: bool) ->
     }
     let shoots = !names.is_empty();
     let on_open = file.on_open;
-    serial |= on_open.as_deref().is_some_and(copies);
+    clipboard |= on_open.as_deref().is_some_and(copies);
+    serial |= clipboard;
     let saves_auth = (stages.iter().flat_map(|stage| &stage.steps))
         .any(|step| matches!(step.action, Action::SaveAuth(..)));
     if saves_auth {
@@ -1251,7 +1260,17 @@ fn discard((lines, _, captures): &Report) {
         Entry::Line(_) => None,
     });
     for path in listed.chain(captures) {
-        let _ = std::fs::remove_file(path);
+        remove(path);
+    }
+}
+
+/// Deletes a capture's file, with a warning naming it when it stays. One already gone, as a
+/// capture listed both as a line and a capture, is no problem.
+fn remove(path: &Path) {
+    if let Err(error) = std::fs::remove_file(path)
+        && error.kind() != std::io::ErrorKind::NotFound
+    {
+        eprintln!("kit: warning: {} could not be deleted: {error}", path.display());
     }
 }
 
@@ -1289,6 +1308,8 @@ pub async fn run(
     };
     let reports: RefCell<Vec<Option<Report>>> =
         RefCell::new((0..plan.views.len()).map(|_| None).collect());
+    // The first view whose error stops every view, if any, and what wakes the views after it.
+    let (stopping, halted) = (Cell::new(usize::MAX), tokio::sync::Notify::new());
     let view = async |index: usize, _| {
         let view = plan.views[index];
         let out = RefCell::new(Vec::new());
@@ -1310,18 +1331,30 @@ pub async fn run(
         };
         // The views that start at once each check the selectors before their first step, so a
         // bad one stops all of them before a capture is written; a view after them starts once
-        // one of them passed the check.
-        let result = run_view(browser, &run, index < plan.jobs).await;
-        let captures = run.captures.take().into_iter().map(|(_, path)| path).collect();
-        drop(run);
+        // one of them passed the check. A view under way when one before it meets an error that
+        // stops every view stops too, and closes its tab.
+        let stop = async || loop {
+            let next = halted.notified();
+            if stopping.get() < index {
+                break;
+            }
+            next.await;
+        };
+        let result = run_view(browser, &run, index < plan.jobs, &stop).await;
         let errors = match result {
             Ok(errors) => errors,
-            // The view of an error that stops every view goes unlisted.
+            // The view of an error that stops every view, and those after it, go unlisted.
             Err(error) => {
-                discard(&(out.into_inner(), Vec::new(), captures));
+                run.forget(0);
+                if !error.is::<page::Stopped>() {
+                    stopping.set(stopping.get().min(index));
+                    halted.notify_waiters();
+                }
                 return Err(error);
             }
         };
+        let captures = run.captures.take().into_iter().map(|(_, path)| path).collect();
+        drop(run);
         reports.borrow_mut()[index] = Some((out.into_inner(), errors, captures));
         Ok(())
     };
@@ -1334,8 +1367,8 @@ pub async fn run(
     let results = views::run_then(tabs, plan.views.len(), view, then).await;
     let ran = results.len();
     // An error that stops every view ends the list before its view, as `--jobs 1 --keep-going`
-    // would: the views after it go unlisted, and the captures of those that ran beside it are
-    // deleted.
+    // would: the views after it go unlisted, those under way stopped, and the captures of those
+    // that ended beside it are deleted.
     let fatal = results.iter().position(Result::is_err);
     let reports = reports.into_inner();
     for report in reports.iter().skip(fatal.unwrap_or(ran)).flatten() {
@@ -1348,7 +1381,8 @@ pub async fn run(
         failures.extend(errors.iter().map(|error| format!("{name}, {error:#}")));
     }
     if fatal.is_some() {
-        let mut errors: Vec<_> = results.into_iter().filter_map(Result::err).collect();
+        let errors = results.into_iter().filter_map(Result::err);
+        let mut errors: Vec<_> = errors.filter(|error| !error.is::<page::Stopped>()).collect();
         errors.extend(joined(failures));
         return (out, Err(errors));
     }
@@ -1423,11 +1457,13 @@ async fn check_selectors(page: &Page, steps: &Steps) -> Result<Option<anyhow::Er
 /// error that stopped the view; the page's errors and the load's warnings follow its lines,
 /// once each. A navigation kit cannot follow starts the view over in a fresh tab, which takes
 /// the place of the lines and failures already listed and deletes the captures' files. With
-/// `check` the selectors are checked first, in the fresh tab, and a bad one is the error.
+/// `check` the selectors are checked first, in the fresh tab, and a bad one is the error. Once
+/// `stop` returns, the view's loads and stages stop with the error `page::Stopped`.
 async fn run_view(
     browser: Browser<'_>,
     run: &Run<'_>,
     check: bool,
+    stop: &impl AsyncFn(),
 ) -> Result<Vec<anyhow::Error>, anyhow::Error> {
     let start = run.out.borrow().len();
     let timeout = run.plan.load.timeout;
@@ -1476,7 +1512,8 @@ async fn run_view(
         // The browser's one clipboard may hold an earlier view's or run's text. A blank tab has
         // no clipboard to empty it through, so the first page that runs steps does it.
         let cleared = Cell::new(!run.steps.clipboard);
-        let warnings = prelude.run(tab, (Instant::now() + timeout).min(deadline)).await?;
+        let until = (Instant::now() + timeout).min(deadline);
+        let warnings = page::until(prelude.run(tab, until), stop).await?;
         notes.borrow_mut().extend(warnings);
         // The tab that took the place of one that stopped answering, closed before the end.
         let mut fresh: Option<Page> = None;
@@ -1490,7 +1527,8 @@ async fn run_view(
                 }
                 let page = fresh.insert(browser.page(run.view.get(), setup).await?);
                 page.count_routes_as(attempt);
-                let warnings = match run.renew(page, &routes, &prelude, timeout).await {
+                let renewed = run.renew(page, &routes, &prelude, timeout);
+                let warnings = match page::until(renewed, stop).await {
                     Ok(warnings) => warnings,
                     Err(stop) => {
                         if let Some(page) = fresh {
@@ -1540,10 +1578,17 @@ async fn run_view(
                 }
                 result
             };
-            match page::open(tab, &load, Instant::now() + timeout, &work).await {
+            let opened = page::open(tab, &load, Instant::now() + timeout, &work);
+            match page::until(opened, stop).await {
                 Ok(visit) => {
                     notes.borrow_mut().extend(visit.warnings.into_iter().chain(visit.errors));
                     failures.borrow_mut().extend(visit.value.err());
+                }
+                Err(Stop::Failed(error)) if error.is::<page::Stopped>() => {
+                    if let Some(page) = fresh {
+                        page.close(browser).await;
+                    }
+                    return Err(Stop::Failed(error));
                 }
                 Err(Stop::Failed(error)) => {
                     failures.borrow_mut().push(error.context(stage.label.clone()))
@@ -1584,9 +1629,11 @@ async fn run_view(
     if let Some(invalid) = invalid.into_inner() {
         return Err(invalid);
     }
-    // A setting Chromium refused, such as the time zone, stops the run with exit 2.
+    // A setting Chromium refused, such as the time zone, stops the run with exit 2, and a view
+    // `stop` ended gives nothing.
     let result = match result {
         Err(error) if matches!(error.downcast_ref(), Some(Fail::Usage(_))) => return Err(error),
+        Err(error) if error.is::<page::Stopped>() => return Err(error),
         result => result,
     };
     let mut seen = HashSet::new();
@@ -1607,13 +1654,13 @@ impl Run<'_> {
     fn forget(&self, from: usize) {
         for entry in self.out.borrow_mut().drain(from..) {
             if let Entry::File(file) = entry {
-                let _ = std::fs::remove_file(&file.path);
+                remove(&file.path);
             }
         }
         self.captures.borrow_mut().retain(|(at, path)| {
             let keep = *at < from;
             if !keep {
-                let _ = std::fs::remove_file(path);
+                remove(path);
             }
             keep
         });
