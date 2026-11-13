@@ -102,7 +102,10 @@ escaped, such as `"\n  "`), as do the exit-2 errors of a pair, and each file lin
 replacements of each pair, in order.
 
 A miss says what to fix. A text that is not found comes with the closest line of the file
-and its number, found in the file as kit read it, so the number fits the file on disk; for an old text of several
+and its number, found in the text the pair ran on: the file as kit read it with the pairs
+before it applied. When those pairs changed the file, the message ends with `(line numbers
+after pair 1)` or `(line numbers after pairs 1-N)`, since the numbers may not fit the file on
+disk. For an old text of several
 lines it names the old line that fits worst and its closest line; every line the file lacks is
 compared, up to the first 30 of them. Closeness is the share of
 character pairs two lines have in common after runs of white space become one space, so a
@@ -113,7 +116,8 @@ longer line still shows. A `--regex` old text
 or anchor gets no closest line. A span names the anchor it did not
 find: `--from`, or `--until` or `--through` after the line where the `--from` match ends,
 whose closest line is searched from that line on; an `--until` that exists only before the
-end of the `--from` match says where, and still gives the closest line after it. An old text of blank lines
+end of the `--from` match says where, and still gives the closest line after it, past the
+line of the match when the anchor sits on it. An old text of blank lines
 only says it has no non-blank line.
 
 ```
