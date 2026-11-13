@@ -49,11 +49,13 @@
   // avatar's large circle and its chat-row circles are videos of their own, each played while it
   // shows. A paused video shows its first frame until it has played and where it stopped after.
   // WebKit will not reliably play or seek an MP4 from a data address, so the one video of an
-  // option holds its bytes as a data address the browser does not load (`preload="none"`), and
-  // every video of the option loads and plays from a blob address made from them.
+  // option holds its bytes in `data-src`, which the browser does not load, and every video of
+  // the option loads and plays from a blob address made from them. Until then it shows its
+  // poster, the first frame. A video is played only from the blob: play() on a video without
+  // a source, or on the data address, would load the bytes a second time.
   const visible = new Set();
   const sync = (video) => {
-    if (visible.has(video)) video.play().catch(() => {});
+    if (visible.has(video) && video.src.startsWith('blob:')) video.play().catch(() => {});
     else video.pause();
   };
   const videos = [...document.querySelectorAll('video')];
@@ -71,19 +73,22 @@
       watching.observe(video);
     }
   }
-  for (const holder of document.querySelectorAll('video[src^="data:"]')) {
+  for (const holder of document.querySelectorAll('video[data-src]')) {
+    const avatar = holder.closest('.avatar');
+    const all = avatar ? [...avatar.querySelectorAll('video')] : [holder];
+    // An avatar's small circles show the large one's first frame too.
+    if (holder.poster) for (const video of all) video.poster = holder.poster;
     (async () => {
-      let src = holder.getAttribute('src');
+      let src = holder.dataset.src;
+      holder.removeAttribute('data-src');
       try {
         src = URL.createObjectURL(await (await fetch(src)).blob());
       } catch {
         // Without the blob the data address plays where the browser takes it.
       }
       // The time makes a browser that does not play the video yet show its first frame.
-      const avatar = holder.closest('.avatar');
-      for (const video of avatar ? avatar.querySelectorAll('video') : [holder]) {
-        video.preload = 'auto';
-        video.autoplay = true;
+      for (const video of all) {
+        video.autoplay = !src.startsWith('blob:');
         video.src = `${src}#t=0.001`;
       }
     })();

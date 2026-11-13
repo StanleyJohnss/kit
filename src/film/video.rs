@@ -695,17 +695,31 @@ fn run_with<T: Send + 'static>(
         // A program that fails before it reads everything closes the pipe; its log tells why.
         thread::spawn(move || drop(pipe.write_all(&input)));
     }
+    let group = i32::try_from(child.id())?;
+    lock(&LIVE).push(group);
     let stdout = child.stdout.take().map(|pipe| thread::spawn(move || read(pipe)));
     let stderr = drain(child.stderr.take());
     let status = loop {
-        if let Some(status) = child.try_wait()? {
-            break status;
+        {
+            // The group leaves `LIVE` as its leader is reaped, under the lock `interrupted`
+            // kills the live groups with, so no group id is killed after it may pass on.
+            let mut live = lock(&LIVE);
+            let reaped = child.try_wait();
+            if !matches!(reaped, Ok(None)) {
+                live.retain(|&other| other != group);
+            }
+            if let Some(status) = reaped? {
+                break status;
+            }
         }
         let signal = process::interrupted();
         if signal != 0 {
             // The group dies before its leader is reaped: until then the leader's pid, which is
             // the group id, cannot pass to an unrelated process.
-            process::signal_group(i32::try_from(child.id())?, libc::SIGKILL);
+            let mut live = lock(&LIVE);
+            process::signal_group(group, libc::SIGKILL);
+            live.retain(|&other| other != group);
+            drop(live);
             let _ = child.wait();
             interrupted(temp, signal);
         }
@@ -854,8 +868,25 @@ fn url_fault(log: &str) -> bool {
 /// its removal fails without harm.
 static STAGED: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
 
-/// Removes `temp` and every staged file, and exits with 128 plus the signal kit caught.
+/// The process groups of the programs `run` waits for, on any thread.
+static LIVE: Mutex<Vec<i32>> = Mutex::new(Vec::new());
+
+/// What `mutex` guards, also after a thread panicked holding it.
+fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Kills the groups of the programs other threads run, as gallery's ffprobes, which kit's exit
+/// would leave running, removes `temp` and every staged file, and exits with 128 plus the
+/// signal kit caught.
 fn interrupted(temp: Option<&Path>, signal: libc::c_int) -> ! {
+    // The lock is held until kit exits, so no killed group's leader is reaped and its id passed
+    // on before the kill.
+    let live = lock(&LIVE);
+    for &group in live.iter() {
+        process::signal_group(group, libc::SIGKILL);
+    }
+    std::mem::forget(live);
     if let Some(temp) = temp {
         let _ = fs::remove_file(temp);
     }

@@ -112,8 +112,8 @@ enum Body {
     Art { light: String, dark: String },
     /// A larger raster image, as it is.
     Image { uri: String, width: u32, height: u32 },
-    /// A video that plays muted and looped, as it is.
-    Video { uri: String, facts: String, dimensions: Option<(u32, u32)> },
+    /// A video that plays muted and looped, as it is, and its first frame.
+    Video { uri: String, poster: Option<String>, facts: String, dimensions: Option<(u32, u32)> },
     /// An HTML fragment in a frame of its own.
     Html(String),
 }
@@ -138,10 +138,15 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
         return Err(usage(format!("--avatar: {shown}: an HTML fragment is not a picture")));
     }
     let ffprobe = tools::on_path("ffprobe");
+    let ffmpeg = tools::on_path("ffmpeg");
     let videos = files.iter().any(|file| matches!(kind(file), Some(Kind::Video(_))));
     if videos && ffprobe.is_none() {
         let hint = doctor::install_hint("ffprobe");
         eprintln!("kit: warning: no ffprobe, so video durations and sizes are left out: {hint}");
+    }
+    if videos && ffmpeg.is_none() {
+        let hint = doctor::install_hint("ffmpeg");
+        eprintln!("kit: warning: no ffmpeg, so a video shows no frame until it loads: {hint}");
     }
     if args.avatar && metas.options.iter().any(|meta| meta.wordmark.is_some()) {
         eprintln!("kit: warning: --avatar: a picture has no wordmark, so meta.json's are left out");
@@ -200,16 +205,27 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
     let mut order: Vec<usize> = (0..files.len()).collect();
     let rank = |index: usize| metas.options[index].rank;
     order.sort_by_key(|&index| (rank(index).is_none(), rank(index)));
-    let mut probes = probe_videos(ffprobe.as_deref(), &files);
-    let mut cards = String::new();
-    for (index, &option) in order.iter().enumerate() {
-        let (file, name) = (&files[option], &names[option]);
+    // Each file is read once, and a video is checked before ffprobe and ffmpeg read it.
+    let mut contents = Vec::with_capacity(files.len());
+    for file in &files {
         let bytes =
             std::fs::read(file).map_err(|error| usage(format!("{}: {error}", file.display())))?;
+        if let Some(Kind::Video(mime)) = kind(file) {
+            check_video(file, mime, &bytes)?;
+        }
+        contents.push(bytes);
+    }
+    let mut probes = probe_videos(ffprobe.as_deref(), ffmpeg.as_deref(), &files);
+    if process::interrupted() != 0 {
+        return Err(anyhow::anyhow!("interrupted"));
+    }
+    let mut cards = String::new();
+    for (index, &option) in order.iter().enumerate() {
+        let (file, name, bytes) = (&files[option], &names[option], &contents[option]);
         hash(name.as_bytes());
-        hash(&bytes);
+        hash(bytes);
         let meta = &metas.options[option];
-        let body = body(file, &bytes, &css, probes[option].take())?;
+        let body = body(file, bytes, &css, std::mem::take(&mut probes[option]))?;
         cards.push_str(&card(&label(index), name, &body, meta, args.avatar));
     }
     // An avatar page shows no wordmark, so it carries and counts no wordmark font.
@@ -265,52 +281,72 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
     Ok(())
 }
 
-/// What ffprobe reads of each video among `files`, a few at a time; `None` for the other files,
-/// for a file whose first bytes are not a video's, and for all of them without ffprobe.
-fn probe_videos(ffprobe: Option<&Path>, files: &[PathBuf]) -> Vec<Option<Result<Media>>> {
-    let mut probes: Vec<Option<Result<Media>>> = files.iter().map(|_| None).collect();
-    let Some(ffprobe) = ffprobe else { return probes };
-    // A file that fails the check is refused by `body` without a probe.
+/// What ffprobe reads of each video among `files`, and its first frame from ffmpeg as a small
+/// JPEG data address, a few videos at a time; nothing for the other files, or for what kit has
+/// no program for. A Ctrl-C stops taking videos, and kit exits once each program's group is
+/// killed.
+fn probe_videos(ffprobe: Option<&Path>, ffmpeg: Option<&Path>, files: &[PathBuf]) -> Vec<Probed> {
     let videos: Vec<usize> = (0..files.len())
-        .filter(|&index| match kind(&files[index]) {
-            Some(Kind::Video(mime)) => {
-                let mut head = Vec::new();
-                let read = std::fs::File::open(&files[index])
-                    .and_then(|file| file.take(8).read_to_end(&mut head));
-                read.is_ok() && video_magic(mime, &head)
-            }
-            _ => false,
-        })
+        .filter(|&index| matches!(kind(&files[index]), Some(Kind::Video(_))))
         .collect();
-    // One guard on this thread for all the probes: each ffprobe's own guard then saves and
-    // restores kit's handler, so guards that overlap across threads cannot leave a handler
-    // behind or put the default back while another ffprobe runs. A Ctrl-C still stops kit and
-    // each ffprobe's group.
-    let _signals = process::Signals::catch();
-    let next = std::sync::atomic::AtomicUsize::new(0);
+    if ffprobe.is_none() && ffmpeg.is_none() {
+        return files.iter().map(|_| Probed::default()).collect();
+    }
     let workers = std::thread::available_parallelism().map_or(1, |n| n.get()).clamp(1, 4);
-    let read: Vec<(usize, Result<Media>)> = std::thread::scope(|scope| {
-        let handles: Vec<_> = (0..workers.min(videos.len()))
-            .map(|_| {
-                scope.spawn(|| {
-                    let mut read = Vec::new();
-                    loop {
-                        let at = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                        let Some(&index) = videos.get(at) else { break read };
-                        read.push((index, quick_media(ffprobe, &files[index])));
-                    }
-                })
-            })
-            .collect();
-        handles
-            .into_iter()
-            .flat_map(|handle| handle.join().expect("an ffprobe thread panicked"))
-            .collect()
+    let read = process::parallel(&videos, workers, |&index| {
+        let path = &files[index];
+        let media = ffprobe.map(|ffprobe| quick_media(ffprobe, path));
+        // A video ffprobe refused exits with that error, without a frame.
+        let refused = media.as_ref().is_some_and(Result::is_err);
+        let poster = ffmpeg.filter(|_| !refused).and_then(|ffmpeg| match poster(ffmpeg, path) {
+            Ok(poster) => Some(poster),
+            Err(error) => {
+                eprintln!("kit: warning: {}: no poster frame: {error:#}", path.display());
+                None
+            }
+        });
+        Probed { media, poster }
     });
-    for (index, media) in read {
-        probes[index] = Some(media);
+    let mut probes: Vec<Probed> = files.iter().map(|_| Probed::default()).collect();
+    for (index, probed) in videos.into_iter().zip(read) {
+        probes[index] = probed;
     }
     probes
+}
+
+/// What `probe_videos` read of a video.
+#[derive(Default)]
+struct Probed {
+    /// From ffprobe, when kit found it.
+    media: Option<Result<Media>>,
+    /// The first frame, when kit found ffmpeg and it made one.
+    poster: Option<String>,
+}
+
+/// The first frame of the video at `path`, at most 640 px wide, as a JPEG data address: what
+/// the video shows before the page's script gives it its source.
+fn poster(ffmpeg: &Path, path: &Path) -> Result<String> {
+    let mut command = std::process::Command::new(ffmpeg);
+    command.args(["-v", "error", "-nostdin", "-i"]).arg(tools::ffmpeg_url(path)).args([
+        "-frames:v",
+        "1",
+        "-vf",
+        "scale='min(640,iw)':-2",
+        "-pix_fmt",
+        "yuvj420p",
+        "-c:v",
+        "mjpeg",
+        "-q:v",
+        "5",
+        "-f",
+        "image2pipe",
+        "-",
+    ]);
+    let output = crate::film::video::run(&mut command, None)?;
+    if output.stdout.is_empty() {
+        anyhow::bail!("ffmpeg gave no frame");
+    }
+    Ok(data_uri("image/jpeg", &output.stdout))
 }
 
 /// The files to show, in order: a folder gives its images, videos and HTML files by name, counting
@@ -553,8 +589,8 @@ fn names(files: &[PathBuf]) -> Vec<String> {
 }
 
 /// `css` is the `--css` stylesheets, which an HTML fragment gets before its own styles;
-/// `probe` is what ffprobe read of a video, when kit found ffprobe.
-fn body(path: &Path, bytes: &[u8], css: &str, probe: Option<Result<Media>>) -> Result<Body> {
+/// `probe` is what ffprobe and ffmpeg read of a video.
+fn body(path: &Path, bytes: &[u8], css: &str, probe: Probed) -> Result<Body> {
     let bad = |what: &str| usage(format!("{}: not {what}", path.display()));
     match kind(path) {
         Some(Kind::Gif) => {
@@ -578,17 +614,10 @@ fn body(path: &Path, bytes: &[u8], css: &str, probe: Option<Result<Media>>) -> R
             }
         }
         Some(Kind::Video(mime)) => {
-            let known = video_magic(mime, bytes);
-            if !known {
-                return Err(bad(if mime == "video/webm" {
-                    "a WebM video"
-                } else {
-                    "an MP4 video"
-                }));
-            }
+            // `run` checked the bytes.
             let mut facts = Vec::new();
             let mut dimensions = None;
-            if let Some(video) = probe {
+            if let Some(video) = probe.media {
                 // A file ffprobe rejects exits 2, a broken ffprobe 1, as in `kit film`. A length
                 // it does not find, as in a one-frame video, is left off the card.
                 let video = video?;
@@ -601,6 +630,7 @@ fn body(path: &Path, bytes: &[u8], css: &str, probe: Option<Result<Media>>) -> R
             facts.push(size(bytes.len() as u64));
             Ok(Body::Video {
                 uri: data_uri(mime, bytes),
+                poster: probe.poster,
                 facts: facts.join(" \u{b7} "),
                 dimensions,
             })
@@ -646,16 +676,21 @@ fn body(path: &Path, bytes: &[u8], css: &str, probe: Option<Result<Media>>) -> R
     }
 }
 
-/// Whether `head`, a file's first 8 bytes or more, starts as a video of type `mime` does.
-fn video_magic(mime: &str, head: &[u8]) -> bool {
-    if mime == "video/webm" {
-        head.starts_with(&[0x1a, 0x45, 0xdf, 0xa3])
+/// Refuses with exit 2 a video at `path` whose `bytes` do not start as a video of type `mime`.
+fn check_video(path: &Path, mime: &str, bytes: &[u8]) -> Result<()> {
+    let (known, what) = if mime == "video/webm" {
+        (bytes.starts_with(&[0x1a, 0x45, 0xdf, 0xa3]), "a WebM video")
     } else {
         // The first box is usually `ftyp`; other files start with one of these.
-        head.get(4..8).is_some_and(|kind| {
+        let known = bytes.get(4..8).is_some_and(|kind| {
             [b"ftyp", b"moov", b"wide", b"free", b"skip", b"mdat"].iter().any(|k| *k == kind)
-        })
+        });
+        (known, "an MP4 video")
+    };
+    if !known {
+        return Err(usage(format!("{}: not {what}", path.display())));
     }
+    Ok(())
 }
 
 fn svg_uri(svg: &str) -> String {
@@ -774,10 +809,10 @@ fn card(label: &str, name: &str, body: &Body, meta: &Meta, avatar: bool) -> Stri
              alt=\"\"></div>",
             lockup(String::new())
         ),
-        Body::Video { uri, dimensions, .. } => format!(
+        Body::Video { uri, poster, dimensions, .. } => format!(
             "{}<div class=\"shot\">{}</div>",
             lockup(String::new()),
-            video(Some(uri), "", *dimensions)
+            video(Some(uri), poster.as_deref(), "", *dimensions)
         ),
         Body::Html(html) => format!(
             "{}<iframe srcdoc=\"{}\" title=\"{label}\"></iframe>",
@@ -809,25 +844,30 @@ fn card(label: &str, name: &str, body: &Body, meta: &Meta, avatar: bool) -> Stri
     )
 }
 
-/// A video that plays muted and looped, inline on an iPhone. `uri` is its source, the video's
-/// bytes as a data address the browser does not load (`preload="none"`, no autoplay): the
-/// page's script turns it into a blob address, which WebKit plays and seeks where it would not
-/// a data address, and starts the video from it; without `uri` the script gives it that address
-/// from another video of the same option. Its size, when known, reserves the card's room as
-/// the video loads; the page's styles give the box the picture's proportions.
-fn video(uri: Option<&str>, class: &str, dimensions: Option<(u32, u32)>) -> String {
+/// A video that plays muted and looped, inline on an iPhone. It has no source in the page, so
+/// the browser loads nothing until the page's script gives it one: `uri` is the video's bytes
+/// as a data address in `data-src`, which the script turns into a blob address, which WebKit
+/// plays and seeks where it would not a data address; without `uri` the script gives it that
+/// address from another video of the same option. So the page reads each video once. `poster`,
+/// its first frame, shows until then, at once. Its size, when known, reserves the card's room
+/// as the video loads; the page's styles give the box the picture's proportions.
+fn video(
+    uri: Option<&str>,
+    poster: Option<&str>,
+    class: &str,
+    dimensions: Option<(u32, u32)>,
+) -> String {
     let size = dimensions
         .map(|(width, height)| {
             format!(" width=\"{width}\" height=\"{height}\" style=\"--w: {width}; --h: {height}\"")
         })
         .unwrap_or_default();
-    // A video with its bytes loads nothing until the script takes them: it starts once the
-    // script gives it the blob, so the page reads each video once.
-    let source = match uri {
-        Some(uri) => format!(" src=\"{uri}\" preload=\"none\""),
-        None => " autoplay preload=\"auto\"".to_owned(),
-    };
-    format!("<video{class}{size}{source} muted loop playsinline disablepictureinpicture></video>")
+    let data = uri.map(|uri| format!(" data-src=\"{uri}\"")).unwrap_or_default();
+    let poster = poster.map(|poster| format!(" poster=\"{poster}\"")).unwrap_or_default();
+    format!(
+        "<video{class}{size}{data}{poster} muted loop playsinline preload=\"auto\" \
+         disablepictureinpicture></video>"
+    )
 }
 
 /// An option as a profile picture: a large circle, and a dark and a light chat-list row with it
@@ -837,7 +877,9 @@ fn avatar_view(body: &Body, name: &str) -> String {
     // An SVG has an ink for each background, as on its cards: the night row and a dark page show
     // the `dark` variant, the day row and a light page the `light` one.
     let big = match body {
-        Body::Video { uri, dimensions, .. } => video(Some(uri), " class=\"source\"", *dimensions),
+        Body::Video { uri, poster, dimensions, .. } => {
+            video(Some(uri), poster.as_deref(), " class=\"source\"", *dimensions)
+        }
         Body::Icon { light, dark: Some(dark) } | Body::Art { light, dark } => format!(
             "<img class=\"source ink-light\" src=\"{light}\" alt=\"\">\
              <img class=\"source ink-dark\" src=\"{dark}\" alt=\"\">"
@@ -848,7 +890,7 @@ fn avatar_view(body: &Body, name: &str) -> String {
         Body::Html(_) => String::new(),
     };
     let small = if matches!(body, Body::Video { .. }) {
-        |_: u32| video(None, "", None)
+        |_: u32| video(None, None, "", None)
     } else {
         |px: u32| format!("<img width=\"{px}\" height=\"{px}\" alt=\"\">")
     };

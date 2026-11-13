@@ -413,38 +413,48 @@ fn crop(ctx: &Ctx, args: CropArgs) -> Result<()> {
     let layout = args.sheet.then(|| crop_layout(&crops, specs.len(), &sheet)).flatten();
     let (filter, bg) = (args.filter, args.bg);
     // The SVG whose boxes are being drawn, parsed once for them.
-    let mut tree: Option<(PathBuf, Result<resvg::usvg::Tree, String>)> = None;
+    let mut tree: Option<(PathBuf, resvg::usvg::Tree)> = None;
+    // The warning of each SVG whose boxes were cut from the raster, for its first result.
+    let mut fallbacks: Vec<(PathBuf, String)> = Vec::new();
     let (mut files, mut failure) = write_all_lazy(&crops, None, |job, image| {
         let [x, y, w, h] = job.area.expect("crop gives each job its box");
         // An SVG enlarged without an asked filter has only its box drawn at the zoomed size, so
         // the crop is sharp, and is not drawn whole; it falls back to the raster, with a
-        // warning, when that drawing fails.
+        // warning, when that drawing fails. An SVG that does not parse fails as it would drawn
+        // whole.
         let vector = job.input.svg.filter(|_| job.to != (w, h) && filter.is_none());
         if let Some(Svg { drawn, .. }) = vector {
             if tree.as_ref().is_none_or(|(path, _)| *path != job.input.path) {
-                let parsed = svg::parse(&job.input.path).map_err(|error| format!("{error:#}"));
-                tree = Some((job.input.path.clone(), parsed));
+                tree = Some((job.input.path.clone(), svg::parse(&job.input.path)?));
             }
             let parsed = &tree.as_ref().expect("parsed above").1;
-            let region = parsed
-                .as_ref()
-                .map_err(|error| anyhow!("{error}"))
-                .and_then(|tree| svg::draw_region(tree, drawn, [x, y, w, h], job.to));
-            match region {
+            match svg::draw_region(parsed, drawn, [x, y, w, h], job.to) {
                 Ok(region) => {
                     let cut = DynamicImage::ImageRgba8(region);
                     return Ok(Some(remake(job, &cut, filter, bg).unwrap_or(cut)));
                 }
-                Err(error) => eprintln!(
-                    "kit: warning: {}: the box is cut from the raster, as drawing it from the \
-                     vectors failed: {error:#}",
-                    job.input.path.display()
-                ),
+                Err(error) => {
+                    if !fallbacks.iter().any(|(path, _)| *path == job.input.path) {
+                        let warning = format!(
+                            "{}: boxes cut from the raster, as drawing them from the vectors \
+                             failed: {error:#}",
+                            job.input.path.display()
+                        );
+                        fallbacks.push((job.input.path.clone(), warning));
+                    }
+                }
             }
         }
         let cut = image.get()?.crop_imm(x, y, w, h);
         Ok(Some(remake(job, &cut, filter, bg).unwrap_or(cut)))
     });
+    // `files` holds the crops' results in their order, up to a failure.
+    for (path, warning) in fallbacks {
+        let first = crops.iter().zip(&mut files).find(|(job, _)| job.input.path == path);
+        if let Some((_, file)) = first {
+            file.warnings.push(warning);
+        }
+    }
     if let Some((sizes, layout)) = layout.filter(|_| failure.is_none()) {
         let inputs = files.iter().map(|file| Input::open(&file.path)).collect::<Result<_>>();
         let drawn = inputs.and_then(|inputs| {
