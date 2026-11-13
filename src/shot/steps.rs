@@ -1241,8 +1241,19 @@ fn strip_of(strip: &str, base: &str) -> bool {
     index.is_some_and(|index| !index.is_empty() && index.bytes().all(|byte| byte.is_ascii_digit()))
 }
 
-/// What a view gave: its lines and captures, and its failures.
-type Report = (Vec<Entry>, Vec<anyhow::Error>);
+/// What a view gave: its lines and captures, its failures, and the files of its captures.
+type Report = (Vec<Entry>, Vec<anyhow::Error>, Vec<PathBuf>);
+
+/// Deletes the files a view wrote whose lines go unlisted: its captures and their strips.
+fn discard((lines, _, captures): &Report) {
+    let listed = lines.iter().filter_map(|entry| match entry {
+        Entry::File(file) => Some(&file.path),
+        Entry::Line(_) => None,
+    });
+    for path in listed.chain(captures) {
+        let _ = std::fs::remove_file(path);
+    }
+}
 
 /// Runs the steps once per view in `engine`, as many views at once as `tabs` allows, and lists
 /// the captures, checks and values in the views' order. A failed step stops its stage, from one
@@ -1300,9 +1311,18 @@ pub async fn run(
         // The views that start at once each check the selectors before their first step, so a
         // bad one stops all of them before a capture is written; a view after them starts once
         // one of them passed the check.
-        let errors = run_view(browser, &run, index < plan.jobs).await?;
+        let result = run_view(browser, &run, index < plan.jobs).await;
+        let captures = run.captures.take().into_iter().map(|(_, path)| path).collect();
         drop(run);
-        reports.borrow_mut()[index] = Some((out.into_inner(), errors));
+        let errors = match result {
+            Ok(errors) => errors,
+            // The view of an error that stops every view goes unlisted.
+            Err(error) => {
+                discard(&(out.into_inner(), Vec::new(), captures));
+                return Err(error);
+            }
+        };
+        reports.borrow_mut()[index] = Some((out.into_inner(), errors, captures));
         Ok(())
     };
     // A failed step is likely to fail again in the views after it, each after the same wait, so
@@ -1314,11 +1334,15 @@ pub async fn run(
     let results = views::run_then(tabs, plan.views.len(), view, then).await;
     let ran = results.len();
     // An error that stops every view ends the list before its view, as `--jobs 1 --keep-going`
-    // would: the views after it go unlisted, though those that ran beside it may have written
-    // captures.
+    // would: the views after it go unlisted, and the captures of those that ran beside it are
+    // deleted.
     let fatal = results.iter().position(Result::is_err);
-    for (index, report) in reports.into_inner().into_iter().take(fatal.unwrap_or(ran)).enumerate() {
-        let (lines, errors) = report.unwrap_or_default();
+    let reports = reports.into_inner();
+    for report in reports.iter().skip(fatal.unwrap_or(ran)).flatten() {
+        discard(report);
+    }
+    for (index, report) in reports.into_iter().take(fatal.unwrap_or(ran)).enumerate() {
+        let (lines, errors, _) = report.unwrap_or_default();
         out.extend(lines);
         let name = label(&plan.views[index]);
         failures.extend(errors.iter().map(|error| format!("{name}, {error:#}")));
