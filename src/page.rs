@@ -803,6 +803,11 @@ impl Page {
         self.routes.routes()
     }
 
+    /// Counts what the routes the page gets from now on do for `attempt` (`route::attempt`).
+    pub fn count_routes_as(&self, attempt: u64) {
+        self.routes.count_as(attempt);
+    }
+
     /// Evaluates an expression in the current document and returns its value, or an error with
     /// whether the script may have run (`evaluate_reached`); in WebKit as a user gesture with
     /// `gesture` (`evaluate_reached_as`). A page found hung never gets it.

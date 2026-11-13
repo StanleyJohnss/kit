@@ -22,7 +22,7 @@ use crate::output::{self, Fail, FileResult, file_line, print_json, short, usage}
 use crate::page::auth;
 use crate::page::cdp::FrameGone;
 use crate::page::input::Combo;
-use crate::page::route::{Reply, Route, Tally};
+use crate::page::route::{self, Reply, Route};
 use crate::page::{self, Browser, DEEP, Engine, Load, Page, SHOWN, Stop, Watch, evaluate};
 use crate::views::{self, Tabs};
 
@@ -305,8 +305,8 @@ pub struct Steps {
     /// Whether a step writes or reads the clipboard, which each tab then lets its pages do.
     clipboard: bool,
     /// Whether the views take turns with `--jobs` above 1 too: a step uses the clipboard, which
-    /// all the browser's tabs share, a key copies, cuts or pastes, or a route counts the
-    /// requests it answered across the views.
+    /// all the browser's tabs share, a key copies, cuts or pastes, or a `js` step or `on-open`
+    /// reaches the clipboard.
     serial: bool,
     /// Whether a `save-auth` step writes a session file, which `--save-auth` must allow.
     pub saves_auth: bool,
@@ -317,15 +317,15 @@ pub struct Steps {
 impl Steps {
     /// The views the run takes at once, and whether it runs every view: `--jobs`, else 1, which
     /// stops at the first view with a failed step unless `--keep-going`, since steps may change
-    /// the server's state. From 2 up every view runs. Steps that use the clipboard or a route,
-    /// which the views share, take their views one at a time, every view all the same.
+    /// the server's state. From 2 up every view runs. Steps that use the clipboard, which the
+    /// views share, take their views one at a time, every view all the same.
     pub fn jobs(&self, given: Option<u64>, keep_going: bool) -> (usize, bool) {
         let jobs = given.map_or(1, |jobs| usize::try_from(jobs).unwrap_or(usize::MAX));
         let every = keep_going || jobs > 1;
         if jobs > 1 && self.serial {
             eprintln!(
-                "kit: --jobs left out: the steps use the clipboard or a route, which the views \
-                 share; every view still runs"
+                "kit: --jobs left out: the steps use the clipboard, which the views share; \
+                 every view still runs"
             );
             return (1, every);
         }
@@ -476,7 +476,7 @@ pub fn read(path: &Path, flag: &str, target: &str, slice: bool, mobile: bool) ->
         };
         clipboard |= matches!(action, Action::Clipboard(_) | Action::Check(Check::Clipboard(..)));
         serial |= clipboard
-            || matches!(action, Action::Route(_))
+            || matches!(&action, Action::Js(body) if copies(body))
             || matches!(&action, Action::Press(key, _)
                 if Combo::parse(key).is_some_and(|combo| combo.uses_clipboard()));
         match action {
@@ -558,6 +558,7 @@ pub fn read(path: &Path, flag: &str, target: &str, slice: bool, mobile: bool) ->
     }
     let shoots = !names.is_empty();
     let on_open = file.on_open;
+    serial |= on_open.as_deref().is_some_and(copies);
     let saves_auth = (stages.iter().flat_map(|stage| &stage.steps))
         .any(|step| matches!(step.action, Action::SaveAuth(..)));
     if saves_auth {
@@ -580,6 +581,17 @@ pub fn read(path: &Path, flag: &str, target: &str, slice: bool, mobile: bool) ->
         saves_auth,
         selectors,
     })
+}
+
+/// Whether a script may reach the clipboard: it names `clipboard`, as `navigator.clipboard`
+/// does, or calls `execCommand` with `copy`, `cut` or `paste`. A word `clipboard` elsewhere
+/// only costs the views their turns; a script that builds the name at run time goes unnoticed.
+fn copies(script: &str) -> bool {
+    static COPIES: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r#"\bclipboard\b|execCommand\s*\(\s*['"`](?i:copy|cut|paste)['"`]"#)
+            .unwrap()
+    });
+    COPIES.is_match(script)
 }
 
 /// The step's key, its value for messages and its action. A route's GLOB resolves against
@@ -1249,7 +1261,7 @@ pub async fn run(
     // With two engines the lines name the engine, and each counts its own route hits.
     let tag = engine_tag(plan, engine);
     for (.., route) in &steps.routes {
-        route.rewind(Tally::default());
+        route.reset();
     }
     // Without a file name in --out every path is in the output directory.
     let dir = plan.paths.first().and_then(|path| path.parent()).unwrap_or(Path::new("."));
@@ -1404,7 +1416,8 @@ async fn run_view(
     // `[page] setup` runs in each tab before the first stage's page.
     let first = run.steps.stages.first().map_or("", |stage| stage.url.as_str());
     let prelude = page::Prelude::new(first, timeout, setup)?;
-    let tallies: Vec<_> = run.steps.routes.iter().map(|(.., route)| route.tally()).collect();
+    // The attempt the routes count for, a fresh one in each tab `retry` opens.
+    let counted = Cell::new(None);
     let result = page::retry(browser, view, setup, deadline, async |tab| {
         // The fresh tab is blank: a selector the browser cannot parse stops the run before it.
         if !checked.get() {
@@ -1422,9 +1435,14 @@ async fn run_view(
         // The fresh tab has none of the mid-run clock steps' scripts, and none of the routes.
         run.clock.take();
         // What the routes did in the attempt kit dropped does not count.
-        for ((.., route), tally) in run.steps.routes.iter().zip(&tallies) {
-            route.rewind(*tally);
+        if let Some(dropped) = counted.take() {
+            for (.., route) in &run.steps.routes {
+                route.forget(dropped);
+            }
         }
+        let attempt = route::attempt();
+        counted.set(Some(attempt));
+        tab.count_routes_as(attempt);
         for route in &run.steps.leading {
             tab.route(route.clone()).await?;
         }
@@ -1447,6 +1465,7 @@ async fn run_view(
                     None => tab.shut(browser).await,
                 }
                 let page = fresh.insert(browser.page(run.view.get(), setup).await?);
+                page.count_routes_as(attempt);
                 let warnings = match run.renew(page, &routes, &prelude, timeout).await {
                     Ok(warnings) => warnings,
                     Err(stop) => {
