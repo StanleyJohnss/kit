@@ -432,7 +432,7 @@ struct Report {
     stages: Vec<StageResult>,
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, Default)]
 struct StageResult {
     name: String,
     /// ok, failed or skipped: not run after a failure without `--keep-going`.
@@ -990,7 +990,7 @@ pub fn run(ctx: &Ctx, mut args: Args) -> Result<()> {
                     let cut = if process::interrupted() != 0 { "interrupted" } else { "error" };
                     let recorded = Some(cut);
                     let (status, seconds) = ("failed", 0.0);
-                    let (via, timed_out) = (None, false);
+                    let via = None;
                     let failed = StageResult {
                         name,
                         status,
@@ -1000,8 +1000,8 @@ pub fn run(ctx: &Ctx, mut args: Args) -> Result<()> {
                         recorded,
                         errors,
                         via,
-                        timed_out,
                         targets: stages[index].picked.clone(),
+                        ..Default::default()
                     };
                     done[index] = Some(failed);
                     continue;
@@ -1196,8 +1196,8 @@ fn unaffected(ctx: &Ctx, project: &Project, args: &Args, all: &[Stage]) -> Resul
             recorded: None,
             errors: Vec::new(),
             via: None,
-            timed_out: false,
             targets: Vec::new(),
+            ..Default::default()
         });
     }
     remember(repo, &folder, None, before, args, all, &picked, &results);
@@ -1526,8 +1526,8 @@ fn not_run(stage: &Stage, log: &Path, seconds: f64, note: String) -> StageResult
         recorded: Some("not run"),
         errors: Vec::new(),
         via: None,
-        timed_out: false,
         targets: stage.picked.clone(),
+        ..Default::default()
     }
 }
 
@@ -1553,8 +1553,8 @@ fn theirs(stage: &Stage, left: Left) -> StageResult {
         recorded: None,
         errors: errors.unwrap_or_default(),
         via: None,
-        timed_out: false,
         targets: stage.picked.clone(),
+        ..Default::default()
     }
 }
 
@@ -1577,7 +1577,6 @@ fn leave(turn: &Path, result: &StageResult, head: &str) {
 fn skipped(stage: &Stage, note: Option<String>) -> StageResult {
     let (name, seconds, recorded) = (stage.name.clone(), 0.0, None);
     let (log, errors, via) = (None, Vec::new(), None);
-    let timed_out = false;
     let targets = stage.picked.clone();
     StageResult {
         name,
@@ -1588,8 +1587,8 @@ fn skipped(stage: &Stage, note: Option<String>) -> StageResult {
         recorded,
         errors,
         via,
-        timed_out,
         targets,
+        ..Default::default()
     }
 }
 
@@ -1823,8 +1822,8 @@ fn run_stage(
         recorded: None,
         errors: Vec::new(),
         via: None,
-        timed_out: false,
         targets: stage.picked.clone(),
+        ..Default::default()
     };
     let file = File::create(log).with_context(|| format!("creating {}", log.display()))?;
     let waited = Instant::now();
@@ -1954,8 +1953,8 @@ fn outcome(
         recorded: None,
         errors: Vec::new(),
         via: None,
-        timed_out: false,
         targets: stage.picked.clone(),
+        ..Default::default()
     };
     let what = match (&end, status.code(), status.signal()) {
         (End::Interrupted, ..) => "interrupted".to_owned(),
@@ -2150,8 +2149,8 @@ mod tests {
             recorded: Some(recorded),
             errors: Vec::new(),
             via: None,
-            timed_out: false,
             targets: Vec::new(),
+            ..Default::default()
         };
         let runs = stage_runs(&picked, &[cut("unit", "interrupted"), cut("lint", "error")], None);
         let statuses: Vec<&str> = runs.iter().map(|run| run.status.as_str()).collect();
