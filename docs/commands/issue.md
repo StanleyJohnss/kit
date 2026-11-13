@@ -63,9 +63,10 @@ $ kit issue ls --state all
     for the whole body. It gives `--section` for the first 8 headings left that can be named
     alone (by their line, else by their anchor), under the call's `--max-bytes`; the note says
     how many headings it leaves out for having no name of their own. A heading printed in part
-    is not named again when it has unshown subsections: those are named instead (so a body
-    under one H1 gets its `##` sections). A partly shown heading without them is named itself,
-    with `--max-bytes` raised enough to reach its end. `--max-bytes 0` appears only when the
+    is not named again when all its own text (up to its first subheading) printed and it has
+    unshown subsections: those are named instead (so a body under one H1 gets its `##`
+    sections). A partly shown heading with own text left, or without such subsections, is named
+    itself, with `--max-bytes` raised enough to reach its end. `--max-bytes 0` appears only when the
     text outside every heading is all that is left; when only comments are left, the limit is
     raised to the length of the whole text. `kit pr show` adds `--body` only when the call
     printed the body.

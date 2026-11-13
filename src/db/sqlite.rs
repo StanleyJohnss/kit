@@ -26,12 +26,12 @@ use rusqlite::types::ValueRef;
 use rusqlite::{Connection, ErrorCode, OpenFlags};
 use serde::Serialize;
 
-use super::{CD, HOST_PREFIX, Psql, QueryArgs, REMOTE_GRACE, Ran, host_words, seconds_left};
+use super::{CD, HOST_PREFIX, Psql, QueryArgs, REMOTE_GRACE, Ran, host_words, seconds_left, stem};
 use crate::Ctx;
 use crate::capture::{open_out, read_capped, settle, signalled};
 use crate::output::{missing, print_json, usage};
 use crate::process::{self, End, Stop};
-use crate::project::{stamp, words};
+use crate::project::stamp;
 use crate::shell::quote;
 use crate::{ssh, tools};
 
@@ -628,12 +628,7 @@ fn python(sqlite: &Sqlite, statements: &[&str], seconds: u64) -> Result<String> 
         "denied_functions": ([DENIED_FUNCTIONS, SHELL_FUNCTIONS].concat()),
     });
     let encoded = base64::engine::general_purpose::STANDARD.encode(serde_json::to_vec(&args)?);
-    let lines: Vec<&str> = encoded
-        .as_bytes()
-        .chunks(76)
-        .map(|chunk| std::str::from_utf8(chunk).unwrap_or_default())
-        .collect();
-    Ok(format!("ARGS = \"\"\"\n{}\n\"\"\"\n{PYTHON}", lines.join("\n")))
+    Ok(format!("ARGS = \"{encoded}\"\n{PYTHON}"))
 }
 
 /// The sqlite3 shell's words, after `SHELL_CHECK` of the path: safe mode, read-only, the first
@@ -652,11 +647,6 @@ fn shell_words(path: &str, seconds: u64) -> Vec<String> {
 /// comment at a statement's end cannot hide it.
 fn shell_input(statements: &[&str]) -> String {
     statements.iter().map(|statement| format!("{statement}\n;\n")).collect()
-}
-
-/// A word of a log's name from `text`, else `fallback`.
-fn stem(text: &str, fallback: &str) -> String {
-    Some(words(text)).filter(|stem| !stem.is_empty()).unwrap_or(fallback.into())
 }
 
 /// Prints the outcome: JSON, or the lines shown and the summary line.

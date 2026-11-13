@@ -431,11 +431,14 @@ fn own_page(path: &Path) -> bool {
 }
 
 /// Orders names as people count: runs of digits by their number, so `v2` comes before `v10`.
+/// Zero padding decides only between names that tie in everything else, so `f01_a` comes before
+/// `f1_b`, and `f1_a` before `f01_a`.
 pub(crate) fn natural(a: &str, b: &str) -> Ordering {
     let (mut a, mut b) = (a.chars().peekable(), b.chars().peekable());
+    let mut padding = Ordering::Equal;
     loop {
         let order = match (a.peek(), b.peek()) {
-            (None, None) => return Ordering::Equal,
+            (None, None) => return padding,
             (Some(x), Some(y)) if x.is_ascii_digit() && y.is_ascii_digit() => {
                 let number = |chars: &mut std::iter::Peekable<std::str::Chars>| {
                     let mut digits = String::new();
@@ -446,11 +449,8 @@ pub(crate) fn natural(a: &str, b: &str) -> Ordering {
                 };
                 let (x, y) = (number(&mut a), number(&mut b));
                 let (short_x, short_y) = (x.trim_start_matches('0'), y.trim_start_matches('0'));
-                short_x
-                    .len()
-                    .cmp(&short_y.len())
-                    .then(short_x.cmp(short_y))
-                    .then(x.len().cmp(&y.len()))
+                padding = padding.then(x.len().cmp(&y.len()));
+                short_x.len().cmp(&short_y.len()).then(short_x.cmp(short_y))
             }
             (x, y) => {
                 let order = x.cmp(&y);

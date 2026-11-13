@@ -15,7 +15,7 @@ use anyhow::{Context, Result, bail};
 use serde::Serialize;
 
 use crate::Ctx;
-use crate::capture::{ERRORS, ErrorLine, ended, open_out, read_capped, settle, signalled};
+use crate::capture::{ERRORS, ErrorLine, Found, ended, open_out, read_capped, settle, signalled};
 use crate::output::{deadline, missing, print_json, size, usage};
 use crate::process::{self, End, Stop};
 use crate::project::{stamp, words};
@@ -116,7 +116,9 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
     forgotten?;
     // A program that exited 0 has no errors to show.
     let failed = status.is_none_or(|status| !status.success());
-    let capped = read_capped(&path, args.lines, failed.then_some(&*ERRORS), true)?;
+    let mut capped = read_capped(&path, args.lines, failed.then_some(&*ERRORS), true)?;
+    let printed = (!ctx.json).then(|| capped.printed(&path));
+    let Found { errors, more, .. } = std::mem::take(&mut capped.found);
     let outcome = Outcome {
         program: lossy(program),
         args: all[1..].to_vec(),
@@ -129,13 +131,13 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
         output: path,
         lines: capped.lines,
         shown: capped.shown(),
-        errors: capped.errors.clone(),
-        more_errors: capped.more,
+        errors,
+        more_errors: more,
     };
     if ctx.json {
         print_json(&outcome)?;
     } else {
-        for line in capped.printed(&outcome.output) {
+        for line in printed.unwrap_or_default() {
             println!("{line}");
         }
         println!(

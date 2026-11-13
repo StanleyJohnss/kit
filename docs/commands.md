@@ -216,12 +216,19 @@ transcript study AGENTS.md describes.
 
   Stored cookies and localStorage go only to the session hosts: the browsed hosts (the
   target, the servers of `--serve` and `--compare`, every page a steps file opens) and their
-  site family, which for a host of three labels or more that is not an IP address or
-  `localhost` is its parent (the host without its first label) and every host under it, so
-  `app.example.com` takes cookies of `example.com` and `api.example.com`. On a three-label
-  public suffix such as `example.co.uk` the family is the whole suffix. A cookie goes in when
-  its domain, without the leading dot, is in that set, an origin's localStorage when its host
-  is; kit leaves out the others with one warning that counts them. Each
+  site family: the hosts that are its parent (the host without its first label) or under
+  that parent and have its registrable domain by the Public Suffix List kit carries. So
+  `app.example.com` takes cookies of `example.com` and `api.example.com`, and `example.com`
+  those of `www.example.com`, while `myapp.vercel.app`, `user.github.io` and
+  `www.amazonaws.com` share nothing with `other.vercel.app`, `github.io` or
+  `bucket.s3.amazonaws.com`. A name the list does not know falls under its last label, so
+  `a.b.localhost` takes cookies of `b.localhost`, and `app.localhost` those of
+  `x.app.localhost`. An IP address, `localhost`, a public suffix and a name with an empty
+  label stand alone. Trailing dots are set aside to find the family, but the browser keeps
+  `app.example.com.` apart from `app.example.com`, so a host joins only with the same
+  trailing dots. A cookie
+  goes in when its domain, without the leading dot, is in that set, an origin's localStorage
+  when its host is; kit leaves out the others with one warning that counts them. Each
   tab gets the cookies once, before its first page, so a cookie the site renews stays
   renewed in that tab. Within one call every new tab starts again from the file, so a site
   that rotates refresh tokens (each refresh replaces the token and revokes the old one) may
@@ -240,9 +247,10 @@ transcript study AGENTS.md describes.
   text, `--json`, errors or warnings. A FILE inside a git repository that git does not
   ignore exits 2, and so does one kit cannot ask git about (a broken `.git`, dubious
   ownership, a name that is not UTF-8); without git it exits 3. kit asks git in the file's
-  folder, across filesystems and without the `GIT_DIR`, `GIT_WORK_TREE`, `GIT_INDEX_FILE`
-  and `GIT_CEILING_DIRECTORIES` of its environment, and only git's "not a git repository"
-  lets a file through unasked. Keep it in `runtime/` or the job's tmp folder. A loopback
+  folder, across filesystems and without the variables of its environment that point git at
+  a repository (`GIT_DIR`, `GIT_WORK_TREE`, `GIT_INDEX_FILE`, `GIT_COMMON_DIR`…) or stop
+  its search (`GIT_CEILING_DIRECTORIES`); `GIT_CONFIG_*` settings still apply. Only git's
+  "not a git repository" lets a file through unasked. Keep it in `runtime/` or the job's tmp folder. A loopback
   origin's localStorage that no target or step opens goes to the one loopback target of the same
   host at another port, as a `--serve` run takes a free port; with several, kit leaves it
   out with a warning. A `save-auth` step of `kit shot --steps --save-auth` writes the
@@ -273,11 +281,17 @@ transcript study AGENTS.md describes.
   event, gets what is left of the deadline of the part of the visit that makes it: the load,
   the work after it (captures, checks, scripts), each `--timeout` long, or a step with its own
   limit; while kit sets up a fresh tab, before its page opens, 10 seconds. A call gets at least
-  `--timeout` held between 5 and 10 seconds, plus 1 second, so a page whose renderer hangs
-  costs a command little more than its `--timeout`. A call that runs out fails: with `the call
+  `--timeout`, and no less than 5 seconds, plus 1 second, so a page whose renderer hangs costs
+  a command little more than its `--timeout`, or twice it when the hang comes after work that
+  overran its deadline. A call that runs out fails: with `the call
   did not finish in Ns, though the page still answers` when the page answers a trivial script
   within 1 more second, and otherwise with `the page stopped answering: no answer in Ns`, which
-  every later call to that tab repeats at once.
+  every later call to that tab repeats at once. After a call that ran out on a page that still
+  answers, kit undoes what it may have left (keys and the mouse button let go, a touch lifted,
+  request interception turned off). Each of those calls gets up to `--timeout`, and no less
+  than 5 seconds, plus 1 second again, and 1 more second for the trivial script when it runs
+  out; turning WebKit's interception back off gets a fixed 10 seconds, and taking back a
+  script WebKit added to only some of its targets 2 seconds.
 - Idle shutdown: a command holds a shared flock on `<state>/browser/<hash>/use.lock` while it
   is connected and sets the file's time when it lets go. The keeper checks every second; when
   nobody holds that lock or `launch.lock` and the file's time is `KIT_BROWSER_IDLE` seconds

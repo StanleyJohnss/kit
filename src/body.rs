@@ -2,15 +2,13 @@
 //! picked by heading, under a byte limit that ends at a line, with a last line that says what
 //! is left and how to print it, as `kit docs show` does.
 
-use std::path::Path;
-
 use percent_encoding::percent_decode_str;
 
 use crate::Ctx;
-use crate::docs::{LIMIT, anchor_at, size, titled};
+use crate::docs::{LIMIT, anchor_at, heading_ref, size, titled};
 use crate::markdown::Heading;
 use crate::output::usage;
-use crate::project::Project;
+use crate::project;
 use crate::shell::word;
 
 /// How many unshown headings the last line names, and gives a flag each in its command.
@@ -73,16 +71,14 @@ pub fn pick(headings: &[Heading], wanted: &[String], who: &str) -> anyhow::Resul
 /// at that level, `Title` at any, in any case, or `#anchor`.
 fn find(headings: &[Heading], raw: &str) -> anyhow::Result<Option<usize>> {
     let text = raw.trim();
-    let hashes = text.bytes().take_while(|&byte| byte == b'#').count();
-    let marked = hashes >= 2 || (hashes == 1 && text[1..].starts_with([' ', '\t']));
-    let (title, level) = match marked {
-        true => (text[hashes..].trim(), Some(hashes)),
-        false => (text, None),
-    };
+    let marked = heading_ref(text);
+    let (title, level) = marked.map_or((text, None), |(title, level)| (title, Some(level)));
     if title.is_empty() {
         return Err(usage(format!("--section {raw:?}: no heading text")));
     }
-    if !marked && let Some(anchor) = text.strip_prefix('#') {
+    if marked.is_none()
+        && let Some(anchor) = text.strip_prefix('#')
+    {
         if anchor.is_empty() {
             return Err(usage(format!("--section {raw:?}: no anchor after the #")));
         }
@@ -125,10 +121,8 @@ fn spec(headings: &[Heading], heading: &Heading) -> Option<String> {
 /// directory's own project is another.
 pub fn project_flag(ctx: &Ctx) -> Option<String> {
     let project = ctx.project.as_ref()?;
-    let real = |path: &Path| path.canonicalize().unwrap_or_else(|_| path.to_owned());
     let cwd = std::env::current_dir().ok()?;
-    let here = Project::find(&cwd).map(|found| real(&found.root));
-    (here != Some(real(&project.root)))
+    project::elsewhere(&project.root, &ctx.start, &cwd)
         .then(|| format!("--project {}", word(&project.root.to_string_lossy())))
 }
 
@@ -277,8 +271,8 @@ pub fn render(input: &Input) -> Printed {
     }
 
     // The rest command names the headings left, outermost first. A heading whose first line
-    // printed is partly shown: its unshown subsections are named instead, and it itself only
-    // when it has none, with room to reach its end.
+    // printed is partly shown: when all its own text printed, its unshown subsections are named
+    // instead; otherwise, or when it has none, it itself, with room to reach its end.
     let started =
         |heading: &Heading| shown.iter().any(|&(a, b)| a <= heading.start && heading.start < b);
     let inside =
@@ -288,6 +282,10 @@ pub fn render(input: &Input) -> Printed {
     while let Some(heading) = todo.pop() {
         if !started(heading) {
             named.push((heading, false));
+            continue;
+        }
+        if unshown(heading.start, heading.own_end) {
+            named.push((heading, true));
             continue;
         }
         let inner: Vec<&Heading> = candidates

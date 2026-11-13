@@ -1,6 +1,7 @@
 //! `kit replace`: replaces text, a regular expression or a Markdown section in files, all or
 //! nothing, without a heredoc, `sed -i` or a scratch script.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::fs::{self, File};
@@ -215,10 +216,14 @@ struct Change {
     /// The new text of a file kit writes; None for a file without matches or an unchanged one.
     #[serde(skip)]
     text: Option<Vec<u8>>,
-    /// The text kit read, kept for a named file or the first one, so a failure can say which
-    /// anchor or text is missing and where its closest line is.
+    /// The text kit read, kept for a named file or the first one when a pair found nothing in
+    /// it, so a failure can say which anchor or text is missing and where its closest line is.
     #[serde(skip)]
     source: Option<Vec<u8>>,
+    /// The pairs that found nothing in a kept file after a pair before them changed the text;
+    /// the text they ran on is rebuilt only when the run fails.
+    #[serde(skip)]
+    missed: Vec<usize>,
     #[serde(skip)]
     stamp: Stamp,
     /// The hash of the text kit read, for a write that left the stamp as it was.
@@ -227,10 +232,38 @@ struct Change {
 }
 
 impl Change {
-    /// Why `pair` found nothing in this file, as the file was when kit read it, so the line
-    /// numbers fit the file on disk; None when kit kept no text or has no more to say.
-    fn why(&self, pair: &Pair) -> Option<String> {
-        pair.edit.why(self.source.as_deref()?)
+    /// Why the pair at `index` found nothing in this file. A pair that ran after earlier pairs
+    /// changed the text is judged on the text it ran on, rebuilt from the file as read, and the
+    /// message says so; when its text is in the file as read, it also names the first pair after
+    /// which the text is gone. None when kit kept no text or has no more to say.
+    fn why(&self, pairs: &[Pair], index: usize) -> Option<String> {
+        let source = self.source.as_deref()?;
+        let edit = &pairs[index].edit;
+        if !self.missed.contains(&index) {
+            return edit.why(source);
+        }
+        let in_source = edit.found(source);
+        let mut text = Cow::Borrowed(source);
+        let mut changer = None;
+        for (at, pair) in pairs[..index].iter().enumerate() {
+            if let (_, Some(edited)) = pair.edit.apply(&text) {
+                text = Cow::Owned(edited);
+                if in_source && changer.is_none() && !edit.found(&text) {
+                    changer = Some(at + 1);
+                }
+            }
+        }
+        let after = match index {
+            1 => "pair 1".to_owned(),
+            _ => format!("pairs 1-{index}"),
+        };
+        let own = edit.why(&text).map(|why| format!("{why} (in the text after {after})"));
+        let earlier =
+            changer.map(|at| format!("found in the file as read; pair {at} before it changed it"));
+        match (own, earlier) {
+            (Some(own), Some(earlier)) => Some(format!("{own}; {earlier}")),
+            (own, earlier) => own.or(earlier),
+        }
     }
 }
 
@@ -348,9 +381,17 @@ fn replace(
         let hash = hash(&data);
         let mut counts = Vec::with_capacity(pairs.len());
         let mut text: Option<Vec<u8>> = None;
-        for pair in pairs {
+        // A failure is explained on a named file or the first one, so only they note the pairs
+        // that found nothing after a pair before them changed the text.
+        let keep = target.named || changes.is_empty();
+        let (mut missed, mut changed) = (Vec::new(), false);
+        for (index, pair) in pairs.iter().enumerate() {
             let now = text.as_deref().unwrap_or(&data);
             let (count, edited) = pair.edit.apply(now);
+            if count == 0 && keep && changed {
+                missed.push(index);
+            }
+            changed |= edited.is_some();
             counts.push(count);
             text = edited.or(text);
         }
@@ -361,9 +402,20 @@ fn replace(
         let text = text.filter(|_| !same_text);
         let path = target.path.clone();
         let named = target.named;
+        let source = (keep && counts.contains(&0)).then_some(data);
         let pairs = counts;
-        let source = (named || changes.is_empty()).then_some(data);
-        changes.push(Change { path, named, count, pairs, same_text, text, source, stamp, hash });
+        changes.push(Change {
+            path,
+            named,
+            count,
+            pairs,
+            same_text,
+            text,
+            source,
+            missed,
+            stamp,
+            hash,
+        });
     }
     let problems: Vec<String> = pairs
         .iter()
@@ -445,14 +497,14 @@ fn mismatch(changes: &[Change], index: usize, pairs: &[Pair]) -> Option<String> 
             .collect();
         return Some(match (changes, files.is_empty()) {
             ([only], true) => {
-                let why = only.why(pair).map_or(String::new(), |why| format!("; {why}"));
+                let why = only.why(pairs, index).map_or(String::new(), |why| format!("; {why}"));
                 format!("{}: {problem}{why}", only.path.display())
             }
             ([only], false) => format!("{}: {problem}", only.path.display()),
             (_, true) => {
                 let first = &changes[0];
                 let why = first
-                    .why(pair)
+                    .why(pairs, index)
                     .map_or(String::new(), |why| format!("; {}: {why}", first.path.display()));
                 format!("{problem}{why}")
             }
@@ -473,10 +525,10 @@ fn mismatch(changes: &[Change], index: usize, pairs: &[Pair]) -> Option<String> 
     }
     if let Some(change) = changes.iter().find(|change| change.named && found(change) == 0) {
         let path = change.path.display();
-        let why = change.why(pair);
+        let why = change.why(pairs, index);
         return Some(match (why, &pair.edit) {
-            (Some(why), Edit::Text { .. }) => format!("{path}: no match; {why}"),
-            (Some(why), _) => format!("{path}: {why}"),
+            (Some(why), Edit::Span(_)) => format!("{path}: {why}"),
+            (Some(why), _) => format!("{path}: no match; {why}"),
             (None, _) => format!("{path}: no match"),
         });
     }
@@ -703,6 +755,17 @@ impl Edit {
             }
             Edit::Span(span) => Some(span.explain(data)),
             Edit::Regex { .. } | Edit::Section { .. } => None,
+        }
+    }
+
+    /// Whether this edit finds anything in `data`, without building the edited text.
+    fn found(&self, data: &[u8]) -> bool {
+        match self {
+            Edit::Text { old, .. } => memmem::find(data, old).is_some(),
+            Edit::Regex { old, .. } => old.is_match(data),
+            Edit::Span(span) => span.found(data),
+            Edit::Section { heading, .. } => std::str::from_utf8(data)
+                .is_ok_and(|text| markdown::outline(text).iter().any(|at| at.named(heading))),
         }
     }
 
@@ -975,6 +1038,27 @@ mod tests {
         assert!(failure.is_some() && written == Written::None);
         assert_eq!(fs::read_to_string(&a).unwrap(), "three four\n");
         assert_eq!(fs::read_to_string(&b).unwrap(), "three\n");
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A pair that misses because a pair before it consumed its text says so, instead of
+    /// pointing at a closest line as if the text were missing from the file as read.
+    #[test]
+    fn miss_diagnosed_on_text_pair_ran_on() {
+        let dir = std::env::temp_dir().join(format!("kit-replace-miss-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let a = dir.join("a.txt");
+        fs::write(&a, "let a = alpha;\nlet b = 1;\n").unwrap();
+        let targets = [Target { path: a.clone(), named: true }];
+
+        let pairs = [pair("alpha", "omega", None), pair("let a = alpha;", "x", None)];
+        let (_, written, failure) = replace(&targets, &pairs).unwrap();
+        assert!(written == Written::None);
+        let message = format!("{:#}", failure.unwrap());
+        let hint = "no match; closest line 1: \"let a = omega;\" (in the text after pair 1); \
+                    found in the file as read; pair 1 before it changed it";
+        assert!(message.contains(hint), "{message}");
+        assert_eq!(fs::read_to_string(&a).unwrap(), "let a = alpha;\nlet b = 1;\n");
         fs::remove_dir_all(&dir).unwrap();
     }
 

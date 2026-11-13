@@ -172,8 +172,9 @@ removed old release 20261027T110312Z-0c9a7e1
    one call; when that call fails, kit warns that the output stays in `runs/ID.out`, `.after`
    and `.back-after` on the host until a later deploy, on stderr and in the log, and when kit
    stops following without it, its message names those files. Once the host is ready, the
-   health URL must answer with a 2xx status, asked every 200 ms until `--timeout`, following
-   redirects. `health` may be a list of URLs, such as one for each public hostname: kit asks
+   health URL must answer with a 2xx status, asked every 200 ms (from kit's own machine every
+   25 ms in the first second) until `--timeout`, following redirects. `health` may be a list
+   of URLs, such as one for each public hostname: kit asks
    them all at once, each until it answers or the same `--timeout` runs out, prints a line for
    each that passed in kit.toml's order, and any that fails fails the check, its reason
    `URL: no 2xx answer in Ns: SEEN`, or `URL: kit has no result of its check` for a pinned URL
