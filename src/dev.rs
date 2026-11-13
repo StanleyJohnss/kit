@@ -1142,13 +1142,11 @@ fn stop(ctx: &Ctx, name: Option<&str>) -> Result<()> {
     let name = name.unwrap_or(DEFAULT);
     let key = key(&project.root, name)?;
     let running = process::read(&key)?.is_some_and(|record| record.running());
-    let found = stop_server(&key)?;
-    // A keeper that ended with its command may have left a detached server on the port.
-    let left = found.as_ref().and_then(still_listening);
-    let record = found.filter(|_| running);
+    let record = stop_server(&key)?.filter(|_| running);
+    let left = record.as_ref().and_then(still_listening);
     if ctx.json {
         let pid = record.as_ref().map(|record| record.pid);
-        let listening = left.as_ref().and_then(|(_, listener)| listener.pid);
+        let listening = left.as_ref().map(|(_, pid, _)| pid);
         let stopped = serde_json::json!({
             "name": name, "stopped": running, "pid": pid, "still_listening": listening,
         });
@@ -1159,8 +1157,7 @@ fn stop(ctx: &Ctx, name: Option<&str>) -> Result<()> {
             None => println!("{name} is not running in {}", project.root.display()),
         }
     }
-    if let Some((port, listener)) = left {
-        let pid = listener.pid.map_or("-".to_owned(), |pid| pid.to_string());
+    if let Some((port, pid, listener)) = left {
         let command = listener.command.as_deref().unwrap_or("-");
         let folder = listener.worktree.map_or("-".into(), |folder| folder.display().to_string());
         bail!(
@@ -1171,18 +1168,34 @@ fn stop(ctx: &Ctx, name: Option<&str>) -> Result<()> {
     Ok(())
 }
 
-/// The listener left on the port of the stopped server `record` in the server's worktree, with
-/// the port. On the Mac, which has no subreaper, a process of the server that left its group
-/// (`setsid`, a detached child) survives the stop and keeps the port. Another worktree's
-/// listener is a server that took the port after this one ended.
-fn still_listening(record: &Record) -> Option<(u16, listen::Listener)> {
-    let port = url::Url::parse(record.url.as_deref()?).ok()?.port()?;
-    let home = listen::worktree(&record.cwd.canonicalize().unwrap_or_else(|_| record.cwd.clone()));
-    let listeners = listen::listeners(&BTreeMap::new(), Some(port)).ok()?;
-    let ours = |listener: &listen::Listener| {
-        listener.port == port && listener.worktree.as_ref() == Some(&home)
-    };
-    listeners.into_iter().find(ours).map(|listener| (port, listener))
+/// What still listens on the port of the stopped server `record`, with the port and its pid, once
+/// it has had a second to let go. The keeper held the port's lock until it ended, so no other
+/// server took the port; a listener of another kit process (a dev server, a lease) is left out,
+/// but not one that holds the port's lock. On the Mac, which has no subreaper, a process of the
+/// server that left its group (`setsid`, a detached child) survives the stop and keeps the port.
+fn still_listening(record: &Record) -> Option<(u16, i32, listen::Listener)> {
+    let port = url::Url::parse(record.url.as_deref()?).ok()?.port_or_known_default()?;
+    let mut servers = BTreeMap::new();
+    for key in process::list(PREFIX).ok()? {
+        if let Some(record) = process::read(&key).ok().flatten().filter(Record::running) {
+            servers.insert(record.pgid, name_of(&key).to_owned());
+        }
+    }
+    let deadline = Instant::now() + Duration::from_secs(1);
+    loop {
+        let listeners = listen::listeners(&servers, Some(port)).ok()?;
+        let stray = |listener: &listen::Listener| {
+            listener.kit.as_deref().is_none_or(|kit| kit == "kit port lock")
+        };
+        let left = listeners.into_iter().filter(stray).find_map(|l| Some((l.pid?, l)));
+        match left {
+            Some((pid, listener)) if Instant::now() >= deadline => {
+                return Some((port, pid, listener));
+            }
+            Some(_) => thread::sleep(Duration::from_millis(100)),
+            None => return None,
+        }
+    }
 }
 
 /// `kit dev stop --port`: stops the listeners of loopback port `port`.

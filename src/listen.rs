@@ -295,29 +295,11 @@ pub fn described(pids: &[i32]) -> BTreeMap<i32, Process> {
     if pids.is_empty() {
         return described;
     }
-    for listed in process::listing(process::user()).unwrap_or_default() {
+    // Another user's too, such as launchd as a restarted server's parent: ps shows every
+    // command, while lsof below shows its folder only to root.
+    for listed in process::commands().unwrap_or_default() {
         if let Some(process) = described.get_mut(&listed.pid) {
             process.command = Some(short(&String::from_utf8_lossy(&listed.command)));
-        }
-    }
-    // Another user's process, such as launchd as a restarted server's parent: ps shows its
-    // command, and lsof below its folder only to root.
-    let others: Vec<String> = described
-        .values()
-        .filter(|process| process.command.is_none())
-        .map(|process| process.pid.to_string())
-        .collect();
-    if !others.is_empty() {
-        let ps = std::process::Command::new("ps")
-            .args(["-o", "pid=,args=", "-p", &others.join(",")])
-            .stdin(std::process::Stdio::null())
-            .output();
-        for line in ps.map(|ps| ps.stdout).unwrap_or_default().split(|&byte| byte == b'\n') {
-            let line = String::from_utf8_lossy(line);
-            let Some((pid, command)) = line.trim_start().split_once(' ') else { continue };
-            if let Some(process) = pid.parse().ok().and_then(|pid| described.get_mut(&pid)) {
-                process.command = Some(short(command.trim()));
-            }
         }
     }
     let list: Vec<String> = pids.iter().map(i32::to_string).collect();

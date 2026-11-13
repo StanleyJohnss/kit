@@ -874,6 +874,12 @@ fn ps() -> Result<Vec<PsRow>> {
     Ok(lines.filter_map(parse).filter(|(pid, ..)| *pid != ps).collect())
 }
 
+/// Every process from `ps`, other users' too.
+#[cfg(target_os = "macos")]
+pub fn commands() -> Result<Vec<Listed>> {
+    Ok(ps()?.into_iter().map(|(pid, _, _, command)| Listed { pid, command }).collect())
+}
+
 /// The processes of `user` from `ps`.
 #[cfg(target_os = "macos")]
 pub fn listing(user: u32) -> Result<Vec<Listed>> {
