@@ -7,7 +7,7 @@ use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
-use globset::{GlobBuilder, GlobMatcher};
+use globset::GlobMatcher;
 use serde::{Deserialize, Serialize};
 
 use crate::Ctx;
@@ -518,7 +518,7 @@ fn project_locks(root: &Path, patterns: &[String]) -> Result<Vec<PathBuf>> {
             paths.push(PathBuf::from(pattern));
             continue;
         }
-        let glob = GlobBuilder::new(pattern).literal_separator(true).build();
+        let glob = crate::test::glob(pattern);
         let glob = glob.map_err(|error| usage(format!("[slots] locks: {error}")))?;
         // Every match lies under the parts before the first wildcard, and no deeper than the
         // pattern unless it has `**`.
