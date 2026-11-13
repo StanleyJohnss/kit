@@ -333,13 +333,13 @@ fn sub_project(top: &Path, prefix: &Path) -> PathBuf {
     found.map(Path::to_path_buf).unwrap_or_default()
 }
 
-/// The variables that tie git to one repository: what `git rev-parse --local-env-vars` lists
-/// (git 2.43), and GIT_CEILING_DIRECTORIES, which stops the search for one.
-const REPOSITORY_VARS: [&str; 16] = [
+/// The variables that point git at one repository or its parts, which `git rev-parse
+/// --local-env-vars` lists (git 2.43), GIT_NAMESPACE, and GIT_CEILING_DIRECTORIES, which stops
+/// the search for one. The GIT_CONFIG, GIT_CONFIG_PARAMETERS, GIT_CONFIG_COUNT and
+/// GIT_CONFIG_KEY_n/VALUE_n it also lists stay, so `--auth`'s "ignored by git" check sees the
+/// configuration the agent's own git sees (`git -c core.excludesFile=...` included).
+const REPOSITORY_VARS: [&str; 14] = [
     "GIT_ALTERNATE_OBJECT_DIRECTORIES",
-    "GIT_CONFIG",
-    "GIT_CONFIG_PARAMETERS",
-    "GIT_CONFIG_COUNT",
     "GIT_OBJECT_DIRECTORY",
     "GIT_DIR",
     "GIT_WORK_TREE",
@@ -351,11 +351,12 @@ const REPOSITORY_VARS: [&str; 16] = [
     "GIT_PREFIX",
     "GIT_SHALLOW_FILE",
     "GIT_COMMON_DIR",
+    "GIT_NAMESPACE",
     "GIT_CEILING_DIRECTORIES",
 ];
 
 /// git run in `dir`, in English, about the repository `dir` is in: without the variables of
-/// kit's environment that tie git to one repository (`REPOSITORY_VARS`), and across
+/// kit's environment that point git at a repository (`REPOSITORY_VARS`), and across
 /// filesystems, so a folder outside every repository on another mount says so plainly.
 pub(crate) fn git_here(dir: &Path) -> Command {
     let mut git = Command::new("git");
