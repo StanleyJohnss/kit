@@ -345,14 +345,16 @@ e2e ok 95.4s runtime/kit/test/20261029-200418/e2e.log
   removes the folder with `rm -rf`, only a path that is absolute and ends in a `kit-test-`
   folder; a kit killed with SIGKILL leaves the folder and its running stages on the host. The
   run's record names ALIAS as its `machine`, with the tree `clean`.
-- Under a failed stage's line kit prints the first 10 lines of its log that report an error,
-  found by the patterns of `kit run`, as `  LINE: text`, each cut to 200 characters. Style
-  findings take only the room the others leave. kit reads at most the first 200,000 lines,
-  and stops after 10 error lines or 10,000 style findings past theirs; then a last line says
-  so, `  [N more error lines up to line M of LOG, not checked past it]` or `  [not checked for
-  errors past line M of LOG]`, and one that read the whole log names the rest, `  [N more
-  error lines in LOG]`. A stage that timed out prints them too; a log kit cannot read prints
-  none.
+- Under a failed stage's line kit prints the first 10 errors of its log, found by the
+  patterns of `kit run`, as `  LINE: text`, each with the `-->` location that follows it as a
+  line of its own that the 10 do not count, each line cut to 200 characters. Style findings
+  take only the room the others leave. kit reads at most the first 200,000 lines and the
+  location after them, and stops once 10 errors other than style findings are listed, with
+  no line under them, or after 10,000 style findings past theirs. A last line names the
+  errors past the 10: `  [N more error lines in LOG]` when kit read the whole log,
+  `  [N more error lines up to line M of LOG, not checked past it]` or `  [not checked for
+  errors past line M of LOG]` when it stopped at line 200,000 or on the style findings. A
+  stage that timed out prints them too; a log kit cannot read prints none.
 - `--json` prints the run directory (null when no stage ran) and per stage `name`, `status`
   (`ok`, `reused`, `carried`, `failed`, `skipped`, and `unaffected` from `--unaffected`, its
   reason in `note`), `seconds`, `log` (for a reused or carried stage the log of the pass it

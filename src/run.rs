@@ -15,7 +15,7 @@ use anyhow::{Context, Result, bail};
 use serde::Serialize;
 
 use crate::Ctx;
-use crate::capture::{ERRORS, ErrorLine, ended, open_out, read_capped, settle, signalled};
+use crate::capture::{ERRORS, Found, ended, open_out, read_capped, settle, signalled};
 use crate::output::{deadline, missing, print_json, size, usage};
 use crate::process::{self, End, Stop};
 use crate::project::{stamp, words};
@@ -60,13 +60,9 @@ struct Outcome {
     bytes: u64,
     shown: Vec<String>,
     /// The error lines of the cut middle of a failed program's output, which the text output
-    /// prints under the cut line.
-    errors: Vec<ErrorLine>,
-    /// The error lines past the limit, which the text output counts.
-    more_errors: u64,
-    /// The last line checked for errors when kit stopped checking the cut middle early.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    scanned_to: Option<u64>,
+    /// prints under the cut line, and those past the limit, which it counts.
+    #[serde(flatten)]
+    found: Found,
 }
 
 /// Runs the program in the directory Ctx found the project from, so the program, kit.toml and
@@ -132,9 +128,7 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
         output: path,
         lines: capped.lines,
         shown: capped.shown(),
-        errors: capped.found.errors.clone(),
-        more_errors: capped.found.more,
-        scanned_to: capped.found.scanned_to,
+        found: capped.found.clone(),
     };
     if ctx.json {
         print_json(&outcome)?;
