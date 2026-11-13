@@ -20,8 +20,7 @@ Then one line per program (Chromium, WebKit, ffmpeg, ffprobe, tea, git, psql, do
 path and, for Chromium and WebKit, where the path came from. The version is read from the
 first line that is not blank of what the program prints for `--version` (`-version` for ffmpeg
 and ffprobe): the word after a `version` token (`Version:` too) when there is one, else the
-first word before any `Copyright` that starts with a digit, skipping one whose first digits run
-into a `-` (a range such as `2000-2026`), without trailing punctuation (`29.9.2` from `Docker
+first word that starts with a digit, without trailing punctuation (`29.9.2` from `Docker
 version 29.9.2, build ...`). It is the word `kit db` reads its psql version from and `kit
 deploy` its git version.
 WebKit's version is the build number from its directory's name, because running `pw_run.sh`

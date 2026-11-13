@@ -163,10 +163,8 @@ pub fn first_line(text: &str) -> &str {
 /// version 29.9.2, build 1234`): the word after a `version` token when there is one, such as
 /// `2.39.5` in `git version 2.39.5 (Apple Git-154)`, `development` in tea's `Version:
 /// development golang: 1.26.5` or `N-118000-g1234` in a git-master ffmpeg's; else the first
-/// word before any `Copyright` that starts with a digit, such as `18beta1` in `psql
-/// (PostgreSQL) 18beta1`, skipping one whose digits run into a `-`, a range such as
-/// `2000-2026`. `kit doctor` prints it and the version checks read it, so both find the same
-/// word.
+/// word that starts with a digit, such as `18beta1` in `psql (PostgreSQL) 18beta1`. `kit
+/// doctor` prints it and the version checks read it, so both find the same word.
 fn version_word(text: &str) -> Option<&str> {
     let words: Vec<&str> = first_line(text).split_whitespace().collect();
     let token = |word: &str| word.trim_end_matches([':', ',']).eq_ignore_ascii_case("version");
@@ -175,14 +173,7 @@ fn version_word(text: &str) -> Option<&str> {
     {
         return Some(word);
     }
-    words
-        .into_iter()
-        .take_while(|word| !word.eq_ignore_ascii_case("copyright"))
-        .find(|word| {
-            let rest = word.trim_start_matches(|c: char| c.is_ascii_digit());
-            rest.len() < word.len() && !rest.starts_with('-')
-        })
-        .and_then(trimmed)
+    words.into_iter().find(|word| word.starts_with(|c: char| c.is_ascii_digit())).and_then(trimmed)
 }
 
 /// `word` without trailing punctuation, None when nothing is left.
