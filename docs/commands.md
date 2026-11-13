@@ -240,9 +240,10 @@ transcript study AGENTS.md describes.
   text, `--json`, errors or warnings. A FILE inside a git repository that git does not
   ignore exits 2, and so does one kit cannot ask git about (a broken `.git`, dubious
   ownership, a name that is not UTF-8); without git it exits 3. kit asks git in the file's
-  folder, across filesystems and without the `GIT_DIR`, `GIT_WORK_TREE`, `GIT_INDEX_FILE`
-  and `GIT_CEILING_DIRECTORIES` of its environment, and only git's "not a git repository"
-  lets a file through unasked. Keep it in `runtime/` or the job's tmp folder. A loopback
+  folder, across filesystems and without the variables of its environment that point git at
+  a repository (`GIT_DIR`, `GIT_WORK_TREE`, `GIT_INDEX_FILE`, `GIT_COMMON_DIR`…) or stop
+  its search (`GIT_CEILING_DIRECTORIES`); `GIT_CONFIG_*` settings still apply. Only git's
+  "not a git repository" lets a file through unasked. Keep it in `runtime/` or the job's tmp folder. A loopback
   origin's localStorage that no target or step opens goes to the one loopback target of the same
   host at another port, as a `--serve` run takes a free port; with several, kit leaves it
   out with a warning. A `save-auth` step of `kit shot --steps --save-auth` writes the
@@ -273,11 +274,17 @@ transcript study AGENTS.md describes.
   event, gets what is left of the deadline of the part of the visit that makes it: the load,
   the work after it (captures, checks, scripts), each `--timeout` long, or a step with its own
   limit; while kit sets up a fresh tab, before its page opens, 10 seconds. A call gets at least
-  `--timeout` held between 5 and 10 seconds, plus 1 second, so a page whose renderer hangs
-  costs a command little more than its `--timeout`. A call that runs out fails: with `the call
+  `--timeout`, and no less than 5 seconds, plus 1 second, so a page whose renderer hangs costs
+  a command little more than its `--timeout`, or twice it when the hang comes after work that
+  overran its deadline. A call that runs out fails: with `the call
   did not finish in Ns, though the page still answers` when the page answers a trivial script
   within 1 more second, and otherwise with `the page stopped answering: no answer in Ns`, which
-  every later call to that tab repeats at once.
+  every later call to that tab repeats at once. After a call that ran out on a page that still
+  answers, kit undoes what it may have left (keys and the mouse button let go, a touch lifted,
+  request interception turned off). Each of those calls gets up to `--timeout`, and no less
+  than 5 seconds, plus 1 second again, and 1 more second for the trivial script when it runs
+  out; turning WebKit's interception back off gets a fixed 10 seconds, and taking back a
+  script WebKit added to only some of its targets 2 seconds.
 - Idle shutdown: a command holds a shared flock on `<state>/browser/<hash>/use.lock` while it
   is connected and sets the file's time when it lets go. The keeper checks every second; when
   nobody holds that lock or `launch.lock` and the file's time is `KIT_BROWSER_IDLE` seconds

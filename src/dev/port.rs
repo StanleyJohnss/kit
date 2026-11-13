@@ -12,8 +12,8 @@ use serde::Serialize;
 
 use crate::listen::{self, Listener};
 use crate::output::print_json;
-use crate::process;
-use crate::project::repo_top;
+use crate::process::{self, group};
+use crate::project::{git_here, repo_top};
 
 /// How long a stop waits after SIGTERM before SIGKILL, and after SIGKILL before it gives up.
 const TERM: Duration = Duration::from_secs(5);
@@ -42,6 +42,10 @@ const FORWARDERS: [&str; 14] = [
     "conmon",
 ];
 
+/// A listener whose pid kit may not read.
+const OTHER_UID: &str = "a process of another uid (another user's, or a rootless container's \
+                         under a subordinate uid: docker ps or podman ps names it)";
+
 pub struct Request<'a> {
     pub port: u16,
     /// Also stop a listener that runs in another worktree.
@@ -58,7 +62,8 @@ struct Stopped {
     pid: i32,
     command: Option<String>,
     folder: Option<PathBuf>,
-    /// The processes that ended.
+    /// How many processes ran in what kit stopped, the group or the listener and its
+    /// descendants, when the stop began.
     stopped: usize,
     /// `kit dev NAME` for a dev server of kit.
     kit: Option<String>,
@@ -75,17 +80,22 @@ struct Held {
 
 /// Who gets the signals.
 struct Scope {
-    /// The whole group, or None for the listener and its descendants.
+    /// The whole group, or None for the listener and its descendants. A group's id is its
+    /// leader's pid, which the system hands out again only once no process is in the group.
     group: Option<i32>,
-    set: BTreeSet<i32>,
+    /// The listener's pids and the descendants seen so far, each with its start time: a pid
+    /// that ended and came back as another process is no member.
+    set: BTreeMap<i32, Option<u64>>,
 }
 
-/// A process from the table: pid, parent, group and whether it ended but is not yet reaped.
+/// A process from the table: pid, parent, group, start time and whether it ended but is not
+/// yet reaped.
 #[derive(Clone, Copy)]
 struct Entry {
     pid: i32,
     parent: i32,
     group: i32,
+    started: Option<u64>,
     zombie: bool,
 }
 
@@ -106,10 +116,7 @@ pub fn run(
         bail!("nothing listens on port {port} on loopback (kit dev ls --all lists the listeners)");
     }
     if let Some(listener) = listeners.iter().find(|listener| listener.pids.is_empty()) {
-        bail!(
-            "port {port} ({}) is held by another user's process, which kit may not stop",
-            listener.address
-        );
+        bail!("port {port} ({}) is held by {OTHER_UID}, which kit may not stop", listener.address);
     }
     let lineage = process::lineage();
     let mine: BTreeSet<i32> = lineage.iter().map(|&pid| group(pid)).filter(|&g| g > 1).collect();
@@ -139,6 +146,9 @@ pub fn run(
 
     // Everything is checked before the first signal.
     let programs = programs(&all);
+    // `outermost` runs git, so it runs once, and only when a folder is to be compared.
+    let home_cell = std::cell::OnceCell::new();
+    let home = || home_cell.get_or_init(|| request.here.map(outermost)).as_deref();
     for held in groups.values() {
         let pid = *held.pids.first().expect("a group holds a pid");
         for &member in &held.pids {
@@ -150,7 +160,7 @@ pub fn run(
             bail!("port {port} is held by pid {pid}, which runs this kit; kit does not stop it");
         }
         let folder = held.folder.as_deref();
-        if !request.force && another(folder, request.here) {
+        if !request.force && another(folder, home) {
             let command = held.command.as_deref().unwrap_or("-");
             let folder = folder.map_or("-".into(), |folder| folder.display().to_string());
             let than = match request.here {
@@ -168,12 +178,18 @@ pub fn run(
     let table = table();
     let mut results = Vec::new();
     let mut failure = None;
+    // Whether kit stopped anything but the whole group of a dev server its pidfiles register,
+    // which a supervisor may start again; a dev server's keeper starts nothing again, but a
+    // server stopped in its descendants only (its group holds kit's shell) gets the look.
+    let mut look = false;
     for (group, held) in groups {
         let key = servers.get(&group);
         let whole = group > 1 && !mine.contains(&group);
         let pids = held.pids;
-        let mut scope = Scope { group: whole.then_some(group), set: pids.clone() };
-        let before = scope.live(&table).len();
+        let mut scope = Scope::new(whole.then_some(group), &pids);
+        let live = scope.live(&table);
+        let before = live.len();
+        look |= !(whole && key.is_some());
         let ended = match key {
             // Only a group that kit's shell is not in is a server's own.
             Some(key) if whole => stop_server(key),
@@ -189,7 +205,7 @@ pub fn run(
             command: held.command,
             folder: held.folder,
             stopped: before,
-            kit: key.filter(|_| whole).map(|key| format!("kit dev {}", name_of(key))),
+            kit: key.filter(|_| whole).map(|key| format!("kit dev {}", super::name_of(key))),
             descendants_only: !whole,
         };
         if !request.json {
@@ -197,9 +213,9 @@ pub fn run(
         }
         results.push(result);
     }
-    if failure.is_none() {
-        // A supervisor (nodemon, npm, cargo watch, a service manager) may start the server again.
-        failure = listens_again(port, request.here, &relist).err();
+    // A supervisor (nodemon, npm, cargo watch, a service manager) may start the server again.
+    if failure.is_none() && look {
+        failure = listens_again(port, home, &relist).err();
     }
     if request.json {
         match &failure {
@@ -219,9 +235,9 @@ struct Failed<'a> {
 
 /// An error naming the listener, its folder and its parent when anything listens on `port` again
 /// within `AGAIN`; it does not say whether that is a restart or another process.
-fn listens_again(
+fn listens_again<'a>(
     port: u16,
-    here: Option<&Path>,
+    home: impl Fn() -> Option<&'a Path>,
     relist: &impl Fn() -> Result<Vec<Listener>>,
 ) -> Result<()> {
     let until = Instant::now() + AGAIN;
@@ -229,12 +245,12 @@ fn listens_again(
         let again = relist()?.into_iter().find(|listener| listener.port == port);
         if let Some(listener) = again {
             let Some(pid) = listener.pid else {
-                bail!("port {port} listens again: another user's process");
+                bail!("port {port} listens again: {OTHER_UID}");
             };
             let command = listener.command.as_deref().unwrap_or("-");
             let folder = listener.worktree.as_deref();
             let in_folder = folder.map_or(String::new(), |folder| {
-                let owner = if another(Some(folder), here) { " (another worktree's)" } else { "" };
+                let owner = if another(Some(folder), &home) { " (another worktree's)" } else { "" };
                 format!(" in {}{owner}", folder.display())
             });
             let parent = table().iter().find(|entry| entry.pid == pid).map(|entry| entry.parent);
@@ -261,38 +277,53 @@ fn line(result: &Stopped) -> String {
         line.push_str(&format!(" in {}", folder.display()));
     }
     let many = if result.stopped == 1 { "process" } else { "processes" };
-    line.push_str(&format!(": stopped {} {many}", result.stopped));
+    let what =
+        if result.descendants_only { "the listener and its descendants" } else { "its group" };
+    line.push_str(&format!(": stopped {what}, {} {many}", result.stopped));
     if let Some(kit) = &result.kit {
         line.push_str(&format!(" ({kit})"));
     }
     if result.descendants_only {
-        line.push_str(" (its group holds the shell that runs kit, which stays)");
+        line.push_str(" (the group holds the shell that runs kit, which stays)");
     }
     line
 }
 
-/// The server name of a pidfile name `dev-<root hash>-NAME`; the hash is 16 hex digits.
-fn name_of(key: &str) -> &str {
-    key.get(super::PREFIX.len() + 17..).unwrap_or(key)
-}
-
 /// Whether `cwd` (the listener's `worktree`) is in a git worktree other than `here`, the
-/// current project's repository root. A directory outside any git tree, or one that was removed, is in none; with no current
-/// project every git tree is another.
-fn another(cwd: Option<&Path>, here: Option<&Path>) -> bool {
+/// current project's repository root; a git submodule counts as the worktree it lies in. A
+/// directory outside any git tree, or one that was removed, is in none; with no current
+/// project every git tree is another. `home` gives `outermost` of the current project's root,
+/// asked only when `cwd` is in a git tree.
+fn another<'a>(cwd: Option<&Path>, home: impl FnOnce() -> Option<&'a Path>) -> bool {
     let Some(cwd) = cwd else { return false };
     if cwd.to_str().is_some_and(|cwd| cwd.ends_with(" (deleted)")) && !cwd.exists() {
         return false;
     }
     let Some(top) = repo_top(cwd) else { return false };
-    let canonical = |path: &Path| path.canonicalize().unwrap_or_else(|_| path.to_owned());
-    here.is_none_or(|here| canonical(top) != canonical(here))
+    let Some(home) = home() else { return true };
+    outermost(top) != home
 }
 
-/// The process group of `pid`, or -1 when it is gone.
-fn group(pid: i32) -> i32 {
-    // SAFETY: getpgid has no preconditions.
-    unsafe { libc::getpgid(pid) }
+/// The worktree root `top`, canonical, or the outermost superproject of the submodule it is;
+/// git answers nothing outside a submodule. Git runs without the repository variables kit
+/// inherited (`project::git_here`), which would point every folder at one repository.
+fn outermost(top: &Path) -> PathBuf {
+    let canonical = |path: &Path| path.canonicalize().unwrap_or_else(|_| path.to_owned());
+    let superproject = |dir: &Path| {
+        let mut git = git_here(dir);
+        git.args(["rev-parse", "--show-superproject-working-tree"]);
+        let output = git.output().ok().filter(|output| output.status.success())?;
+        let text = String::from_utf8(output.stdout).ok()?.trim().to_owned();
+        (!text.is_empty()).then_some(text)
+    };
+    let mut top = canonical(top);
+    for _ in 0..8 {
+        match superproject(&top) {
+            Some(text) => top = canonical(Path::new(&text)),
+            None => break,
+        }
+    }
+    top
 }
 
 /// The file names `pids` run under: the executable's and `argv[0]`'s on Linux (`/proc/PID/exe`
@@ -316,17 +347,23 @@ fn programs(pids: &[i32]) -> BTreeMap<i32, Vec<String>> {
     found
 }
 
-/// Unverified on a Mac.
+/// ps's `comm`, the last column, so a path with spaces stays whole. Unverified on a Mac.
 #[cfg(target_os = "macos")]
 fn programs(pids: &[i32]) -> BTreeMap<i32, Vec<String>> {
-    let listed = process::listing(process::user()).unwrap_or_default();
-    let listed = listed.into_iter().filter(|listed| pids.contains(&listed.pid));
-    let first = |command: Vec<u8>| {
-        let command = String::from_utf8_lossy(&command).into_owned();
-        let first = command.split_whitespace().next().unwrap_or_default();
-        first.rsplit('/').next().unwrap_or_default().to_owned()
-    };
-    listed.map(|listed| (listed.pid, vec![first(listed.command)])).collect()
+    let list: Vec<String> = pids.iter().map(i32::to_string).collect();
+    let mut found = BTreeMap::new();
+    if list.is_empty() {
+        return found;
+    }
+    let output = Command::new("ps").args(["-o", "pid=,comm=", "-p", &list.join(",")]).output();
+    let Ok(output) = output else { return found };
+    for line in String::from_utf8_lossy(&output.stdout).lines() {
+        let Some((pid, path)) = line.trim_start().split_once(' ') else { continue };
+        let Ok(pid) = pid.parse() else { continue };
+        let name = path.trim().rsplit('/').next().unwrap_or_default().to_owned();
+        found.insert(pid, vec![name]);
+    }
+    found
 }
 
 /// The file name of the container port forwarder that a process is, when either of its `names`
@@ -368,6 +405,16 @@ fn held_by_forwarder(port: u16, pid: i32, helper: &str) -> String {
 }
 
 impl Scope {
+    fn new(group: Option<i32>, pids: &BTreeSet<i32>) -> Scope {
+        let set = pids.iter().map(|&pid| (pid, process::start_time(pid))).collect();
+        Scope { group, set }
+    }
+
+    /// Whether `entry` is a member, the process kit saw under its pid.
+    fn member(&self, entry: &Entry) -> bool {
+        entry.started.is_some() && self.set.get(&entry.pid).copied().flatten() == entry.started
+    }
+
     /// The members that run: the group's processes, or the listener's pids with every
     /// descendant seen so far; a zombie has ended.
     fn live(&mut self, table: &[Entry]) -> Vec<i32> {
@@ -377,17 +424,25 @@ impl Scope {
                 members.map(|entry| entry.pid).collect()
             }
             None => {
+                let by_pid: BTreeMap<i32, &Entry> =
+                    table.iter().map(|entry| (entry.pid, entry)).collect();
+                // A pid that came back as a new child of a member is added with its new start.
                 loop {
-                    let before = self.set.len();
-                    let children = table.iter().filter(|entry| self.set.contains(&entry.parent));
-                    let children: Vec<i32> = children.map(|entry| entry.pid).collect();
-                    self.set.extend(children);
-                    if self.set.len() == before {
+                    let parent = |entry: &Entry| by_pid.get(&entry.parent).copied();
+                    let new = table.iter().filter(|entry| {
+                        entry.started.is_some()
+                            && !self.member(entry)
+                            && parent(entry).is_some_and(|parent| self.member(parent))
+                    });
+                    let children: Vec<(i32, Option<u64>)> =
+                        new.map(|entry| (entry.pid, entry.started)).collect();
+                    if children.is_empty() {
                         break;
                     }
+                    self.set.extend(children);
                 }
-                let alive = table.iter().filter(|entry| !entry.zombie);
-                alive.map(|entry| entry.pid).filter(|pid| self.set.contains(pid)).collect()
+                let alive = table.iter().filter(|entry| !entry.zombie && self.member(entry));
+                alive.map(|entry| entry.pid).collect()
             }
         }
     }
@@ -427,23 +482,14 @@ impl Scope {
 /// Every process of the machine with its parent and group, from `/proc/PID/stat`.
 #[cfg(target_os = "linux")]
 fn table() -> Vec<Entry> {
-    let Ok(dir) = std::fs::read_dir("/proc") else { return Vec::new() };
-    let mut table = Vec::new();
-    for entry in dir.flatten() {
-        let Some(pid) = entry.file_name().to_str().and_then(|name| name.parse::<i32>().ok()) else {
-            continue;
-        };
-        let Ok(text) = std::fs::read_to_string(entry.path().join("stat")) else { continue };
-        // The command name in parentheses may hold spaces and parentheses.
-        let Some((_, rest)) = text.rsplit_once(')') else { continue };
-        let mut fields = rest.split_whitespace();
-        let (state, parent, group) = (fields.next(), fields.next(), fields.next());
-        let numbers = (parent.and_then(|n| n.parse().ok()), group.and_then(|n| n.parse().ok()));
-        if let (Some(parent), Some(group)) = numbers {
-            table.push(Entry { pid, parent, group, zombie: state == Some("Z") });
-        }
-    }
-    table
+    let entry = |(pid, stat): (i32, process::Stat)| Entry {
+        pid,
+        parent: stat.parent,
+        group: stat.group,
+        started: Some(stat.started),
+        zombie: stat.zombie,
+    };
+    process::stats().into_iter().map(entry).collect()
 }
 
 /// Every process of the machine from ps. Unverified on a Mac.
@@ -458,7 +504,8 @@ fn table() -> Vec<Entry> {
         let number = |at: usize| fields.get(at).and_then(|field| field.parse::<i32>().ok());
         if let (Some(pid), Some(parent), Some(group)) = (number(0), number(1), number(2)) {
             let zombie = fields.get(3).is_some_and(|state| state.starts_with('Z'));
-            table.push(Entry { pid, parent, group, zombie });
+            let started = process::start_time(pid);
+            table.push(Entry { pid, parent, group, started, zombie });
         }
     }
     table

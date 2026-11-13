@@ -362,28 +362,36 @@ files from a host to here and writes nothing on the host, so auto mode can take 
   that matches nothing fails with the host's `No such file or directory`. A socket, a pipe or
   another file that is neither a regular file nor a directory fails. A link named by REMOTE is
   followed; inside a directory links are left out, and so are empty directories. A word
-  without glob characters under a directory the ssh user cannot search fails with `Permission
-  denied` and the `--sudo` hint, not `No such file or directory`.
+  without glob characters under a directory the ssh user cannot search, or a glob in a
+  directory the user may search but not read (mode 0711), fails with `Permission denied` and
+  the `--sudo` hint, not `No such file or directory`.
 - One ssh call (`ssh -o BatchMode=yes -T`) runs a POSIX sh script that kit builds and quotes,
   with `LC_MESSAGES=C` (and an `LC_ALL` moved to `LC_CTYPE`, so globs over multibyte names
   keep working) so kit reads the host's messages whatever its locale. The script expands the
-  words and walks the directories with `find`, writes nothing, and streams the answer: first
-  a listing of the files with their sizes (NUL-ended records, so a name with a space, quote or
-  newline comes through), then every file as a frame: a header line `f PATHLEN SIZE MODE`, the
-  PATHLEN bytes of the path, exactly SIZE bytes of content and a line with the SHA-256 the host
-  computed after sending. Every length is declared, so the stream cannot slip out of step: a
-  file that changes size while it is sent is cut or padded with zeros to SIZE, and its trailer
-  hash then differs from the hash of what kit received. kit writes each file to a temporary
-  file `.kit-PID-N.tmp` in the target's directory (in the nearest directory that exists, when
-  the target's is new) while it arrives, hashes what it received, and renames the file into
-  place, making its directories then, only when the hash is the host's trailer: a skipped file
-  leaves no empty directories. A file that
+  words and walks the directories with `find`, writes nothing, and prints a listing of the
+  files with their sizes (NUL-ended records, so a name with a space, quote or newline comes
+  through). kit answers on ssh's stdin with each file it wants once, and the SHA-256 of its
+  local copy when it has one; `xargs -0` hands them to the script, which sends each file as a
+  frame: a header line `f PATHLEN SIZE MODE`, the PATHLEN bytes of the path, exactly SIZE bytes
+  of content and a line with the file's SHA-256. A file whose hash matches kit's is not sent:
+  the host hashes it first and sends only `u` and the path. Otherwise the host hashes the file
+  after sending it, or, when kit has a copy, before (it has hashed it already). Every length is
+  declared, so the stream cannot slip out of step: a file that changes size while it is sent is
+  cut or padded with zeros to SIZE, and its trailer hash then differs from the hash of what kit
+  received. A sent file is read twice on the host, since the second read is what catches a
+  change during the send. kit writes each file to a temporary file `.kit-PID-N.tmp` in the
+  nearest directory of the target that exists inside `--out` (or `ssh/ALIAS/`, or the parent of
+  an `--out` file), making that directory when none is, while it arrives; hashes what it
+  received, and renames the file into place, making its directories then, only when the hash is
+  the host's trailer: a skipped file leaves no empty directories below it. A directory kit
+  cannot make fails each file below it with that first error, without another try. A file that
   changed while it was sent is not installed: for a file REMOTE names that is an error
   (`changed while copied; PATH is as it was`, exit 1 at the end of the run), for one a glob
   or a directory found a `warning:` line (`skipped, it changed while copied`), as for one that
-  vanished between the listing and its frame. A file REMOTE names that is gone, or that the
-  user may not read, fails the run at its end (exit 1); a planned file the stream ended without
-  a frame for is handled as gone; the other files still arrive and land.
+  vanished between the listing and its frame. A file REMOTE names that is gone, that is no
+  regular file any more (`not a regular file now`), or that the user may not read, fails the
+  run at its end (exit 1); a planned file the stream ended without a frame for is handled as
+  gone; the other files still arrive and land.
   A stream cut short (the connection closed, or the timeout) fails with `the stream was cut
   short in …`; the temporary file goes, also on a signal, and the files that already landed
   stay and are listed. The ssh has a pidfile and the sweep of an ssh a killed kit left, as an
@@ -400,11 +408,14 @@ files from a host to here and writes nothing on the host, so auto mode can take 
   means a directory, however many files it matches. Without `--out` kit writes nothing under
   git. Two files for one local path, such as `/a/x.log` and `/b/x.log`, and a file and a
   directory for one place exit 2 before anything is copied; the same file named twice is
-  copied once; the same file named for two places (`/etc/nginx/nginx.conf /etc/nginx`) lands
-  at both from the first copy the host sends. On a Mac places are compared without regard to case, so `README` and `readme`
+  copied once; the same file named for two places (`/etc/nginx/nginx.conf /etc/nginx`) is
+  sent once and lands at both. On a Mac places are compared without regard to case, so `README` and `readme`
   of one host directory exit 2 too: on that file system they are one file.
-- A local file with the host's content stays and is reported `unchanged` (kit compares after
-  the content has arrived; the host sends every file). Another content replaces the file whole,
+- A local file with the host's content stays and is reported `unchanged` (the host compares
+  it with kit's hash and does not send it). A local file whose size or mtime changed between
+  kit's hash and the host's answer is fetched whole by a second ssh call, within the same
+  `--timeout`; a local file kit cannot read gets no hash, and fails alone when kit cannot
+  read it to replace it either. Another content replaces the file whole,
   which keeps its permissions; a new file gets the host's mode without setuid and setgid and with owner read
   and write added, so a root-only file of mode 000 or 200 stays readable here (owner and times
   are not copied, so a file that is private on the host is private here).
@@ -415,24 +426,32 @@ files from a host to here and writes nothing on the host, so auto mode can take 
   covers each directory's tree, not files named or matched one by one.
 - `--sudo` runs the script through `sudo -n -- sh -c …`, as `ssh put --sudo` does, with the
   same `HOST: sudo needs a password (sudo -n)` exit 1. Without it, a file the user may not
-  read fails with the host's `Permission denied` and a hint to use `--sudo`. A directory with
+  read fails with the host's `Permission denied` and a hint to use `--sudo`, alone, also when
+  a directory holds it and the host has no `stat`. A directory with
   an entry the user cannot list fails the listing, nothing is copied.
 - One line per file, as `put` prints them, when the file lands, the paths as the host and
   kit's output directory have them (a name with a control character is quoted with escapes).
   A file that fails (gone, unreadable, changed) does not stop the others; the run exits 1 at
   its end with the first error, and prints the others on stderr. A listing error, a refusal or
   a local error (a destination that is no regular file, a full disk) stops it at once. When ssh
-  exits 255, kit prints ssh's own error lines before `no connection or login`. `--json` prints
+  exits 255, kit prints ssh's own error lines before `no connection or login`, also when the
+  stream broke off in a way kit could not read; an error of kit's own (a refusal, a local
+  error) is reported as itself. `--json` prints
   an array of `host`, `remote`, `local` (absolute, also for a relative `--out`), `result`
   (`new`, `written`, `unchanged`), `bytes`, `was_bytes` (the size of the file replaced),
   `sha256` and `seconds`, with the files done before a failure, and an entry of `host`,
   `remote`, `local` (absolute, left out when no place is known), `result` `failed` and `errors`
-  (ssh's lines after a 255, or the reason for one file) for a failure. `--timeout` (60)
+  (ssh's lines after a 255, or the reason for one file) for a failure; each planned file a
+  failed call left unwritten gets such an entry with the call's error, and every failure of a
+  file prints on stderr before the call's error. `--timeout` (60)
   bounds the whole run, the transfer included, as `put` bounds its call: on a timeout kit
   kills ssh's group, prints the files that landed, and exits 1 with `raise --timeout for a
   large copy` (an error of kit's own that stops ssh, such as a refusal, is reported as itself,
   not as a timeout); a signal does the same and exits 128 + N. The host needs a POSIX sh, `find`,
-  `head -c`, `wc -c`, `stat` (`-c` or `-f`) and `sha256sum` or `shasum` (with neither, the run exits 3 naming both); GNU, BusyBox and macOS
+  `grep`, `head -c`, `xargs -0` and `sha256sum` or `shasum`: a host that lacks `xargs`, its
+  `-0` or both hashers stops the script with a line and exit code of kit's own, and kit exits 3
+  with that line (any other exit of the host is a plain failure, exit 1). `stat` takes `-c` or
+  `-f`; with neither the size comes from `wc -c` and a new file gets mode 644. GNU, BusyBox and macOS
   tools do, and `put` needs a POSIX sh only.
 
 ```

@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use anyhow::Result;
 use serde::Serialize;
 
-use crate::process;
+use crate::process::{self, group};
 use crate::project::repo_top;
 use crate::slot::{self, now};
 use crate::slots::{Process, Table};
@@ -17,7 +17,8 @@ use crate::slots::{Process, Table};
 pub struct Listener {
     pub port: u16,
     pub address: IpAddr,
-    /// None for a socket of another user's process, whose descriptors kit may not read.
+    /// None for a socket of a process of another uid, whose descriptors kit may not read:
+    /// another user's, or a rootless container's under a subordinate uid.
     pub pid: Option<i32>,
     /// Every pid that holds the socket, such as the workers that share it; empty for another
     /// user's. `dev stop --port` stops them by their groups.
@@ -39,13 +40,17 @@ struct Socket {
     pids: Vec<i32>,
 }
 
-/// The listeners on 127.0.0.0/8, ::1 and the wildcard addresses, by port and address. `dev`
-/// maps the process groups of the dev servers to their names.
-pub fn listeners(dev: &BTreeMap<i32, String>) -> Result<Vec<Listener>> {
-    let mut sockets = sockets()?;
+/// The listeners on 127.0.0.0/8, ::1 and the wildcard addresses, by port and address, only
+/// those on `port` when it is given. `dev` maps the process groups of the dev servers to their
+/// names.
+pub fn listeners(dev: &BTreeMap<i32, String>, port: Option<u16>) -> Result<Vec<Listener>> {
+    let mut sockets = sockets(port)?;
     // `::ffff:127.0.0.1` is 127.0.0.1.
     sockets.iter_mut().for_each(|socket| socket.address = socket.address.to_canonical());
     sockets.retain(|socket| socket.address.is_loopback() || socket.address.is_unspecified());
+    if sockets.is_empty() {
+        return Ok(Vec::new());
+    }
     sockets.sort_by_key(|socket| (socket.port, socket.address));
     // Sockets that share a port and address through SO_REUSEPORT make one listener.
     sockets.dedup_by(|next, kept| {
@@ -100,12 +105,6 @@ pub fn listeners(dev: &BTreeMap<i32, String>) -> Result<Vec<Listener>> {
     Ok(listeners.collect())
 }
 
-/// The process group of `pid`, or -1 when it is gone.
-fn group(pid: i32) -> i32 {
-    // SAFETY: getpgid has no preconditions.
-    unsafe { libc::getpgid(pid) }
-}
-
 /// The process groups of kit's processes from their pidfiles: the dev servers of `dev` as
 /// `kit dev NAME`, and the other running ones by the kind their pidfile's name starts with,
 /// such as `kit browser`, `kit test` or `kit run`.
@@ -152,10 +151,11 @@ pub fn worktree(cwd: &Path) -> PathBuf {
     repo_top(cwd).unwrap_or(cwd).to_owned()
 }
 
-/// The listening TCP sockets from `/proc/net/tcp` and `tcp6` (state 0A), with the pids of kit's
-/// user whose descriptors hold them: `/proc/PID/fd/N` links to `socket:[INODE]`.
+/// The listening TCP sockets from `/proc/net/tcp` and `tcp6` (state 0A), only those on `port`
+/// when it is given, with the pids of kit's user whose descriptors hold them:
+/// `/proc/PID/fd/N` links to `socket:[INODE]`. Without a socket kit reads no descriptors.
 #[cfg(target_os = "linux")]
-fn sockets() -> Result<Vec<Socket>> {
+fn sockets(port: Option<u16>) -> Result<Vec<Socket>> {
     use anyhow::Context;
     use std::fs;
 
@@ -163,7 +163,11 @@ fn sockets() -> Result<Vec<Socket>> {
     for table in ["/proc/net/tcp", "/proc/net/tcp6"] {
         // A kernel without IPv6 has no tcp6.
         let Ok(text) = fs::read_to_string(table) else { continue };
-        found.extend(text.lines().skip(1).filter_map(parse_tcp));
+        let parsed = text.lines().skip(1).filter_map(parse_tcp);
+        found.extend(parsed.filter(|(_, socket)| port.is_none_or(|port| socket.port == port)));
+    }
+    if found.is_empty() {
+        return Ok(Vec::new());
     }
     let mut owners: BTreeMap<u64, Vec<i32>> =
         found.iter().map(|(inode, _)| (*inode, Vec::new())).collect();
@@ -223,16 +227,17 @@ pub fn described(pids: &[i32]) -> BTreeMap<i32, Process> {
     pids.iter().map(|&pid| (pid, crate::slots::process(pid))).collect()
 }
 
-/// The listening TCP sockets from lsof, which shows a user only their own processes' sockets.
-/// Unverified on a Mac.
+/// The listening TCP sockets from lsof, which shows a user only their own processes' sockets;
+/// only those on `port` when it is given. Unverified on a Mac.
 #[cfg(target_os = "macos")]
-fn sockets() -> Result<Vec<Socket>> {
+fn sockets(port: Option<u16>) -> Result<Vec<Socket>> {
     use std::net::{Ipv4Addr, Ipv6Addr};
 
     crate::dev::need("lsof")?;
     // `p` starts a process, `t` is IPv4 or IPv6, `n` the address: `127.0.0.1:4321`,
     // `[::1]:4321` or `*:4321`.
-    let text = lsof(&["-nP", "-iTCP", "-sTCP:LISTEN", "-Fptn"])?;
+    let tcp = port.map_or("-iTCP".to_owned(), |port| format!("-iTCP:{port}"));
+    let text = lsof(&["-nP", &tcp, "-sTCP:LISTEN", "-Fptn"])?;
     let mut sockets = Vec::new();
     let (mut pid, mut v6) = (0, false);
     for line in text.lines() {

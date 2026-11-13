@@ -679,8 +679,9 @@ fn browse(
     let check = |launch: Launch<'_>, engine: Engine, audit: bool, tabs: &Tabs| {
         page::run(launch, async |browser| {
             let count = urls.len() * widths.len();
-            // The pages that failed at a width: their views that start later load nothing.
-            let failed: Vec<Cell<bool>> = urls.iter().map(|_| Cell::new(false)).collect();
+            // The first width at which each page failed, if any: its views of later widths load
+            // nothing, and those under way stop.
+            let failed: Vec<Cell<usize>> = urls.iter().map(|_| Cell::new(usize::MAX)).collect();
             let fold =
                 RefCell::new(Fold { seen: (0..count).map(|_| None).collect(), ..<_>::default() });
             // Wakes the views that wait for the fold to reach their page's earlier phone widths.
@@ -688,16 +689,22 @@ fn browse(
             let results = views::run(tabs, count, async |index, waited| {
                 let (at, nth) = (index / widths.len(), index % widths.len());
                 // A width after the page's error loads nothing, and the fold passes it by.
-                if failed[at].get() {
+                if failed[at].get() < nth {
                     return Ok(());
                 }
+                // A view under way when an earlier width of its page fails, or when a mistake of
+                // the run stops the fold, stops there and closes its tab; the fold drops what it
+                // gives.
+                let stop = async || {
+                    page::when(&folded, || failed[at].get() < nth || fold.borrow().stopped).await
+                };
                 let seen = {
                     let width = widths[nth];
                     let phone = width < browser::PHONE;
                     let view = View::new(width, 900, None, phone, false);
                     let hatch = hatch.as_deref().map(|body| self::hatch(body, view));
                     let load = load(&urls[at], audit);
-                    let visit = page::visit(browser, &load, view, async |page| {
+                    let visit = page::visit_until(browser, &load, view, stop, async |page| {
                         let started = Instant::now();
                         let checked = checked(evaluate(page, script.clone()).await?)?;
                         let overflow = probe::overflow(page).await?;
@@ -747,7 +754,9 @@ fn browse(
                             Seen::Loaded(Box::new(visit), Took { width, engine, timings })
                         }
                         Err(error) => {
-                            failed[at].set(failed[at].get() || !is_usage(&error));
+                            if !is_usage(&error) {
+                                failed[at].set(failed[at].get().min(nth));
+                            }
                             Seen::Failed(error)
                         }
                     }
@@ -758,7 +767,7 @@ fn browse(
                     if index >= fold.next {
                         fold.seen[index] = Some(seen);
                     }
-                    fold.drain(&urls, &widths, &live, &failed)
+                    fold.drain(&urls, &widths, &live)
                 };
                 folded.notify_waiters();
                 drained
@@ -848,13 +857,7 @@ impl Fold {
     /// Folds the views that ended, in order, up to the first still under way; the widths after
     /// a page's error need none. A mistake of the run that one view after the other would have
     /// met ends the run with it.
-    fn drain(
-        &mut self,
-        urls: &[Url],
-        widths: &[u32],
-        live: &[String],
-        failed: &[Cell<bool>],
-    ) -> Result<()> {
+    fn drain(&mut self, urls: &[Url], widths: &[u32], live: &[String]) -> Result<()> {
         while !self.stopped && self.next < self.seen.len() {
             let (at, nth) = (self.next / widths.len(), self.next % widths.len());
             let page = self.page.get_or_insert_with(|| Folding::new(&urls[at], live));
@@ -865,9 +868,6 @@ impl Fold {
                 if let Err(error) = page.add(widths[nth], seen) {
                     self.stopped = true;
                     return Err(error);
-                }
-                if page.ended {
-                    failed[at].set(true);
                 }
             }
             self.next += 1;

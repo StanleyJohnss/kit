@@ -13,7 +13,7 @@ use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command as Process, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::mpsc::{self, RecvTimeoutError};
+use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -2012,18 +2012,8 @@ impl Remote<'_> {
         let check = Arc::clone(check);
         let deadline = Instant::now() + timeout;
         thread::spawn(move || sender.send(check.until(deadline)));
-        loop {
-            match receiver.recv_timeout(POLL) {
-                Ok(seen) => return Ok(seen),
-                Err(RecvTimeoutError::Timeout) => {
-                    if let Some(signal) = self.interrupt() {
-                        // An answer that came with the signal still counts.
-                        return receiver.try_recv().map_err(|_| signal);
-                    }
-                }
-                Err(RecvTimeoutError::Disconnected) => return Ok(Err("the check failed".into())),
-            }
-        }
+        let seen = wait::answer(&receiver, POLL, || self.interrupt())?;
+        Ok(seen.unwrap_or_else(|| Err("the check failed".into())))
     }
 
     fn remove(&self, names: &[&str]) -> Result<()> {

@@ -166,7 +166,8 @@ removed old release 20261027T110312Z-0c9a7e1
    one call; when that call fails, kit warns that the output stays in `runs/ID.out`, `.after`
    and `.back-after` on the host until a later deploy, on stderr and in the log, and when kit
    stops following without it, its message names those files. Once the host is
-   ready, the health URL must answer with a 2xx status, asked every 200 ms until `--timeout`,
+   ready, the health URL must answer with a 2xx status, asked every 200 ms (from kit's own
+   machine every 25 ms in the first second) until `--timeout`,
    following redirects. Without `health_resolve`, kit asks it from its own machine through
    the proxy, as `kit wait` does; `health_cacert` (a PEM file, relative to the project root,
    under `~/` or absolute) then adds its CA certificates to the platform's, such as a
