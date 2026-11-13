@@ -2160,7 +2160,7 @@ fn remove_candidate_at(root: &Path, path: &Path, dir: &Path, cwd: &Path, stays: 
     steps
 }
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     /// A bare origin and a clone with the task `t1` in its worktree, pushed, with a file in
@@ -2172,9 +2172,19 @@ mod tests {
         head: String,
     }
 
-    fn run(dir: &Path, args: &[&str]) -> String {
+    /// git in `dir` with kit's identity, shielded from the user's and the system's config and
+    /// hooks and from GIT_* variables a caller set, such as GIT_DIR or GIT_INDEX_FILE in a hook.
+    pub(crate) fn run(dir: &Path, args: &[&str]) -> String {
         let identity = ["-c", "user.name=kit", "-c", "user.email=kit@localhost"];
-        let output = Process::new("git")
+        let mut git = Process::new("git");
+        for (name, _) in std::env::vars_os() {
+            if name.to_string_lossy().starts_with("GIT_") {
+                git.env_remove(name);
+            }
+        }
+        let output = git
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
             .args(identity)
             .args(["-c", "commit.gpgsign=false"])
             .args(args)

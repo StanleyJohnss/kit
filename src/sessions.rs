@@ -73,13 +73,7 @@ pub struct ShowArgs {
         conflicts_with = "tail")]
     entry: Option<u64>,
     /// Print only these parts [default: all].
-    #[arg(
-        long = "in",
-        value_enum,
-        value_delimiter = ',',
-        value_name = "PART",
-        conflicts_with = "entry"
-    )]
+    #[arg(long = "in", value_enum, value_delimiter = ',', value_name = "PART")]
     parts: Vec<Role>,
     /// List the session's subagents instead of its entries.
     #[arg(long, conflicts_with_all = ["tail", "from", "entry", "parts"])]
@@ -265,6 +259,12 @@ fn remote(
     }
 }
 
+/// A part's name as `--in` takes it: `prompts`, `commands`.
+fn part_name(role: &Role) -> String {
+    let value = clap::ValueEnum::to_possible_value(role);
+    value.map(|value| value.get_name().to_owned()).unwrap_or_default()
+}
+
 /// The arguments of the other machine's kit: the query as parsed here, with the scope.
 fn remote_words(json: bool, command: &Command, project: Option<&str>) -> Vec<String> {
     let mut words = Vec::new();
@@ -276,8 +276,7 @@ fn remote_words(json: bool, command: &Command, project: Option<&str>) -> Vec<Str
         words.extend(since.iter().map(|since| format!("--since={}", since.value)));
     };
     let parts = |words: &mut Vec<String>, parts: &[Role]| {
-        let names = parts.iter().filter_map(clap::ValueEnum::to_possible_value);
-        let names = names.map(|name| name.get_name().to_owned()).collect::<Vec<_>>();
+        let names = parts.iter().map(part_name).collect::<Vec<_>>();
         if !names.is_empty() {
             words.push(format!("--in={}", names.join(",")));
         }
@@ -1481,6 +1480,32 @@ fn show(ctx: &Ctx, args: ShowArgs) -> Result<()> {
         println!("{} subagents", subagents.len());
         return Ok(());
     }
+    // `--entry N` picks one entry, which `--in` keeps or leaves out, naming the part it is of.
+    if let Some(n) = args.entry {
+        let at = usize::try_from(n - 1).unwrap_or(usize::MAX);
+        let entry = entries
+            .get(at)
+            .ok_or_else(|| usage(format!("--entry {n}: the session has {total} entries")))?;
+        let kept = args.parts.is_empty() || args.parts.contains(&entry.role);
+        let shown = if kept { vec![entry] } else { vec![] };
+        let filtered = (!kept).then(|| part_name(&entry.role));
+        if ctx.json {
+            return print_json(&json!({
+                "session": session, "agent": agent, "project": project, "file": source.path,
+                "total": total, "entries": shown, "earlier": 0, "later": 0,
+                "filtered": filtered
+            }));
+        }
+        println!("{header}");
+        match filtered {
+            Some(part) => {
+                let names = args.parts.iter().map(part_name).collect::<Vec<_>>();
+                println!("entry {n} is of part {part}, not of --in {}", names.join(","));
+            }
+            None => print_entry(entry, true),
+        }
+        return Ok(());
+    }
     let picked =
         entries.iter().filter(|entry| args.parts.is_empty() || args.parts.contains(&entry.role));
     let picked = picked.collect::<Vec<_>>();
@@ -1496,20 +1521,8 @@ fn show(ctx: &Ctx, args: ShowArgs) -> Result<()> {
             (start, start.saturating_add(tail).min(picked.len()))
         }
     };
-    let shown = match args.entry {
-        Some(n) => {
-            let at = usize::try_from(n - 1).unwrap_or(usize::MAX);
-            let entry = entries
-                .get(at)
-                .ok_or_else(|| usage(format!("--entry {n}: the session has {total} entries")))?;
-            vec![entry]
-        }
-        None => picked[start..end].to_vec(),
-    };
-    let (earlier, later) = match args.entry {
-        Some(_) => (0, 0),
-        None => (start, picked.len() - end),
-    };
+    let shown = &picked[start..end];
+    let (earlier, later) = (start, picked.len() - end);
     if ctx.json {
         return print_json(&json!({
             "session": session, "agent": agent, "project": project, "file": source.path,
@@ -1517,8 +1530,8 @@ fn show(ctx: &Ctx, args: ShowArgs) -> Result<()> {
         }));
     }
     println!("{header}");
-    for entry in &shown {
-        print_entry(entry, args.entry.is_some());
+    for entry in shown {
+        print_entry(entry, false);
     }
     if earlier > 0 {
         println!("{earlier} earlier entries: --from {}", picked[start.saturating_sub(tail)].n);

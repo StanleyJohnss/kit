@@ -579,7 +579,7 @@ fn probe(
     let script = format!("{CD}exec {}", super::line(&words));
     let begin = Instant::now();
     let limit = end.saturating_duration_since(begin).max(Duration::from_secs(1));
-    let answer = ssh::sh(file, host, &[], &script, limit)?;
+    let answer = ssh::sh(file, host, &[], script.as_bytes(), ssh::Pidfile::Skip, limit)?;
     let took = begin.elapsed();
     let Some(answer) = answer else {
         bail!("{label}: {host} did not answer within {timeout}s, before the SQL ran");

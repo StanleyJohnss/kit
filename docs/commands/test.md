@@ -359,9 +359,13 @@ e2e ok 95.4s runtime/kit/test/20261029-200418/e2e.log
   to `<state>/test/runs-<hash>.jsonl`, keyed by the repository's common git directory, so
   every worktree on the machine writes to one file, under a flock: `time` (UTC), `machine`,
   `project` (the sub-project's folder below the worktree root, empty at the top), the full
-  `head` SHA, `tree` (`clean`, or
+  `head` SHA (the commit HEAD moved to while the stages ran when that commit left the code as
+  it was, as when the tested files are committed during the run, so `kit pr merge` and
+  `--plan` count the run for it), `tree` (`clean`, or
   `dirty` with the start of `code`, or
-  `dirty, changed during the run` when HEAD or the files moved while the stages ran), `code`
+  `dirty, changed during the run` when the files changed while the stages ran, or when git
+  could not hash the tree after them, unless it could not before them either and HEAD did not
+  move), `code`
   (the git tree of the same code, above; left out for a tree that changed during the run), the
   `selection` (`pick`: `changed`, `all`, `rerun-failed`, `stage` or `unaffected`, `profile`,
   `base`), `required` (the

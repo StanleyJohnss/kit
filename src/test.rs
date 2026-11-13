@@ -207,9 +207,7 @@ impl Stage {
     /// `command` with `fill` applied to the stage's own text only: the targets go in after it,
     /// as given, so a `{port}` in a target stays as it is.
     fn command_with(&self, fill: impl Fn(&str) -> String) -> String {
-        let slot =
-            self.targets.as_deref().and_then(|targets| Some((targets, targets_slot(targets)?)));
-        let Some((targets, (at, flag))) = slot.filter(|_| !self.picked.is_empty()) else {
+        let Some((before, after, flag)) = self.around() else {
             return fill(&self.command);
         };
         let words: Vec<String> = self
@@ -220,19 +218,25 @@ impl Stage {
                 None => word(target),
             })
             .collect();
-        let (before, after) = (fill(&targets[..at.start]), fill(&targets[at.end..]));
-        format!("{before}{}{after}", words.join(" "))
+        format!("{}{}{}", fill(before), words.join(" "), fill(after))
     }
 
     /// Whether the stage takes a port: `{port}` in the stage's text of the command it runs,
     /// its targets left out, or in an env value.
     fn uses_port(&self) -> bool {
-        let found = std::cell::Cell::new(false);
-        self.command_with(|text| {
-            found.set(found.get() || text.contains(PORT));
-            String::new()
-        });
-        found.get() || self.env.values().any(|value| value.contains(PORT))
+        let own = match self.around() {
+            Some((before, after, _)) => before.contains(PORT) || after.contains(PORT),
+            None => self.command.contains(PORT),
+        };
+        own || self.env.values().any(|value| value.contains(PORT))
+    }
+
+    /// When this run puts targets in the `targets` command: its text before and after them,
+    /// and the FLAG of `{targets FLAG}`.
+    fn around(&self) -> Option<(&str, &str, Option<&str>)> {
+        let targets = self.targets.as_deref().filter(|_| !self.picked.is_empty())?;
+        let (at, flag) = targets_slot(targets)?;
+        Some((&targets[..at.start], &targets[at.end..], flag))
     }
 
     /// A reason the stage's own settings are wrong.
@@ -619,7 +623,7 @@ pub fn run(ctx: &Ctx, mut args: Args) -> Result<()> {
         let head = git(root, &["rev-parse", "HEAD"])?.trim().to_owned();
         let tree = git(root, &["rev-parse", &format!("{head}^{{tree}}")]);
         let code = tree.ok().map(|tree| tree.trim().to_owned());
-        before = Some(checks::State { head, tree: checks::CLEAN.to_owned(), code });
+        before = Some(checks::State::clean(head, code));
         let status = git(root, &["status", "--porcelain", "--untracked-files=normal"]);
         dirty_here = status.is_ok_and(|status| !status.trim().is_empty());
     }
@@ -725,6 +729,13 @@ pub fn run(ctx: &Ctx, mut args: Args) -> Result<()> {
     let mut earlier: Vec<Option<StageResult>> = stages.iter().map(|_| None).collect();
     if let Some(code) = code_of.as_ref().filter(|_| !args.force) {
         for (index, stage) in stages.iter().enumerate() {
+            // A stage after a need that runs runs too (`tie_to_needs`): no pass to look up.
+            let need_runs = |(other, found): (&&Stage, &Option<StageResult>)| {
+                found.is_none() && stage.needs.contains(&other.name)
+            };
+            if stages[..index].iter().zip(&earlier).any(need_runs) {
+                continue;
+            }
             let paths = stage.paths.0.as_ref().map(|(patterns, _)| &patterns[..]);
             let (name, def) = ((folder.as_str(), stage.name.as_str()), (&*stage.def(), paths));
             let found = checks::earlier(&runs, code, &machine, name, def, &stage.picked);
@@ -1153,13 +1164,12 @@ fn unaffected(ctx: &Ctx, project: &Project, args: &Args, all: &[Stage]) -> Resul
     let folder = project.dir.to_string_lossy();
     let runs = checks::load(repo).unwrap_or_default();
     let code_of = checks::Code::of(repo, &code);
+    // What `kit pr merge` weighs: every machine's records, `--on` hosts included.
+    let names: Vec<&str> = picked.iter().map(|stage| stage.name.as_str()).collect();
+    let failures = checks::standing_failures(&runs, &before.head, &code_of, &folder, &names);
     let mut results = Vec::new();
-    for stage in &picked {
-        // What `kit pr merge` weighs: every machine's records, `--on` hosts included.
-        let name = (&*folder, stage.name.as_str());
-        if let Some((failed, run, same)) =
-            checks::standing_failure(&runs, &before.head, &code_of, name)
-        {
+    for (stage, failure) in picked.iter().zip(failures) {
+        if let Some((failed, run, same)) = failure {
             let (status, at) = (&failed.status, when(&run.time));
             let head = run.head.get(..7).unwrap_or(&run.head);
             let place = match same {
@@ -1197,8 +1207,8 @@ fn unaffected(ctx: &Ctx, project: &Project, args: &Args, all: &[Stage]) -> Resul
 }
 
 /// Adds the run to the repository's record that `kit pr` reads, under the project's folder
-/// `project`; a failure is a warning. A tree that changed while the stages ran is not the one
-/// they saw, so it counts as dirty. The picked stages that did not start are `not run`,
+/// `project`; a failure is a warning. A code that changed while the stages ran is not the one
+/// they saw, so the run counts as dirty (`ran_on`). The picked stages that did not start are `not run`,
 /// `required` names what `--all` runs and `rules` what picks each of those. A run `on` another
 /// host names that host as the machine and keeps the tree it uploaded. A `--changed` run that
 /// picked no stage is added with none.
@@ -1207,19 +1217,16 @@ fn remember(
     root: &Path,
     project: &str,
     on: Option<&str>,
-    checks::State { head, tree, code }: checks::State,
+    before: checks::State,
     args: &Args,
     all: &[Stage],
     picked: &[&Stage],
     results: &[StageResult],
 ) {
-    let same = |after: checks::State| after.head == head && after.code == code;
     // Without stages nothing ran, so the tree is the one `before` read.
-    let changed =
-        on.is_none() && !results.is_empty() && !checks::state(root, false).is_ok_and(same);
-    let (tree, code) = match changed {
-        true => ("dirty, changed during the run".to_owned(), None),
-        false => (tree, code),
+    let (head, tree, code) = match on.is_none() && !results.is_empty() {
+        true => ran_on(before, checks::state(root, false).ok()),
+        false => (before.head, before.tree, before.code),
     };
     let selection = checks::Selection {
         pick: args.pick().to_owned(),
@@ -1253,6 +1260,22 @@ fn remember(
     };
     if let Err(error) = checks::append(root, &run) {
         let _ = writeln!(io::stderr(), "kit: {error:#}");
+    }
+}
+
+/// The commit, tree and code a run's record names, from the worktree's state `before` the stages
+/// ran and `after` (None when git could not read it): `before`'s, or `after`'s when a commit
+/// moved HEAD while they ran and left the code as it was, as when the tested files are
+/// committed. A code that changed, or that git could not tell after a commit, is not the one
+/// the stages saw: the run counts as dirty, with no code.
+fn ran_on(before: checks::State, after: Option<checks::State>) -> (String, String, Option<String>) {
+    // Without a code, only an unmoved HEAD tells that nothing changed.
+    let kept = |after: &checks::State| {
+        after.code == before.code && (after.code.is_some() || after.head == before.head)
+    };
+    match after {
+        Some(after) if kept(&after) => (after.head, after.tree, after.code),
+        _ => (before.head, "dirty, changed during the run".to_owned(), None),
     }
 }
 
@@ -2120,6 +2143,51 @@ mod tests {
         let runs = stage_runs(&picked, &[cut("unit", "interrupted"), cut("lint", "error")], None);
         let statuses: Vec<&str> = runs.iter().map(|run| run.status.as_str()).collect();
         assert_eq!(statuses, ["interrupted", "error", "not run"]);
+    }
+
+    #[test]
+    fn a_commit_during_a_run_keeps_its_pass_only_when_it_keeps_the_code() {
+        // Removed when dropped, also after a failed assert.
+        let temp = TempHome::new("commit").unwrap();
+        let dir = temp.0.clone();
+        let git = |args: &[&str]| crate::task::tests::run(&dir, args);
+        git(&["init", "-q", "-b", "main"]);
+        fs::write(dir.join("a.rs"), "1\n").unwrap();
+        git(&["add", "a.rs"]);
+        git(&["commit", "-q", "-m", "a"]);
+        // A run starts with a new untracked test; while it runs, the files are committed, and
+        // with `edit` a.rs changes first. Whether `kit pr merge` takes the pass on the new head.
+        let merges = |test: &str, edit: bool| {
+            fs::write(dir.join(test), "test\n").unwrap();
+            let before = checks::state(&dir, false).unwrap();
+            if edit {
+                fs::write(dir.join("a.rs"), "2\n").unwrap();
+            }
+            git(&["add", "-A"]);
+            git(&["commit", "-q", "-m", test]);
+            let (head, tree, code) = ran_on(before, checks::state(&dir, false).ok());
+            let run = checks::Run {
+                time: "20261112T120000Z".into(),
+                machine: "box".into(),
+                project: String::new(),
+                head,
+                tree,
+                code,
+                selection: checks::Selection { pick: "all".into(), profile: None, base: None },
+                required: vec!["unit".into()],
+                rules: BTreeMap::new(),
+                stages: vec![checks::StageRun {
+                    name: "unit".into(),
+                    status: "ok".into(),
+                    ..checks::StageRun::default()
+                }],
+            };
+            let sha = git(&["rev-parse", "HEAD"]);
+            let code = checks::Code::of(&dir, &sha);
+            checks::lacking(&[run], &sha, &code, None).is_ok_and(|lacking| lacking.is_empty())
+        };
+        assert!(merges("a_test.rs", false));
+        assert!(!merges("b_test.rs", true));
     }
 
     #[test]
