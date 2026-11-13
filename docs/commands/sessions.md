@@ -116,23 +116,29 @@ share of repeats, the average output in bytes and the time the calls took:
   median and the 90th percentile by nearest rank, in seconds, minutes or hours; a call without
   a result has no time, and a row without one shows `-`.
 - A call is a repeat when the same agent (a Claude subagent's file, an OpenCode session, else
-  the session) made the identical call before, whole text compared, with no file change
-  between: no Edit, MultiEdit, Write, NotebookEdit or apply_patch call, nor OpenCode's edit,
-  write or patch, and no shell call that changes files, which is one
-  with a redirection to a file (`>`, `>>`, `&>`, a heredoc's too; not to `/dev/` or a scratch
-  place such as `/tmp/`, `runtime/` or a job folder, and not `>` inside `[[ ]]`), `kit
-  replace`, `sed -i` or `perl -i` (`-i`, `-i.bak`, `-pi`, `-ni`, BSD sed's `-I`,
-  `--in-place`; an option that takes a value, such as `-e` or perl's `-I`, takes the rest of
-  its cluster or the next word, and perl's `-M`, `-x` and the like only the rest), `patch`,
-  `cp`, `mv`, `rm`, `mkdir`, `touch`, `tee FILE` (not into `/dev/` or a scratch place),
-  `cargo fmt`, `ruff format` or `black` without
-  `--check`, `prettier --write`, `gofmt -w`, or git's `checkout`, `switch`, `restore`, `merge`,
-  `rebase`, `pull`, `reset`, `stash`, `cherry-pick`, `revert`, `apply` or `am`. An agent's
-  calls go in time order, then by call id, a Codex `exec`'s patches before its commands; a
-  call without a time is left out, unless it changes files: then it goes after the agent's
-  call before it in the same file, or, when the file has no earlier call with a time, just
-  before the file's first call with one. `repeats` is the share of the row's commands in repeated
-  calls.
+  the session's file, whose copied lines make a resumed or forked session follow the session it
+  continues up to the copy, and not another resume or fork of it) made the identical call
+  before, whole text compared, with no file change between: no Edit, MultiEdit, Write,
+  NotebookEdit or apply_patch call, nor OpenCode's edit, write or patch, and no shell call that
+  changes files, which is one with a redirection to a file (`>`, `>>`, `&>`, a heredoc's too;
+  not to `/dev/` or a scratch place such as `/tmp/`, `runtime/` or a job folder, and not `>`
+  inside `[[ ]]`), `kit replace`, `sed -i` or `perl -i` (`-i`, `-i.bak`, `-pi`, `-ni`, BSD sed's
+  `-I`, `--in-place`; an option that takes a value, such as `-e` or perl's `-I`, takes the rest
+  of its cluster or the next word, and perl's `-M`, `-x` and the like only the rest; perl's
+  options end at the script's name), `patch`, `cp` into a file (the last operand, or the folder
+  `-t`, `-tDIR`, a `t` in a cluster or `--target-directory` names), `mv`, `rm`, `mkdir`, `touch`
+  or `tee` of one (a file is not in `/dev/` or a scratch place), `cargo fmt`, `rustfmt`, `ruff
+  format` or `black` without `--check` or `--diff`, `prettier --write` or `-w` (also
+  `prettier@3`, and through `npx`, `pnpm exec` and other package runners, whose own `-w` before
+  prettier's word names a workspace), `go fmt`, `gofmt -w`, or git's `checkout`, `switch`,
+  `restore`, `merge`, `rebase`, `pull`, `reset`, `stash`, `cherry-pick`, `revert`, `apply` or
+  `am`. An agent's calls go in time order, then by call id, a call two copies of one file hold
+  counted once, a Codex `exec`'s patches before its commands; a call without a time is left out,
+  unless it changes files: then it goes after the agent's call before it in the same file (and
+  before a call with that call's time), or, when the file has no earlier call with a time, just
+  before the file's first call with one. Under `--since` such a change still ends the agent's
+  repeats, though its call is not counted. `repeats` is the share of the row's commands in
+  repeated calls.
 - The last line gives the commands, the calls, the files read and the scope; `--json` prints
   `commands` (with `count`, `errors`, `repeats`, the total output `bytes`, `time_ms`, and
   `median_ms` and `p90_ms`, `null` without a time), `calls`, `total` and `rest`.
@@ -272,7 +278,9 @@ command, and the rows of the adoption check (#234):
 - Uncovered scripts are the scratch scripts in no class, by name and by main import or
   command: a Python script's first import outside the standard library (else `python`), a
   Node script's first `require` or `from` that is not built in or relative (else `node`), a
-  shell script's first program that is not a builtin such as `set` or `echo` (else `sh`), and
+  shell script's most run program that is not a builtin such as `set` or `echo`, a file
+  command such as `ln` or `cp`, or a function the script defines (the first of a tie; else
+  `sh`), and
   `ruby` or `perl` likewise. `files` counts the scripts, `runs` the commands that ran them as
   `scripts` counts them, most files first. They are the candidates for new kit features;
   `--limit` caps them.
@@ -423,5 +431,5 @@ The formats, as of October 2026:
   `status`, `input` (a shell call's `command`; another tool's string values make its command,
   one per line), `content` (the output) and `metadata.exit`, and `time` with `created` (else
   `ran`) and `completed`, which time the call and its output. An output without its own
-  `completed` takes the message's `time.completed`, and a call without both times of its own
-  has no duration in `cmds`. A call still running has no output.
+  `completed` takes the message's `time.completed`, else the call's own time, and a call
+  without both times of its own has no duration in `cmds`. A call still running has no output.
