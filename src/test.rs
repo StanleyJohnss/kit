@@ -766,22 +766,29 @@ pub fn run(ctx: &Ctx, mut args: Args) -> Result<()> {
         };
         return plan.show();
     }
-    // A stage that runs: how long it usually takes, and a note when it takes targets and already
-    // ran fully on this branch.
-    let usual: Vec<Option<f64>> =
-        stages.iter().map(|stage| plan::usual(&runs, &machine, &folder, &stage.name)).collect();
-    let branch = stages
-        .iter()
-        .zip(&earlier)
-        .any(|(stage, found)| stage.targets.is_some() && stage.picked.is_empty() && found.is_none())
-        .then(|| plan::branch(root, diffed.as_ref().map(|base| base.merge_base.as_str())))
-        .flatten();
-    let notes: Vec<Option<String>> = stages
-        .iter()
-        .map(|stage| {
-            branch.as_ref().and_then(|heads| plan::ran_fully(&runs, &folder, stage, heads))
-        })
-        .collect();
+    // What a stage prints once it starts, without --json: how long it usually takes, when that
+    // is worth waiting for (a line per short stage is noise), and a note when it takes targets
+    // and already ran fully on this branch.
+    let mut starts: Vec<Vec<String>> = stages.iter().map(|_| Vec::new()).collect();
+    if !ctx.json {
+        let targeted = |(stage, found): (&&Stage, &Option<StageResult>)| {
+            stage.targets.is_some() && stage.picked.is_empty() && found.is_none()
+        };
+        let merge_base = diffed.as_ref().map(|base| base.merge_base.as_str());
+        let branch = stages.iter().zip(&earlier).any(targeted);
+        let branch = branch.then(|| plan::branch(root, merge_base)).flatten();
+        for ((stage, found), lines) in stages.iter().zip(&earlier).zip(&mut starts) {
+            if found.is_some() {
+                continue;
+            }
+            let usual = plan::usual(&runs, &machine, &folder, &stage.name);
+            if let Some(secs) = usual.filter(|&secs| secs >= plan::LONG) {
+                lines.push(format!("{} starts, usually {}", stage.name, plan::duration(secs)));
+            }
+            let heads = branch.as_ref();
+            lines.extend(heads.and_then(|heads| plan::ran_fully(&runs, &folder, stage, heads)));
+        }
+    }
     // Nothing runs: no upload and no run folder, which would push older logs out.
     let idle = earlier.iter().all(Option::is_some);
     // Where runs of a stage on the same code meet, in every worktree of the repository.
@@ -898,16 +905,6 @@ pub fn run(ctx: &Ctx, mut args: Args) -> Result<()> {
                 started_at[index] = true;
                 running += 1;
                 locked |= stage.lock.is_some();
-                if !ctx.json && process::interrupted() == 0 {
-                    // Only a stage worth waiting for: a line per short stage is noise.
-                    if let Some(secs) = usual[index].filter(|&secs| secs >= plan::LONG) {
-                        println!("{} starts, usually {}", stage.name, plan::duration(secs));
-                    }
-                    if let Some(note) = &notes[index] {
-                        println!("{note}");
-                    }
-                    let _ = io::stdout().flush();
-                }
                 let dir = dir.as_ref().expect("a run that starts a stage has a folder");
                 let log = dir.join(format!("{}.log", stage.name));
                 let key = format!("{pids}{}-{}", std::process::id(), stage.name);
@@ -921,7 +918,7 @@ pub fn run(ctx: &Ctx, mut args: Args) -> Result<()> {
                     }
                     dir.join(format!("{:016x}", crate::dev::fnv1a(key.as_bytes())))
                 });
-                let head = head.as_str();
+                let (head, starts) = (head.as_str(), &starts[index]);
                 scope.spawn(move || {
                     // A panic still reports, or the loop would wait for this stage forever.
                     let stage_run = || {
@@ -946,15 +943,23 @@ pub fn run(ctx: &Ctx, mut args: Args) -> Result<()> {
                         if !waited.is_zero() && left < floor {
                             return Ok(not_run(stage, &log, waited.as_secs_f64(), short("only")));
                         }
+                        // Only now does the stage start: one that took another kit's result,
+                        // or had no time left, says no more than that.
+                        if process::interrupted() == 0 && !starts.is_empty() {
+                            for line in starts {
+                                println!("{line}");
+                            }
+                            let _ = io::stdout().flush();
+                        }
                         let mut result = match upload {
                             Some(upload) => {
                                 upload.run_stage(stage, &log, &key, lock_key, vars, left)
                             }
                             None => run_stage(stage, root, &log, &key, lock_key, vars, left),
                         }?;
-                        // Cut short by the wait rather than by the code: the stage did not run. A
-                        // timeout with nearly the whole budget is the code's, as in any run.
-                        if !waited.is_zero() && result.timed_out && left < timeout.mul_f64(0.9) {
+                        // A timeout after a wait, with less than the stage's own timeout, says
+                        // nothing of the code: the stage did not run, and waiters take the turn.
+                        if !waited.is_zero() && result.timed_out {
                             result.note = Some(short("ran out of the"));
                             result.recorded = Some("not run");
                             result.errors.clear();
@@ -1365,30 +1370,36 @@ fn print_stage(result: &StageResult, enough: Option<&str>) {
 /// The result of a stage that a pass on this code, or one carried to it, stands for: a full
 /// pass, or one on the same targets.
 fn stood_on(stage: &Stage, via: checks::Via) -> StageResult {
-    let passed = match via.targets.is_empty() {
-        true => "passed".to_owned(),
-        false => format!("{} passed", shown(&via.targets)),
-    };
-    let (status, note) = match via.kind.as_str() {
-        "reused" => ("reused", format!("{passed} at {} on this code", when(&via.time))),
-        _ => {
-            let head = via.head.get(..7).unwrap_or(&via.head);
-            let since = "nothing under its paths changed since";
-            ("carried", format!("{passed} on {head} at {}; {since}", when(&via.time)))
-        }
-    };
+    let status = if via.kind == "reused" { "reused" } else { "carried" };
     let targets = via.targets.clone();
     StageResult {
         name: stage.name.clone(),
         status,
         seconds: 0.0,
         log: via.log.clone(),
-        note: Some(note),
+        note: Some(stood_note(&via)),
         recorded: None,
         errors: Vec::new(),
         via: Some(via),
-        timed_out: false,
         targets,
+        ..Default::default()
+    }
+}
+
+/// What a pass a stage stands on says, in a run and in the plan: `passed at 14:02 on this
+/// code`, or `passed on a1b2c3d at 14:02; nothing under its paths changed since`.
+fn stood_note(via: &checks::Via) -> String {
+    let passed = match via.targets.is_empty() {
+        true => "passed".to_owned(),
+        false => format!("{} passed", shown(&via.targets)),
+    };
+    match via.kind.as_str() {
+        "reused" => format!("{passed} at {} on this code", when(&via.time)),
+        _ => {
+            let head = via.head.get(..7).unwrap_or(&via.head);
+            let since = "nothing under its paths changed since";
+            format!("{passed} on {head} at {}; {since}", when(&via.time))
+        }
     }
 }
 

@@ -156,8 +156,8 @@ e2e ok 95.4s runtime/kit/test/20261029-200418/e2e.log
   duration, the median of its last 10 full passes that ran on this machine (with `--on`, on that
   host), or `no history`; its state on this code from its newest result with its definition
   (as reuse finds it): `passed … on this code`, a pass that carries (`passed on 3f2a1c9 at …;
-  nothing under its paths changed since`), a pass on the same targets with them (`passed
-  tests/a.py at …`), `failed`, on this code or on older code, `never
+  nothing under its paths changed since`), a pass on the same targets with them, worded as a
+  run words it (`tests/a.py passed at …`), `failed`, on this code or on older code, `never
   ran on this code`, or `code unknown` when git cannot write the code; and its `targets`
   form. Under a stage a run would run come the lines of its `plan` command. With `--json`:
   `base`, `merge_base`, `files` (null without a change list), `folders` (`folder`, `files`),
@@ -194,11 +194,11 @@ e2e ok 95.4s runtime/kit/test/20261029-200418/e2e.log
   a failure as `FAILED` with that run's log. A run that gave no result of the code (cut short
   by a signal or an error in kit, or `not run`, as with busy slots) leaves the stage to this
   one, which gets what is left of the timeout after its wait. With less than 1 s or 5% of the
-  timeout left it does not start the stage, and when the stage runs out of a remainder under
-  90% of the timeout it is cut by the wait: both are `not run`, which says nothing of the code,
-  and so is a wait that runs out. A timeout with more left is a failure, as in any run. The
-  runs meet in `<state>/test/turns/`, a lock and a small result file per stage and code; files
-  older than a week go, a lock only when no run holds it.
+  timeout left it does not start the stage, and when the stage runs out of that remainder it
+  is cut by the wait: both are `not run`, which says nothing of the code and is not handed to
+  runs still waiting, and so is a wait that runs out. The runs meet in `<state>/test/turns/`, a
+  lock and a small result file per stage and code; files older than a week go, a lock only
+  when no run holds it.
 - `--jobs N` runs up to N stages at once, 1 by default. A stage starts when a job is free and
   the stages it needs have passed, the first such in run order; it still waits for its weight
   of test slots, so the slots bound the run as they bound runs in other worktrees. Lines print
@@ -209,7 +209,8 @@ e2e ok 95.4s runtime/kit/test/20261029-200418/e2e.log
   with origin's default branch), in any of the repository's recorded runs of the project, adds
   `e2e ran fully 3 times on this branch since 13:10; to check a fix, pass its targets: kit test
   --stage e2e --target T`, or `once on this branch, at 13:10`. Runs on targets count for
-  neither. Neither prints with `--json`.
+  neither. Both print once the stage starts, after a wait for another kit test, so a stage
+  that takes that run's result prints neither; neither prints with `--json`.
 - `--stage NAME`, repeated for more, runs the named stages, manual ones too, with the stages
   they need, which run fully, a named stage another named stage needs too; a name kit.toml
   lacks exits 2. With `--target T`, repeated for more, each named stage runs its `targets`

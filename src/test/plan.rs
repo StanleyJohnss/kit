@@ -16,7 +16,9 @@ use anyhow::{Context, Result, anyhow, bail};
 use serde::Serialize;
 
 use super::remote::Host;
-use super::{Args, PORT, Stage, StageResult, default_branch, git, shown, touches, when};
+use super::{
+    Args, PORT, Stage, StageResult, default_branch, git, shown, stood_note, touches, when,
+};
 use crate::checks;
 use crate::output::{cut, print_json};
 use crate::process::{self, End};
@@ -109,6 +111,9 @@ struct Line {
     /// The targets of that result when it was a pass on targets; empty for a full run.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     passed_targets: Vec<String>,
+    /// What a run says of that pass when it stands on it.
+    #[serde(skip)]
+    note: Option<String>,
     targets: Option<String>,
     /// The first lines of its `plan` command.
     plan: Vec<String>,
@@ -278,42 +283,46 @@ impl Plan<'_, '_> {
             head: None,
             log: None,
             passed_targets: Vec::new(),
+            note: None,
             targets: stage.targets.clone(),
             plan: Vec::new(),
         };
         if let Some(code) = self.code {
-            let paths = stage.paths.0.as_ref().map(|(patterns, _)| &patterns[..]);
-            let name = (self.folder, stage.name.as_str());
-            let def = (&*stage.def(), paths);
-            let last = checks::last(self.runs, code, self.machine, name, def, &stage.picked);
             line.state = "never";
-            if let Some(last) = last {
-                let (state, via) = match last.stage.status.as_str() {
-                    // A pass this code stood on keeps the kind of the pass it came from; a
-                    // pass on targets is one on the same targets.
-                    "ok" | "targeted" => match last.via() {
-                        via if via.kind == "reused" => ("passed", via),
-                        via => ("carried", via),
-                    },
-                    _ => (
-                        "failed",
-                        checks::Via {
-                            kind: String::new(),
-                            time: last.run.time.clone(),
-                            head: last.run.head.clone(),
-                            log: last.stage.log.clone(),
-                            targets: last.stage.targets.clone(),
-                        },
-                    ),
-                };
-                line.state = state;
-                line.on_this_code = last.same;
-                line.time = Some(via.time);
-                line.head = Some(via.head);
-                line.log = via.log;
-                if line.state != "failed" {
+            // The pass a run stands on, which `earlier` found already; else the newest result.
+            // A pass this code stood on keeps the kind of the pass it came from; a pass on
+            // targets is one on the same targets.
+            let stood = found.and_then(|result| result.via.clone());
+            let last = match stood {
+                Some(via) => Some(Ok(via)),
+                None => {
+                    let paths = stage.paths.0.as_ref().map(|(patterns, _)| &patterns[..]);
+                    let name = (self.folder, stage.name.as_str());
+                    let def = (&*stage.def(), paths);
+                    let last =
+                        checks::last(self.runs, code, self.machine, name, def, &stage.picked);
+                    last.map(|last| match last.stage.status.as_str() {
+                        "ok" | "targeted" => Ok(last.via()),
+                        _ => Err(last),
+                    })
+                }
+            };
+            match last {
+                Some(Ok(via)) => {
+                    line.on_this_code = via.kind == "reused";
+                    line.state = if line.on_this_code { "passed" } else { "carried" };
+                    line.note = Some(stood_note(&via));
+                    (line.time, line.head, line.log) = (Some(via.time), Some(via.head), via.log);
                     line.passed_targets = via.targets;
                 }
+                Some(Err(failed)) => {
+                    line.state = "failed";
+                    line.on_this_code = failed.same;
+                    line.time = Some(failed.run.time.clone());
+                    line.head = Some(failed.run.head.clone());
+                    line.log = failed.stage.log.clone();
+                }
+                None => {}
             }
         }
         // A pass stands for it, but the run runs it anyway.
@@ -547,15 +556,8 @@ fn text(line: &Line) -> String {
     let at = line.time.as_deref().map(when).unwrap_or_default();
     let head = line.head.as_deref().map(|head| head.get(..7).unwrap_or(head)).unwrap_or_default();
     let log = line.log.as_ref().map_or(String::new(), |log| format!(" (log {})", log.display()));
-    let on = match line.passed_targets.is_empty() {
-        true => String::new(),
-        false => format!(" {}", crate::test::shown(&line.passed_targets)),
-    };
     parts.push(match line.state {
-        "passed" => format!("passed{on} at {at} on this code{log}"),
-        "carried" => {
-            format!("passed{on} on {head} at {at}; nothing under its paths changed since{log}")
-        }
+        "passed" | "carried" => format!("{}{log}", line.note.as_deref().unwrap_or_default()),
         "failed" if line.on_this_code => format!("failed at {at} on this code{log}"),
         "failed" => format!("failed on {head} at {at}{log}"),
         "never" => "never ran on this code".to_owned(),
