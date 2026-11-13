@@ -18,7 +18,7 @@ use super::put::sha256;
 use super::{LOCALE, call, host_name, remote_path};
 use crate::Ctx;
 use crate::gitea::git;
-use crate::output::{deadline, missing, print_json, usage};
+use crate::output::{deadline, missing, print_json, usage, usage_project};
 use crate::shell::quote;
 use crate::tools;
 
@@ -188,8 +188,8 @@ pub fn run(ctx: &Ctx, args: DiffArgs) -> Result<()> {
         && !reference.is_empty()
     {
         let project = ctx.project.as_ref().filter(|project| project.git);
-        let project =
-            project.ok_or_else(|| usage(format!("{}: needs a git repository", args.local)))?;
+        let project = project
+            .ok_or_else(|| usage_project(format!("{}: needs a git repository", args.local)))?;
         commit_side(project.repo_root(), reference, path)?
     } else {
         return Err(usage(format!("{}: No such file or directory", args.local)));

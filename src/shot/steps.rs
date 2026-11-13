@@ -18,7 +18,7 @@ pub use hint::not_a_command;
 
 use super::{Plan, engine_tag, hide_caret, screenshot, write_capture};
 use crate::browser::View;
-use crate::output::{self, Fail, FileResult, file_line, print_json, short, usage};
+use crate::output::{self, FileResult, file_line, print_json, short, usage};
 use crate::page::auth;
 use crate::page::cdp::FrameGone;
 use crate::page::input::Combo;
@@ -1138,12 +1138,7 @@ pub fn print(json: bool, entries: &[Entry], failure: Option<anyhow::Error>) -> R
         (Some(failure), None) => Err(failure),
         // A usage or missing-program failure keeps its exit code with the checks' line.
         (Some(failure), Some(checks)) => {
-            let message = format!("{failure:#}\n{checks}");
-            Err(match failure.downcast_ref::<Fail>() {
-                Some(Fail::Usage(_)) => usage(message),
-                Some(Fail::Missing(_)) => output::missing(message),
-                None => anyhow!(message),
-            })
+            Err(output::reworded(&failure, format!("{failure:#}\n{checks}")))
         }
     }
 }
@@ -1543,7 +1538,7 @@ async fn run_view(
     }
     // A setting Chromium refused, such as the time zone, stops the run with exit 2.
     let result = match result {
-        Err(error) if matches!(error.downcast_ref(), Some(Fail::Usage(_))) => return Err(error),
+        Err(error) if output::is_usage(&error) => return Err(error),
         result => result,
     };
     let mut seen = HashSet::new();
@@ -2922,7 +2917,6 @@ const SCROLL: &str = "(() => {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::output::Fail;
 
     #[test]
     fn a_failed_view_leaves_the_saved_session_file_as_it_was() {
@@ -2971,6 +2965,6 @@ mod tests {
             selectors,
         };
         let error = steps.view_deadline(timeout).unwrap_err();
-        assert!(matches!(error.downcast_ref::<Fail>(), Some(Fail::Usage(_))));
+        assert!(output::is_usage(&error));
     }
 }

@@ -27,7 +27,7 @@ use serde::{Deserialize, Serialize};
 use crate::Ctx;
 use crate::capture::{self, ErrorLine};
 use crate::journal::local_time;
-use crate::output::{print_json, usage};
+use crate::output::{print_json, usage, usage_project};
 use crate::process::End;
 use crate::project::{OutBase, Project, default_out, out_base, root_hash, stamp, state_dir, words};
 use crate::shell::word;
@@ -526,7 +526,7 @@ fn record(
 
 pub fn run(ctx: &Ctx, mut args: Args) -> Result<()> {
     let project = ctx.project.as_ref().ok_or_else(|| {
-        usage("kit test needs a project: a git checkout or a directory with kit.toml")
+        usage_project("kit test needs a project: a git checkout or a directory with kit.toml")
     })?;
     // The targets in one order, each once, for the run, its keys, the record and the plan:
     // their order and repeats mean nothing to kit.
@@ -548,7 +548,8 @@ pub fn run(ctx: &Ctx, mut args: Args) -> Result<()> {
     let root = &project.root;
     let all = &project.config.test.stages;
     if all.is_empty() {
-        return Err(usage(format!("{}: no [test.NAME] stages", root.join("kit.toml").display())));
+        let kit_toml = root.join("kit.toml");
+        return Err(usage(format!("{}: no [test.NAME] stages", kit_toml.display())));
     }
     // A manual stage runs only through a profile that lists it.
     let mut stages: Vec<&Stage> = match &args.profile {
