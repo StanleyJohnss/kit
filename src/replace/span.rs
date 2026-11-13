@@ -71,6 +71,11 @@ impl Span {
         (count, Some(text))
     }
 
+    /// Whether `data` holds a span, without building the edited text.
+    pub fn found(&self, data: &[u8]) -> bool {
+        self.from.find(data, 0).is_some_and(|start| self.until.find(data, start.end).is_some())
+    }
+
     /// Why `data` holds no span: the anchor that is not found, with the closest line.
     pub fn explain(&self, data: &[u8]) -> String {
         let flag = if self.through { "--through" } else { "--until" };
@@ -83,16 +88,33 @@ impl Span {
         // The line where the --from match ends: the anchor is searched for after it.
         let line = line_of(start.end.saturating_sub(1).max(start.start));
         let until = quote(&self.until_source);
-        let near = self.until.near(&format!("{flag} anchor"), &self.until_source, data, line - 1);
+        let what = format!("{flag} anchor");
         // An anchor that is in the file, but ahead of where the span could end; the closest
-        // line after the match is still given, as the real anchor below may hold a typo.
-        if let Some(before) = self.until.find(data, 0) {
+        // line after the match is still given, as the real anchor below may hold a typo. The
+        // last such anchor is named. When it sits on the line where the match ends, that line
+        // is left out, or it would be the closest one.
+        let (mut before, mut at) = (None, 0);
+        while let Some(found) = self.until.find(data, at)
+            && found.start < start.end
+        {
+            at = found.start + 1;
+            before = Some(found);
+        }
+        if let Some(before) = before {
             let seen = line_of(before.start);
+            let skip = if seen == line { line } else { line - 1 };
+            let lines = data.iter().filter(|&&byte| byte == b'\n').count()
+                + usize::from(!data.is_empty() && !data.ends_with(b"\n"));
+            let near = match skip < lines {
+                true => self.until.near(&what, &self.until_source, data, skip),
+                false => String::new(),
+            };
             return format!(
                 "{flag} {until} is found only at line {seen}, before the end of the --from match \
                  (line {line}){near}"
             );
         }
+        let near = self.until.near(&what, &self.until_source, data, line - 1);
         format!("{flag} {until} not found after --from at line {line}{near}")
     }
 }
