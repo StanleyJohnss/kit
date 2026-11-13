@@ -412,7 +412,10 @@ files from a host to here and writes nothing on the host, so auto mode can take 
   sent once and lands at both. On a Mac places are compared without regard to case, so `README` and `readme`
   of one host directory exit 2 too: on that file system they are one file.
 - A local file with the host's content stays and is reported `unchanged` (the host compares
-  it with kit's hash and does not send it). Another content replaces the file whole,
+  it with kit's hash and does not send it). A local file whose size or mtime changed between
+  kit's hash and the host's answer is fetched whole by a second ssh call, within the same
+  `--timeout`; a local file kit cannot read gets no hash, and fails alone when kit cannot
+  read it to replace it either. Another content replaces the file whole,
   which keeps its permissions; a new file gets the host's mode without setuid and setgid and with owner read
   and write added, so a root-only file of mode 000 or 200 stays readable here (owner and times
   are not copied, so a file that is private on the host is private here).
@@ -431,7 +434,8 @@ files from a host to here and writes nothing on the host, so auto mode can take 
   its end with the first error, and prints the others on stderr. A listing error, a refusal or
   a local error (a destination that is no regular file, a full disk) stops it at once. When ssh
   exits 255, kit prints ssh's own error lines before `no connection or login`, also when the
-  stream broke off in a way kit could not read. `--json` prints
+  stream broke off in a way kit could not read; an error of kit's own (a refusal, a local
+  error) is reported as itself. `--json` prints
   an array of `host`, `remote`, `local` (absolute, also for a relative `--out`), `result`
   (`new`, `written`, `unchanged`), `bytes`, `was_bytes` (the size of the file replaced),
   `sha256` and `seconds`, with the files done before a failure, and an entry of `host`,
@@ -441,8 +445,10 @@ files from a host to here and writes nothing on the host, so auto mode can take 
   kills ssh's group, prints the files that landed, and exits 1 with `raise --timeout for a
   large copy` (an error of kit's own that stops ssh, such as a refusal, is reported as itself,
   not as a timeout); a signal does the same and exits 128 + N. The host needs a POSIX sh, `find`,
-  `grep`, `head -c`, `xargs -0`, `stat` (`-c` or `-f`) and `sha256sum` or `shasum` (with
-  neither, or without `xargs`, the script exits 3 and kit exits 3 with its line); GNU, BusyBox and macOS
+  `grep`, `head -c`, `xargs -0` and `sha256sum` or `shasum`: a host that lacks `xargs`, its
+  `-0` or both hashers stops the script with a line and exit code of kit's own, and kit exits 3
+  with that line (any other exit of the host is a plain failure, exit 1). `stat` takes `-c` or
+  `-f`; with neither the size comes from `wc -c` and a new file gets mode 644. GNU, BusyBox and macOS
   tools do, and `put` needs a POSIX sh only.
 
 ```

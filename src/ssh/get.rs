@@ -1,4 +1,5 @@
-//! `kit ssh get`: copies files from a host and writes nothing there, in one ssh call. A POSIX sh
+//! `kit ssh get`: copies files from a host and writes nothing there, in one ssh call (a second
+//! fetches a file whose local copy changed while the host compared it). A POSIX sh
 //! script on the host expands the REMOTE words (a glob, a directory) and lists the files they
 //! name with their sizes; kit answers on stdin with the files it wants and the hashes of its
 //! copies, and the host sends each file it does not have as a frame (a header line, the path,
@@ -124,13 +125,17 @@ enum Entry {
 /// `z 0 0 0` ends the stream. kit hashes what it received, so a file that changed while sent
 /// fails there. `LC_ALL=C` makes `${#}` count bytes.
 ///
-/// A host without `sha256sum` or `shasum`, or without `xargs`, stops the script first with
-/// exit 3. `stat` is GNU and BusyBox's `-c` or macOS's `-f`.
+/// A host without `sha256sum` or `shasum`, or without `xargs` or its `-0`, stops the script
+/// first: `lacks` prints `LACKS_LINE` and the tool and exits `LACKS`. `stat` is GNU and
+/// BusyBox's `-c` or macOS's `-f`; on a host with neither the size comes from `wc -c` and the
+/// mode is 644.
 const SCRIPT: &str = r#"h=$1; shift
+lacks() { printf 'kit ssh get lacks: %s\n' "$1" >&2; exit 97; }
 if command -v sha256sum >/dev/null 2>&1; then SHA=sha256sum
 elif command -v shasum >/dev/null 2>&1; then SHA='shasum -a 256'
-else echo 'the host has neither sha256sum nor shasum' >&2; exit 3; fi
-command -v xargs >/dev/null 2>&1 || { echo 'the host has no xargs' >&2; exit 3; }
+else lacks 'the host has neither sha256sum nor shasum'; fi
+command -v xargs >/dev/null 2>&1 || lacks 'the host has no xargs'
+xargs -0 true </dev/null >/dev/null 2>&1 || lacks "the host's xargs takes no -0"
 export SHA
 SEND='rec() { printf "%s %s 0 0\n" "$1" "${#2}"; printf %s "$2"; }
 for a; do
@@ -138,7 +143,8 @@ for a; do
   [ -e "$kf" ] || { rec x "$kf"; continue; }
   [ -f "$kf" ] || { rec n "$kf"; continue; }
   [ -r "$kf" ] || { rec e "$kf"; continue; }
-  st=$(stat -L -c "%s %a" -- "$kf" 2>/dev/null || stat -L -f "%z %Lp" -- "$kf" 2>/dev/null) || { rec x "$kf"; continue; }
+  st=$(stat -L -c "%s %a" -- "$kf" 2>/dev/null || stat -L -f "%z %Lp" -- "$kf" 2>/dev/null ||
+    { ks=$(wc -c 2>/dev/null <"$kf") && echo "$((ks)) 644"; }) || { rec x "$kf"; continue; }
   ks=${st% *}; ko=
   if [ "$kh" != - ]; then
     ko=$($SHA < "$kf" 2>/dev/null) && ko=${ko%% *} || ko=gone
@@ -212,7 +218,12 @@ LC_ALL=C xargs -0 sh -c "$SEND" sh || exit 1
 printf 'z 0 0 0\n'
 "#;
 
+/// The exit code and the stderr prefix of `lacks` in `SCRIPT`: the host lacks a tool it needs.
+const LACKS: i32 = 97;
+const LACKS_LINE: &str = "kit ssh get lacks: ";
+
 /// One file to copy.
+#[derive(Clone)]
 struct Item {
     /// The path on the host as the script names it: absolute, or `./` and a relative path.
     path: String,
@@ -220,8 +231,23 @@ struct Item {
     /// A file that is gone or changes while it is copied is skipped with a warning: a glob or a
     /// directory found it, the agent did not name it.
     skip: bool,
-    /// The SHA-256 and size of the local file `dest` replaces, taken before the transfer.
-    was: Option<(String, u64)>,
+    /// The local file `dest` replaces, hashed before the transfer.
+    was: Option<Was>,
+}
+
+/// A local file as kit hashed it.
+#[derive(Clone)]
+struct Was {
+    hash: String,
+    bytes: u64,
+    modified: Option<std::time::SystemTime>,
+}
+
+impl Was {
+    /// Whether the file `meta` describes still has the size and mtime it had when hashed.
+    fn same(&self, meta: &fs::Metadata) -> bool {
+        meta.is_file() && meta.len() == self.bytes && meta.modified().ok() == self.modified
+    }
 }
 
 /// What the listing found for one REMOTE match.
@@ -407,14 +433,49 @@ enum Waited {
     TimedOut,
 }
 
-/// The one ssh call: it starts with the sweep of an ssh a killed kit left and a pidfile for this
-/// one, as the other reads do. A receiver thread takes the stream and lands the files; this
-/// thread waits for it under `--timeout` and for signals, and stops ssh's whole group on a
-/// timeout, a signal or an error of the receiver. The files that landed stay and are reported.
+/// The ssh call, and a second one for the files whose local copy changed between kit's hash
+/// and the host's `u`, which must come whole after all. It starts with the sweep of an ssh a
+/// killed kit left. The files that landed stay and are reported.
 fn transfer(ctx: &Ctx, args: &GetArgs, ssh: &Path, entries: &mut Vec<Entry>) -> Result<()> {
+    super::sweep()?;
+    let deadline = Instant::now() + Duration::from_secs(args.timeout);
+    let mut failures = Vec::new();
+    let mut root = PathBuf::new();
+    let again = round(ctx, args, ssh, entries, &mut failures, &mut root, None, deadline)?;
+    if !again.is_empty() {
+        round(ctx, args, ssh, entries, &mut failures, &mut root, Some(again), deadline)?;
+    }
+    let mut failures = failures.into_iter();
+    if let Some(first) = failures.next() {
+        for error in failures {
+            eprintln!("kit: {error:#}");
+        }
+        return Err(first);
+    }
+    Ok(())
+}
+
+/// One ssh call with a pidfile, as the other reads have: for the REMOTE words, or with none
+/// for the files `again` names. A receiver thread takes the stream and lands the files; this
+/// thread waits for it until `deadline` and for signals, and stops ssh's whole group on a
+/// timeout, a signal or an error of the receiver. Returns the files to fetch again.
+#[allow(clippy::too_many_arguments)]
+fn round(
+    ctx: &Ctx,
+    args: &GetArgs,
+    ssh: &Path,
+    entries: &mut Vec<Entry>,
+    failures: &mut Vec<anyhow::Error>,
+    root: &mut PathBuf,
+    again: Option<Vec<Item>>,
+    deadline: Instant,
+) -> Result<Vec<Item>> {
     let at = format!("{}:{}", args.alias, args.remote.join(" "));
     let sudo = if args.sudo { SUDO } else { "" };
-    let patterns: Vec<String> = args.remote.iter().map(|word| quote(word)).collect();
+    let patterns: Vec<String> = match &again {
+        Some(_) => Vec::new(),
+        None => args.remote.iter().map(|word| quote(word)).collect(),
+    };
     // The login shell expands "$HOME" and splits the words; the script gets them whole.
     let command = format!(
         "{sudo}sh -c {} kit \"$HOME\" {}",
@@ -425,12 +486,10 @@ fn transfer(ctx: &Ctx, args: &GetArgs, ssh: &Path, entries: &mut Vec<Entry>) -> 
     let reader = File::open(&path);
     fs::remove_file(&path)?;
     let mut reader = reader.with_context(|| format!("reading {}", path.display()))?;
-    super::sweep()?;
     if process::interrupted() != 0 {
         bail!("interrupted");
     }
     let begin = Instant::now();
-    let deadline = begin + Duration::from_secs(args.timeout);
     let mut ssh = Process::new(ssh);
     ssh.args(ssh_args(&[], &args.alias, &command))
         .stdin(Stdio::piped())
@@ -444,10 +503,12 @@ fn transfer(ctx: &Ctx, args: &GetArgs, ssh: &Path, entries: &mut Vec<Entry>) -> 
         let mut rx = Receiver {
             ctx,
             args,
-            root: PathBuf::new(),
+            root: root.clone(),
             entries: Vec::new(),
             failures: Vec::new(),
             unmade: Vec::new(),
+            again,
+            refetch: Vec::new(),
         };
         let (sender, receiver) = mpsc::channel();
         let mut handle = Some(scope.spawn(move || {
@@ -486,8 +547,10 @@ fn transfer(ctx: &Ctx, args: &GetArgs, ssh: &Path, entries: &mut Vec<Entry>) -> 
         };
         (waited, rx, result, finished, forgotten)
     });
-    let Receiver { entries: landed, failures, .. } = rx;
+    let Receiver { entries: landed, failures: failed, root: planned, refetch, .. } = rx;
     entries.extend(landed);
+    failures.extend(failed);
+    *root = planned;
     let (end, status, _) = finished?;
     forgotten?;
     if process::interrupted() != 0 {
@@ -497,14 +560,14 @@ fn transfer(ctx: &Ctx, args: &GetArgs, ssh: &Path, entries: &mut Vec<Entry>) -> 
     (&mut reader).take(1 << 20).read_to_end(&mut stderr)?;
     let stderr = String::from_utf8_lossy(&stderr);
     let lines: Vec<&str> = stderr.lines().filter(|line| !line.trim().is_empty()).collect();
+    // The receiver's own error (a refusal, a usage error, a local write error) made kit stop ssh:
+    // that is the error to report, not the timeout of the stop nor ssh's exit.
+    let receiver_error = matches!(&result, Err(error) if error.downcast_ref::<Ended>().is_none());
     // ssh exited 255 on its own (kit stops it with a signal): the connection broke, and what
     // the receiver made of the stream's end matters less than ssh's own lines.
-    if status.code() == Some(255) {
+    if status.code() == Some(255) && !receiver_error {
         return Err(failure(&args.alias, args.sudo, &at, 255, &lines, |_| ""));
     }
-    // The receiver's own error (a refusal, a usage error, a local write error) made kit stop ssh:
-    // that is the error to report, not the timeout of the stop.
-    let receiver_error = matches!(&result, Err(error) if error.downcast_ref::<Ended>().is_none());
     if waited == Waited::TimedOut || (matches!(end, End::TimedOut) && !receiver_error) {
         bail!(
             "{at}: ssh stopped at --timeout {}s after {} files; raise --timeout for a large copy",
@@ -513,15 +576,15 @@ fn transfer(ctx: &Ctx, args: &GetArgs, ssh: &Path, entries: &mut Vec<Entry>) -> 
         );
     }
     if receiver_error {
-        return result;
+        return result.map(|()| Vec::new());
+    }
+    // The script's own line and exit code say the host lacks a tool; any other exit fails.
+    let lacks = lines.iter().find_map(|line| line.strip_prefix(LACKS_LINE));
+    if let (Some(LACKS), Some(error)) = (status.code(), lacks) {
+        return Err(missing(format!("{at}: {error}")));
     }
     match status.code() {
         Some(0) => {}
-        // Only the script exits 3: the host lacks a tool it needs.
-        Some(3) => {
-            let error = lines.last().copied().unwrap_or("the host lacks a tool kit ssh get needs");
-            return Err(missing(format!("{at}: {error}")));
-        }
         Some(code) => {
             return Err(failure(&args.alias, args.sudo, &at, code, &lines, |error| {
                 if !args.sudo && error.ends_with("Permission denied") {
@@ -534,14 +597,7 @@ fn transfer(ctx: &Ctx, args: &GetArgs, ssh: &Path, entries: &mut Vec<Entry>) -> 
         None => bail!("{at}: ssh {}", signalled(status)),
     }
     result.map_err(|ended| anyhow::anyhow!("{at}: {ended:#}"))?;
-    let mut failures = failures.into_iter();
-    if let Some(first) = failures.next() {
-        for error in failures {
-            eprintln!("kit: {error:#}");
-        }
-        return Err(first);
-    }
-    Ok(())
+    Ok(refetch)
 }
 
 /// The temporary file beside a target, removed unless `keep` says it was renamed.
@@ -570,19 +626,34 @@ struct Receiver<'a> {
     failures: Vec<anyhow::Error>,
     /// Directories kit could not make, with the reason, so it does not try again for each file.
     unmade: Vec<(PathBuf, String)>,
+    /// The files a second call fetches, planned by the first; None in the first.
+    again: Option<Vec<Item>>,
+    /// The files the host called unchanged after their local copy changed: the next call
+    /// fetches them.
+    refetch: Vec<Item>,
 }
 
 impl Receiver<'_> {
-    /// Reads the listing, refuses what is too large, plans the destinations, writes the files
-    /// it wants on `stdin`, then lands each frame. Ok once the stream's end came; `Ended` if it
-    /// stopped before.
+    /// Reads the listing, plans the files (or takes `again`), writes the files it wants on
+    /// `stdin`, then lands each frame. Ok once the stream's end came; `Ended` if it stopped
+    /// before.
     fn receive(&mut self, mut input: impl BufRead, stdin: ChildStdin) -> Result<()> {
         let host = self.args.alias.as_str();
         let at = format!("{host}:{}", self.args.remote.join(" "));
         let found = parse(&at, host, &mut input)?;
+        let items = match self.again.take() {
+            Some(items) => items,
+            None => self.plan(&found)?,
+        };
+        self.frames(input, stdin, items)
+    }
+
+    /// Refuses what is too large, plans the destinations and hashes the local copies.
+    fn plan(&mut self, found: &[Found]) -> Result<Vec<Item>> {
+        let host = self.args.alias.as_str();
         let limit = self.args.max_mb.saturating_mul(1 << 20);
         let mut notes = Vec::new();
-        for found in &found {
+        for found in found {
             if let Found::Dir { path, files, .. } = found {
                 let total: u64 = files.iter().map(|(_, size)| size).sum();
                 let name = shown(&label(host, path));
@@ -598,24 +669,24 @@ impl Receiver<'_> {
                 notes.push(format!("{name}: directory, {} files, {}", files.len(), size(total)));
             }
         }
-        let (mut items, root) = destinations(self.ctx, self.args, &found)?;
+        let (mut items, root) = destinations(self.ctx, self.args, found)?;
         self.root = root;
         for item in &mut items {
             let dest = &item.dest;
+            // A copy kit cannot read gets no hash: the host sends the file, and `install` fails
+            // that file alone when it cannot read the copy either.
             match fs::metadata(dest) {
                 Ok(meta) if !meta.is_file() => bail!(
                     "{}: exists and is not a regular file; kit replaces files only",
                     dest.display()
                 ),
-                Ok(_) => {
-                    let mut file =
-                        File::open(dest).with_context(|| format!("reading {}", dest.display()))?;
-                    let was =
-                        sha256(&mut file).with_context(|| format!("reading {}", dest.display()))?;
-                    item.was = Some(was);
-                }
-                Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
-                    return Err(error).with_context(|| format!("reading {}", dest.display()));
+                Ok(meta) => {
+                    let hashed = File::open(dest).and_then(|mut file| sha256(&mut file));
+                    item.was = hashed.ok().map(|(hash, bytes)| Was {
+                        hash,
+                        bytes,
+                        modified: meta.modified().ok(),
+                    });
                 }
                 Err(_) => {}
             }
@@ -625,21 +696,33 @@ impl Receiver<'_> {
                 println!("{note}");
             }
         }
+        Ok(items)
+    }
+
+    /// Writes the files `items` wants on `stdin` and lands each frame.
+    fn frames(
+        &mut self,
+        mut input: impl BufRead,
+        stdin: ChildStdin,
+        items: Vec<Item>,
+    ) -> Result<()> {
+        let host = self.args.alias.as_str();
+        let at = format!("{host}:{}", self.args.remote.join(" "));
         // A host path can have several items: the same file named for different places. The
         // host gets each path once, with kit's hash when every place has that same content.
         let mut index: HashMap<&str, Vec<usize>> = HashMap::new();
         let mut wanted = Vec::new();
         for (at, item) in items.iter().enumerate() {
-            index.entry(item.path.as_str()).or_insert_with(|| {
+            let places = index.entry(item.path.as_str()).or_insert_with(|| {
                 wanted.push(item.path.as_str());
                 Vec::new()
             });
-            index.get_mut(item.path.as_str()).unwrap().push(at);
+            places.push(at);
         }
         let mut request = Vec::new();
         for path in wanted {
             let mut hashes =
-                index[path].iter().map(|&i| items[i].was.as_ref().map(|(hash, _)| hash));
+                index[path].iter().map(|&i| items[i].was.as_ref().map(|was| &was.hash));
             let first = hashes.next().flatten();
             let hash = match first {
                 Some(first) if hashes.all(|hash| hash == Some(first)) => first.as_str(),
@@ -689,10 +772,16 @@ impl Receiver<'_> {
                 "f" => self.file(&mut input, &targets, &path, number(bytes)?, mode, begin)?,
                 "u" => {
                     for item in targets {
-                        let Some((hash, bytes)) = &item.was else {
+                        let Some(was) = &item.was else {
                             bail!("{at}: the host called {} unchanged", shown(&path));
                         };
-                        let got = self.got(item, "unchanged", hash, *bytes, Some(*bytes), begin);
+                        // The copy changed since kit hashed it: the next call fetches the file.
+                        if !fs::metadata(&item.dest).is_ok_and(|meta| was.same(&meta)) {
+                            self.refetch.push(Item { was: None, ..item.clone() });
+                            continue;
+                        }
+                        let (hash, bytes) = (&was.hash, was.bytes);
+                        let got = self.got(item, "unchanged", hash, bytes, Some(bytes), begin);
                         self.landed(got);
                     }
                 }
@@ -725,21 +814,28 @@ impl Receiver<'_> {
         mode: &str,
         begin: Instant,
     ) -> Result<()> {
+        // The temporary file goes beside the first place that can have one; a place that cannot
+        // fails alone.
         let mut temp = None;
-        if let Some(first) = items.first() {
-            match self.temp_beside(first) {
-                Ok(made) => temp = Some(made),
-                Err(error) => {
-                    items.iter().for_each(|item| self.fail(item, anyhow::anyhow!("{error:#}")))
+        let mut places = Vec::new();
+        for &item in items {
+            if temp.is_none() {
+                match self.temp_beside(item) {
+                    Ok(made) => temp = Some(made),
+                    Err(error) => {
+                        self.fail(item, error);
+                        continue;
+                    }
                 }
             }
+            places.push(item);
         }
         let hash = content(input, bytes, temp.as_mut().map(|(_, file)| file), path)?;
         let trailer = text(input, b'\n', "a trailer")?;
         let Some((temp, file)) = temp else { return Ok(()) };
         drop(file);
-        let mut temp = Some(temp);
-        for (n, item) in items.iter().enumerate() {
+        let mut landing = Vec::new();
+        for item in places {
             if trailer == "gone" {
                 self.missed(item, "it vanished", "No such file or directory");
             } else if trailer != hash {
@@ -754,21 +850,28 @@ impl Receiver<'_> {
                     self.fail(item, error);
                 }
             } else {
-                // The last place takes the temporary file, the others a copy of it.
-                let mine = match &temp {
-                    Some(_) if n + 1 == items.len() => Ok(temp.take().unwrap()),
-                    Some(source) => self.copy_beside(item, &source.0),
-                    None => unreachable!("the last place takes the file"),
-                };
-                let landed =
-                    mine.and_then(|mine| self.install(item, mine, &hash, bytes, mode, begin));
-                match landed {
-                    Ok(got) => self.landed(got),
-                    Err(error) => self.fail(item, error),
-                }
+                landing.push(item);
             }
         }
+        // The last place takes the temporary file, the others a copy of it.
+        if let Some((&last, others)) = landing.split_last() {
+            for &item in others {
+                let landed = self
+                    .copy_beside(item, &temp.0)
+                    .and_then(|mine| self.install(item, mine, &hash, bytes, mode, begin));
+                self.report(item, landed);
+            }
+            let landed = self.install(last, temp, &hash, bytes, mode, begin);
+            self.report(last, landed);
+        }
         Ok(())
+    }
+
+    fn report(&mut self, item: &Item, landed: Result<Got>) {
+        match landed {
+            Ok(got) => self.landed(got),
+            Err(error) => self.fail(item, error),
+        }
     }
 
     /// A new temporary file in the nearest directory of `item.dest` that exists inside the
@@ -887,10 +990,10 @@ impl Receiver<'_> {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
             Err(error) => return Err(error).with_context(|| format!("reading {}", dest.display())),
         };
-        // Hashed before the transfer, unless the file appeared since.
+        // Hashed before the transfer, unless the file appeared or changed since.
         let was = match (&previous, &item.was) {
-            (Some(_), Some(was)) => Some(was.clone()),
-            (Some(_), None) => {
+            (Some(meta), Some(was)) if was.same(meta) => Some((was.hash.clone(), was.bytes)),
+            (Some(_), _) => {
                 let mut file =
                     File::open(dest).with_context(|| format!("reading {}", dest.display()))?;
                 Some(sha256(&mut file).with_context(|| format!("reading {}", dest.display()))?)
@@ -915,7 +1018,21 @@ impl Receiver<'_> {
         if let Some(dir) = dest.parent() {
             self.make_dir(dir)?;
         }
-        fs::rename(&temp.0, dest).with_context(|| format!("replacing {}", dest.display()))?;
+        // A temporary file shared by several places can sit on another file system than this
+        // one: a copy beside the target takes its place.
+        let temp = match fs::rename(&temp.0, dest) {
+            Err(error) if error.raw_os_error() == Some(libc::EXDEV) => {
+                let copy = self.copy_beside(item, &temp.0)?;
+                fs::set_permissions(&copy.0, fs::Permissions::from_mode(mode))?;
+                fs::rename(&copy.0, dest)
+                    .with_context(|| format!("replacing {}", dest.display()))?;
+                copy
+            }
+            renamed => {
+                renamed.with_context(|| format!("replacing {}", dest.display()))?;
+                temp
+            }
+        };
         temp.keep();
         let result = if previous.is_some() { "written" } else { "new" };
         Ok(self.got(item, result, hash, bytes, was_bytes, begin))
