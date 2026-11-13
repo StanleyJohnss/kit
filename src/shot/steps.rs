@@ -1598,8 +1598,8 @@ async fn run_view(
                     failures.borrow_mut().extend(visit.value.err());
                 }
                 // A flag of `after` the page cannot take, as a bad `kit probe --select`, stops
-                // the run with exit 2.
-                Err(Stop::Failed(error))
+                // the run with exit 2, also when the page navigated while it ran.
+                Err(Stop::Failed(error) | Stop::Reloaded(Some(error)))
                     if matches!(error.downcast_ref(), Some(Fail::Usage(_))) =>
                 {
                     if let Some(page) = fresh {

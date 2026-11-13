@@ -344,6 +344,11 @@ impl Plan {
     pub(crate) fn browsers(&self) -> &[(Engine, tools::Found)] {
         &self.browsers
     }
+
+    /// The views, as the flags give them.
+    pub(crate) fn views(&self) -> &[View] {
+        &self.views
+    }
 }
 
 /// What kit changes on the page before it captures it.
