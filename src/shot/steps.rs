@@ -1641,7 +1641,7 @@ async fn run_view(
                 // A flag of `after` the page cannot take, as a bad `kit probe --select`, stops
                 // the run with exit 2, also when the page navigated while it ran.
                 Err(Stop::Failed(error) | Stop::Reloaded(Some(error)))
-                    if matches!(error.downcast_ref(), Some(Fail::Usage(_))) =>
+                    if output::is_usage(&error) =>
                 {
                     if let Some(page) = fresh {
                         page.close(browser).await;
