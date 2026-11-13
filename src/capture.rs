@@ -162,11 +162,10 @@ struct Errors<'a> {
     last_minor: bool,
     /// A line `finding` matched, an error if a location follows it.
     pending: Option<(u64, String)>,
-    /// The last line checked, when `error_lines` stopped before the end on the style findings
-    /// or on `SCAN_LINES`.
+    /// The last line checked, when `error_lines` stopped before the end of the log.
     scanned_to: Option<u64>,
-    /// Whether `scan` stopped on a full list of errors other than style findings, so `more`
-    /// would count only part of the log.
+    /// Whether `scan` stopped on a full list of errors other than style findings, which needs
+    /// no note unless it left error lines out.
     stopped_full: bool,
 }
 
@@ -191,14 +190,15 @@ impl<'a> Errors<'a> {
 
     /// Checks the line unless the list is full of errors other than style findings, or
     /// `MINOR_PAST` style findings went past it, and no location of a listed error can follow.
-    /// False once it stopped; after the style findings with `scanned_to` the line before.
+    /// A pending finding other than a style one is checked on until the line after it decides
+    /// it. False once it stopped, with `scanned_to` the line before.
     fn scan(&mut self, line: u64, raw: &str) -> bool {
         let full = self.listed.0 >= self.max;
         let past = self.minor_past >= MINOR_PAST;
-        if (full || past) && !(self.after_error && self.error_listed) {
-            if !full {
-                self.scanned_to = Some(line - 1);
-            }
+        let open =
+            (self.pending.as_ref()).is_some_and(|(_, text)| !self.matcher.minor.is_match(text));
+        if (full || past) && !(self.after_error && self.error_listed) && !open {
+            self.scanned_to = Some(line - 1);
             self.stopped_full = full;
             return false;
         }
@@ -206,19 +206,14 @@ impl<'a> Errors<'a> {
         true
     }
 
-    /// At the line past the last one checked, `raw`: the location there of the error or
-    /// finding just before it.
-    fn close(&mut self, line: u64, raw: &str) {
-        let text = plain(raw);
-        if !self.matcher.location.is_match(&text) {
-            return;
+    /// At the line past the last one `error_lines` reads, `raw`: checks it when it is a
+    /// location, which goes with the error or finding just before it. True when it checked it.
+    fn close(&mut self, line: u64, raw: &str) -> bool {
+        let location = self.matcher.location.is_match(&plain(raw));
+        if location {
+            self.check(line, raw);
         }
-        if let Some((at, finding)) = self.pending.take() {
-            self.add(at, finding, false);
-        } else if !self.after_error {
-            return;
-        }
-        self.add(line, text, true);
+        location
     }
 
     /// Notes the last line printed before the cut: an error there keeps the location after it.
@@ -287,8 +282,8 @@ impl<'a> Errors<'a> {
     }
 
     /// The error lines in file order, minor ones with their locations in the room the others
-    /// left, how many more there were and the last line checked when the checks stopped early.
-    /// After a stop on a full list it counts none, since the rest of the log went unread.
+    /// left, how many more there were up to the last line checked, and that line when the
+    /// checks stopped early. A stop on a full list gives the line only when it left errors out.
     fn listed(mut self) -> Found {
         let room = self.max.saturating_sub(self.listed.0);
         let (mut taken, mut more) = (0, self.more);
@@ -301,14 +296,14 @@ impl<'a> Errors<'a> {
             }
         }
         self.found.sort_by_key(|error| error.line);
-        let more = if self.stopped_full { 0 } else { more };
-        Found { errors: self.found, more, scanned_to: self.scanned_to }
+        let scanned_to = self.scanned_to.filter(|_| !self.stopped_full || more > 0);
+        Found { errors: self.found, more, scanned_to }
     }
 }
 
 /// The error lines kit lists from a log, how many more it counted past them, and the last line
 /// it checked when it stopped before the end.
-#[derive(Clone, Default, Serialize)]
+#[derive(Default, Serialize)]
 pub struct Found {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub errors: Vec<ErrorLine>,
@@ -435,9 +430,18 @@ const SCAN_LINES: u64 = 200_000;
 /// list.
 pub fn error_lines(path: &Path, max: usize) -> Result<Found> {
     let mut errors = Errors::new(&ERRORS, max);
+    // The location after `SCAN_LINES` that `close` checked, the end of the log if no line follows.
+    let mut closed = None;
     each_line(path, |number, line| {
+        if let Some(last) = closed {
+            errors.scanned_to = Some(last);
+            return false;
+        }
         if number > SCAN_LINES {
-            errors.close(number, line);
+            if errors.close(number, line) {
+                closed = Some(number);
+                return true;
+            }
             errors.scanned_to = Some(SCAN_LINES);
             return false;
         }

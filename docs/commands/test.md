@@ -349,12 +349,15 @@ e2e ok 95.4s runtime/kit/test/20261029-200418/e2e.log
   patterns of `kit run`, as `  LINE: text`, each with the `-->` location that follows it as a
   line of its own that the 10 do not count, each line cut to 200 characters. Style findings
   take only the room the others leave. kit reads at most the first 200,000 lines and the
-  location after them, and stops once 10 errors other than style findings are listed, with
-  no line under them, or after 10,000 style findings past theirs. A last line names the
-  errors past the 10: `  [N more error lines in LOG]` when kit read the whole log,
-  `  [N more error lines up to line M of LOG, not checked past it]` or `  [not checked for
-  errors past line M of LOG]` when it stopped at line 200,000 or on the style findings. A
-  stage that timed out prints them too; a log kit cannot read prints none.
+  location after them, and stops once 10 errors other than style findings are listed, or
+  after 10,000 style findings past theirs, in either case after the line that decides a
+  finding other than a style one still open there. A last line names the errors past the
+  10: `  [N more error lines in LOG]` when kit read the whole log, `  [N more error lines up
+  to line M of LOG, not checked past it]` when it stopped before the end, also on a full
+  list with errors past it, and `  [not checked for errors past line M of LOG]` when it
+  stopped at line 200,000 or on the style findings with none past the 10. There is no last
+  line when kit listed every error it checked and stopped on a full list or at the end of
+  the log. A stage that timed out prints them too; a log kit cannot read prints none.
 - `--json` prints the run directory (null when no stage ran) and per stage `name`, `status`
   (`ok`, `reused`, `carried`, `failed`, `skipped`, and `unaffected` from `--unaffected`, its
   reason in `note`), `seconds`, `log` (for a reused or carried stage the log of the pass it

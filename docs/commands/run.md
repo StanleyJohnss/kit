@@ -73,4 +73,4 @@ cargo exit 0 after 55.8s: 212 lines, 7 KB in $CLAUDE_JOB_DIR/tmp/kit/run/cargo-2
   file without execute permission, exits 1. `--json` prints `program`, `args`, `cwd`, `exit`,
   `signal` (the one that killed the program), `timed_out`, `seconds`, `output`, `lines`,
   `bytes`, the `shown` lines (without the error lines) and the cut middle's `errors` (`line`,
-  `text`) when it has any, with `more_errors` when some went past their limit.
+  `text`), with `more_errors` past their limit.

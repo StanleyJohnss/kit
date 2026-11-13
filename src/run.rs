@@ -15,7 +15,7 @@ use anyhow::{Context, Result, bail};
 use serde::Serialize;
 
 use crate::Ctx;
-use crate::capture::{ERRORS, Found, ended, open_out, read_capped, settle, signalled};
+use crate::capture::{ERRORS, ErrorLine, Found, ended, open_out, read_capped, settle, signalled};
 use crate::output::{deadline, missing, print_json, size, usage};
 use crate::process::{self, End, Stop};
 use crate::project::{stamp, words};
@@ -60,9 +60,10 @@ struct Outcome {
     bytes: u64,
     shown: Vec<String>,
     /// The error lines of the cut middle of a failed program's output, which the text output
-    /// prints under the cut line, and those past the limit, which it counts.
-    #[serde(flatten)]
-    found: Found,
+    /// prints under the cut line.
+    errors: Vec<ErrorLine>,
+    /// The error lines past the limit, which the text output counts.
+    more_errors: u64,
 }
 
 /// Runs the program in the directory Ctx found the project from, so the program, kit.toml and
@@ -115,7 +116,9 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
     forgotten?;
     // A program that exited 0 has no errors to show.
     let failed = status.is_none_or(|status| !status.success());
-    let capped = read_capped(&path, args.lines, failed.then_some(&*ERRORS), true)?;
+    let mut capped = read_capped(&path, args.lines, failed.then_some(&*ERRORS), true)?;
+    let printed = (!ctx.json).then(|| capped.printed(&path));
+    let Found { errors, more, .. } = std::mem::take(&mut capped.found);
     let outcome = Outcome {
         program: lossy(program),
         args: all[1..].to_vec(),
@@ -128,12 +131,13 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
         output: path,
         lines: capped.lines,
         shown: capped.shown(),
-        found: capped.found.clone(),
+        errors,
+        more_errors: more,
     };
     if ctx.json {
         print_json(&outcome)?;
     } else {
-        for line in capped.printed(&outcome.output) {
+        for line in printed.unwrap_or_default() {
             println!("{line}");
         }
         println!(
