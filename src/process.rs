@@ -965,8 +965,9 @@ fn info(pid: i32) -> Option<Info> {
     })
 }
 
-/// What `run_bounded` saw: the leader's status, None when the limit passed or a signal came and
-/// its group was killed, and what it wrote.
+/// What `run_bounded` saw: the leader's status, None when the limit passed, a signal came or
+/// `run_streamed`'s `take` had what it needed while the leader ran, and its group was killed;
+/// and what it wrote.
 pub struct Bounded {
     pub status: Option<ExitStatus>,
     pub out: Vec<u8>,
