@@ -629,7 +629,7 @@ fn plan(ctx: &Ctx, args: Args) -> Result<Plan> {
     let steps_file =
         args.steps.as_deref().map(|path| steps::source(path, "--steps")).transpose()?;
     let resolve = |url: &str, open: &str, wanted: &[(String, String)]| -> Result<_> {
-        let read = |steps_file| steps::read(steps_file, open, slice, mobile);
+        let read = |file| steps::read(file, open, slice, mobile);
         let steps = steps_file.as_ref().map(read).transpose()?;
         // Steps that take no capture need no output directory. The files are Chromium's names,
         // which each engine's come from.

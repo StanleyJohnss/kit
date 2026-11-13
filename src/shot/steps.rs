@@ -410,45 +410,50 @@ impl Steps {
     }
 }
 
-/// A steps file, read and checked once, which `read` resolves against each target.
+/// A steps file, read once, which `read` resolves against each target.
 pub struct Source {
     path: PathBuf,
+    flag: String,
     text: String,
-    /// Each save-auth step's file as written, joined to the steps file's folder, and the place
-    /// `auth::save_target` checked for it, where the step writes.
-    saves: Vec<(PathBuf, PathBuf)>,
+    /// The number of each save-auth step and the place `auth::save_target` checked for it,
+    /// where the step writes: checked once, by the first `read`.
+    saves: std::cell::OnceCell<Vec<(usize, PathBuf)>>,
 }
 
-/// Reads the steps file at `path`, which the flag `flag` named, and checks what does not depend
-/// on the target: the places its save-auth steps write, and, when it has one, that git ignores
-/// the file itself. A file kit cannot read or parse, or a refused place, exits 2; a missing git
-/// exits 3.
+/// Reads the steps file at `path`, which the flag `flag` named. A file kit cannot read exits 2.
 pub fn source(path: &Path, flag: &str) -> Result<Source> {
-    let file_name = path.display();
     let text = std::fs::read_to_string(path)
-        .map_err(|error| usage(format!("{flag} {file_name}: {error}")))?;
-    let file: File = toml::from_str(&text)
-        .map_err(|error| hint::toml_error(&file_name.to_string(), &text, &error))?;
-    let dir = path.parent().unwrap_or(Path::new("."));
-    let mut saves = Vec::new();
-    for (index, fields) in file.steps.iter().enumerate() {
-        let Some(file) = &fields.save_auth else { continue };
-        let (given, shown) = (dir.join(file), file.display().to_string());
-        let real = auth::save_target(&given, &shown).map_err(|why| {
-            let number = index + 1;
-            why.fail(format!("{file_name}: step {number}: save-auth {shown}: {why}"))
-        })?;
-        saves.push((given, real));
+        .map_err(|error| usage(format!("{flag} {}: {error}", path.display())))?;
+    let saves = std::cell::OnceCell::new();
+    Ok(Source { path: path.to_owned(), flag: flag.to_owned(), text, saves })
+}
+
+impl Source {
+    /// The places the save-auth steps `wanted` write, each step's number, its file joined to
+    /// the steps file's folder and the file as written, and, when there is one, that git
+    /// ignores the steps file itself. A refused place exits 2, a missing git 3.
+    fn checked(&self, wanted: &[(usize, PathBuf, String)]) -> Result<&[(usize, PathBuf)]> {
+        if let Some(places) = self.saves.get() {
+            return Ok(places);
+        }
+        let (flag, file_name) = (&self.flag, self.path.display());
+        let mut places = Vec::new();
+        for (number, given, shown) in wanted {
+            let place = auth::save_target(given, shown).map_err(|why| {
+                why.fail(format!("{file_name}: step {number}: save-auth {shown}: {why}"))
+            })?;
+            places.push((*number, place));
+        }
+        if !places.is_empty() {
+            auth::ignored(&self.path).map_err(|why| {
+                why.fail(format!(
+                    "{flag} {file_name}: a steps file with save-auth holds the password, so it \
+                     must sit where git ignores it, like the session file: {why}"
+                ))
+            })?;
+        }
+        Ok(self.saves.get_or_init(|| places))
     }
-    if !saves.is_empty() {
-        auth::ignored(path).map_err(|why| {
-            why.fail(format!(
-                "{flag} {file_name}: a steps file with save-auth holds the password, so it must \
-                 sit where git ignores it, like the session file: {why}"
-            ))
-        })?;
-    }
-    Ok(Source { path: path.to_owned(), text, saves })
 }
 
 /// The steps of `source` on `target`. Every mistake in the file exits 2 and names the step.
@@ -582,12 +587,6 @@ pub fn read(source: &Source, target: &str, slice: bool, mobile: bool) -> Result<
                     .map_err(|error| fail(format!("{key} {glob:?}: {error}")))?;
                 stages.last_mut().unwrap().steps.push(step(Action::Check(Check::Url(pattern))));
             }
-            Action::SaveAuth(path, shown) => {
-                let checked = source.saves.iter().find(|(given, _)| *given == path);
-                let (_, path) = checked.expect("`source` checks every save-auth step");
-                let action = Action::SaveAuth(path.clone(), shown);
-                stages.last_mut().unwrap().steps.push(step(action));
-            }
             action => stages.last_mut().unwrap().steps.push(step(action)),
         }
     }
@@ -598,8 +597,23 @@ pub fn read(source: &Source, target: &str, slice: bool, mobile: bool) -> Result<
     }
     let shoots = !names.is_empty();
     let on_open = file.on_open;
-    let saves_auth = (stages.iter().flat_map(|stage| &stage.steps))
-        .any(|step| matches!(step.action, Action::SaveAuth(..)));
+    // The places save-auth steps write are checked once the steps are, in step order.
+    let wanted: Vec<_> = (stages.iter().flat_map(|stage| &stage.steps))
+        .filter_map(|step| match &step.action {
+            Action::SaveAuth(given, shown) => Some((step.number, given.clone(), shown.clone())),
+            _ => None,
+        })
+        .collect();
+    let places = source.checked(&wanted)?;
+    for step in stages.iter_mut().flat_map(|stage| &mut stage.steps) {
+        let number = step.number;
+        let Action::SaveAuth(given, _) = &mut step.action else { continue };
+        let place = places.iter().find(|(checked, _)| *checked == number);
+        let place =
+            place.ok_or_else(|| anyhow!("{file_name}: step {number}: save-auth unchecked"))?;
+        *given = place.1.clone();
+    }
+    let saves_auth = !wanted.is_empty();
     Ok(Steps {
         on_open,
         clock,
@@ -839,7 +853,7 @@ fn parse(
         actions.push(("clipboard", quoted(&text), Action::Clipboard(text)));
     }
     if let Some(file) = save_auth {
-        // `source` checks the place, since git's absence exits 3.
+        // `read` checks the place once the steps are, since git's absence exits 3.
         let shown = file.display().to_string();
         actions.push(("save-auth", quoted(&shown), Action::SaveAuth(dir.join(&file), shown)));
     }

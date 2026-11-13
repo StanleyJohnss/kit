@@ -473,7 +473,9 @@ pub fn listed(cookies: &Value, engine: Engine, hosts: &[String]) -> Result<(Vec<
             let site = key.as_str().or_else(|| key["topLevelSite"].as_str());
             let site = site.and_then(|site| url::Url::parse(site).ok());
             key["hasCrossSiteAncestor"].as_bool() != Some(true)
-                && site.is_some_and(|site| site.host_str().is_some_and(|s| family(sessions(), s)))
+                && site.is_some_and(|site| {
+                    site.host_str().is_some_and(|site| sessions().any(|own| own_site(own, site)))
+                })
         });
         if !own || flag("partitionKeyOpaque") || !family(sessions(), &domain) {
             left += 1;
@@ -609,22 +611,45 @@ pub fn write(path: &Path, saved: &Saved) -> Result<()> {
 }
 
 /// Whether `host` is one of the `sessions` hosts or of their site family: for a session host
-/// named by a domain that is not localhost, its parent (the host without its first label) and
-/// every host under the parent, unless the parent is a public suffix by the Public Suffix List
-/// kit carries. So a host of two labels, an IP address and localhost stand alone.
+/// named by a domain other than `localhost` that is not itself a public suffix, its parent
+/// (the host without its first label) and every host under the parent, unless the parent is
+/// a public suffix by the Public Suffix List kit carries. So a host of two labels, an IP
+/// address and `localhost` stand alone. A trailing dot names the same host.
 fn family<'a>(sessions: impl IntoIterator<Item = &'a str>, host: &str) -> bool {
-    let host = host.trim_start_matches('.').to_ascii_lowercase();
+    let host = bare(host.trim_start_matches('.'));
     sessions.into_iter().any(|session| {
-        let session = session.to_ascii_lowercase();
+        let session = bare(session);
+        let suffix = |name: &str| psl::suffix_str(name) == Some(name);
         let parent = match url::Host::parse(&session) {
-            Ok(name @ url::Host::Domain(_)) if !loopback(&name) => session.split_once('.'),
+            Ok(url::Host::Domain(_)) if session != "localhost" && !suffix(&session) => {
+                session.split_once('.').map(|(_, parent)| parent)
+            }
             _ => None,
         };
-        let parent = parent.map(|(_, parent)| parent);
-        let parent = parent.filter(|parent| psl::suffix_str(parent) != Some(*parent));
+        let parent = parent.filter(|parent| !parent.is_empty() && !suffix(parent));
         host == session
             || parent.is_some_and(|parent| host == parent || host.ends_with(&format!(".{parent}")))
     })
+}
+
+/// Whether `site`, a partition key's top-level site, is `session`'s: its registrable domain by
+/// the Public Suffix List, or the host itself, as for an IP address or `localhost`.
+fn own_site(session: &str, site: &str) -> bool {
+    let (session, site) = (bare(session), bare(site));
+    let registrable = match url::Host::parse(&session) {
+        Ok(url::Host::Domain(_)) => psl::domain_str(&session),
+        _ => None,
+    };
+    site == session || registrable == Some(site.as_str())
+}
+
+/// `host` in lower case without one trailing dot, which names the same host.
+fn bare(host: &str) -> String {
+    let host = host.to_ascii_lowercase();
+    match host.strip_suffix('.') {
+        Some(name) => name.to_owned(),
+        None => host,
+    }
 }
 
 impl Auth {
@@ -680,10 +705,10 @@ impl Auth {
     }
 
     /// Whether `host` is one of the session hosts or of their site family: the run's browsed
-    /// hosts (targets, servers, the pages a steps file opens) and, for one of three labels or
-    /// more that is not an IP address or localhost, its parent (the host without its first
-    /// label) and every host under the parent, unless the parent is a public suffix. Stored
-    /// cookies, localStorage and site check's HTTP rules all follow it.
+    /// hosts (targets, servers, the pages a steps file opens) and, for one named by a domain
+    /// other than `localhost` that is not itself a public suffix, its parent (the host without
+    /// its first label) and every host under the parent, unless the parent is a public suffix.
+    /// Stored cookies, localStorage and site check's HTTP rules all follow it.
     pub fn bound(&self, host: &str) -> bool {
         let targets = self.targets.iter().filter_map(|target| target.host_str());
         family(targets.chain(self.opened.iter().map(String::as_str)), host)
@@ -973,5 +998,6 @@ mod tests {
     fn a_site_family_stops_at_the_public_suffix() {
         assert!(family(["app.example.com"], "api.example.com"));
         assert!(!family(["myapp.vercel.app"], "other.vercel.app"));
+        assert!(!family(["myapp.vercel.app."], "other.vercel.app"));
     }
 }

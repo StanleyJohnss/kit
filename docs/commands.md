@@ -215,15 +215,16 @@ transcript study AGENTS.md describes.
 
   Stored cookies and localStorage go only to the session hosts: the browsed hosts (the
   target, the servers of `--serve` and `--compare`, every page a steps file opens) and their
-  site family, which for a host of three labels or more that is not an IP address or
-  `localhost` (or a name under it) is its parent (the host without its first label) and every
-  host under it, so `app.example.com` takes cookies of `example.com` and `api.example.com`,
-  and `a.b.example.com` those of `b.example.com`. When the parent is a public suffix, by the
-  Public Suffix List kit carries, the host stands alone: `myapp.vercel.app`, `user.github.io`
-  and `example.co.uk` share nothing with other sites under their suffix. A host of two labels
-  such as `example.com`, an IP address and `localhost` stand alone too. A cookie goes in when
-  its domain, without the leading dot, is in that set, an origin's localStorage when its host
-  is; kit leaves out the others with one warning that counts them. Each
+  site family, which for a host named by a domain other than `localhost` is its parent (the
+  host without its first label) and every host under it, so `app.example.com` takes cookies
+  of `example.com` and `api.example.com`, `a.b.example.com` those of `b.example.com` and
+  `a.b.localhost` those of `b.localhost`. When the host or its parent is a public suffix, by
+  the Public Suffix List kit carries, the host stands alone: `myapp.vercel.app`,
+  `user.github.io`, `example.co.uk` and `s3.amazonaws.com` share nothing with other sites
+  under their suffix. A host of two labels such as `example.com` or `app.localhost`, an IP
+  address and `localhost` stand alone too, and a trailing dot names the same host. A cookie
+  goes in when its domain, without the leading dot, is in that set, an origin's localStorage
+  when its host is; kit leaves out the others with one warning that counts them. Each
   tab gets the cookies once, before its first page, so a cookie the site renews stays
   renewed in that tab. Within one call every new tab starts again from the file, so a site
   that rotates refresh tokens (each refresh replaces the token and revokes the old one) may
