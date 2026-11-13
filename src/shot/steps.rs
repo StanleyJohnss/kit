@@ -302,8 +302,8 @@ pub struct Steps {
     stages: Vec<Stage>,
     /// Whether a step takes a capture, so the run needs an output directory.
     pub shoots: bool,
-    /// Whether a step, `on-open` or a script of the run (`scripts`) writes or reads the
-    /// clipboard, which each tab then lets its pages do and empties before the first step.
+    /// Whether a step or `on-open` writes or reads the clipboard, which each tab then lets its
+    /// pages do and empties before the first step.
     clipboard: bool,
     /// Whether the views take turns with `--jobs` above 1 too: they use the clipboard, which
     /// all the browser's tabs share, or a key copies, cuts or pastes.
@@ -324,20 +324,12 @@ impl Steps {
         let every = keep_going || jobs > 1;
         if jobs > 1 && self.serial {
             eprintln!(
-                "kit: --jobs left out: the steps or scripts use the clipboard, which the views \
+                "kit: --jobs left out: the steps use the clipboard, which the views \
                  share; every view still runs"
             );
             return (1, every);
         }
         (jobs, every)
-    }
-
-    /// Notes the run's own scripts, `--wait-js`, `[page] init` and the setup's scripts: one
-    /// that reaches the clipboard (`copies`) gets it as a clipboard step does.
-    pub fn scripts<'a>(&mut self, scripts: impl IntoIterator<Item = &'a str>) {
-        if scripts.into_iter().any(copies) {
-            (self.clipboard, self.serial) = (true, true);
-        }
     }
 
     /// The URLs the steps open, in their order.
@@ -1185,6 +1177,9 @@ struct Run<'a> {
     /// The captures written and where their lines start in `out`: with `--look` a capture's
     /// strips take its place there.
     captures: RefCell<Vec<(usize, PathBuf)>>,
+    /// The files of the capture a blocking thread writes, held locked while it does: a view
+    /// `stop` ended waits for it through `written` before `forget` deletes them.
+    writing: Arc<tokio::sync::Mutex<Vec<FileResult>>>,
     /// Whether the step that runs changed the page yet.
     acted: Cell<bool>,
     /// Whether `save-auth` steps write their file: in the first view of the first engine only.
@@ -1322,6 +1317,7 @@ pub async fn run(
             suffix: format!("{}{}", suffixes[index], engine.suffix()),
             out: &out,
             captures: RefCell::new(Vec::new()),
+            writing: Arc::default(),
             acted: Cell::new(false),
             saves: index == 0 && plan.browsers.first().is_some_and(|(first, _)| *first == engine),
             saved: RefCell::new(Vec::new()),
@@ -1333,18 +1329,13 @@ pub async fn run(
         // bad one stops all of them before a capture is written; a view after them starts once
         // one of them passed the check. A view under way when one before it meets an error that
         // stops every view stops too, and closes its tab.
-        let stop = async || loop {
-            let next = halted.notified();
-            if stopping.get() < index {
-                break;
-            }
-            next.await;
-        };
+        let stop = async || page::when(&halted, || stopping.get() < index).await;
         let result = run_view(browser, &run, index < plan.jobs, &stop).await;
         let errors = match result {
             Ok(errors) => errors,
             // The view of an error that stops every view, and those after it, go unlisted.
             Err(error) => {
+                run.written().await;
                 run.forget(0);
                 if !error.is::<page::Stopped>() {
                     stopping.set(stopping.get().min(index));
@@ -1481,7 +1472,7 @@ async fn run_view(
     let result = page::retry(browser, view, setup, deadline, async |tab| {
         // The fresh tab is blank: a selector the browser cannot parse stops the run before it.
         if !checked.get() {
-            if let Some(error) = check_selectors(tab, run.steps).await? {
+            if let Some(error) = page::until(check_selectors(tab, run.steps), stop).await? {
                 invalid.replace(Some(error));
                 return Ok(());
             }
@@ -1504,16 +1495,16 @@ async fn run_view(
         counted.set(Some(attempt));
         tab.count_routes_as(attempt);
         for route in &run.steps.leading {
-            tab.route(route.clone()).await?;
+            page::until(tab.route(route.clone()), stop).await?;
         }
         if run.steps.clipboard {
-            tab.allow_clipboard().await?;
+            page::until(tab.allow_clipboard(), stop).await?;
         }
         // The browser's one clipboard may hold an earlier view's or run's text. A blank tab has
         // no clipboard to empty it through, so the first page that runs steps does it.
         let cleared = Cell::new(!run.steps.clipboard);
-        let until = (Instant::now() + timeout).min(deadline);
-        let warnings = page::until(prelude.run(tab, until), stop).await?;
+        let by = (Instant::now() + timeout).min(deadline);
+        let warnings = page::until(prelude.run(tab, by), stop).await?;
         notes.borrow_mut().extend(warnings);
         // The tab that took the place of one that stopped answering, closed before the end.
         let mut fresh: Option<Page> = None;
@@ -1525,7 +1516,8 @@ async fn run_view(
                     Some(broken) => broken.close(browser).await,
                     None => tab.shut(browser).await,
                 }
-                let page = fresh.insert(browser.page(run.view.get(), setup).await?);
+                let opened = async { Ok(browser.page(run.view.get(), setup).await?) };
+                let page = fresh.insert(page::until(opened, stop).await?);
                 page.count_routes_as(attempt);
                 let renewed = run.renew(page, &routes, &prelude, timeout);
                 let warnings = match page::until(renewed, stop).await {
@@ -2306,17 +2298,24 @@ impl Run<'_> {
         let path = self.dir.join(format!("{name}{}.{extension}", self.suffix));
         self.captures.borrow_mut().push((self.out.borrow().len(), path.clone()));
         // The image work runs on a blocking thread, so the other views' tabs and the browser's
-        // events go on meanwhile.
+        // events go on meanwhile. It lists the files in `writing`, which it holds until it is
+        // done, so a view that `stop` ended during the wait still finds them.
         let (writing, bytes) = (self.plan.writing(), shots.into_iter().next().unwrap().0);
-        let (result, written) = tokio::task::spawn_blocking(move || {
-            let mut written = Vec::new();
-            (write_capture(&bytes, warnings, writing, &path, &mut written), written)
+        let mut written = self.writing.clone().lock_owned().await;
+        let result = tokio::task::spawn_blocking(move || {
+            write_capture(&bytes, warnings, writing, &path, &mut written)
         })
         .await
         .context("writing the capture")
         .map_err(Stop::Failed)?;
-        self.out.borrow_mut().extend(written.into_iter().map(Entry::File));
+        self.written().await;
         result.map_err(Stop::Failed)
+    }
+
+    /// Waits for the capture a blocking thread still writes and lists its files in `out`.
+    async fn written(&self) {
+        let written = std::mem::take(&mut *self.writing.lock().await);
+        self.out.borrow_mut().extend(written.into_iter().map(Entry::File));
     }
 }
 

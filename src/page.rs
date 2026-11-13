@@ -1155,6 +1155,19 @@ pub async fn until<T>(
     }
 }
 
+/// Returns once `stopped` holds, checked now and each time `woken` wakes its waiters: the
+/// `stop` of `until` and `visit_until` for views that a state they share ends.
+pub async fn when(woken: &tokio::sync::Notify, stopped: impl Fn() -> bool) {
+    loop {
+        // Registered before the check, so a wake between the check and the wait is not lost.
+        let next = woken.notified();
+        if stopped() {
+            return;
+        }
+        next.await;
+    }
+}
+
 /// The error of a visit that its `stop` ended.
 #[derive(Debug)]
 pub struct Stopped;

@@ -757,11 +757,6 @@ fn plan(ctx: &Ctx, args: Args) -> Result<Plan> {
         timeout: Duration::from_secs(args.timeout),
         setup,
     };
-    if let Some(steps) = &mut steps {
-        let setup = &load.setup;
-        let scripts = load.wait_js.iter().chain(&setup.scripts).chain(&setup.init);
-        steps.scripts(scripts.map(String::as_str));
-    }
     // Steps may change server state, so they take their views at once only when `--jobs` asks.
     let (jobs, keep_going) = match &steps {
         Some(steps) => steps.jobs(args.jobs, args.keep_going),

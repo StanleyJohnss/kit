@@ -697,12 +697,8 @@ fn browse(
                 // A view under way when an earlier width of its page fails, or when a mistake of
                 // the run stops the fold, stops there and closes its tab; the fold drops what it
                 // gives.
-                let stop = async || loop {
-                    let next = folded.notified();
-                    if failed[at].get() < nth || fold.borrow().stopped {
-                        break;
-                    }
-                    next.await;
+                let stop = async || {
+                    page::when(&folded, || failed[at].get() < nth || fold.borrow().stopped).await
                 };
                 let seen = {
                     let width = widths[nth];
