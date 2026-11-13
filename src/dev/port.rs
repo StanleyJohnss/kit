@@ -146,7 +146,9 @@ pub fn run(
 
     // Everything is checked before the first signal.
     let programs = programs(&all);
-    let home = request.here.map(outermost);
+    // `outermost` runs git, so it runs once, and only when a folder is to be compared.
+    let home_cell = std::cell::OnceCell::new();
+    let home = || home_cell.get_or_init(|| request.here.map(outermost)).as_deref();
     for held in groups.values() {
         let pid = *held.pids.first().expect("a group holds a pid");
         for &member in &held.pids {
@@ -158,7 +160,7 @@ pub fn run(
             bail!("port {port} is held by pid {pid}, which runs this kit; kit does not stop it");
         }
         let folder = held.folder.as_deref();
-        if !request.force && another(folder, home.as_deref()) {
+        if !request.force && another(folder, home) {
             let command = held.command.as_deref().unwrap_or("-");
             let folder = folder.map_or("-".into(), |folder| folder.display().to_string());
             let than = match request.here {
@@ -176,8 +178,9 @@ pub fn run(
     let table = table();
     let mut results = Vec::new();
     let mut failure = None;
-    // Whether kit stopped anything but a dev server its pidfiles register, which a supervisor
-    // may start again; a dev server's keeper starts nothing again.
+    // Whether kit stopped anything but the whole group of a dev server its pidfiles register,
+    // which a supervisor may start again; a dev server's keeper starts nothing again, but a
+    // server stopped in its descendants only (its group holds kit's shell) gets the look.
     let mut look = false;
     for (group, held) in groups {
         let key = servers.get(&group);
@@ -186,7 +189,7 @@ pub fn run(
         let mut scope = Scope::new(whole.then_some(group), &pids);
         let live = scope.live(&table);
         let before = live.len();
-        look |= key.is_none();
+        look |= !(whole && key.is_some());
         let ended = match key {
             // Only a group that kit's shell is not in is a server's own.
             Some(key) if whole => stop_server(key),
@@ -212,7 +215,7 @@ pub fn run(
     }
     // A supervisor (nodemon, npm, cargo watch, a service manager) may start the server again.
     if failure.is_none() && look {
-        failure = listens_again(port, home.as_deref(), &relist).err();
+        failure = listens_again(port, home, &relist).err();
     }
     if request.json {
         match &failure {
@@ -232,9 +235,9 @@ struct Failed<'a> {
 
 /// An error naming the listener, its folder and its parent when anything listens on `port` again
 /// within `AGAIN`; it does not say whether that is a restart or another process.
-fn listens_again(
+fn listens_again<'a>(
     port: u16,
-    home: Option<&Path>,
+    home: impl Fn() -> Option<&'a Path>,
     relist: &impl Fn() -> Result<Vec<Listener>>,
 ) -> Result<()> {
     let until = Instant::now() + AGAIN;
@@ -247,7 +250,7 @@ fn listens_again(
             let command = listener.command.as_deref().unwrap_or("-");
             let folder = listener.worktree.as_deref();
             let in_folder = folder.map_or(String::new(), |folder| {
-                let owner = if another(Some(folder), home) { " (another worktree's)" } else { "" };
+                let owner = if another(Some(folder), &home) { " (another worktree's)" } else { "" };
                 format!(" in {}{owner}", folder.display())
             });
             let parent = table().iter().find(|entry| entry.pid == pid).map(|entry| entry.parent);
@@ -289,20 +292,21 @@ fn line(result: &Stopped) -> String {
 /// Whether `cwd` (the listener's `worktree`) is in a git worktree other than `here`, the
 /// current project's repository root; a git submodule counts as the worktree it lies in. A
 /// directory outside any git tree, or one that was removed, is in none; with no current
-/// project every git tree is another. `home` is `outermost` of the current project's root.
-fn another(cwd: Option<&Path>, home: Option<&Path>) -> bool {
+/// project every git tree is another. `home` gives `outermost` of the current project's root,
+/// asked only when `cwd` is in a git tree.
+fn another<'a>(cwd: Option<&Path>, home: impl FnOnce() -> Option<&'a Path>) -> bool {
     let Some(cwd) = cwd else { return false };
     if cwd.to_str().is_some_and(|cwd| cwd.ends_with(" (deleted)")) && !cwd.exists() {
         return false;
     }
     let Some(top) = repo_top(cwd) else { return false };
-    let Some(home) = home else { return true };
+    let Some(home) = home() else { return true };
     outermost(top) != home
 }
 
 /// The worktree root `top`, canonical, or the outermost superproject of the submodule it is;
-/// git answers nothing outside a submodule. Git runs without the `GIT_*` variables kit
-/// inherited, which would point every folder at one repository.
+/// git answers nothing outside a submodule. Git runs without the repository variables kit
+/// inherited (`project::git_here`), which would point every folder at one repository.
 fn outermost(top: &Path) -> PathBuf {
     let canonical = |path: &Path| path.canonicalize().unwrap_or_else(|_| path.to_owned());
     let superproject = |dir: &Path| {

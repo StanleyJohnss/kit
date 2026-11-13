@@ -333,13 +333,34 @@ fn sub_project(top: &Path, prefix: &Path) -> PathBuf {
     found.map(Path::to_path_buf).unwrap_or_default()
 }
 
-/// git run in `dir`, in English, about the repository `dir` is in: without the GIT_DIR,
-/// GIT_WORK_TREE, GIT_INDEX_FILE and GIT_CEILING_DIRECTORIES of kit's environment, and across
+/// The variables that tie git to one repository: what `git rev-parse --local-env-vars` lists
+/// (git 2.43), and GIT_CEILING_DIRECTORIES, which stops the search for one.
+const REPOSITORY_VARS: [&str; 16] = [
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_CONFIG",
+    "GIT_CONFIG_PARAMETERS",
+    "GIT_CONFIG_COUNT",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_IMPLICIT_WORK_TREE",
+    "GIT_GRAFT_FILE",
+    "GIT_INDEX_FILE",
+    "GIT_NO_REPLACE_OBJECTS",
+    "GIT_REPLACE_REF_BASE",
+    "GIT_PREFIX",
+    "GIT_SHALLOW_FILE",
+    "GIT_COMMON_DIR",
+    "GIT_CEILING_DIRECTORIES",
+];
+
+/// git run in `dir`, in English, about the repository `dir` is in: without the variables of
+/// kit's environment that tie git to one repository (`REPOSITORY_VARS`), and across
 /// filesystems, so a folder outside every repository on another mount says so plainly.
 pub(crate) fn git_here(dir: &Path) -> Command {
     let mut git = Command::new("git");
     git.current_dir(dir).env("LC_ALL", "C").env("GIT_DISCOVERY_ACROSS_FILESYSTEM", "1");
-    for name in ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_CEILING_DIRECTORIES"] {
+    for name in REPOSITORY_VARS {
         git.env_remove(name);
     }
     // The tests' repositories see no global or system ignore files.

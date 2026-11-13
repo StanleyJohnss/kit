@@ -1047,6 +1047,9 @@ fn until_ready(
     }
 }
 
+/// The name of the thread that runs a wait's checks.
+pub(crate) const CHECKER: &str = "kit-wait-check";
+
 /// One thread that runs the checks of a wait, so a signal ends the wait within `wait::POLL`
 /// instead of after a request that can take all the time left; that request runs on until kit
 /// exits. The thread ends once its last check is done and the `Checker` is gone, or after a
@@ -1061,21 +1064,27 @@ impl Checker {
     fn new(target: wait::Target) -> Checker {
         let (asks, asked) = mpsc::channel::<Duration>();
         let (answer, answers) = mpsc::channel();
-        thread::spawn(move || {
-            for limit in asked {
-                // A check that panics fails the wait: asking again would panic again.
-                let checked = panic::catch_unwind(AssertUnwindSafe(|| target.check(limit)));
-                let panicked = checked.is_err();
-                let checked = checked.map_err(|payload| {
-                    let text = payload.downcast_ref::<&str>().map(|text| text.to_string());
-                    let text = text.or_else(|| payload.downcast_ref::<String>().cloned());
-                    format!("the check panicked: {}", text.unwrap_or_else(|| "-".into()))
-                });
-                if answer.send(checked).is_err() || panicked {
-                    break;
+        // The panic hook in main.rs prints nothing for this thread's panics: the wait's own
+        // line says the check panicked.
+        thread::Builder::new()
+            .name(CHECKER.into())
+            .spawn(move || {
+                for limit in asked {
+                    // A check that panics fails the wait: asking again would panic again.
+                    let checked = panic::catch_unwind(AssertUnwindSafe(|| target.check(limit)));
+                    let panicked = checked.is_err();
+                    let checked = checked.map_err(|payload| {
+                        let text = payload.downcast_ref::<&str>().map(|text| text.to_string());
+                        let text = text.or_else(|| payload.downcast_ref::<String>().cloned());
+                        let text = text.as_deref().and_then(|text| text.lines().next());
+                        format!("the check panicked: {}", text.unwrap_or("-"))
+                    });
+                    if answer.send(checked).is_err() || panicked {
+                        break;
+                    }
                 }
-            }
-        });
+            })
+            .expect("spawn the thread of a wait's checks");
         Checker { asks, answers }
     }
 
