@@ -1,7 +1,8 @@
 # kit shot --steps — scenarios
 
 `kit shot TARGET --steps FILE` runs a scenario in one tab per width and scheme, prints its
-checks and saves the captures the file names. With two engines it runs whole in each, and
+checks and saves the captures the file names. `kit probe TARGET --steps FILE` runs the same file without
+`shot` and `save-auth` steps and measures the page it leaves ([probe.md](probe.md)). With two engines it runs whole in each, and
 every line names the engine after the view, `OK 390px webkit step 4 (…)`. The file is TOML:
 an optional `on-open` script and a list of `[[steps]]` (or `[[step]]`; a file with both is a
 TOML error), one action or check each. The example is the Mini App screens of a box review
@@ -162,10 +163,11 @@ The actions:
   a file input, shown or not, once it is enabled; the input gets its input and change events.
   Several files need its `multiple`, or the step fails.
 - `clipboard = "..."` writes the text to the clipboard, which a paste then types:
-  `press = "Control+V"` on Linux, `press = "Meta+V"` on the Mac. A file with `clipboard` or
-  `expect-clipboard` lets its pages read and write the clipboard, as a user who allowed it
-  would, and empties it at the start of each view. The browser has one clipboard for all its
-  tabs, so another kit run in the same browser at the same time may overwrite it. WebKit lets
+  `press = "Control+V"` on Linux, `press = "Meta+V"` on the Mac. A file with `clipboard`,
+  `expect-clipboard`, or a `js` step or `on-open` that reaches the clipboard (see `--jobs`
+  below) lets its pages read and write it, as a user who allowed it would, and empties it at
+  the start of each view. The browser has one clipboard for all its tabs, so another kit run in
+  the same browser at the same time may overwrite it. WebKit lets
   only a script run from a user gesture use the clipboard, so there only `clipboard`,
   `expect-clipboard` and a `js` step or `on-open` whose script contains `clipboard` run as
   from one. A `dispatch` whose handler uses the clipboard does not; the page's own script can
@@ -335,15 +337,17 @@ see the views' changes in the middle of its steps. Every view runs then, as with
 and the lines, files, warnings and exit code are those of `--jobs 1 --keep-going`, in the
 views' order. The views that start together each check the selectors first, so a bad one
 stops them before any writes a capture. An error that stops the run, as a bad selector, ends
-the list before its view, as with `--jobs 1 --keep-going`, but the views that ran beside it may
-have written captures the list leaves out. Without `--jobs` the views take turns, as `--jobs 1`.
-Steps that use the clipboard, which the tabs share, a `clipboard` step, an `expect-clipboard`
-check or a `press` that copies, cuts or pastes (Control or Meta with C, V or X, Shift or Control
-with Insert, Shift with Delete), and steps with a `route`, whose count of answered requests the
-views would share, take their views one at a time and still run every view, with a note on
-stderr. A page's copy button, or a `js` step or page script that uses the clipboard
-(`navigator.clipboard`, `document.execCommand('copy')`), reaches it without such a step: give
-such a scenario `--jobs 1`.
+the list before its view, as with `--jobs 1 --keep-going`: the views after it that are under
+way stop and close their tabs, and kit deletes the captures of those that ran beside it, which
+the list leaves out, with a warning naming a file it could not delete. Without `--jobs` the
+views take turns, as `--jobs 1`. Steps that use the clipboard, which the tabs share, take their
+views one at a time and still run every view, with a note on stderr: a `clipboard` step, an
+`expect-clipboard` check, a `press` that copies, cuts or pastes (Control or Meta with C, V or X,
+Shift or Control with Insert, Shift with Delete), and a `js` step or `on-open` that names
+`clipboard` (as `navigator.clipboard`) or calls `execCommand` with `copy`, `cut` or `paste`. A
+page's copy button or own script, `--wait-js` or `[page] init` reaches the clipboard without
+such a step: give such a scenario `--jobs 1`. Each view counts its own route hits, so `route`
+steps run at once too.
 
 Two engines run each in turn, and a failure in the first does not keep the second from
 running. Failed stages read: `393px dark, step 8 (click-text "Остановить шаг"): no element with the
@@ -493,7 +497,8 @@ a steps file says what the file wrote and what kit takes in its place. Every one
 before the browser starts, except a selector the browser cannot parse, and its usage pointer is
 `kit: see kit skill steps`, not the sheet of the command typed. An unknown key names its step
 by the table that holds it (`[[steps]]`, comments and spaces in the header allowed) and its
-line.
+line; a key in a stray top-level table after the steps, such as `[page]`, is named by its line
+alone.
 
 - **Playwright's selector syntax** in any selector of a step (`click`, `wait`, `frame`, `in`, a
   check's selector): `:has-text(`, `:text(`, `:text-is(`, `:text-matches(`, `:contains(`,

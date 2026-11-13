@@ -68,4 +68,4 @@ When a command falls a little short, use its hatch instead of a scratch script (
 
 Names agents guess that do not exist: `pr list` and `pr view` (`kit pr ls`, `kit pr show`),
 `issue view` (`kit issue show`), `docs search` (`kit docs find`), `dev list` (`kit dev ls`),
-`task ls` (`git worktree list`), `kit steps` (`kit skill steps`).
+`kit steps` (`kit skill steps`).

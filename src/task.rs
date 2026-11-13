@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use crate::Ctx;
 use crate::gitea::{Done, NoAnswer, Repo, fetch, git};
 use crate::merge;
-use crate::output::{print_json, usage};
+use crate::output::{print_json, usage, usage_project};
 use crate::pr::{self, Landing};
 use crate::process;
 use crate::project::{self, root_hash, state_dir};
@@ -124,12 +124,7 @@ fn check_folder(path: &Path, target: &str, folder: &Folder) -> Result<()> {
 
 /// `error` followed by `note`, as a new message with the error's exit code.
 fn noted(error: anyhow::Error, note: &str) -> anyhow::Error {
-    let message = format!("{error:#}; {note}");
-    match error.downcast_ref() {
-        Some(crate::output::Fail::Usage(_)) => usage(message),
-        Some(crate::output::Fail::Missing(_)) => crate::output::missing(message),
-        None => anyhow!(message),
-    }
+    crate::output::reworded(&error, format!("{error:#}; {note}"))
 }
 
 /// A failed `prepare`: before the bootstrap, when nothing of the task is in the worktree yet,
@@ -175,23 +170,25 @@ fn prepare(
 pub fn run(ctx: &Ctx, command: Command) -> Result<()> {
     match command {
         Command::Start { name, from, sparse } => {
-            let project = ctx.project.as_ref().ok_or_else(|| usage("not in a git repository"))?;
+            let project =
+                ctx.project.as_ref().ok_or_else(|| usage_project("not in a git repository"))?;
             let base = Base::find(project.repo_root(), &project.config.task)?;
             start(ctx, &base, &name, from.as_deref(), &sparse)
         }
         Command::Ls { all, timeout } => {
             let project = ctx.project.as_ref().filter(|project| project.git);
-            let project = project.ok_or_else(|| usage("not in a git repository"))?;
+            let project = project.ok_or_else(|| usage_project("not in a git repository"))?;
             ls::run(ctx, project, all, timeout)
         }
         Command::Candidate { name, onto } => {
             let project = ctx.project.as_ref().filter(|project| project.git);
-            let project = project.ok_or_else(|| usage("not in a git repository"))?;
+            let project = project.ok_or_else(|| usage_project("not in a git repository"))?;
             let base = Base::find(project.repo_root(), &project.config.task)?;
             candidate(ctx, &base, name.as_deref(), onto.as_deref())
         }
         Command::Land { name, drop } => {
-            let project = ctx.project.as_ref().ok_or_else(|| usage("not in a git repository"))?;
+            let project =
+                ctx.project.as_ref().ok_or_else(|| usage_project("not in a git repository"))?;
             let (root, config) = (project.repo_root(), &project.config.task);
             let base = Base::find(root, config)?;
             let origin = matches!(base, Base::Origin);
@@ -226,7 +223,8 @@ pub fn run(ctx: &Ctx, command: Command) -> Result<()> {
             }
         }
         Command::Sync { targets, check: true, onto } => {
-            let project = ctx.project.as_ref().ok_or_else(|| usage("not in a git repository"))?;
+            let project =
+                ctx.project.as_ref().ok_or_else(|| usage_project("not in a git repository"))?;
             let (root, config) = (project.repo_root(), &project.config.task);
             let base = Base::find(root, config)?;
             let config = project.config_path.is_some().then_some(config);
@@ -243,7 +241,8 @@ pub fn run(ctx: &Ctx, command: Command) -> Result<()> {
             }
         }
         Command::Sync { targets, check: false, .. } => {
-            let project = ctx.project.as_ref().ok_or_else(|| usage("not in a git repository"))?;
+            let project =
+                ctx.project.as_ref().ok_or_else(|| usage_project("not in a git repository"))?;
             let dir = match targets.as_slice() {
                 [] => project.repo_root().to_owned(),
                 [name] => {
@@ -489,7 +488,7 @@ struct Started {
 }
 
 fn start(ctx: &Ctx, base: &Base, name: &str, from: Option<&str>, sparse: &[String]) -> Result<()> {
-    let project = ctx.project.as_ref().ok_or_else(|| usage("not in a git repository"))?;
+    let project = ctx.project.as_ref().ok_or_else(|| usage_project("not in a git repository"))?;
     let task = Task::new(project.repo_root(), &project.dir, &project.config.task, name)?;
     let root = &task.root.clone();
     // The worktree's path comes from the local kit.toml only, so it is checked before origin.
@@ -1991,7 +1990,7 @@ struct Candidate {
 /// exit 1.
 fn candidate(ctx: &Ctx, base: &Base, name: Option<&str>, onto: Option<&str>) -> Result<()> {
     let project = ctx.project.as_ref().filter(|project| project.git);
-    let project = project.ok_or_else(|| usage("not in a git repository"))?;
+    let project = project.ok_or_else(|| usage_project("not in a git repository"))?;
     let (root, config) = (project.repo_root(), &project.config.task);
     let branch = current_branch(root);
     let name = match (name, &branch) {
@@ -2160,7 +2159,7 @@ fn remove_candidate_at(root: &Path, path: &Path, dir: &Path, cwd: &Path, stays: 
     steps
 }
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     /// A bare origin and a clone with the task `t1` in its worktree, pushed, with a file in
@@ -2172,9 +2171,19 @@ mod tests {
         head: String,
     }
 
-    fn run(dir: &Path, args: &[&str]) -> String {
+    /// git in `dir` with kit's identity, shielded from the user's and the system's config and
+    /// hooks and from GIT_* variables a caller set, such as GIT_DIR or GIT_INDEX_FILE in a hook.
+    pub(crate) fn run(dir: &Path, args: &[&str]) -> String {
         let identity = ["-c", "user.name=kit", "-c", "user.email=kit@localhost"];
-        let output = Process::new("git")
+        let mut git = Process::new("git");
+        for (name, _) in std::env::vars_os() {
+            if name.to_string_lossy().starts_with("GIT_") {
+                git.env_remove(name);
+            }
+        }
+        let output = git
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
             .args(identity)
             .args(["-c", "commit.gpgsign=false"])
             .args(args)
@@ -2325,9 +2334,7 @@ mod tests {
         let (root, dir) = (&fixture.task.root, &fixture.dir);
         let path = dir.join("state/candidate/t1");
         let (text, plain) = (path.to_str().unwrap(), dir.join("plain"));
-        let usage = |error: anyhow::Error| {
-            matches!(error.downcast_ref(), Some(crate::output::Fail::Usage(_)))
-        };
+        let usage = |error: anyhow::Error| crate::output::is_usage(&error);
         // A folder that is no worktree, or a worktree with a branch, is not kit's candidate.
         fs::create_dir_all(&path).unwrap();
         fs::write(path.join("keep"), "x").unwrap();

@@ -262,6 +262,23 @@ pub fn scan<'a, T: Send>(
     }
     let finders = forms.iter().map(Finder::new).collect::<Vec<_>>();
     let home = home().map(|home| home.to_string_lossy().into_owned()).unwrap_or_default();
+    parallel(sources, |source, kept| {
+        let mut keep = |item| {
+            kept.extend(pick(source, item));
+            true
+        };
+        if let Err(error) = read(source, &finders, &home, only, &mut keep) {
+            eprintln!("kit: {}: {error}", source.path.display());
+        }
+    })
+}
+
+/// Runs `work` on every core, each thread taking the next of `sources` in turn, and returns
+/// what it put in its list, in no order across sources: one source's in the order it was put.
+pub fn parallel<'a, S: Sync, T: Send>(
+    sources: &'a [S],
+    work: impl Fn(&'a S, &mut Vec<T>) + Sync,
+) -> Vec<T> {
     let next = AtomicUsize::new(0);
     let results = Mutex::new(Vec::new());
     let threads = thread::available_parallelism().map_or(4, |count| count.get());
@@ -270,13 +287,7 @@ pub fn scan<'a, T: Send>(
             scope.spawn(|| {
                 let mut kept = Vec::new();
                 while let Some(source) = sources.get(next.fetch_add(1, Ordering::Relaxed)) {
-                    let mut keep = |item| {
-                        kept.extend(pick(source, item));
-                        true
-                    };
-                    if let Err(error) = read(source, &finders, &home, only, &mut keep) {
-                        eprintln!("kit: {}: {error}", source.path.display());
-                    }
+                    work(source, &mut kept);
                 }
                 results.lock().unwrap_or_else(|poison| poison.into_inner()).append(&mut kept);
             });
@@ -601,7 +612,15 @@ fn message(
 /// A Unix time in milliseconds as a UTC timestamp, `2026-10-28T21:57:45.864Z`.
 pub fn utc(millis: i64) -> String {
     let (days, rest) = (millis.div_euclid(86_400_000), millis.rem_euclid(86_400_000));
-    // The civil date of a day since 1970-01-01, after Howard Hinnant's civil_from_days.
+    let (year, month, day) = civil(days);
+    let (hour, minute) = (rest / 3_600_000, rest / 60_000 % 60);
+    let (second, milli) = (rest / 1000 % 60, rest % 1000);
+    format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}.{milli:03}Z")
+}
+
+/// The civil date, year, month and day, of a day since 1970-01-01, after Howard Hinnant's
+/// civil_from_days. `sessions::seconds` checks a date by it.
+pub fn civil(days: i64) -> (i64, i64, i64) {
     let days = days + 719_468;
     let era = days.div_euclid(146_097);
     let of_era = days - era * 146_097;
@@ -610,10 +629,7 @@ pub fn utc(millis: i64) -> String {
     let shifted = (5 * of_year + 2) / 153;
     let day = of_year - (153 * shifted + 2) / 5 + 1;
     let month = if shifted < 10 { shifted + 3 } else { shifted - 9 };
-    let year = year_of_era + era * 400 + i64::from(month <= 2);
-    let (hour, minute) = (rest / 3_600_000, rest / 60_000 % 60);
-    let (second, milli) = (rest / 1000 % 60, rest % 1000);
-    format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}.{milli:03}Z")
+    (year_of_era + era * 400 + i64::from(month <= 2), month, day)
 }
 
 /// A zstd file decoded to its end. ruzstd's `StreamingDecoder` stops after the first frame,
