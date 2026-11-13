@@ -304,52 +304,37 @@ pub fn catch_signals() {
 
 /// SIGINT, SIGTERM and SIGHUP caught into `interrupted` while kit waits for a process it started
 /// in a group of its own, which a Ctrl-C or a kill of kit's group does not reach. A signal kit
-/// ignored at start (under nohup or `trap '' HUP`, in a background job) stays ignored. Guards
-/// count: the first one installs the handler and the last one dropped restores the previous
-/// actions, so guards that overlap, on one thread or across threads, leave no handler behind
-/// and put no default back while another guard holds. The browser's handling of the signals
-/// chains to this handler, so a guard taken before `browser::run` still catches signals after
-/// it returns.
-pub struct Signals(());
-
-/// The guards held, and the actions the first one replaced.
-static GUARDS: std::sync::Mutex<(usize, Vec<(libc::c_int, libc::sigaction)>)> =
-    std::sync::Mutex::new((0, Vec::new()));
+/// ignored at start (under nohup or `trap '' HUP`, in a background job) stays ignored. Dropping
+/// it restores the previous actions. The browser's handling of the signals chains to this
+/// handler, so a guard taken before `browser::run` still catches signals after it returns.
+pub struct Signals(Vec<(libc::c_int, libc::sigaction)>);
 
 impl Signals {
     pub fn catch() -> Signals {
-        let mut guards = GUARDS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        if guards.0 == 0 {
-            guards.1.clear();
-            for signal in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
-                // SAFETY: the handler only stores into an atomic, which is async-signal-safe.
-                unsafe {
-                    let mut old: libc::sigaction = std::mem::zeroed();
-                    libc::sigaction(signal, std::ptr::null(), &mut old);
-                    if old.sa_sigaction == libc::SIG_IGN {
-                        continue;
-                    }
-                    let mut action: libc::sigaction = std::mem::zeroed();
-                    action.sa_sigaction = caught as extern "C" fn(libc::c_int) as usize;
-                    libc::sigaction(signal, &action, &mut old);
-                    guards.1.push((signal, old));
+        let mut saved = Vec::new();
+        for signal in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
+            // SAFETY: the handler only stores into an atomic, which is async-signal-safe.
+            unsafe {
+                let mut old: libc::sigaction = std::mem::zeroed();
+                libc::sigaction(signal, std::ptr::null(), &mut old);
+                if old.sa_sigaction == libc::SIG_IGN {
+                    continue;
                 }
+                let mut action: libc::sigaction = std::mem::zeroed();
+                action.sa_sigaction = caught as extern "C" fn(libc::c_int) as usize;
+                libc::sigaction(signal, &action, &mut old);
+                saved.push((signal, old));
             }
         }
-        guards.0 += 1;
-        Signals(())
+        Signals(saved)
     }
 }
 
 impl Drop for Signals {
     fn drop(&mut self) {
-        let mut guards = GUARDS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        guards.0 -= 1;
-        if guards.0 == 0 {
-            for (signal, old) in &guards.1 {
-                // SAFETY: restores the action sigaction gave back.
-                unsafe { libc::sigaction(*signal, old, std::ptr::null_mut()) };
-            }
+        for (signal, old) in &self.0 {
+            // SAFETY: restores the action sigaction gave back.
+            unsafe { libc::sigaction(*signal, old, std::ptr::null_mut()) };
         }
     }
 }
@@ -362,37 +347,6 @@ pub fn interrupted() -> i32 {
 /// How many signals `catch_signals` or `Signals` caught.
 pub fn caught_count() -> u32 {
     COUNT.load(Ordering::SeqCst)
-}
-
-/// `work` on each item, `workers` at a time, the answers in the items' order; a caught signal
-/// leaves the rest undone, with R's default.
-pub fn parallel<T: Sync, R: Send + Default>(
-    items: &[T],
-    workers: usize,
-    work: impl Fn(&T) -> R + Sync,
-) -> Vec<R> {
-    let next = std::sync::atomic::AtomicUsize::new(0);
-    let done: Vec<(usize, R)> = thread::scope(|scope| {
-        let worker = || {
-            let mut done = Vec::new();
-            while interrupted() == 0 {
-                let at = next.fetch_add(1, Ordering::Relaxed);
-                let Some(item) = items.get(at) else { break };
-                done.push((at, work(item)));
-            }
-            done
-        };
-        let workers: Vec<_> = (0..workers.min(items.len())).map(|_| scope.spawn(worker)).collect();
-        let joined = workers.into_iter().map(|worker| worker.join());
-        joined
-            .flat_map(|done| done.unwrap_or_else(|panic| std::panic::resume_unwind(panic)))
-            .collect()
-    });
-    let mut answers: Vec<R> = (0..items.len()).map(|_| R::default()).collect();
-    for (at, answer) in done {
-        answers[at] = answer;
-    }
-    answers
 }
 
 /// Starts `command` as the leader of a process group of its own, which a Ctrl-C or a kill of

@@ -49,13 +49,11 @@
   // avatar's large circle and its chat-row circles are videos of their own, each played while it
   // shows. A paused video shows its first frame until it has played and where it stopped after.
   // WebKit will not reliably play or seek an MP4 from a data address, so the one video of an
-  // option holds its bytes in `data-src`, which the browser does not load, and every video of
-  // the option loads and plays from a blob address made from them. Until then it shows its
-  // poster, the first frame. A video is played only from the blob: play() on a video without
-  // a source, or on the data address, would load the bytes a second time.
+  // option holds its bytes in `data-src`, and every video of the option plays from the same blob
+  // address made from them.
   const visible = new Set();
   const sync = (video) => {
-    if (visible.has(video) && video.src.startsWith('blob:')) video.play().catch(() => {});
+    if (visible.has(video)) video.play().catch(() => {});
     else video.pause();
   };
   const videos = [...document.querySelectorAll('video')];
@@ -74,21 +72,17 @@
     }
   }
   for (const holder of document.querySelectorAll('video[data-src]')) {
-    const avatar = holder.closest('.avatar');
-    const all = avatar ? [...avatar.querySelectorAll('video')] : [holder];
-    // An avatar's small circles show the large one's first frame too.
-    if (holder.poster) for (const video of all) video.poster = holder.poster;
     (async () => {
       let src = holder.dataset.src;
-      holder.removeAttribute('data-src');
       try {
         src = URL.createObjectURL(await (await fetch(src)).blob());
       } catch {
         // Without the blob the data address plays where the browser takes it.
       }
+      holder.removeAttribute('data-src');
       // The time makes a browser that does not play the video yet show its first frame.
-      for (const video of all) {
-        video.autoplay = !src.startsWith('blob:');
+      const avatar = holder.closest('.avatar');
+      for (const video of avatar ? avatar.querySelectorAll('video') : [holder]) {
         video.src = `${src}#t=0.001`;
       }
     })();
@@ -98,10 +92,9 @@
   for (const avatar of document.querySelectorAll('.avatar')) {
     const source = avatar.querySelector('.source');
     if (source instanceof HTMLVideoElement) continue;
-    // An SVG's first source is its light variant.
-    const dark = avatar.querySelector('.ink-dark');
+    const [light, dark] = ['.ink-light', '.ink-dark'].map((ink) => avatar.querySelector(ink));
     for (const small of avatar.querySelectorAll('.chats .pic > *')) {
-      small.src = ((small.closest('.night') && dark) || source).src;
+      small.src = (small.closest('.night') && dark ? dark : light || source).src;
     }
   }
   // An HTML option is as tall as its content: measured in a frame of no height, then shown at

@@ -1192,7 +1192,7 @@ fn fetched(
     let cookies = cookies.collect::<Vec<_>>().join("; ");
     let cookies = (!cookies.is_empty()).then(|| HeaderValue::from_str(&cookies)).transpose()?;
     let client = http(timeout, setup.locale.as_ref())?.build()?;
-    let answers = process::parallel(&jobs, FETCHES, |(url, fetch)| {
+    let answers = parallel(&jobs, |(url, fetch)| {
         ask(&client, url, *fetch, cookies.as_ref().filter(|_| cookied(url)))
     });
     if process::interrupted() != 0 {
@@ -1327,6 +1327,33 @@ fn image_problem(response: &reqwest::blocking::Response) -> Option<String> {
         kind if kind.starts_with("image/") => None,
         kind => Some(format!("{kind}, not an image")),
     }
+}
+
+/// `work` on each item, FETCHES at a time, the answers in the items' order; a caught signal
+/// leaves the rest unasked, with R's default.
+fn parallel<T: Sync, R: Send + Default>(items: &[T], work: impl Fn(&T) -> R + Sync) -> Vec<R> {
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let done: Vec<(usize, R)> = std::thread::scope(|scope| {
+        let worker = || {
+            let mut done = Vec::new();
+            while process::interrupted() == 0 {
+                let at = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let Some(item) = items.get(at) else { break };
+                done.push((at, work(item)));
+            }
+            done
+        };
+        let workers: Vec<_> = (0..FETCHES.min(items.len())).map(|_| scope.spawn(worker)).collect();
+        let joined = workers.into_iter().map(|worker| worker.join());
+        joined
+            .flat_map(|done| done.unwrap_or_else(|panic| std::panic::resume_unwind(panic)))
+            .collect()
+    });
+    let mut answers: Vec<R> = (0..items.len()).map(|_| R::default()).collect();
+    for (at, answer) in done {
+        answers[at] = answer;
+    }
+    answers
 }
 
 fn once(list: &mut Vec<String>, item: String) {

@@ -695,31 +695,17 @@ fn run_with<T: Send + 'static>(
         // A program that fails before it reads everything closes the pipe; its log tells why.
         thread::spawn(move || drop(pipe.write_all(&input)));
     }
-    let group = i32::try_from(child.id())?;
-    lock(&LIVE).push(group);
     let stdout = child.stdout.take().map(|pipe| thread::spawn(move || read(pipe)));
     let stderr = drain(child.stderr.take());
     let status = loop {
-        {
-            // The group leaves `LIVE` as its leader is reaped, under the lock `interrupted`
-            // kills the live groups with, so no group id is killed after it may pass on.
-            let mut live = lock(&LIVE);
-            let reaped = child.try_wait();
-            if !matches!(reaped, Ok(None)) {
-                live.retain(|&other| other != group);
-            }
-            if let Some(status) = reaped? {
-                break status;
-            }
+        if let Some(status) = child.try_wait()? {
+            break status;
         }
         let signal = process::interrupted();
         if signal != 0 {
             // The group dies before its leader is reaped: until then the leader's pid, which is
             // the group id, cannot pass to an unrelated process.
-            let mut live = lock(&LIVE);
-            process::signal_group(group, libc::SIGKILL);
-            live.retain(|&other| other != group);
-            drop(live);
+            process::signal_group(i32::try_from(child.id())?, libc::SIGKILL);
             let _ = child.wait();
             interrupted(temp, signal);
         }
@@ -868,25 +854,8 @@ fn url_fault(log: &str) -> bool {
 /// its removal fails without harm.
 static STAGED: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
 
-/// The process groups of the programs `run` waits for, on any thread.
-static LIVE: Mutex<Vec<i32>> = Mutex::new(Vec::new());
-
-/// What `mutex` guards, also after a thread panicked holding it.
-fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
-    mutex.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
-}
-
-/// Kills the groups of the programs other threads run, as gallery's ffprobes, which kit's exit
-/// would leave running, removes `temp` and every staged file, and exits with 128 plus the
-/// signal kit caught.
+/// Removes `temp` and every staged file, and exits with 128 plus the signal kit caught.
 fn interrupted(temp: Option<&Path>, signal: libc::c_int) -> ! {
-    // The lock is held until kit exits, so no killed group's leader is reaped and its id passed
-    // on before the kill.
-    let live = lock(&LIVE);
-    for &group in live.iter() {
-        process::signal_group(group, libc::SIGKILL);
-    }
-    std::mem::forget(live);
     if let Some(temp) = temp {
         let _ = fs::remove_file(temp);
     }
@@ -955,19 +924,15 @@ fn write_staged(
 
 /// A local file's size and length from one ffprobe run, with no pass over its packets. A length
 /// ffprobe does not find, as in a one-frame video, is 0 rather than an error.
-pub(crate) fn quick_media(ffprobe: &Path, path: &Path) -> Result<Media> {
-    media_with(ffprobe, path, None, true)
+pub(crate) fn quick_media(path: &Path) -> Result<Media> {
+    media(path, None, true)
 }
 
 /// The first video stream, the length and the first audio stream, from ffprobe. A file that is
 /// not a video exits with 2. `remote` is given for a URL, which only `look` takes. `quick` skips
 /// the pass over the packets, as a URL always does.
 fn media(path: &Path, remote: Option<&Remote>, quick: bool) -> Result<Media> {
-    media_with(&program("ffprobe")?, path, remote, quick)
-}
-
-/// `media` with the ffprobe kit found.
-fn media_with(ffprobe: &Path, path: &Path, remote: Option<&Remote>, quick: bool) -> Result<Media> {
+    let ffprobe = program("ffprobe")?;
     let timeout = remote.map(|remote| remote.timeout);
     if timeout.is_none() && self::remote(path).is_some() {
         let message = "the command reads a local file; kit film look takes a URL";
@@ -979,7 +944,7 @@ fn media_with(ffprobe: &Path, path: &Path, remote: Option<&Remote>, quick: bool)
     // A URL's warnings name the context of an HTTP error, which tells the server from the proxy.
     let level = if timeout.is_some() { "warning" } else { "error" };
     let probe = |args: &[&str]| {
-        let mut command = Process::new(ffprobe);
+        let mut command = Process::new(&ffprobe);
         command.args(["-v", level]).args(args);
         input(&mut command, path, remote)?;
         run(&mut command, None).map_err(|error| probe_error(path, remote.is_some(), error))
