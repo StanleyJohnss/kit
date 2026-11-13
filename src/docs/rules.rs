@@ -69,7 +69,7 @@ pub fn run(ctx: &Ctx, args: ForArgs) -> Result<()> {
         return Ok(());
     }
     let files: Vec<String> = match args.changed {
-        true => crate::test::changed(&docs.root, args.base.as_deref())?.2,
+        true => crate::test::changed(&docs.root, args.base.as_deref(), None)?.2,
         false => args.paths.iter().map(|path| docs.relative(path)).collect(),
     };
     let mut library = Library::default();
