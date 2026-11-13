@@ -334,7 +334,15 @@ impl Ctx {
             Some(dir) if !dir.is_dir() && matches!(cli.command, Command::Sessions(_)) => cwd,
             // Another command takes a name too: a folder of ~/dev or ~/Documents/Codex.
             Some(dir) if !dir.is_dir() => match dir.to_str() {
-                Some(name) => project::named_dir(name)?,
+                // A note, since a mistyped folder here may name a project elsewhere.
+                Some(name) => {
+                    let found = project::named_dir(name)?;
+                    eprintln!(
+                        "kit: --project {name}: no folder of that name here; using {}",
+                        found.display()
+                    );
+                    found
+                }
                 None => {
                     return Err(output::usage(format!(
                         "--project {}: not a directory",
