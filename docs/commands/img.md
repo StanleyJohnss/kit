@@ -16,7 +16,9 @@ transcripts hold 957 more inline Pillow snippets.
   one, of `NAME-crop-1` left when it writes the single `NAME-crop`, and of that `NAME-crop` left
   when it writes numbered ones. `--zoom N` enlarges each crop N times (above 0) with `zoom`'s
   filter rule, so nearest-neighbour for a crop of up to 64 px and Lanczos otherwise, and
-  `--filter nearest|smooth` picks one. `--bg COLOR` flattens transparent frames as in `zoom`.
+  `--filter nearest|smooth` picks one. An SVG enlarged without `--filter` has only its box
+  drawn at the zoomed size, so the crop stays sharp; with `--filter` its pixels are enlarged.
+  `--bg COLOR` flattens transparent frames as in `zoom`.
   A box outside any of the images exits with 2 before anything is written, and so does an `--out`
   with an image extension for several files. `--sheet` also lays the crops out on
   `crop-sheet.png` beside them, each under its name (`home`, or `before/home`; with several boxes
@@ -139,7 +141,7 @@ transcripts hold 957 more inline Pillow snippets.
   `mode` (`lift` or `darken`) and `amount`, the image's opacity or the gamma.
 
 An SVG input is drawn through `resvg` at the size it declares, rounded to whole pixels, and
-`zoom` and `sheet` draw it at their size, in the shape it declares, rather than scale a smaller
+`zoom`, `sheet` and `crop --zoom` draw it at their size, in the shape it declares, rather than scale a smaller
 drawing. Its text uses the system fonts, and images it links to are looked up next to it. The
 results of an SVG are PNG unless asked otherwise.
 
