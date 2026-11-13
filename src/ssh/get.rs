@@ -126,16 +126,16 @@ enum Entry {
 /// fails there. `LC_ALL=C` makes `${#}` count bytes.
 ///
 /// A host without `sha256sum` or `shasum`, or without `xargs` or its `-0`, stops the script
-/// first: `lacks` prints `LACKS_LINE` and the tool and exits `LACKS`. `stat` is GNU and
-/// BusyBox's `-c` or macOS's `-f`; on a host with neither the size comes from `wc -c` and the
-/// mode is 644.
+/// first: `lacks` prints `LACKS_LINE` and the tool and exits `LACKS`, which `script` puts in
+/// for `@LACKS_LINE@` and `@LACKS@`. `stat` is GNU and BusyBox's `-c` or macOS's `-f`; on a host
+/// with neither the size comes from `wc -c`, in the listing too, and the mode is 644.
 const SCRIPT: &str = r#"h=$1; shift
-lacks() { printf 'kit ssh get lacks: %s\n' "$1" >&2; exit 97; }
+lacks() { printf '@LACKS_LINE@%s\n' "$1" >&2; exit @LACKS@; }
 if command -v sha256sum >/dev/null 2>&1; then SHA=sha256sum
 elif command -v shasum >/dev/null 2>&1; then SHA='shasum -a 256'
 else lacks 'the host has neither sha256sum nor shasum'; fi
 command -v xargs >/dev/null 2>&1 || lacks 'the host has no xargs'
-xargs -0 true </dev/null >/dev/null 2>&1 || lacks "the host's xargs takes no -0"
+xargs -0 sh -c : </dev/null >/dev/null 2>&1 || lacks "the host's xargs takes no -0"
 export SHA
 SEND='rec() { printf "%s %s 0 0\n" "$1" "${#2}"; printf %s "$2"; }
 for a; do
@@ -161,7 +161,7 @@ list() {
     if find . -maxdepth 0 -printf '' 2>/dev/null; then
       find -H "$1" -type f -printf 'f\0%s\0%P\0'
     else
-      find -H "$1" -type f -exec sh -c 'd=${1%/}; shift; st=0; for p; do if s=$(stat -c %s -- "$p" 2>/dev/null || stat -f %z -- "$p" 2>/dev/null); then printf "f\0%s\0%s\0" "$s" "${p#"$d"/}"; elif [ -e "$p" ]; then echo "stat: $p: cannot be read" >&2; st=1; else echo "find: $p: No such file or directory" >&2; fi; done; exit "$st"' sh "$1" {} +
+      find -H "$1" -type f -exec sh -c 'd=${1%/}; shift; st=0; for p; do if s=$(stat -c %s -- "$p" 2>/dev/null || stat -f %z -- "$p" 2>/dev/null || { s=$(wc -c 2>/dev/null <"$p") && echo "$((s))"; }); then printf "f\0%s\0%s\0" "$s" "${p#"$d"/}"; elif [ -e "$p" ]; then echo "stat: $p: cannot be read" >&2; st=1; else echo "find: $p: No such file or directory" >&2; fi; done; exit "$st"' sh "$1" {} +
     fi 2>&1 >&3 3>&-
   ); st=$?; } 3>&1
   printf '%s\n' "$err" | grep 'No such file or directory$' | while IFS= read -r l; do printf 'W\0%s\0' "$l"; done
@@ -221,6 +221,11 @@ printf 'z 0 0 0\n'
 /// The exit code and the stderr prefix of `lacks` in `SCRIPT`: the host lacks a tool it needs.
 const LACKS: i32 = 97;
 const LACKS_LINE: &str = "kit ssh get lacks: ";
+
+/// `SCRIPT` with `LACKS_LINE` and `LACKS` in place, so the script and kit agree on them.
+fn script() -> String {
+    SCRIPT.replace("@LACKS_LINE@", LACKS_LINE).replace("@LACKS@", &LACKS.to_string())
+}
 
 /// One file to copy.
 #[derive(Clone)]
@@ -442,8 +447,26 @@ fn transfer(ctx: &Ctx, args: &GetArgs, ssh: &Path, entries: &mut Vec<Entry>) -> 
     let mut failures = Vec::new();
     let mut root = PathBuf::new();
     let again = round(ctx, args, ssh, entries, &mut failures, &mut root, None, deadline)?;
-    if !again.is_empty() {
-        round(ctx, args, ssh, entries, &mut failures, &mut root, Some(again), deadline)?;
+    // A failed second call still reports the files the first one failed, before its own error.
+    let second = if again.is_empty() {
+        Ok(())
+    } else if Instant::now() >= deadline {
+        Err(anyhow::anyhow!(
+            "{}:{}: --timeout {}s passed before the second call for {} files changed here \
+             meanwhile; raise --timeout for a large copy",
+            args.alias,
+            args.remote.join(" "),
+            args.timeout,
+            again.len()
+        ))
+    } else {
+        round(ctx, args, ssh, entries, &mut failures, &mut root, Some(again), deadline).map(drop)
+    };
+    if let Err(error) = second {
+        for failure in &failures {
+            eprintln!("kit: {failure:#}");
+        }
+        return Err(error);
     }
     let mut failures = failures.into_iter();
     if let Some(first) = failures.next() {
@@ -479,7 +502,7 @@ fn round(
     // The login shell expands "$HOME" and splits the words; the script gets them whole.
     let command = format!(
         "{sudo}sh -c {} kit \"$HOME\" {}",
-        quote(&format!("{LOCALE}{SCRIPT}")),
+        quote(&format!("{LOCALE}{}", script())),
         patterns.join(" ")
     );
     let (path, errors) = temp_file(&std::env::temp_dir())?;
@@ -815,15 +838,16 @@ impl Receiver<'_> {
         begin: Instant,
     ) -> Result<()> {
         // The temporary file goes beside the first place that can have one; a place that cannot
-        // fails alone.
+        // fails alone, once the trailer says the file was still there.
         let mut temp = None;
         let mut places = Vec::new();
+        let mut unplaced = Vec::new();
         for &item in items {
             if temp.is_none() {
                 match self.temp_beside(item) {
                     Ok(made) => temp = Some(made),
                     Err(error) => {
-                        self.fail(item, error);
+                        unplaced.push((item, error));
                         continue;
                     }
                 }
@@ -832,6 +856,13 @@ impl Receiver<'_> {
         }
         let hash = content(input, bytes, temp.as_mut().map(|(_, file)| file), path)?;
         let trailer = text(input, b'\n', "a trailer")?;
+        for (item, error) in unplaced {
+            if trailer == "gone" && item.skip {
+                self.missed(item, "it vanished", "No such file or directory");
+            } else {
+                self.fail(item, error);
+            }
+        }
         let Some((temp, file)) = temp else { return Ok(()) };
         drop(file);
         let mut landing = Vec::new();
