@@ -197,10 +197,15 @@ removed old release 20261027T110312Z-0c9a7e1
    second more as it counts whole seconds; it answers `health URL SEEN` for each URL as its
    check ends, in any order, the URL percent-encoded as kit sent it, `health URL the check
    ended without a result` for a check that ended early, on an error or a signal, then
-   `checked` once all ended. A SIGHUP, SIGINT or SIGTERM to the host's side of the call ends
-   every check and its curl at once. kit bounds the call by that time and 25 seconds more, for
-   ssh to connect, so the answer comes at least 30 seconds before the host stops waiting for
-   the verdict, room for the verdict's attempts. A line the host gave stands, also when a signal
+   `checked` once all ended. The checks and their curl run in a process group of their own,
+   made with `setsid` or perl's `setpgrp`, which the host's shell ends at once on a SIGHUP,
+   SIGINT or SIGTERM, and once ssh is gone: while the checks run it writes an empty line about
+   once a second, which kit skips, and the first after kit ended the call (a signal, or the
+   bound below) fails, as sshd sends no SIGHUP to a call without a terminal. On a host with
+   neither `setsid` nor perl, the checks run on to their end. kit bounds the call by that time
+   and 25 seconds more, for ssh to connect, so the answer comes at least 30 seconds before the
+   host stops waiting for the verdict, room for the verdict's attempts. A line the host gave
+   stands, also when a signal
    ends the call: the URLs without a line then count as ended by the signal. A call ssh fails
    (exit 255) is not tried again, as the checks it started on the host may still run: the
    URLs without a line fail. When the answer lacks a URL and no signal ended the call, the
@@ -331,7 +336,8 @@ needs:
 - `mv -T`, which GNU coreutils and BusyBox have and BSD `mv` lacks, except on macOS, where kit
   uses `mv -h`;
 - `setsid` (util-linux, BusyBox) or perl when `after` is set, to stop `after` past
-  `--timeout`;
+  `--timeout`, and with `health_resolve`, to stop the host's health checks when kit ends
+  their call;
 - curl 7.49 or newer when `health_resolve` is set, to ask the pinned health URL;
 - processes that outlive the ssh session: sshd leaves them, but systemd-logind with
   `KillUserProcesses=yes` kills the transaction with the session, and kit then reports that it
