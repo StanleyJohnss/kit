@@ -23,4 +23,5 @@ Mistakes:
 - Starting a deploy, a rollback or an unlock yourself, or merging a PR that deploys on merge, without the owner's go-ahead.
 - Starting a server with `&` in `after`: it runs with signals ignored; use `systemctl restart NAME`.
 - A `shared` path that does not exist on the host stops the deploy; create it there first.
+- A `publish` that holds no file, or only empty folders, stops the deploy before the upload with exit 1, as a failed build does: point `publish` at what the build writes.
 - Deleting `deploy.lock` by hand; `kit deploy unlock` refuses while a switch still runs, and that is the answer.

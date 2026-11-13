@@ -212,8 +212,9 @@ only in review.
 
 - A project ties sections to path globs in `[[docs.rule]]` of kit.toml, as `[test.NAME] paths`
   ties test stages to paths: `section` is any REF, `paths` globs from the project root (`*`
-  within a folder, `**` across folders), and `note` an optional line `for` prints with it. As
-  an array of tables, or `rule = [{ ... }, ...]` in `[docs]`:
+  within a folder, `**` across folders, `{a,b}` either, an empty alternate included), and
+  `note` an optional line `for` prints with it. As an array of tables, or
+  `rule = [{ ... }, ...]` in `[docs]`:
 
   ```toml
   [[docs.rule]]
