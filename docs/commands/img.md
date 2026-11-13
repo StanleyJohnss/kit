@@ -117,9 +117,8 @@ transcripts hold 957 more inline Pillow snippets.
   `X,Y #rrggbbaa` under the file's; a point outside any of the images exits with 2 before
   anything is printed, and so does a box outside any of them. `--json` prints an array with the
   same fields for each file (`region`, `box`, `centre` as `[x, y]`, `content_color`,
-  `rest_color`) and a last element `{"all": N, "box": ..., "centre": ...}`, with
-  `"reason": "regions differ"` when box and centre are null; one file gives that last element
-  too, so the array has one shape for any count.
+  `rest_color`), and for several files a last element `{"all": N, "box": ..., "centre": ...}`, with
+  `"reason": "regions differ"` when box and centre are null.
 - `level FILE... --mean-luma L --toward COLOR --width W` brings each image to the mean luma L,
   0 to 255, as folio's `normalize.sh` does, so a set of panels sits at one value. The luma is
   measured on the image scaled to 400 px wide, with each pixel weighted by its alpha: on an

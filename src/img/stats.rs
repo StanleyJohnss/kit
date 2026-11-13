@@ -66,7 +66,7 @@ struct Stats {
     points: Vec<Point>,
 }
 
-/// The last element of `--json`, for one file too: the box around the content of all.
+/// The last element of `--json` for several files: the box around the content of all.
 #[derive(Serialize)]
 struct Combined {
     /// How many files.
@@ -144,19 +144,19 @@ pub fn stats(ctx: &Ctx, args: StatsArgs) -> Result<()> {
             print_stats(&stats);
         }
     }
-    // Boxes of other pixel regions are not in the same coordinates.
-    combined.reason =
-        regions.iter().any(|region| *region != regions[0]).then_some("regions differ");
-    if combined.reason.is_none() {
-        combined.area = union;
-        combined.centre = union.map(|found| offset(found, regions[0]));
-    }
-    // `--json` ends in the combined element for one file too, so its shape does not depend on
-    // the count; the text gives its line only for several.
-    if ctx.json {
-        all.push(Entry::All(combined));
-    } else if inputs.len() > 1 {
-        print_combined(&combined);
+    if inputs.len() > 1 {
+        // Boxes of other pixel regions are not in the same coordinates.
+        combined.reason =
+            regions.iter().any(|region| *region != regions[0]).then_some("regions differ");
+        if combined.reason.is_none() {
+            combined.area = union;
+            combined.centre = union.map(|found| offset(found, regions[0]));
+        }
+        if ctx.json {
+            all.push(Entry::All(combined));
+        } else {
+            print_combined(&combined);
+        }
     }
     if ctx.json { print_json(&all) } else { Ok(()) }
 }

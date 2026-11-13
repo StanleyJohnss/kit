@@ -49,8 +49,8 @@
   // avatar's large circle and its chat-row circles are videos of their own, each played while it
   // shows. A paused video shows its first frame until it has played and where it stopped after.
   // WebKit will not reliably play or seek an MP4 from a data address, so the one video of an
-  // option, which shows its bytes from a data address until the script runs, gets a blob address
-  // made from them, and every video of the option plays from it.
+  // option holds its bytes as a data address the browser does not load (`preload="none"`), and
+  // every video of the option loads and plays from a blob address made from them.
   const visible = new Set();
   const sync = (video) => {
     if (visible.has(video)) video.play().catch(() => {});
@@ -82,6 +82,8 @@
       // The time makes a browser that does not play the video yet show its first frame.
       const avatar = holder.closest('.avatar');
       for (const video of avatar ? avatar.querySelectorAll('video') : [holder]) {
+        video.preload = 'auto';
+        video.autoplay = true;
         video.src = `${src}#t=0.001`;
       }
     })();

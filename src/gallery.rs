@@ -13,6 +13,7 @@ use serde::{Deserialize, Serialize};
 use crate::film::video::{Media, quick_media};
 use crate::img::{self, Format};
 use crate::output::{print_json, size, usage};
+use crate::process;
 use crate::project::{default_out, words};
 use crate::{Ctx, css, doctor, tools};
 
@@ -264,29 +265,50 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
     Ok(())
 }
 
-/// What ffprobe reads of each video among `files`, a few at a time, in the files' order; `None`
-/// for the other files, and for all of them without ffprobe.
+/// What ffprobe reads of each video among `files`, a few at a time; `None` for the other files,
+/// for a file whose first bytes are not a video's, and for all of them without ffprobe.
 fn probe_videos(ffprobe: Option<&Path>, files: &[PathBuf]) -> Vec<Option<Result<Media>>> {
     let mut probes: Vec<Option<Result<Media>>> = files.iter().map(|_| None).collect();
     let Some(ffprobe) = ffprobe else { return probes };
+    // A file that fails the check is refused by `body` without a probe.
     let videos: Vec<usize> = (0..files.len())
-        .filter(|&index| matches!(kind(&files[index]), Some(Kind::Video(_))))
+        .filter(|&index| match kind(&files[index]) {
+            Some(Kind::Video(mime)) => {
+                let mut head = Vec::new();
+                let read = std::fs::File::open(&files[index])
+                    .and_then(|file| file.take(8).read_to_end(&mut head));
+                read.is_ok() && video_magic(mime, &head)
+            }
+            _ => false,
+        })
         .collect();
+    // One guard on this thread for all the probes: each ffprobe's own guard then saves and
+    // restores kit's handler, so guards that overlap across threads cannot leave a handler
+    // behind or put the default back while another ffprobe runs. A Ctrl-C still stops kit and
+    // each ffprobe's group.
+    let _signals = process::Signals::catch();
+    let next = std::sync::atomic::AtomicUsize::new(0);
     let workers = std::thread::available_parallelism().map_or(1, |n| n.get()).clamp(1, 4);
-    for batch in videos.chunks(workers) {
-        let read: Vec<(usize, Result<Media>)> = std::thread::scope(|scope| {
-            let handles: Vec<_> = batch
-                .iter()
-                .map(|&index| (index, scope.spawn(move || quick_media(ffprobe, &files[index]))))
-                .collect();
-            handles
-                .into_iter()
-                .map(|(index, handle)| (index, handle.join().expect("an ffprobe thread panicked")))
-                .collect()
-        });
-        for (index, media) in read {
-            probes[index] = Some(media);
-        }
+    let read: Vec<(usize, Result<Media>)> = std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..workers.min(videos.len()))
+            .map(|_| {
+                scope.spawn(|| {
+                    let mut read = Vec::new();
+                    loop {
+                        let at = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        let Some(&index) = videos.get(at) else { break read };
+                        read.push((index, quick_media(ffprobe, &files[index])));
+                    }
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .flat_map(|handle| handle.join().expect("an ffprobe thread panicked"))
+            .collect()
+    });
+    for (index, media) in read {
+        probes[index] = Some(media);
     }
     probes
 }
@@ -469,8 +491,8 @@ fn own_page(path: &Path) -> bool {
 }
 
 /// Orders names as people count: runs of digits by their number, so `v2` comes before `v10`.
-/// Zero padding decides only between names that tie in everything else, so `f01_b` comes after
-/// `f1_a`.
+/// Zero padding decides only between names that tie in everything else, so `f01_a` comes before
+/// `f1_b`, and `f1_a` before `f01_a`.
 pub(crate) fn natural(a: &str, b: &str) -> Ordering {
     let (mut a, mut b) = (a.chars().peekable(), b.chars().peekable());
     let mut padding = Ordering::Equal;
@@ -556,16 +578,7 @@ fn body(path: &Path, bytes: &[u8], css: &str, probe: Option<Result<Media>>) -> R
             }
         }
         Some(Kind::Video(mime)) => {
-            let known = if mime == "video/webm" {
-                bytes.starts_with(&[0x1a, 0x45, 0xdf, 0xa3])
-            } else {
-                // The first box is usually `ftyp`; other files start with one of these.
-                bytes.get(4..8).is_some_and(|kind| {
-                    [b"ftyp", b"moov", b"wide", b"free", b"skip", b"mdat"]
-                        .iter()
-                        .any(|k| *k == kind)
-                })
-            };
+            let known = video_magic(mime, bytes);
             if !known {
                 return Err(bad(if mime == "video/webm" {
                     "a WebM video"
@@ -630,6 +643,18 @@ fn body(path: &Path, bytes: &[u8], css: &str, probe: Option<Result<Media>>) -> R
                 Ok(Body::Image { uri, width, height })
             }
         }
+    }
+}
+
+/// Whether `head`, a file's first 8 bytes or more, starts as a video of type `mime` does.
+fn video_magic(mime: &str, head: &[u8]) -> bool {
+    if mime == "video/webm" {
+        head.starts_with(&[0x1a, 0x45, 0xdf, 0xa3])
+    } else {
+        // The first box is usually `ftyp`; other files start with one of these.
+        head.get(4..8).is_some_and(|kind| {
+            [b"ftyp", b"moov", b"wide", b"free", b"skip", b"mdat"].iter().any(|k| *k == kind)
+        })
     }
 }
 
@@ -784,23 +809,25 @@ fn card(label: &str, name: &str, body: &Body, meta: &Meta, avatar: bool) -> Stri
     )
 }
 
-/// A video that starts on its own, muted and looped, and plays inline on an iPhone. `uri` is
-/// its source, the video's bytes as a data address, which the page's script turns into a blob
-/// address that WebKit plays and seeks where it would not a data address; without `uri` the
-/// script gives it that address from another video of the same option. Its size, when known,
-/// reserves the card's room as the video loads; the page's styles give the box the picture's
-/// proportions.
+/// A video that plays muted and looped, inline on an iPhone. `uri` is its source, the video's
+/// bytes as a data address the browser does not load (`preload="none"`, no autoplay): the
+/// page's script turns it into a blob address, which WebKit plays and seeks where it would not
+/// a data address, and starts the video from it; without `uri` the script gives it that address
+/// from another video of the same option. Its size, when known, reserves the card's room as
+/// the video loads; the page's styles give the box the picture's proportions.
 fn video(uri: Option<&str>, class: &str, dimensions: Option<(u32, u32)>) -> String {
     let size = dimensions
         .map(|(width, height)| {
             format!(" width=\"{width}\" height=\"{height}\" style=\"--w: {width}; --h: {height}\"")
         })
         .unwrap_or_default();
-    let data = uri.map(|uri| format!(" src=\"{uri}\"")).unwrap_or_default();
-    format!(
-        "<video{class}{size}{data} autoplay muted loop playsinline \
-         preload=\"auto\" disablepictureinpicture></video>"
-    )
+    // A video with its bytes loads nothing until the script takes them: it starts once the
+    // script gives it the blob, so the page reads each video once.
+    let source = match uri {
+        Some(uri) => format!(" src=\"{uri}\" preload=\"none\""),
+        None => " autoplay preload=\"auto\"".to_owned(),
+    };
+    format!("<video{class}{size}{source} muted loop playsinline disablepictureinpicture></video>")
 }
 
 /// An option as a profile picture: a large circle, and a dark and a light chat-list row with it

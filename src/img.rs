@@ -412,16 +412,38 @@ fn crop(ctx: &Ctx, args: CropArgs) -> Result<()> {
     }
     let layout = args.sheet.then(|| crop_layout(&crops, specs.len(), &sheet)).flatten();
     let (filter, bg) = (args.filter, args.bg);
-    let (mut files, mut failure) = write_all(&crops, None, |job, image| {
+    // The SVG whose boxes are being drawn, parsed once for them.
+    let mut tree: Option<(PathBuf, Result<resvg::usvg::Tree, String>)> = None;
+    let (mut files, mut failure) = write_all_lazy(&crops, None, |job, image| {
         let [x, y, w, h] = job.area.expect("crop gives each job its box");
         // An SVG enlarged without an asked filter has only its box drawn at the zoomed size, so
-        // the crop is sharp; it falls back to the raster when that drawing fails.
-        let drawn = (job.input.svg.is_some() && job.to != (w, h) && filter.is_none())
-            .then(|| svg::draw_region(&job.input.path, image.dimensions(), [x, y, w, h], job.to))
-            .and_then(Result::ok)
-            .map(DynamicImage::ImageRgba8);
-        let cut = drawn.unwrap_or_else(|| image.crop_imm(x, y, w, h));
-        Some(remake(job, &cut, filter, bg).unwrap_or(cut))
+        // the crop is sharp, and is not drawn whole; it falls back to the raster, with a
+        // warning, when that drawing fails.
+        let vector = job.input.svg.filter(|_| job.to != (w, h) && filter.is_none());
+        if let Some(Svg { drawn, .. }) = vector {
+            if tree.as_ref().is_none_or(|(path, _)| *path != job.input.path) {
+                let parsed = svg::parse(&job.input.path).map_err(|error| format!("{error:#}"));
+                tree = Some((job.input.path.clone(), parsed));
+            }
+            let parsed = &tree.as_ref().expect("parsed above").1;
+            let region = parsed
+                .as_ref()
+                .map_err(|error| anyhow!("{error}"))
+                .and_then(|tree| svg::draw_region(tree, drawn, [x, y, w, h], job.to));
+            match region {
+                Ok(region) => {
+                    let cut = DynamicImage::ImageRgba8(region);
+                    return Ok(Some(remake(job, &cut, filter, bg).unwrap_or(cut)));
+                }
+                Err(error) => eprintln!(
+                    "kit: warning: {}: the box is cut from the raster, as drawing it from the \
+                     vectors failed: {error:#}",
+                    job.input.path.display()
+                ),
+            }
+        }
+        let cut = image.get()?.crop_imm(x, y, w, h);
+        Ok(Some(remake(job, &cut, filter, bg).unwrap_or(cut)))
     });
     if let Some((sizes, layout)) = layout.filter(|_| failure.is_none()) {
         let inputs = files.iter().map(|file| Input::open(&file.path)).collect::<Result<_>>();
@@ -1332,6 +1354,16 @@ fn write_all(
     taken: Option<DynamicImage>,
     mut make: impl FnMut(&Job, &DynamicImage) -> Option<DynamicImage>,
 ) -> (Vec<FileResult>, Option<anyhow::Error>) {
+    write_all_lazy(jobs, taken, |job, image| Ok(make(job, image.get()?)))
+}
+
+/// `write_all` with the input decoded only when `make` asks `Decoded::get` for it, or returns
+/// `None`.
+fn write_all_lazy(
+    jobs: &[Job],
+    taken: Option<DynamicImage>,
+    mut make: impl FnMut(&Job, &mut Decoded) -> Result<Option<DynamicImage>>,
+) -> (Vec<FileResult>, Option<anyhow::Error>) {
     let mut results = Vec::new();
     let mut written = HashSet::new();
     let mut decoded = jobs.first().zip(taken).map(|(job, image)| (&job.input, image));
@@ -1354,7 +1386,7 @@ fn write_job<'a>(
     job: &'a Job,
     written: &HashSet<(u64, u64)>,
     decoded: &mut Option<(&'a Input, DynamicImage)>,
-    make: &mut impl FnMut(&Job, &DynamicImage) -> Option<DynamicImage>,
+    make: &mut impl FnMut(&Job, &mut Decoded) -> Result<Option<DynamicImage>>,
 ) -> Result<FileResult> {
     // Names that did not exist can turn out to be one file, as APFS ignores Unicode
     // normalization: no result replaces another one of this run.
@@ -1367,14 +1399,28 @@ fn write_job<'a>(
     {
         return Ok(kept);
     }
-    let drawn = |input: &Input| (input.path.clone(), input.svg.map(|svg| svg.drawn));
-    if decoded.as_ref().is_none_or(|(input, _)| drawn(input) != drawn(&job.input)) {
-        *decoded = None;
-        *decoded = Some((&job.input, job.input.load()?));
+    let mut image = Decoded { input: &job.input, decoded };
+    match make(job, &mut image)? {
+        Some(made) => save(&made, &job.path, job.format),
+        None => save(image.get()?, &job.path, job.format),
     }
-    let image = &decoded.as_ref().expect("decoded above").1;
-    let made = make(job, image);
-    save(made.as_ref().unwrap_or(image), &job.path, job.format)
+}
+
+/// A job's input, decoded on the first `get` unless the job before left it decoded.
+struct Decoded<'a, 'b> {
+    input: &'a Input,
+    decoded: &'b mut Option<(&'a Input, DynamicImage)>,
+}
+
+impl Decoded<'_, '_> {
+    fn get(&mut self) -> Result<&DynamicImage> {
+        let drawn = |input: &Input| (input.path.clone(), input.svg.map(|svg| svg.drawn));
+        if self.decoded.as_ref().is_none_or(|(input, _)| drawn(input) != drawn(self.input)) {
+            *self.decoded = None;
+            *self.decoded = Some((self.input, self.input.load()?));
+        }
+        Ok(&self.decoded.as_ref().expect("decoded above").1)
+    }
 }
 
 /// The result of `job` as it is, when it is an image not older than the input: `convert --fresh`
