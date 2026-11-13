@@ -20,7 +20,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
 
 use crate::Ctx;
-use crate::output::{deadline, missing, print_json, usage};
+use crate::output::{deadline, missing, print_json, usage, usage_project};
 use crate::process::{self, Record};
 use crate::project::{Project, root_hash, state_dir};
 use crate::{listen, page, serve, shell, slot, tools, wait};
@@ -655,8 +655,9 @@ pub fn stand_in(path: &str) -> Result<String> {
 /// define, so a command checks them before it makes anything.
 pub fn served_project<'a>(ctx: &'a Ctx, name: &str) -> Result<&'a Project> {
     let project = ctx.project.as_ref();
-    let project = project
-        .ok_or_else(|| usage("--serve runs in a git worktree or a directory with kit.toml"))?;
+    let project = project.ok_or_else(|| {
+        usage_project("--serve runs in a git worktree or a directory with kit.toml")
+    })?;
     spec(project, name)?;
     Ok(project)
 }
@@ -1257,7 +1258,8 @@ fn server(name: &str, record: &Record) -> Server {
 
 fn project(ctx: &Ctx) -> Result<&Project> {
     let project = ctx.project.as_ref();
-    project.ok_or_else(|| usage("kit dev runs in a git worktree or a directory with kit.toml"))
+    project
+        .ok_or_else(|| usage_project("kit dev runs in a git worktree or a directory with kit.toml"))
 }
 
 /// The server name of a pidfile name `dev-<root hash>-NAME`, as `key` makes it; the hash is 16

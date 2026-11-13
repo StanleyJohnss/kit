@@ -24,7 +24,7 @@ use url::Url;
 
 use crate::Ctx;
 use crate::gitea::{git, git_raw};
-use crate::output::{Fail, missing, print_json, short, size, usage};
+use crate::output::{Fail, missing, print_json, short, size, usage, usage_project};
 use crate::project::{default_out, new_log, stamp, words};
 use crate::shell::quote;
 use crate::ssh::host_name;
@@ -299,7 +299,7 @@ impl Outcome {
 
 pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
     let project = ctx.project.as_ref().filter(|project| project.git);
-    let project = project.ok_or_else(|| usage("kit deploy runs in a git repository"))?;
+    let project = project.ok_or_else(|| usage_project("kit deploy runs in a git repository"))?;
     // In a sub-project git runs in its folder, so `paths`, the archive of HEAD and the check
     // for changes cover that folder alone, relative to it.
     let mut target = Target::new(&project.config.deploy, &project.root)?;
@@ -939,8 +939,8 @@ fn build_and_ship(
         None => {
             archive.args(["HEAD", "--"]).args(&target.paths);
         }
-        Some(dir) => {
-            let dir = root.join(dir);
+        Some(publish) => {
+            let dir = root.join(publish);
             if !dir.is_dir() {
                 let shown = dir.display();
                 return Err(usage(format!(
@@ -949,6 +949,12 @@ fn build_and_ship(
             }
             let mut files = Vec::new();
             walk(&dir, Path::new(""), &mut files)?;
+            // git archive would pack the empty tree alone, and the switch would put an empty
+            // release live.
+            if files.is_empty() {
+                let built = if target.build.is_empty() { "" } else { " after the build" };
+                bail!("the release would be empty: {publish}/ holds no file{built}");
+            }
             // A file goes in under the last --prefix before it and its own name.
             let mut prefix = None;
             for (parent, file) in files {
@@ -2924,6 +2930,23 @@ exit "$code"
         assert_eq!(summary(&built), line);
         assert_eq!(bench.releases(), vec![second.name()]);
         assert!(!bench.locked());
+        // So does a build that exits 0 but leaves only an empty folder to publish, before the
+        // upload: git archive would pack the empty tree, and with no `after` to fail, the
+        // switch would keep it live.
+        let hollow = Target {
+            build: "rm -rf dist && mkdir -p dist/sub".into(),
+            publish: Some("dist".into()),
+            after: String::new(),
+            ..bench.target(None)
+        };
+        let empty = bench.deploy(&hollow, "hollow");
+        let failure = "the release would be empty: dist/ holds no file after the build";
+        assert_eq!(empty.failure.as_deref(), Some(failure));
+        assert!(empty.settled && !empty.switched && empty.release.is_none());
+        assert_eq!(summary(&empty), format!("{failure}; {} is live", second.name()));
+        assert!(fs::read_link(host.join("current")).unwrap().ends_with(second.name()));
+        assert_eq!(bench.releases(), vec![second.name()]);
+        assert!(!bench.locked());
         // A refused lock leaves the outcome unsettled, as whoever holds it may switch, and names
         // what was live when kit asked; nothing goes up.
         fs::create_dir_all(host.join("deploy.lock")).unwrap();
@@ -3034,7 +3057,7 @@ exit "$code"
         // Each pathspec matches alone, and git archive would pack an empty release.
         for empty in [&["app", ":!app"][..], &["docs"]] {
             let error = check_head(&repo, &paths(empty), &|_| {}).unwrap_err();
-            assert!(matches!(error.downcast_ref::<Fail>(), Some(Fail::Usage(_))), "{error:#}");
+            assert!(crate::output::is_usage(&error), "{error:#}");
             assert!(error.to_string().ends_with("select no file of HEAD"), "{error:#}");
         }
         fs::remove_dir_all(&bench.dir).unwrap();
