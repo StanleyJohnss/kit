@@ -190,6 +190,13 @@ impl Parser {
                 self.at -= 1;
                 self.parens();
             }
+            // An arithmetic command, `(( n > 5 ))` or `for ((…))`, holds no redirection.
+            '(' if !self.started && self.peek() == Some('(') => {
+                self.at -= 1;
+                self.parens();
+                self.word.clear();
+                self.started = false;
+            }
             '&' | ';' | '(' | ')' => self.end_command(),
             c => self.push(c),
         }
