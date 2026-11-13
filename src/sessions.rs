@@ -368,8 +368,17 @@ impl Scope {
 
 /// Whether an item belongs to the scope and is not older than `--since`.
 fn wanted(item: &Item, scope: &Scope, since: Option<u64>) -> bool {
+    in_scope(item, scope) && since_of(item, since)
+}
+
+/// Whether an item belongs to the scope's project, or the scope is every project.
+fn in_scope(item: &Item, scope: &Scope) -> bool {
     scope.name().is_none_or(|name| name == item.project)
-        && since.is_none_or(|since| seconds(&item.time).is_some_and(|time| time >= since))
+}
+
+/// Whether an item's time is known and not older than `since`, or there is no `since`.
+fn since_of(item: &Item, since: Option<u64>) -> bool {
+    since.is_none_or(|since| seconds(&item.time).is_some_and(|time| time >= since))
 }
 
 fn sources(since: Option<u64>) -> Result<Vec<transcripts::Source>> {
@@ -381,17 +390,16 @@ fn sources(since: Option<u64>) -> Result<Vec<transcripts::Source>> {
 enum Piece<'a> {
     Call { key: String, file: &'a Path, call: Call },
     Found { key: String, found: Found<'a> },
-    Edit { key: String, file: &'a Path, agent: u64, alias: Option<u64>, time: Option<u64> },
+    Edit { key: String, file: &'a Path, agent: u64, time: Option<u64> },
     Result { key: String, error: bool, bytes: usize, time: Option<u64> },
 }
 
 /// A shell call, for `cmds` without `--match`.
 struct Call {
     programs: Vec<(String, Option<String>)>,
-    /// The agent that made it and its file's id (see `agent_of`), the Unix time in
-    /// milliseconds, and a hash of the whole call's text.
+    /// The agent that made it (see `agent_of`), the Unix time in milliseconds, and a hash of
+    /// the whole call's text.
     agent: u64,
-    alias: Option<u64>,
     time: Option<u64>,
     text: u64,
     /// Whether one of its commands changes files.
@@ -542,14 +550,20 @@ fn edits(command: &shell::Simple) -> bool {
     let words = &command.words;
     let has = |flag: &str| words.iter().any(|word| word == flag);
     let mut operands = after(words, &program).filter(|word| !word.starts_with('-'));
-    let prettier = program == "prettier"
-        || RUNNERS.contains(&program.as_str())
-            && words.iter().any(|word| word.rsplit('/').next() == Some("prettier"));
+    // prettier's word, `prettier`, `prettier@3` or a path to it, directly or after a runner.
+    let prettier = (program == "prettier" || RUNNERS.contains(&program.as_str()))
+        .then(|| {
+            words.iter().position(|word| {
+                let name = word.rsplit('/').next().unwrap_or(word);
+                name.split('@').next() == Some("prettier")
+            })
+        })
+        .flatten();
     match (program.as_str(), sub.as_deref()) {
         ("kit", Some("replace")) | ("patch", _) | ("go", Some("fmt")) => true,
         // The last operand is the destination, unless `-t DIR` names it.
-        ("cp", _) => match words.iter().position(|word| word == "-t") {
-            Some(at) => words.get(at + 1).is_some_and(|dir| file(dir)),
+        ("cp", _) => match cp_target(words) {
+            Some(dir) => file(dir),
             None => operands.last().is_some_and(|target| file(target)),
         },
         ("mv" | "rm" | "mkdir" | "touch" | "tee", _) => operands.any(|target| file(target)),
@@ -557,7 +571,10 @@ fn edits(command: &shell::Simple) -> bool {
             !has("--check") && !has("--diff")
         }
         ("rustfmt", _) => !has("--check"),
-        _ if prettier => has("--write") || has("-w"),
+        // A runner's own `-w` names a workspace, so only prettier's counts.
+        _ if prettier.is_some() => {
+            has("--write") || prettier.is_some_and(|at| words[at + 1..].iter().any(|w| w == "-w"))
+        }
         ("gofmt", _) => has("-w"),
         ("git", Some(sub)) => GIT_EDITS.contains(&sub),
         ("sed" | "perl", _) => in_place(&program, words),
@@ -570,6 +587,32 @@ fn edits(command: &shell::Simple) -> bool {
 fn after<'a>(words: &'a [String], program: &str) -> impl Iterator<Item = &'a String> {
     let at = words.iter().position(|word| word.rsplit('/').next() == Some(program));
     words.iter().skip(at.map_or(0, |at| at + 1))
+}
+
+/// The folder cp's options name as its destination: `-t DIR`, `-tDIR`, a `t` in a cluster of
+/// short options (the rest of the cluster, or the next word when it ends with the `t`), or
+/// `--target-directory DIR` and `--target-directory=DIR`.
+fn cp_target(words: &[String]) -> Option<&str> {
+    let mut words = after(words, "cp");
+    while let Some(word) = words.next() {
+        if word == "--" {
+            break;
+        }
+        if let Some(long) = word.strip_prefix("--target-directory") {
+            match long.strip_prefix('=') {
+                Some(dir) => return Some(dir),
+                None if long.is_empty() => return words.next().map(String::as_str),
+                None => continue,
+            }
+        }
+        let Some(cluster) = word.strip_prefix('-').filter(|rest| !rest.starts_with('-')) else {
+            continue;
+        };
+        if let Some((_, dir)) = cluster.split_once('t') {
+            return if dir.is_empty() { words.next().map(String::as_str) } else { Some(dir) };
+        }
+    }
+    None
 }
 
 /// Whether sed's or perl's options edit in place: `-i`, `-i.bak`, `-pi`, `-ni`, BSD sed's `-I`
@@ -625,46 +668,14 @@ fn hashed(value: impl Hash) -> u64 {
 }
 
 /// The agent behind an item, hashed: a Claude subagent's file (in `subagents/` or a
-/// workflow's folder under it) or an OpenCode session, else the session the item names. For a
-/// session's own file also the file's id, which `join` makes one agent with every session its
-/// items name: a resumed session's file holds the lines it copied under the old session's id.
-fn agent_of(source: &transcripts::Source, item: &Item) -> (u64, Option<u64>) {
+/// workflow's folder under it) or an OpenCode session, else the session's file by its id. A
+/// resumed or forked session's file holds the lines it copied from the session it continues,
+/// so its calls follow those and not what another resume or fork of that session did later.
+fn agent_of(source: &transcripts::Source) -> u64 {
     if own_agent(source) {
-        return (hashed(&source.path), None);
+        return hashed(&source.path);
     }
-    (hashed(&item.session), Some(hashed(session_id(&source.path))))
-}
-
-/// Makes each session's own file one agent with the sessions its items name (see `agent_of`),
-/// so the calls of a resumed session are one agent's however many files it was resumed into.
-fn join(pieces: &mut [Piece]) {
-    fn root(parents: &HashMap<u64, u64>, mut at: u64) -> u64 {
-        while let Some(&parent) = parents.get(&at) {
-            at = parent;
-        }
-        at
-    }
-    fn agent<'a>(piece: &'a mut Piece) -> Option<(&'a mut u64, Option<u64>)> {
-        match piece {
-            Piece::Call { call, .. } => Some((&mut call.agent, call.alias)),
-            Piece::Edit { agent, alias, .. } => Some((agent, *alias)),
-            _ => None,
-        }
-    }
-    let mut parents = HashMap::new();
-    for piece in pieces.iter_mut() {
-        let Some((&mut agent, Some(alias))) = agent(piece) else { continue };
-        let (a, b) = (root(&parents, agent), root(&parents, alias));
-        // The smaller root wins, so no loop forms.
-        if a != b {
-            parents.insert(a.max(b), a.min(b));
-        }
-    }
-    for piece in pieces {
-        if let Some((agent, _)) = agent(piece) {
-            *agent = root(&parents, *agent);
-        }
-    }
+    hashed(session_id(&source.path))
 }
 
 /// Whether a source is one agent's alone: a Claude subagent's file or an OpenCode session,
@@ -673,47 +684,48 @@ fn own_agent(source: &transcripts::Source) -> bool {
     source.session.is_some() || source.path.components().any(|part| part.as_os_str() == "subagents")
 }
 
+/// A call of an agent's for `repeats`, one per file that holds a copy of it: its place (see
+/// `order`), its key, a shell call's text when it has a time, and whether it changes files.
+struct Step {
+    agent: u64,
+    place: (u64, i32),
+    key: String,
+    text: Option<u64>,
+    edits: bool,
+}
+
 /// The calls that repeat the same agent's previous identical shell call with no file change
 /// between: no call of an edit tool and no shell call that changes files. Each agent's calls go
-/// in time order, then by key, and a Codex `exec`'s patches (`{call}:patch{n}`, of the same
-/// time) before the exec's commands. A shell call without a time is left out unless it changes
-/// files; `changes` places such a call, and an edit without a time, by file order (see `order`).
-fn repeats<'a>(
-    calls: &'a HashMap<String, Call>,
-    changes: &'a HashMap<String, (u64, u64, i32)>,
-) -> HashSet<&'a str> {
-    // Each agent's calls: their place (time, place after the last timed call, the call a
-    // patch belongs to, whether it is a shell call with a time, key), the shell call's text,
-    // and whether it changes files.
-    type Calls<'a> = Vec<((u64, i32, &'a str, bool, &'a str), Option<u64>, bool)>;
-    let call = |key: &'a str| match key.rsplit_once(":patch") {
-        Some((call, n)) if n.bytes().all(|c| c.is_ascii_digit()) => call,
-        _ => key,
+/// by their place (see `order`), then by key, and a Codex `exec`'s patches (`{call}:patch{n}`,
+/// of the same time) before the exec's commands; a call two copies of one file hold counts
+/// once. A shell call without a time is left out unless it changes files.
+fn repeats(steps: &[Step]) -> HashSet<&str> {
+    // The length of the key of the call a patch belongs to.
+    let call = |key: &str| match key.rsplit_once(":patch") {
+        Some((call, n)) if n.bytes().all(|c| c.is_ascii_digit()) => call.len(),
+        _ => key.len(),
     };
-    let mut agents: HashMap<u64, Calls> = HashMap::new();
-    for (key, shell) in calls {
-        let Some(time) = shell.time else { continue };
-        let place = (time, 0, call(key), true, key.as_str());
-        agents.entry(shell.agent).or_default().push((place, Some(shell.text), shell.edits));
-    }
-    for (key, &(agent, time, after)) in changes {
-        let place = (time, after, call(key), false, key.as_str());
-        agents.entry(agent).or_default().push((place, None, true));
+    let mut agents: HashMap<u64, Vec<&Step>> = HashMap::new();
+    for step in steps {
+        agents.entry(step.agent).or_default().push(step);
     }
     let mut repeated = HashSet::new();
-    for calls in agents.values_mut() {
-        calls.sort_unstable_by_key(|call| call.0);
-        let mut change = None;
-        let mut last = HashMap::new();
-        for (at, &((.., key), text, edits)) in calls.iter().enumerate() {
-            if let Some(text) = text
+    for steps in agents.values_mut() {
+        steps.sort_unstable_by_key(|&step| {
+            let key = step.key.as_str();
+            (step.place, &key[..call(key)], step.text.is_some(), key)
+        });
+        let (mut change, mut last, mut seen) = (None, HashMap::new(), HashSet::new());
+        let steps = steps.iter().filter(|step| seen.insert(step.key.as_str()));
+        for (at, step) in steps.enumerate() {
+            if let Some(text) = step.text
                 && last
                     .insert(text, at)
                     .is_some_and(|before| change.is_none_or(|change| before > change))
             {
-                repeated.insert(key);
+                repeated.insert(step.key.as_str());
             }
-            if edits {
+            if step.edits {
                 change = Some(at);
             }
         }
@@ -775,19 +787,17 @@ fn cmds(ctx: &Ctx, args: CmdsArgs, scope: &Scope) -> Result<()> {
     let CmdsArgs { count: args, matching } = args;
     let since = args.since.as_ref().map(|since| since.start);
     let sources = sources(since)?;
-    let mut pieces = transcripts::scan(&sources, None, scope.only(), |source, item| {
+    let pieces = transcripts::scan(&sources, None, scope.only(), |source, item| {
         // Under `--since` a call without a time is not counted, as it may be older, but a change
         // it makes still ends the agent's repeats, as it does without `--since`.
-        let unsure = since.is_some()
-            && seconds(&item.time).is_none()
-            && scope.name().is_none_or(|name| name == item.project);
+        let unsure = since.is_some() && seconds(&item.time).is_none() && in_scope(&item, scope);
         if !unsure && !wanted(&item, scope, since) {
             return None;
         }
-        let (agent, alias) = agent_of(source, &item);
+        let agent = agent_of(source);
         let change = |item: Item| {
             let (key, file, time) = (item.key, &source.path, millis(&item.time));
-            Some(Piece::Edit { key, file, agent, alias, time })
+            Some(Piece::Edit { key, file, agent, time })
         };
         match item.role {
             Role::Command if item.shell && unsure => {
@@ -821,7 +831,6 @@ fn cmds(ctx: &Ctx, args: CmdsArgs, scope: &Scope) -> Result<()> {
                 let call = Call {
                     programs: programs.collect(),
                     agent,
-                    alias,
                     time: millis(&item.time),
                     text: hashed(item.text.trim()),
                     edits: commands.iter().any(edits),
@@ -844,15 +853,16 @@ fn cmds(ctx: &Ctx, args: CmdsArgs, scope: &Scope) -> Result<()> {
         }
     });
     let (mut calls, mut results, mut found) = (HashMap::new(), HashMap::new(), HashMap::new());
-    let mut changes = HashMap::new();
-    join(&mut pieces);
+    let mut steps = Vec::new();
     let mut clocks = lead(&pieces);
     for piece in pieces {
         match piece {
             Piece::Call { key, file, call } => {
-                let (time, after) = order(&mut clocks, (call.agent, file), call.time);
-                if call.time.is_none() && call.edits {
-                    changes.insert(key.clone(), (call.agent, time, after));
+                let place = order(&mut clocks, (call.agent, file), call.time);
+                if call.time.is_some() || call.edits {
+                    let (agent, text, edits) =
+                        (call.agent, call.time.map(|_| call.text), call.edits);
+                    steps.push(Step { agent, place, key: key.clone(), text, edits });
                 }
                 calls.insert(key, call);
             }
@@ -864,9 +874,9 @@ fn cmds(ctx: &Ctx, args: CmdsArgs, scope: &Scope) -> Result<()> {
                     found.insert(key, call);
                 }
             }
-            Piece::Edit { key, file, agent, time, .. } => {
-                let (time, after) = order(&mut clocks, (agent, file), time);
-                changes.insert(key, (agent, time, after));
+            Piece::Edit { key, file, agent, time } => {
+                let place = order(&mut clocks, (agent, file), time);
+                steps.push(Step { agent, place, key, text: None, edits: true });
             }
             Piece::Result { key, error, bytes, time } => {
                 results.insert(key, (error, bytes, time));
@@ -876,7 +886,7 @@ fn cmds(ctx: &Ctx, args: CmdsArgs, scope: &Scope) -> Result<()> {
     if matching.is_some() {
         return matched(ctx, &sources, &found, &results, args.limit, scope);
     }
-    let repeated = repeats(&calls, &changes);
+    let repeated = repeats(&steps);
     let mut programs: HashMap<&str, (u64, u64)> = HashMap::new();
     let mut stats: HashMap<(&str, Option<&str>), Stats> = HashMap::new();
     for (key, call) in &calls {
@@ -1935,22 +1945,19 @@ pub(crate) fn date(value: &str) -> Option<u64> {
 pub(crate) fn seconds(time: &str) -> Option<u64> {
     let number = |range: Range<usize>| time.get(range)?.parse::<i64>().ok();
     let (year, month, day) = (number(0..4)?, number(5..7)?, number(8..10)?);
-    let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
-    let days = match month {
-        2 if leap => 29,
-        2 => 28,
-        4 | 6 | 9 | 11 => 30,
-        _ => 31,
-    };
-    if !(1..=12).contains(&month) || !(1..=days).contains(&day) {
+    if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
         return None;
     }
     // Days since 1970-01-01 of a civil date, after Howard Hinnant's days_from_civil.
-    let year = if month <= 2 { year - 1 } else { year };
-    let era = year.div_euclid(400);
-    let of_era = year - era * 400;
+    let shifted = if month <= 2 { year - 1 } else { year };
+    let era = shifted.div_euclid(400);
+    let of_era = shifted - era * 400;
     let of_year = (153 * (month + if month > 2 { -3 } else { 9 }) + 2) / 5 + day - 1;
     let days = era * 146_097 + of_era * 365 + of_era / 4 - of_era / 100 + of_year - 719_468;
+    // A day past its month's end, such as 02-30, lands in the next month.
+    if transcripts::civil(days) != (year, month, day) {
+        return None;
+    }
     let clock = number(11..13)? * 3_600 + number(14..16)? * 60 + number(17..19)?;
     u64::try_from(days * 86_400 + clock).ok()
 }

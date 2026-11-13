@@ -1,6 +1,7 @@
 //! `kit sessions gaps`: where agents did by hand what kit does, one row per class, against the
 //! window before, and the scratch scripts that fall in no class.
 
+use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -345,7 +346,7 @@ impl Patterns {
                 import(r#"^\+?\s*require\s+['"]([^'"]+)['"]"#),
                 import(r"^\+?\s*use\s+([A-Za-z][A-Za-z0-9_:]*)"),
             ],
-            functions: compile(r"(?m)^\s*(?:function\s+([\w-]+)|([\w-]+)\s*\(\s*\))"),
+            functions: compile(r"(?m)^\+?\s*(?:function\s+([\w-]+)|([\w-]+)\s*\(\s*\))"),
         }
     }
 
@@ -361,7 +362,8 @@ impl Patterns {
         Content { mask, main }
     }
 
-    /// The first import that is not the language's own library, else the language.
+    /// The first import that is not the language's own library, else the language; for another
+    /// script, the program it runs most (see below), else `sh`.
     fn main(&self, text: &str, path: &str) -> String {
         let ext = path.rsplit_once('.').map_or("", |(_, ext)| ext);
         let first = |at: usize, std: &[&str]| {
@@ -391,15 +393,12 @@ impl Patterns {
                         && !program.starts_with('$')
                         && !defined.contains(program)
                 });
-                let mut counts: Vec<(String, usize)> = Vec::new();
-                for program in programs {
-                    match counts.iter_mut().find(|(seen, _)| *seen == program) {
-                        Some((_, count)) => *count += 1,
-                        None => counts.push((program, 1)),
-                    }
+                // Each program's count and where it first ran.
+                let mut counts: HashMap<String, (usize, Reverse<usize>)> = HashMap::new();
+                for (at, program) in programs.enumerate() {
+                    counts.entry(program).or_insert((0, Reverse(at))).0 += 1;
                 }
-                let most = counts.iter().map(|(_, count)| *count).max();
-                let found = counts.into_iter().find(|(_, count)| Some(*count) == most);
+                let found = counts.into_iter().max_by_key(|(_, rank)| *rank);
                 ("sh", found.map(|(program, _)| program))
             }
         };

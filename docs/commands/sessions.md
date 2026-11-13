@@ -116,26 +116,29 @@ share of repeats, the average output in bytes and the time the calls took:
   median and the 90th percentile by nearest rank, in seconds, minutes or hours; a call without
   a result has no time, and a row without one shows `-`.
 - A call is a repeat when the same agent (a Claude subagent's file, an OpenCode session, else
-  the session, joined with every session a resumed session's file names) made the identical
-  call before, whole text compared, with no file change
-  between: no Edit, MultiEdit, Write, NotebookEdit or apply_patch call, nor OpenCode's edit,
-  write or patch, and no shell call that changes files, which is one
-  with a redirection to a file (`>`, `>>`, `&>`, a heredoc's too; not to `/dev/` or a scratch
-  place such as `/tmp/`, `runtime/` or a job folder, and not `>` inside `[[ ]]`), `kit
-  replace`, `sed -i` or `perl -i` (`-i`, `-i.bak`, `-pi`, `-ni`, BSD sed's `-I`,
-  `--in-place`; an option that takes a value, such as `-e` or perl's `-I`, takes the rest of
-  its cluster or the next word, and perl's `-M`, `-x` and the like only the rest; perl's
-  options end at the script's name), `patch`, `cp` into a file, `mv`, `rm`, `mkdir`, `touch`
-  or `tee` of one (a file is not in `/dev/` or a scratch place), `cargo fmt`, `rustfmt`,
-  `ruff format` or `black` without `--check` or `--diff`, `prettier --write` (also through
-  `npx`, `pnpm exec` and other package runners), `go fmt`, `gofmt -w`, or git's `checkout`, `switch`, `restore`, `merge`,
-  `rebase`, `pull`, `reset`, `stash`, `cherry-pick`, `revert`, `apply` or `am`. An agent's
-  calls go in time order, then by call id, a Codex `exec`'s patches before its commands; a
-  call without a time is left out, unless it changes files: then it goes after the agent's
-  call before it in the same file (and before a call with that call's time), or, when the
-  file has no earlier call with a time, just before the file's first call with one. Under
-  `--since` such a change still ends the agent's repeats, though its call is not counted. `repeats` is the share of the row's commands in repeated
-  calls.
+  the session's file, whose copied lines make a resumed or forked session follow the session it
+  continues up to the copy, and not another resume or fork of it) made the identical call
+  before, whole text compared, with no file change between: no Edit, MultiEdit, Write,
+  NotebookEdit or apply_patch call, nor OpenCode's edit, write or patch, and no shell call that
+  changes files, which is one with a redirection to a file (`>`, `>>`, `&>`, a heredoc's too;
+  not to `/dev/` or a scratch place such as `/tmp/`, `runtime/` or a job folder, and not `>`
+  inside `[[ ]]`), `kit replace`, `sed -i` or `perl -i` (`-i`, `-i.bak`, `-pi`, `-ni`, BSD sed's
+  `-I`, `--in-place`; an option that takes a value, such as `-e` or perl's `-I`, takes the rest
+  of its cluster or the next word, and perl's `-M`, `-x` and the like only the rest; perl's
+  options end at the script's name), `patch`, `cp` into a file (the last operand, or the folder
+  `-t`, `-tDIR`, a `t` in a cluster or `--target-directory` names), `mv`, `rm`, `mkdir`, `touch`
+  or `tee` of one (a file is not in `/dev/` or a scratch place), `cargo fmt`, `rustfmt`, `ruff
+  format` or `black` without `--check` or `--diff`, `prettier --write` or `-w` (also
+  `prettier@3`, and through `npx`, `pnpm exec` and other package runners, whose own `-w` before
+  prettier's word names a workspace), `go fmt`, `gofmt -w`, or git's `checkout`, `switch`,
+  `restore`, `merge`, `rebase`, `pull`, `reset`, `stash`, `cherry-pick`, `revert`, `apply` or
+  `am`. An agent's calls go in time order, then by call id, a call two copies of one file hold
+  counted once, a Codex `exec`'s patches before its commands; a call without a time is left out,
+  unless it changes files: then it goes after the agent's call before it in the same file (and
+  before a call with that call's time), or, when the file has no earlier call with a time, just
+  before the file's first call with one. Under `--since` such a change still ends the agent's
+  repeats, though its call is not counted. `repeats` is the share of the row's commands in
+  repeated calls.
 - The last line gives the commands, the calls, the files read and the scope; `--json` prints
   `commands` (with `count`, `errors`, `repeats`, the total output `bytes`, `time_ms`, and
   `median_ms` and `p90_ms`, `null` without a time), `calls`, `total` and `rest`.
