@@ -24,7 +24,7 @@ use url::Url;
 
 use crate::Ctx;
 use crate::browser::{self, View};
-use crate::output::{Fail, cut, print_json, short, usage};
+use crate::output::{cut, is_usage, print_json, short, usage};
 use crate::page::{self, Engine, Launch, Load, Setup, Stop, evaluate};
 use crate::views::{self, Tabs, Timings, millis};
 use crate::{dev, origin, probe, process, slot, tools};
@@ -87,9 +87,8 @@ const MAX_SITEMAPS: usize = 1000;
 /// The `site` group: a subcommand, or the hidden `--help-steps` that agents type on the group.
 #[derive(clap::Args)]
 pub struct Group {
-    /// Print the grammar of a steps file, as `kit skill steps` does.
-    #[arg(long, hide = true, alias = "steps-help")]
-    help_steps: bool,
+    #[command(flatten)]
+    help: crate::shot::HelpSteps,
     #[command(subcommand)]
     command: Option<Command>,
 }
@@ -100,15 +99,15 @@ impl Group {
     /// `site status` has no steps and no such flag, and `check` takes it after its name.
     pub fn wants_steps_help(&self) -> anyhow::Result<bool> {
         match &self.command {
-            Some(Command::Status(_)) if self.help_steps => Err(crate::output::usage(
+            Some(Command::Status(_)) if self.help.help_steps => Err(crate::output::usage(
                 "site status takes no --help-steps; the steps sheet is kit site check --help-steps",
             )),
-            Some(Command::Check(_)) if self.help_steps => Err(crate::output::usage(
+            Some(Command::Check(_)) if self.help.help_steps => Err(crate::output::usage(
                 "put --help-steps after check: kit site check --help-steps",
             )),
-            Some(Command::Check(args)) => Ok(args.help_steps),
+            Some(Command::Check(args)) => Ok(args.help.help_steps),
             Some(Command::Status(_)) => Ok(false),
-            None => Ok(self.help_steps),
+            None => Ok(self.help.help_steps),
         }
     }
 }
@@ -141,9 +140,8 @@ pub struct Args {
     /// The site, such as localhost:4321 or https://example.com; optional with --live.
     #[arg(required_unless_present_any = ["live", "serve", "help_steps"], conflicts_with = "serve")]
     target: Option<String>,
-    /// Print the grammar of a steps file, as `kit skill steps` does.
-    #[arg(long, hide = true, alias = "steps-help")]
-    help_steps: bool,
+    #[command(flatten)]
+    help: crate::shot::HelpSteps,
     /// Check the project's dev server NAME of [dev.servers], web by default, in place of
     /// TARGET: the one this worktree runs, or one kit dev starts and kit stops after the run.
     #[arg(long, value_name = "NAME", num_args = 0..=1, require_equals = true)]
@@ -681,8 +679,9 @@ fn browse(
     let check = |launch: Launch<'_>, engine: Engine, audit: bool, tabs: &Tabs| {
         page::run(launch, async |browser| {
             let count = urls.len() * widths.len();
-            // The pages that failed at a width: their views that start later load nothing.
-            let failed: Vec<Cell<bool>> = urls.iter().map(|_| Cell::new(false)).collect();
+            // The first width at which each page failed, if any: its views of later widths load
+            // nothing, and those under way stop.
+            let failed: Vec<Cell<usize>> = urls.iter().map(|_| Cell::new(usize::MAX)).collect();
             let fold =
                 RefCell::new(Fold { seen: (0..count).map(|_| None).collect(), ..<_>::default() });
             // Wakes the views that wait for the fold to reach their page's earlier phone widths.
@@ -690,16 +689,22 @@ fn browse(
             let results = views::run(tabs, count, async |index, waited| {
                 let (at, nth) = (index / widths.len(), index % widths.len());
                 // A width after the page's error loads nothing, and the fold passes it by.
-                if failed[at].get() {
+                if failed[at].get() < nth {
                     return Ok(());
                 }
+                // A view under way when an earlier width of its page fails, or when a mistake of
+                // the run stops the fold, stops there and closes its tab; the fold drops what it
+                // gives.
+                let stop = async || {
+                    page::when(&folded, || failed[at].get() < nth || fold.borrow().stopped).await
+                };
                 let seen = {
                     let width = widths[nth];
                     let phone = width < browser::PHONE;
                     let view = View::new(width, 900, None, phone, false);
                     let hatch = hatch.as_deref().map(|body| self::hatch(body, view));
                     let load = load(&urls[at], audit);
-                    let visit = page::visit(browser, &load, view, async |page| {
+                    let visit = page::visit_until(browser, &load, view, stop, async |page| {
                         let started = Instant::now();
                         let checked = checked(evaluate(page, script.clone()).await?)?;
                         let overflow = probe::overflow(page).await?;
@@ -749,7 +754,9 @@ fn browse(
                             Seen::Loaded(Box::new(visit), Took { width, engine, timings })
                         }
                         Err(error) => {
-                            failed[at].set(failed[at].get() || !is_usage(&error));
+                            if !is_usage(&error) {
+                                failed[at].set(failed[at].get().min(nth));
+                            }
                             Seen::Failed(error)
                         }
                     }
@@ -760,7 +767,7 @@ fn browse(
                     if index >= fold.next {
                         fold.seen[index] = Some(seen);
                     }
-                    fold.drain(&urls, &widths, &live, &failed)
+                    fold.drain(&urls, &widths, &live)
                 };
                 folded.notify_waiters();
                 drained
@@ -850,13 +857,7 @@ impl Fold {
     /// Folds the views that ended, in order, up to the first still under way; the widths after
     /// a page's error need none. A mistake of the run that one view after the other would have
     /// met ends the run with it.
-    fn drain(
-        &mut self,
-        urls: &[Url],
-        widths: &[u32],
-        live: &[String],
-        failed: &[Cell<bool>],
-    ) -> Result<()> {
+    fn drain(&mut self, urls: &[Url], widths: &[u32], live: &[String]) -> Result<()> {
         while !self.stopped && self.next < self.seen.len() {
             let (at, nth) = (self.next / widths.len(), self.next % widths.len());
             let page = self.page.get_or_insert_with(|| Folding::new(&urls[at], live));
@@ -867,9 +868,6 @@ impl Fold {
                 if let Err(error) = page.add(widths[nth], seen) {
                     self.stopped = true;
                     return Err(error);
-                }
-                if page.ended {
-                    failed[at].set(true);
                 }
             }
             self.next += 1;
@@ -883,12 +881,6 @@ impl Fold {
         }
         Ok(())
     }
-}
-
-/// Whether `error` is a mistake of the run, such as a setting an engine refused, rather than a
-/// problem of the page: it ends the check with exit 2.
-fn is_usage(error: &anyhow::Error) -> bool {
-    matches!(error.downcast_ref(), Some(Fail::Usage(_)))
 }
 
 /// One page's widths folded in their order.

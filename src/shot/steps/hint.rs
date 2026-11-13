@@ -39,14 +39,22 @@ pub fn toml_error(file: &str, text: &str, error: &toml::de::Error) -> anyhow::Er
 }
 
 /// The number of the step that holds the byte `at` of the file: the last `[[steps]]` or
-/// `[[step]]` table that starts at or before it.
+/// `[[step]]` table that starts at or before it, unless another top-level table, such as a
+/// stray `[page]`, starts between them.
 fn step_at(text: &str, at: usize) -> Option<usize> {
     let table = toml::de::DeTable::parse(text).ok()?;
-    let steps = ["steps", "step"].into_iter().find_map(|name| table.get_ref().get(name))?;
+    let table = table.get_ref();
+    let (name, steps) = ["steps", "step"].into_iter().find_map(|name| table.get_key_value(name))?;
     let toml::de::DeValue::Array(steps) = steps.get_ref() else {
         return None;
     };
-    Some(steps.iter().take_while(|step| step.span().start <= at).count()).filter(|&n| n > 0)
+    let count = steps.iter().take_while(|step| step.span().start <= at).count();
+    let start = steps.get(count.checked_sub(1)?)?.span().start;
+    let between = table
+        .keys()
+        .filter(|key| key.get_ref() != name.get_ref())
+        .any(|key| (start..=at).contains(&key.span().start));
+    (!between).then_some(count)
 }
 
 /// What to write instead of an unknown key: the step key that does what the key's name says,
@@ -136,7 +144,7 @@ fn unknown_key(key: &str, known: &[&str]) -> String {
 pub fn selector(key: &str, css: &str) -> Option<String> {
     static TEXT: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(
-            r"(?i):(has-text|has-not-text|text|text-is|text-matches|contains)\(|(^|\s)text=|^\s*internal:text",
+            r"(?i):(?:has-text|has-not-text|text|text-is|text-matches|contains)\(|(?:^|\s)text=|^\s*internal:text=?",
         )
         .unwrap()
     });
@@ -149,8 +157,8 @@ pub fn selector(key: &str, css: &str) -> Option<String> {
         .unwrap()
     });
     let bare = unquoted(css);
-    let advice = if TEXT.is_match(&bare) {
-        let label = label(css);
+    let advice = if let Some(open) = TEXT.find(&bare) {
+        let label = label(&css[open.end()..], open.as_str().ends_with('('));
         format!(
             "  click by text: click-text = {label:?}\n  \
              check text:    expect-text = {label:?}, with in = \"CSS\" for one element\n  \
@@ -175,42 +183,34 @@ pub fn selector(key: &str, css: &str) -> Option<String> {
     ))
 }
 
-/// The selector with what is inside its quotes blanked, so that a `>>` or `text=` in an
-/// attribute's value is not taken for syntax.
+/// The selector with what is inside its quotes blanked byte for byte, so that a `>>` or
+/// `text=` in an attribute's value is not taken for syntax and an offset in it is one in the
+/// selector.
 fn unquoted(css: &str) -> String {
     let mut quote = None;
-    css.chars()
-        .map(|c| match (quote, c) {
-            (None, '\'' | '"') => {
-                quote = Some(c);
-                c
+    let mut bare = String::with_capacity(css.len());
+    for c in css.chars() {
+        match (quote, c) {
+            (None, '\'' | '"') => quote = Some(c),
+            (Some(open), _) if c == open => quote = None,
+            (Some(_), _) => {
+                bare.extend(std::iter::repeat_n(' ', c.len_utf8()));
+                continue;
             }
-            (Some(open), _) if c == open => {
-                quote = None;
-                c
-            }
-            (Some(_), _) => ' ',
-            (None, _) => c,
-        })
-        .collect()
+            (None, _) => {}
+        }
+        bare.push(c);
+    }
+    bare
 }
 
-/// The text a Playwright text selector looks for: the argument of its `:has-text(` or the value
-/// of its `text=`, up to the quote that opens it.
-fn label(css: &str) -> String {
-    static OPEN: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(
-            r"(?i):(?:has-text|has-not-text|text|text-is|text-matches|contains)\(|(?:^|\s)text=|internal:text=",
-        )
-        .unwrap()
-    });
-    let Some(open) = OPEN.find(css) else {
-        return "Label".into();
-    };
-    let rest = css[open.end()..].trim_start();
+/// The text a Playwright text selector looks for, from `rest`, what follows the opening of its
+/// `:has-text(` (`paren`) or its `text=`: up to the quote that opens it, the `)` or a `>>`.
+fn label(rest: &str, paren: bool) -> String {
+    let rest = rest.trim_start();
     let text = match rest.chars().next() {
         Some(quote @ ('\'' | '"')) => rest[1..].split(quote).next(),
-        _ if open.as_str().ends_with('(') => rest.split(')').next(),
+        _ if paren => rest.split(')').next(),
         _ => rest.split(">>").next(),
     };
     text.unwrap_or_default().trim().to_owned()

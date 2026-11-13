@@ -18,13 +18,29 @@ pub use hint::not_a_command;
 
 use super::{Plan, engine_tag, hide_caret, screenshot, write_capture};
 use crate::browser::View;
-use crate::output::{self, Fail, FileResult, file_line, print_json, short, usage};
+use crate::output::{self, FileResult, file_line, print_json, short, usage};
 use crate::page::auth;
 use crate::page::cdp::FrameGone;
 use crate::page::input::Combo;
-use crate::page::route::{Reply, Route, Tally};
-use crate::page::{self, Browser, DEEP, Engine, Load, Page, SHOWN, Stop, Watch, evaluate};
+use crate::page::route::{self, Reply, Route};
+use crate::page::{self, Browser, DEEP, Engine, Load, Page, Placed, SHOWN, Stop, Watch, evaluate};
 use crate::views::{self, Tabs};
+
+/// What runs on a view's page once the steps of its last stage passed, as `kit probe --steps`
+/// measures it there.
+pub trait After {
+    /// Drops what `after` gave for the view at `index` in `engine`: a fresh tab starts the view
+    /// over, a failure after it leaves the view failed, or the run does not list the view.
+    fn forget(&self, engine: Engine, index: usize);
+    /// Runs on the page of the view at `index` in `engine`, as the steps left it at `view`.
+    fn after<'p>(
+        &'p self,
+        page: &'p Page,
+        engine: Engine,
+        index: usize,
+        view: View,
+    ) -> futures::future::LocalBoxFuture<'p, Result<(), Stop>>;
+}
 
 /// A steps file as written.
 #[derive(Deserialize)]
@@ -253,6 +269,14 @@ impl Action {
     }
 }
 
+/// Where a drag goes once the mouse is down: first a short move that starts the drag, toward a
+/// drop target the tab does not show at the press, or straight to the target it shows.
+#[derive(Clone, Copy)]
+enum Aim {
+    Start(Placed),
+    Target(Placed),
+}
+
 /// A check: it waits until its condition holds, then prints OK or FAIL with what kit saw.
 enum Check {
     Visible(String),
@@ -302,11 +326,11 @@ pub struct Steps {
     stages: Vec<Stage>,
     /// Whether a step takes a capture, so the run needs an output directory.
     pub shoots: bool,
-    /// Whether a step writes or reads the clipboard, which each tab then lets its pages do.
+    /// Whether a step or `on-open` writes or reads the clipboard, which each tab then lets its
+    /// pages do and empties before the first step.
     clipboard: bool,
-    /// Whether the views take turns with `--jobs` above 1 too: a step uses the clipboard, which
-    /// all the browser's tabs share, a key copies, cuts or pastes, or a route counts the
-    /// requests it answered across the views.
+    /// Whether the views take turns with `--jobs` above 1 too: they use the clipboard, which
+    /// all the browser's tabs share, or a key copies, cuts or pastes.
     serial: bool,
     /// Whether a `save-auth` step writes a session file, which `--save-auth` must allow.
     pub saves_auth: bool,
@@ -317,19 +341,31 @@ pub struct Steps {
 impl Steps {
     /// The views the run takes at once, and whether it runs every view: `--jobs`, else 1, which
     /// stops at the first view with a failed step unless `--keep-going`, since steps may change
-    /// the server's state. From 2 up every view runs. Steps that use the clipboard or a route,
-    /// which the views share, take their views one at a time, every view all the same.
+    /// the server's state. From 2 up every view runs. Steps that use the clipboard, which the
+    /// views share, take their views one at a time, every view all the same.
     pub fn jobs(&self, given: Option<u64>, keep_going: bool) -> (usize, bool) {
         let jobs = given.map_or(1, |jobs| usize::try_from(jobs).unwrap_or(usize::MAX));
         let every = keep_going || jobs > 1;
         if jobs > 1 && self.serial {
             eprintln!(
-                "kit: --jobs left out: the steps use the clipboard or a route, which the views \
+                "kit: --jobs left out: the steps use the clipboard, which the views \
                  share; every view still runs"
             );
             return (1, every);
         }
         (jobs, every)
+    }
+
+    /// Gives `setup` the clock of the file's leading clock steps, which fix the Date of its
+    /// first page already, and warns when it replaces `--clock` (`flagged`) or `[page] clock`.
+    pub fn set_clock(&self, setup: &mut page::Setup, flagged: bool) {
+        if let Some(clock) = self.clock.clone() {
+            if setup.clock.is_some() {
+                let from = if flagged { "--clock" } else { "[page] clock" };
+                eprintln!("kit: warning: the steps file's leading clock replaces {from}");
+            }
+            setup.clock = Some(clock);
+        }
     }
 
     /// The URLs the steps open, in their order.
@@ -474,9 +510,9 @@ pub fn read(path: &Path, flag: &str, target: &str, slice: bool, mobile: bool) ->
             timeout,
             frame: frame.clone(),
         };
-        clipboard |= matches!(action, Action::Clipboard(_) | Action::Check(Check::Clipboard(..)));
+        clipboard |= matches!(action, Action::Clipboard(_) | Action::Check(Check::Clipboard(..)))
+            || matches!(&action, Action::Js(body) if copies(body));
         serial |= clipboard
-            || matches!(action, Action::Route(_))
             || matches!(&action, Action::Press(key, _)
                 if Combo::parse(key).is_some_and(|combo| combo.uses_clipboard()));
         match action {
@@ -558,6 +594,8 @@ pub fn read(path: &Path, flag: &str, target: &str, slice: bool, mobile: bool) ->
     }
     let shoots = !names.is_empty();
     let on_open = file.on_open;
+    clipboard |= on_open.as_deref().is_some_and(copies);
+    serial |= clipboard;
     let saves_auth = (stages.iter().flat_map(|stage| &stage.steps))
         .any(|step| matches!(step.action, Action::SaveAuth(..)));
     if saves_auth {
@@ -580,6 +618,17 @@ pub fn read(path: &Path, flag: &str, target: &str, slice: bool, mobile: bool) ->
         saves_auth,
         selectors,
     })
+}
+
+/// Whether a script may reach the clipboard: it names `clipboard`, as `navigator.clipboard`
+/// does, or calls `execCommand` with `copy`, `cut` or `paste`. A word `clipboard` elsewhere
+/// only costs the views their turns; a script that builds the name at run time goes unnoticed.
+fn copies(script: &str) -> bool {
+    static COPIES: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r#"\bclipboard\b|execCommand\s*\(\s*['"`](?i:copy|cut|paste)['"`]"#)
+            .unwrap()
+    });
+    COPIES.is_match(script)
 }
 
 /// The step's key, its value for messages and its action. A route's GLOB resolves against
@@ -1087,50 +1136,63 @@ impl Line {
 /// Prints the captures, checks, values and warnings in the order of the run, then the count of
 /// checks, and fails when a step or a check failed.
 pub fn print(json: bool, entries: &[Entry], failure: Option<anyhow::Error>) -> Result<()> {
-    let checks = |result| {
-        let lines = entries.iter().filter_map(|entry| match entry {
-            Entry::Line(line) => Some(line.result),
-            Entry::File(_) => None,
-        });
-        lines.filter(|line| *line == result).count()
-    };
-    let (ok, failed) = (checks("ok"), checks("fail"));
     if json {
         print_json(&entries)?;
     } else {
-        // The views left unrun share one line, which the JSON gives a line each.
-        // A line of another text, as another engine's, starts a line of its own.
-        let mut skipped: Vec<(&str, &str)> = Vec::new();
-        let flush = |skipped: &mut Vec<(&str, &str)>| {
-            if let Some((_, text)) = skipped.first() {
-                let views: Vec<&str> = skipped.iter().map(|(view, _)| *view).collect();
-                println!("{}: {}", views.join(", "), short(text));
-            }
-            skipped.clear();
-        };
-        for entry in entries {
-            match entry {
-                Entry::Line(Line { result: "skipped", view: Some(view), text, .. }) => {
-                    if skipped.first().is_some_and(|(_, first)| first != text) {
-                        flush(&mut skipped);
-                    }
-                    skipped.push((view, text));
-                }
-                Entry::File(file) => {
-                    flush(&mut skipped);
-                    println!("{}", file_line(file));
-                }
-                Entry::Line(line) => {
-                    flush(&mut skipped);
-                    println!("{}", line.text());
-                }
-            }
+        print_lines(entries);
+    }
+    outcome(entries, failure)
+}
+
+/// The count of the checks whose result is `result`.
+fn checks(entries: &[Entry], result: &str) -> usize {
+    let lines = entries.iter().filter_map(|entry| match entry {
+        Entry::Line(line) => Some(line.result),
+        Entry::File(_) => None,
+    });
+    lines.filter(|line| *line == result).count()
+}
+
+/// Prints the run's lines in its order, then the count of checks.
+pub fn print_lines(entries: &[Entry]) {
+    let (ok, failed) = (checks(entries, "ok"), checks(entries, "fail"));
+    // The views left unrun share one line, which the JSON gives a line each.
+    // A line of another text, as another engine's, starts a line of its own.
+    let mut skipped: Vec<(&str, &str)> = Vec::new();
+    let flush = |skipped: &mut Vec<(&str, &str)>| {
+        if let Some((_, text)) = skipped.first() {
+            let views: Vec<&str> = skipped.iter().map(|(view, _)| *view).collect();
+            println!("{}: {}", views.join(", "), short(text));
         }
-        flush(&mut skipped);
-        if ok + failed > 0 {
-            println!("{ok} OK, {failed} FAIL");
+        skipped.clear();
+    };
+    for entry in entries {
+        match entry {
+            Entry::Line(Line { result: "skipped", view: Some(view), text, .. }) => {
+                if skipped.first().is_some_and(|(_, first)| first != text) {
+                    flush(&mut skipped);
+                }
+                skipped.push((view, text));
+            }
+            Entry::File(file) => {
+                flush(&mut skipped);
+                println!("{}", file_line(file));
+            }
+            Entry::Line(line) => {
+                flush(&mut skipped);
+                println!("{}", line.text());
+            }
         }
     }
+    flush(&mut skipped);
+    if ok + failed > 0 {
+        println!("{ok} OK, {failed} FAIL");
+    }
+}
+
+/// The run's result: `failure`, or the failed checks, or both.
+pub fn outcome(entries: &[Entry], failure: Option<anyhow::Error>) -> Result<()> {
+    let (ok, failed) = (checks(entries, "ok"), checks(entries, "fail"));
     let checks = (failed > 0).then(|| format!("{failed} of {} checks failed", ok + failed));
     match (failure, checks) {
         (None, None) => Ok(()),
@@ -1138,12 +1200,7 @@ pub fn print(json: bool, entries: &[Entry], failure: Option<anyhow::Error>) -> R
         (Some(failure), None) => Err(failure),
         // A usage or missing-program failure keeps its exit code with the checks' line.
         (Some(failure), Some(checks)) => {
-            let message = format!("{failure:#}\n{checks}");
-            Err(match failure.downcast_ref::<Fail>() {
-                Some(Fail::Usage(_)) => usage(message),
-                Some(Fail::Missing(_)) => output::missing(message),
-                None => anyhow!(message),
-            })
+            Err(output::reworded(&failure, format!("{failure:#}\n{checks}")))
         }
     }
 }
@@ -1152,6 +1209,10 @@ pub fn print(json: bool, entries: &[Entry], failure: Option<anyhow::Error>) -> R
 struct Run<'a> {
     plan: &'a Plan,
     steps: &'a Steps,
+    /// The engine, the view's place in the plan's views, and what runs after its last stage.
+    engine: Engine,
+    index: usize,
+    after: Option<&'a dyn After>,
     /// The view as a `viewport` step last set it.
     view: Cell<View>,
     /// The view in messages: `390px` or `390px dark`.
@@ -1164,6 +1225,9 @@ struct Run<'a> {
     /// The captures written and where their lines start in `out`: with `--look` a capture's
     /// strips take its place there.
     captures: RefCell<Vec<(usize, PathBuf)>>,
+    /// The files of the capture a blocking thread writes, held locked while it does: a view
+    /// `stop` ended waits for it through `written` before `forget` deletes them.
+    writing: Arc<tokio::sync::Mutex<Vec<FileResult>>>,
     /// Whether the step that runs changed the page yet.
     acted: Cell<bool>,
     /// Whether `save-auth` steps write their file: in the first view of the first engine only.
@@ -1229,8 +1293,29 @@ fn strip_of(strip: &str, base: &str) -> bool {
     index.is_some_and(|index| !index.is_empty() && index.bytes().all(|byte| byte.is_ascii_digit()))
 }
 
-/// What a view gave: its lines and captures, and its failures.
-type Report = (Vec<Entry>, Vec<anyhow::Error>);
+/// What a view gave: its lines and captures, its failures, and the files of its captures.
+type Report = (Vec<Entry>, Vec<anyhow::Error>, Vec<PathBuf>);
+
+/// Deletes the files a view wrote whose lines go unlisted: its captures and their strips.
+fn discard((lines, _, captures): &Report) {
+    let listed = lines.iter().filter_map(|entry| match entry {
+        Entry::File(file) => Some(&file.path),
+        Entry::Line(_) => None,
+    });
+    for path in listed.chain(captures) {
+        remove(path);
+    }
+}
+
+/// Deletes a capture's file, with a warning naming it when it stays. One already gone, as a
+/// capture listed both as a line and a capture, is no problem.
+fn remove(path: &Path) {
+    if let Err(error) = std::fs::remove_file(path)
+        && error.kind() != std::io::ErrorKind::NotFound
+    {
+        eprintln!("kit: warning: {} could not be deleted: {error}", path.display());
+    }
+}
 
 /// Runs the steps once per view in `engine`, as many views at once as `tabs` allows, and lists
 /// the captures, checks and values in the views' order. A failed step stops its stage, from one
@@ -1238,18 +1323,19 @@ type Report = (Vec<Entry>, Vec<anyhow::Error>);
 /// run without `--keep-going`, which `--jobs` above 1 implies. A failed check stops nothing. The
 /// errors that stop every view, as a selector the browser cannot parse, are the `Err`, in the
 /// views' order, followed by the failed steps of the views before the first, whose lines come
-/// with them.
+/// with them. `after` runs on each view's page once its last stage's steps passed.
 pub async fn run(
     browser: Browser<'_>,
     plan: &Plan,
     steps: &Steps,
     engine: Engine,
     tabs: &Tabs,
+    after: Option<&dyn After>,
 ) -> (Vec<Entry>, Result<Option<anyhow::Error>, Vec<anyhow::Error>>) {
     // With two engines the lines name the engine, and each counts its own route hits.
     let tag = engine_tag(plan, engine);
     for (.., route) in &steps.routes {
-        route.rewind(Tally::default());
+        route.reset();
     }
     // Without a file name in --out every path is in the output directory.
     let dir = plan.paths.first().and_then(|path| path.parent()).unwrap_or(Path::new("."));
@@ -1266,18 +1352,24 @@ pub async fn run(
     };
     let reports: RefCell<Vec<Option<Report>>> =
         RefCell::new((0..plan.views.len()).map(|_| None).collect());
+    // The first view whose error stops every view, if any, and what wakes the views after it.
+    let (stopping, halted) = (Cell::new(usize::MAX), tokio::sync::Notify::new());
     let view = async |index: usize, _| {
         let view = plan.views[index];
         let out = RefCell::new(Vec::new());
         let run = Run {
             plan,
             steps,
+            engine,
+            index,
+            after,
             view: Cell::new(view),
             name: label(&view),
             dir,
             suffix: format!("{}{}", suffixes[index], engine.suffix()),
             out: &out,
             captures: RefCell::new(Vec::new()),
+            writing: Arc::default(),
             acted: Cell::new(false),
             saves: index == 0 && plan.browsers.first().is_some_and(|(first, _)| *first == engine),
             saved: RefCell::new(Vec::new()),
@@ -1287,10 +1379,26 @@ pub async fn run(
         };
         // The views that start at once each check the selectors before their first step, so a
         // bad one stops all of them before a capture is written; a view after them starts once
-        // one of them passed the check.
-        let errors = run_view(browser, &run, index < plan.jobs).await?;
+        // one of them passed the check. A view under way when one before it meets an error that
+        // stops every view stops too, and closes its tab.
+        let stop = async || page::when(&halted, || stopping.get() < index).await;
+        let result = run_view(browser, &run, index < plan.jobs, &stop).await;
+        let errors = match result {
+            Ok(errors) => errors,
+            // The view of an error that stops every view, and those after it, go unlisted.
+            Err(error) => {
+                run.written().await;
+                run.forget(0);
+                if !error.is::<page::Stopped>() {
+                    stopping.set(stopping.get().min(index));
+                    halted.notify_waiters();
+                }
+                return Err(error);
+            }
+        };
+        let captures = run.captures.take().into_iter().map(|(_, path)| path).collect();
         drop(run);
-        reports.borrow_mut()[index] = Some((out.into_inner(), errors));
+        reports.borrow_mut()[index] = Some((out.into_inner(), errors, captures));
         Ok(())
     };
     // A failed step is likely to fail again in the views after it, each after the same wait, so
@@ -1302,17 +1410,26 @@ pub async fn run(
     let results = views::run_then(tabs, plan.views.len(), view, then).await;
     let ran = results.len();
     // An error that stops every view ends the list before its view, as `--jobs 1 --keep-going`
-    // would: the views after it go unlisted, though those that ran beside it may have written
-    // captures.
+    // would: the views after it go unlisted, those under way stopped, and the captures of those
+    // that ended beside it are deleted.
     let fatal = results.iter().position(Result::is_err);
-    for (index, report) in reports.into_inner().into_iter().take(fatal.unwrap_or(ran)).enumerate() {
-        let (lines, errors) = report.unwrap_or_default();
+    let reports = reports.into_inner();
+    for report in reports.iter().skip(fatal.unwrap_or(ran)).flatten() {
+        discard(report);
+    }
+    for (index, report) in reports.into_iter().take(fatal.unwrap_or(ran)).enumerate() {
+        let (lines, errors, _) = report.unwrap_or_default();
         out.extend(lines);
         let name = label(&plan.views[index]);
         failures.extend(errors.iter().map(|error| format!("{name}, {error:#}")));
     }
-    if fatal.is_some() {
-        let mut errors: Vec<_> = results.into_iter().filter_map(Result::err).collect();
+    if let Some(fatal) = fatal {
+        // What `after` gave for the unlisted views goes with their lines.
+        if let Some(after) = after {
+            (fatal..plan.views.len()).for_each(|index| after.forget(engine, index));
+        }
+        let errors = results.into_iter().filter_map(Result::err);
+        let mut errors: Vec<_> = errors.filter(|error| !error.is::<page::Stopped>()).collect();
         errors.extend(joined(failures));
         return (out, Err(errors));
     }
@@ -1352,6 +1469,41 @@ pub async fn run(
     (out, Ok(joined(failures)))
 }
 
+/// Runs the steps in each engine of the plan, one after the other under the same slots, and
+/// returns their lines and the run's failure. An error that stops every view, as a bad selector,
+/// stops the engines after it too; a browser that fails to start ends the run after what those
+/// before it did, and is the error when nothing ran before it.
+pub fn run_engines(
+    plan: &Plan,
+    steps: &Steps,
+    tabs: &Tabs,
+    after: Option<&dyn After>,
+) -> Result<(Vec<Entry>, Option<anyhow::Error>)> {
+    let (mut entries, mut failures) = (Vec::new(), Vec::new());
+    for &(engine, ref found) in &plan.browsers {
+        let launch = page::Launch::new(engine, found, plan.load.timeout);
+        match page::run(launch, async |browser| {
+            run(browser, plan, steps, engine, tabs, after).await
+        }) {
+            Ok((more, Ok(failure))) => {
+                entries.extend(more);
+                failures.extend(failure.map(|failure| vec![failure]));
+            }
+            Ok((more, Err(errors))) => {
+                entries.extend(more);
+                failures.push(errors);
+                break;
+            }
+            Err(error) if entries.is_empty() && failures.is_empty() => return Err(error),
+            Err(error) => {
+                failures.push(vec![error]);
+                break;
+            }
+        }
+    }
+    Ok((entries, views::failure(failures)))
+}
+
 /// The failed steps as one error, or None without any.
 fn joined(mut failures: Vec<String>) -> Option<anyhow::Error> {
     match failures.len() {
@@ -1387,11 +1539,13 @@ async fn check_selectors(page: &Page, steps: &Steps) -> Result<Option<anyhow::Er
 /// error that stopped the view; the page's errors and the load's warnings follow its lines,
 /// once each. A navigation kit cannot follow starts the view over in a fresh tab, which takes
 /// the place of the lines and failures already listed and deletes the captures' files. With
-/// `check` the selectors are checked first, in the fresh tab, and a bad one is the error.
+/// `check` the selectors are checked first, in the fresh tab, and a bad one is the error. Once
+/// `stop` returns, the view's loads and stages stop with the error `page::Stopped`.
 async fn run_view(
     browser: Browser<'_>,
     run: &Run<'_>,
     check: bool,
+    stop: &impl AsyncFn(),
 ) -> Result<Vec<anyhow::Error>, anyhow::Error> {
     let start = run.out.borrow().len();
     let timeout = run.plan.load.timeout;
@@ -1404,11 +1558,12 @@ async fn run_view(
     // `[page] setup` runs in each tab before the first stage's page.
     let first = run.steps.stages.first().map_or("", |stage| stage.url.as_str());
     let prelude = page::Prelude::new(first, timeout, setup)?;
-    let tallies: Vec<_> = run.steps.routes.iter().map(|(.., route)| route.tally()).collect();
+    // The attempt the routes count for, a fresh one in each tab `retry` opens.
+    let counted = Cell::new(None);
     let result = page::retry(browser, view, setup, deadline, async |tab| {
         // The fresh tab is blank: a selector the browser cannot parse stops the run before it.
         if !checked.get() {
-            if let Some(error) = check_selectors(tab, run.steps).await? {
+            if let Some(error) = page::until(check_selectors(tab, run.steps), stop).await? {
                 invalid.replace(Some(error));
                 return Ok(());
             }
@@ -1416,25 +1571,32 @@ async fn run_view(
         }
         run.view.set(view);
         run.forget(start);
+        run.forget_after();
         failures.borrow_mut().clear();
         notes.borrow_mut().clear();
         run.swapped.set(false);
         // The fresh tab has none of the mid-run clock steps' scripts, and none of the routes.
         run.clock.take();
         // What the routes did in the attempt kit dropped does not count.
-        for ((.., route), tally) in run.steps.routes.iter().zip(&tallies) {
-            route.rewind(*tally);
+        if let Some(dropped) = counted.take() {
+            for (.., route) in &run.steps.routes {
+                route.forget(dropped);
+            }
         }
+        let attempt = route::attempt();
+        counted.set(Some(attempt));
+        tab.count_routes_as(attempt);
         for route in &run.steps.leading {
-            tab.route(route.clone()).await?;
+            page::until(tab.route(route.clone()), stop).await?;
         }
         if run.steps.clipboard {
-            tab.allow_clipboard().await?;
+            page::until(tab.allow_clipboard(), stop).await?;
         }
         // The browser's one clipboard may hold an earlier view's or run's text. A blank tab has
         // no clipboard to empty it through, so the first page that runs steps does it.
         let cleared = Cell::new(!run.steps.clipboard);
-        let warnings = prelude.run(tab, (Instant::now() + timeout).min(deadline)).await?;
+        let by = (Instant::now() + timeout).min(deadline);
+        let warnings = page::until(prelude.run(tab, by), stop).await?;
         notes.borrow_mut().extend(warnings);
         // The tab that took the place of one that stopped answering, closed before the end.
         let mut fresh: Option<Page> = None;
@@ -1446,8 +1608,11 @@ async fn run_view(
                     Some(broken) => broken.close(browser).await,
                     None => tab.shut(browser).await,
                 }
-                let page = fresh.insert(browser.page(run.view.get(), setup).await?);
-                let warnings = match run.renew(page, &routes, &prelude, timeout).await {
+                let opened = async { Ok(browser.page(run.view.get(), setup).await?) };
+                let page = fresh.insert(page::until(opened, stop).await?);
+                page.count_routes_as(attempt);
+                let renewed = run.renew(page, &routes, &prelude, timeout);
+                let warnings = match page::until(renewed, stop).await {
                     Ok(warnings) => warnings,
                     Err(stop) => {
                         if let Some(page) = fresh {
@@ -1495,14 +1660,33 @@ async fn run_view(
                 if let Ok(value) = &result {
                     ended.replace(Some(value.as_ref().err().map(|error| format!("{error:#}"))));
                 }
-                result
+                let last = run.steps.stages.last().is_some_and(|last| std::ptr::eq(last, stage));
+                match (result, run.after) {
+                    (Ok(Ok(())), Some(after)) if last => {
+                        after.after(page, run.engine, run.index, run.view.get()).await.map(Ok)
+                    }
+                    (result, _) => result,
+                }
             };
-            match page::open(tab, &load, Instant::now() + timeout, &work).await {
+            let opened = page::open(tab, &load, Instant::now() + timeout, &work);
+            match page::until(opened, stop).await {
                 Ok(visit) => {
                     notes.borrow_mut().extend(visit.warnings.into_iter().chain(visit.errors));
                     failures.borrow_mut().extend(visit.value.err());
                 }
+                // A flag of `after` the page cannot take, as a bad `kit probe --select`, stops
+                // the run with exit 2, also when the page navigated while it ran; a view another
+                // view's fatal failure stopped ends here too.
+                Err(Stop::Failed(error) | Stop::Reloaded(Some(error)))
+                    if output::is_usage(&error) || error.is::<page::Stopped>() =>
+                {
+                    if let Some(page) = fresh {
+                        page.close(browser).await;
+                    }
+                    return Err(Stop::Failed(error));
+                }
                 Err(Stop::Failed(error)) => {
+                    run.forget_after();
                     failures.borrow_mut().push(error.context(stage.label.clone()))
                 }
                 // A stage that a failed step ended is over, and a navigation after it changes
@@ -1541,11 +1725,18 @@ async fn run_view(
     if let Some(invalid) = invalid.into_inner() {
         return Err(invalid);
     }
-    // A setting Chromium refused, such as the time zone, stops the run with exit 2.
+    // A setting Chromium refused, such as the time zone, stops the run with exit 2, and a view
+    // `stop` ended gives nothing.
     let result = match result {
-        Err(error) if matches!(error.downcast_ref(), Some(Fail::Usage(_))) => return Err(error),
+        Err(error) if output::is_usage(&error) || error.is::<page::Stopped>() => {
+            return Err(error);
+        }
         result => result,
     };
+    // A view whose last attempt failed, as one more reload than kit follows, is not measured.
+    if result.is_err() {
+        run.forget_after();
+    }
     let mut seen = HashSet::new();
     for note in notes.into_inner() {
         if seen.insert(note.clone()) {
@@ -1559,18 +1750,25 @@ async fn run_view(
 }
 
 impl Run<'_> {
+    /// Drops what `after` gave for the view.
+    fn forget_after(&self) {
+        if let Some(after) = self.after {
+            after.forget(self.engine, self.index);
+        }
+    }
+
     /// Drops the lines from `from` on and deletes the files of their captures, which show a
     /// document that a reload replaced.
     fn forget(&self, from: usize) {
         for entry in self.out.borrow_mut().drain(from..) {
             if let Entry::File(file) = entry {
-                let _ = std::fs::remove_file(&file.path);
+                remove(&file.path);
             }
         }
         self.captures.borrow_mut().retain(|(at, path)| {
             let keep = *at < from;
             if !keep {
-                let _ = std::fs::remove_file(path);
+                remove(path);
             }
             keep
         });
@@ -2014,7 +2212,7 @@ impl Run<'_> {
                     // start move; a frame that left the page or a navigation stops the step here.
                     if reached == 1.0 {
                         match page.place([x, y]).await {
-                            Ok(at) => return Ok((None, Some(at))),
+                            Ok(at) => return Ok(Aim::Target(at)),
                             Err(Stop::Failed(error)) if error.is::<FrameGone>() => {
                                 return Err(Stop::Failed(error));
                             }
@@ -2032,19 +2230,24 @@ impl Run<'_> {
                         Err(Stop::Failed(_)) => start,
                         Err(stop) => return Err(stop),
                     };
-                    let to = [pressed[0] + x - source[0], pressed[1] + y - source[1]];
-                    Ok((Some(toward(pressed, to, [wide, high], scale)), None))
+                    let Placed(from) = pressed;
+                    let to = [from[0] + x - source[0], from[1] + y - source[1]];
+                    Ok(Aim::Start(Placed(toward(from, to, [wide, high], scale))))
                 };
-                let (begin, at) = match aim.await {
+                let aim = match aim.await {
                     Ok(aim) => aim,
                     Err(stop) => {
                         let _ = page.mouse_up(pressed).await;
                         return Err(stop);
                     }
                 };
-                let end = async || match at {
-                    Some(at) => Ok(at),
-                    None => {
+                let begin = match aim {
+                    Aim::Start(begin) => Some(begin),
+                    Aim::Target(_) => None,
+                };
+                let end = async || match aim {
+                    Aim::Target(at) => Ok(at),
+                    Aim::Start(_) => {
                         let at =
                             find(page, Some(watch), to, HOVER_IF_NEEDED, deadline, None).await?;
                         page.place(at).await
@@ -2216,17 +2419,24 @@ impl Run<'_> {
         let path = self.dir.join(format!("{name}{}.{extension}", self.suffix));
         self.captures.borrow_mut().push((self.out.borrow().len(), path.clone()));
         // The image work runs on a blocking thread, so the other views' tabs and the browser's
-        // events go on meanwhile.
+        // events go on meanwhile. It lists the files in `writing`, which it holds until it is
+        // done, so a view that `stop` ended during the wait still finds them.
         let (writing, bytes) = (self.plan.writing(), shots.into_iter().next().unwrap().0);
-        let (result, written) = tokio::task::spawn_blocking(move || {
-            let mut written = Vec::new();
-            (write_capture(&bytes, warnings, writing, &path, &mut written), written)
+        let mut written = self.writing.clone().lock_owned().await;
+        let result = tokio::task::spawn_blocking(move || {
+            write_capture(&bytes, warnings, writing, &path, &mut written)
         })
         .await
         .context("writing the capture")
         .map_err(Stop::Failed)?;
-        self.out.borrow_mut().extend(written.into_iter().map(Entry::File));
+        self.written().await;
         result.map_err(Stop::Failed)
+    }
+
+    /// Waits for the capture a blocking thread still writes and lists its files in `out`.
+    async fn written(&self) {
+        let written = std::mem::take(&mut *self.writing.lock().await);
+        self.out.borrow_mut().extend(written.into_iter().map(Entry::File));
     }
 }
 
@@ -2922,7 +3132,6 @@ const SCROLL: &str = "(() => {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::output::Fail;
 
     #[test]
     fn a_failed_view_leaves_the_saved_session_file_as_it_was() {
@@ -2971,6 +3180,6 @@ mod tests {
             selectors,
         };
         let error = steps.view_deadline(timeout).unwrap_err();
-        assert!(matches!(error.downcast_ref::<Fail>(), Some(Fail::Usage(_))));
+        assert!(output::is_usage(&error));
     }
 }
