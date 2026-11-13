@@ -20,7 +20,7 @@ use crate::views::{self, Tabs, Timings, millis};
 use crate::{css, dev, process, serve, site, tools};
 
 mod compare;
-mod steps;
+pub(crate) mod steps;
 
 pub use steps::not_a_command as not_a_steps_command;
 
@@ -277,7 +277,7 @@ pub struct Preset {
 }
 
 /// Everything one run needs, resolved from the flags, the preset, `[shot]` and the defaults.
-struct Plan {
+pub(crate) struct Plan {
     /// The engines in the order they run, each with its browser, found before a dev server
     /// starts, so a missing browser costs no start.
     browsers: Vec<(Engine, tools::Found)>,
@@ -313,6 +313,52 @@ struct Plan {
     other: Option<compare::Other>,
 }
 
+impl Plan {
+    /// The plan of a steps file whose steps take no capture, as `kit probe --steps` runs: `jobs`
+    /// views at once, and every view after one whose step failed.
+    pub(crate) fn for_steps(
+        browsers: Vec<(Engine, tools::Found)>,
+        load: Load,
+        views: Vec<View>,
+        jobs: usize,
+    ) -> Plan {
+        Plan {
+            browsers,
+            load,
+            views,
+            full: false,
+            selector: None,
+            all: false,
+            name_attr: None,
+            pad: 0.0,
+            clip: None,
+            prepare: Prepare { hide: Vec::new(), unstick: false, freeze: false, at: None },
+            format: Format::Png,
+            slice: None,
+            sheet: false,
+            look: false,
+            paths: Vec::new(),
+            pages: Vec::new(),
+            jobs,
+            steps: None,
+            keep_going: true,
+            server: None,
+            compare: None,
+            other: None,
+        }
+    }
+
+    /// The engines in the order they run, each with its browser.
+    pub(crate) fn browsers(&self) -> &[(Engine, tools::Found)] {
+        &self.browsers
+    }
+
+    /// The views, as the flags give them.
+    pub(crate) fn views(&self) -> &[View] {
+        &self.views
+    }
+}
+
 /// What kit changes on the page before it captures it.
 #[derive(serde::Serialize)]
 struct Prepare {
@@ -333,31 +379,9 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
     // it did.
     let timeout = plan.load.timeout;
     if let Some(steps) = &plan.steps {
-        let (mut entries, mut failures) = (Vec::new(), Vec::new());
-        for &(engine, ref found) in &plan.browsers {
-            let launch = Launch::new(engine, found, timeout);
-            match page::run(launch, async |browser| {
-                steps::run(browser, &plan, steps, engine, &tabs).await
-            }) {
-                Ok((more, Ok(failure))) => {
-                    entries.extend(more);
-                    failures.extend(failure.map(|failure| vec![failure]));
-                }
-                // An error that stops every view, as a bad selector, stops every engine too.
-                Ok((more, Err(errors))) => {
-                    entries.extend(more);
-                    failures.push(errors);
-                    break;
-                }
-                Err(error) if entries.is_empty() && failures.is_empty() => return Err(error),
-                Err(error) => {
-                    failures.push(vec![error]);
-                    break;
-                }
-            }
-        }
+        let (entries, failure) = steps::run_engines(&plan, steps, &tabs, None)?;
         drop(tabs);
-        return steps::print(ctx.json, &entries, views::failure(failures));
+        return steps::print(ctx.json, &entries, failure);
     }
     // Each capture is followed by its strips. The files written before a failure are on disk, so
     // they are listed too.
@@ -681,13 +705,8 @@ fn plan(ctx: &Ctx, args: Args) -> Result<Plan> {
     // their own URLs, the target's only when they start on it. A served URL is on localhost,
     // as the stand-in is.
     let mut setup = page::setup(ctx.project.as_ref(), args.reduced_motion, &args.time)?;
-    // The steps file's leading clock steps fix the Date of its first page already.
-    if let Some(clock) = steps.as_ref().and_then(|steps| steps.clock.clone()) {
-        if setup.clock.is_some() {
-            let from = if args.time.clock.is_some() { "--clock" } else { "[page] clock" };
-            eprintln!("kit: warning: the steps file's leading clock replaces {from}");
-        }
-        setup.clock = Some(clock);
+    if let Some(steps) = &steps {
+        steps.set_clock(&mut setup, args.time.clock.is_some());
     }
     setup.freeze_scripts = args.freeze_scripts;
     let opened: Vec<&str> = steps.as_ref().map_or(vec![&open], |steps| steps.urls().collect());

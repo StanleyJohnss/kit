@@ -1,7 +1,8 @@
 # kit shot --steps — scenarios
 
 `kit shot TARGET --steps FILE` runs a scenario in one tab per width and scheme, prints its
-checks and saves the captures the file names. With two engines it runs whole in each, and
+checks and saves the captures the file names. `kit probe TARGET --steps FILE` runs the same file without
+`shot` and `save-auth` steps and measures the page it leaves ([probe.md](probe.md)). With two engines it runs whole in each, and
 every line names the engine after the view, `OK 390px webkit step 4 (…)`. The file is TOML:
 an optional `on-open` script and a list of `[[steps]]` (or `[[step]]`; a file with both is a
 TOML error), one action or check each. The example is the Mini App screens of a box review
