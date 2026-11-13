@@ -14,13 +14,15 @@ use serde_json::{Value, json};
 
 use crate::Ctx;
 use crate::output::{missing, print_json, usage, usage_project};
-use crate::{process, tools};
+use crate::{markdown, process, tools};
 
 /// The Gitea repository of the project's origin.
 pub struct Repo {
     pub slug: String,
     pub root: PathBuf,
     tea: PathBuf,
+    /// When set, no request runs past it: a stalled one is killed then and not tried again.
+    deadline: Option<Instant>,
 }
 
 impl Repo {
@@ -53,7 +55,12 @@ impl Repo {
         let tea = tools::on_path("tea").ok_or_else(|| {
             missing("tea is not on PATH: install it and set up the selfhost login (kit doctor)")
         })?;
-        Ok(Repo { slug, root, tea })
+        Ok(Repo { slug, root, tea, deadline: None })
+    }
+
+    /// The repository with every request ending by `deadline`.
+    pub(crate) fn until(self, deadline: Instant) -> Repo {
+        Repo { deadline: Some(deadline), ..self }
     }
 
     pub fn get(&self, endpoint: &str) -> Result<Value> {
@@ -80,8 +87,9 @@ impl Repo {
 
     /// The items of a list `endpoint` that `keep` accepts, page by page in the server's order,
     /// until `limit` of them are in hand; the pages are `limit` items long when that is under 50.
-    /// A server may cap the page size below what kit asks for, so a short page ends the list only
-    /// when an earlier page was longer; otherwise the next page, which may be empty, decides.
+    /// The list ends at an empty page or once as many items as Gitea's X-Total-Count are read, so
+    /// a server that caps its pages below the size asked for is read on; without that header a
+    /// page shorter than asked ends it.
     pub fn pages_up_to<T: DeserializeOwned>(
         &self,
         endpoint: &str,
@@ -90,13 +98,15 @@ impl Repo {
     ) -> Result<Vec<T>> {
         let size = limit.map_or(50, |n| n.clamp(1, 50));
         let mut all = Vec::new();
-        let mut longest = 0;
+        let mut seen = 0;
         for page in 1.. {
-            let list = self.get(&format!("{endpoint}&limit={size}&page={page}"))?;
+            let page = format!("{endpoint}&limit={size}&page={page}");
+            let (list, total) = self.request("GET", &page, None)?;
             let items: Vec<T> =
                 serde_json::from_value(list).with_context(|| format!("reading {endpoint}"))?;
-            let last = items.is_empty() || items.len() < longest;
-            longest = longest.max(items.len());
+            let got = items.len();
+            seen += got;
+            let last = got == 0 || total.map_or(got < size, |total| seen >= total);
             all.extend(items.into_iter().filter(&keep));
             if last || limit.is_some_and(|n| all.len() >= n) {
                 break;
@@ -106,16 +116,32 @@ impl Repo {
     }
 
     /// One request, `{owner}/{repo}` filled in by tea. tea exits 0 on HTTP errors, so the status
-    /// comes from the response line `-i` writes to stderr. A GET that stalls is tried once more;
-    /// a write never is, since it may have gone through.
+    /// comes from the response line `-i` writes to stderr. A GET that stalls is tried once more
+    /// while the deadline allows; a write never is, since it may have gone through.
     fn call(&self, method: &str, endpoint: &str, body: Option<&Value>) -> Result<Value> {
+        Ok(self.request(method, endpoint, body)?.0)
+    }
+
+    /// `call`, with the X-Total-Count header Gitea sends with a list.
+    fn request(
+        &self,
+        method: &str,
+        endpoint: &str,
+        body: Option<&Value>,
+    ) -> Result<(Value, Option<usize>)> {
         let stalled =
             format!("{method} {endpoint}: tea gave no answer in {}s", TEA_TIMEOUT.as_secs());
+        let timed_out = || self.deadline.is_some_and(|deadline| Instant::now() >= deadline);
         let answer = match self.tea(method, endpoint, body)? {
             Some(answer) => answer,
+            None if timed_out() => bail!("{method} {endpoint}: --timeout reached"),
             None if method == "GET" => {
                 eprintln!("kit: {stalled}; trying once more");
-                self.tea(method, endpoint, body)?.ok_or_else(|| anyhow!("{stalled}, twice"))?
+                match self.tea(method, endpoint, body)? {
+                    Some(answer) => answer,
+                    None if timed_out() => bail!("{method} {endpoint}: --timeout reached"),
+                    None => bail!("{stalled}, twice"),
+                }
             }
             None => bail!("{stalled}"),
         };
@@ -123,6 +149,10 @@ impl Repo {
         let status = stderr.lines().find_map(|line| {
             let mut words = line.strip_prefix("HTTP/")?.split_whitespace().skip(1);
             Some((words.next()?.parse::<u16>().ok()?, words.collect::<Vec<_>>().join(" ")))
+        });
+        let total = stderr.lines().find_map(|line| {
+            let (name, value) = line.split_once(':')?;
+            name.trim().eq_ignore_ascii_case("x-total-count").then(|| value.trim().parse().ok())?
         });
         let text = String::from_utf8_lossy(&stdout);
         let value = serde_json::from_str::<Value>(&text);
@@ -139,18 +169,19 @@ impl Repo {
                 if let Some(error) = written {
                     bail!("{method} {endpoint}: writing the body to tea: {error}");
                 }
-                match value {
-                    _ if text.trim().is_empty() => Ok(Value::Null),
-                    value => value.with_context(|| format!("{method} {endpoint}: not JSON")),
-                }
+                let value = match value {
+                    _ if text.trim().is_empty() => Value::Null,
+                    value => value.with_context(|| format!("{method} {endpoint}: not JSON"))?,
+                };
+                Ok((value, total))
             }
             // tea failed after a good status line, or without one: what it said is the cause.
             _ => bail!("tea api {method} {endpoint}: {exit}: {}", said(&stderr)),
         }
     }
 
-    /// One run of `tea api`, or None when it gave no answer in `TEA_TIMEOUT` and was killed. The
-    /// body goes as JSON on stdin, so text keeps its type and newlines.
+    /// One run of `tea api`, or None when it gave no answer in `TEA_TIMEOUT`, or by the deadline,
+    /// and was killed. The body goes as JSON on stdin, so text keeps its type and newlines.
     fn tea(&self, method: &str, endpoint: &str, body: Option<&Value>) -> Result<Option<Answer>> {
         let mut command = Command::new(&self.tea);
         command.args(["api", "--login", "selfhost", "--repo", &self.slug, "-i", "-X", method]);
@@ -184,7 +215,8 @@ impl Repo {
         };
         let stdout = drain(child.stdout.take().map(|pipe| Box::new(pipe) as _));
         let stderr = drain(child.stderr.take().map(|pipe| Box::new(pipe) as _));
-        let deadline = Instant::now() + TEA_TIMEOUT;
+        let limit = Instant::now() + TEA_TIMEOUT;
+        let deadline = self.deadline.map_or(limit, |deadline| deadline.min(limit));
         let exit = loop {
             if let Some(exit) = child.try_wait().context("running tea")? {
                 break Some(exit);
@@ -657,52 +689,81 @@ pub fn replaced(
 }
 
 /// `text` cut to its first non-blank line and 60 characters, quoted, for a message; blank lines
-/// before that line are counted, since they are what a near miss often turns on.
+/// before that line are counted, since they are what a near miss often turns on. A text of only
+/// blank lines is quoted as it is.
 fn glimpse(text: &str) -> String {
-    let mut lines = text.trim_end().lines().peekable();
-    let mut blank = 0;
-    while lines.next_if(|line| line.trim().is_empty()).is_some() {
-        blank += 1;
-    }
-    let first = lines.next().unwrap_or_default();
-    let cut: String = first.chars().take(60).collect();
-    let more = cut.len() < first.len() || lines.next().is_some();
-    let dots = if more { "..." } else { "" };
-    let blanks = match blank {
-        0 => String::new(),
-        1 => " (OLD starts with 1 blank line)".to_owned(),
-        n => format!(" (OLD starts with {n} blank lines)"),
+    let quote = |line: &str, more: bool| {
+        let cut: String = line.chars().take(60).collect();
+        let dots = if more || cut.len() < line.len() { "..." } else { "" };
+        format!("{cut:?}{dots}")
     };
-    format!("{cut:?}{dots}{blanks}")
+    if text.trim().is_empty() {
+        return quote(text, false);
+    }
+    let blank = leading_blanks(text);
+    let mut lines = text.trim_end().lines().skip(blank);
+    let first = lines.next().unwrap_or_default();
+    let quoted = quote(first, lines.next().is_some());
+    match blank {
+        0 => quoted,
+        1 => format!("{quoted} (OLD starts with 1 blank line)"),
+        n => format!("{quoted} (OLD starts with {n} blank lines)"),
+    }
 }
 
-/// `body` with the one occurrence of `old` replaced by `new`: the line ending of the body (CRLF
-/// when it holds `\r\n`, else LF) is given to `old` and `new`, so a body Gitea keeps with CRLF
-/// (one edited in the web editor) is found by an `old` with LF, and the reverse. Only the matched
-/// bytes change. A body with mixed endings may not match a multi-line `old`.
+/// How many blank lines `text` starts with.
+fn leading_blanks(text: &str) -> usize {
+    text.lines().take_while(|line| line.trim().is_empty()).count()
+}
+
+/// `body` with the one occurrence of `old` replaced by `new`. A line break matches whether it is
+/// CRLF or LF, so an `old` with LF finds a body Gitea keeps with CRLF (one edited in the web
+/// editor), the reverse, and a body with both. `new` takes the ending of the first line break at
+/// or after the match, else of the last one before it. Only the matched bytes change.
 fn replace_in(body: &str, old: &str, new: &str, number: u64, flag: &str) -> Result<String> {
     if old.is_empty() {
         return Err(usage(format!("{flag}: OLD is empty")));
     }
-    let ending = |text: &str| {
-        let lf = text.replace("\r\n", "\n");
-        if body.contains("\r\n") { lf.replace('\n', "\r\n") } else { lf }
-    };
-    let (old, new) = (ending(old), ending(new));
-    match body.matches(old.as_str()).count() {
+    let old = markdown::with_ending(old, "\n");
+    let lf = markdown::with_ending(body, "\n");
+    match lf.matches(old.as_str()).count() {
         0 => {}
-        1 => return Ok(body.replacen(old.as_str(), &new, 1)),
+        1 => {
+            // The match's offsets in `body`: each CRLF before an offset of `lf` adds its CR. The
+            // LF of the i-th CRLF, at `k` in `body`, is at `k - i` in `lf`. One pass counts both.
+            let bytes = body.as_bytes();
+            let from = lf.find(old.as_str()).unwrap_or_default();
+            let to = from + old.len();
+            let (mut start, mut end) = (from, to);
+            for (i, (k, _)) in body.match_indices("\r\n").enumerate() {
+                match k - i {
+                    lf_at if lf_at < from => start += 1,
+                    lf_at if lf_at < to => {}
+                    _ => break,
+                }
+                end += 1;
+            }
+            let after = body[start..].find('\n').map(|n| start + n);
+            let eol = match after.or_else(|| body[..start].rfind('\n')) {
+                Some(n) if n > 0 && bytes[n - 1] == b'\r' => "\r\n",
+                _ => "\n",
+            };
+            let new = markdown::with_ending(new, eol);
+            return Ok(format!("{}{new}{}", &body[..start], &body[end..]));
+        }
         n => return Err(usage(format!("{flag}: {} is in #{number} {n} times", glimpse(&old)))),
     }
     // The first line of OLD may be there while a later one differs.
-    let blank = old.lines().take_while(|line| line.trim().is_empty()).count();
     let first = old.lines().find(|line| !line.trim().is_empty()).unwrap_or_default().trim();
     let near = (old.contains('\n') && !first.is_empty())
         .then(|| body.lines().position(|line| line.contains(first)))
         .flatten();
     let hint = near.map_or(String::new(), |at| {
-        let rest = if blank == 0 { ", the rest differs" } else { "" };
-        format!(" (its first line is on line {}{rest})", at + 1)
+        let rest = match leading_blanks(&old) {
+            0 => "the rest differs",
+            _ => "the blank lines before it or the rest differ",
+        };
+        format!(" (its first line is on line {}, {rest})", at + 1)
     });
     Err(usage(format!("{flag}: #{number} has no {}{hint}", glimpse(&old))))
 }
@@ -718,5 +779,15 @@ mod tests {
         }
         assert_eq!(slug("a.b", Some("owner/toolkit")).unwrap(), "owner/a.b");
         assert_eq!(slug("o/.x", None).unwrap(), "o/.x");
+    }
+
+    #[test]
+    fn replace_matches_mixed_line_endings() {
+        // A CRLF start (the web editor) with an LF tail (an API edit).
+        let body = "a\r\nb\r\nc\nd\n";
+        let replace = |old: &str, new: &str| replace_in(body, old, new, 1, "--replace");
+        assert_eq!(replace("b\nc", "x\ny").unwrap(), "a\r\nx\r\ny\nd\n");
+        assert_eq!(replace("c\r\nd", "x\ny").unwrap(), "a\r\nb\r\nx\ny\n");
+        assert!(replace("b\nd", "x").is_err());
     }
 }

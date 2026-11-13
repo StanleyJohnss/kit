@@ -85,11 +85,8 @@ pub fn resolve(docs: &Docs, library: &mut Library, raw: &str) -> Result<Target> 
         let number = |at: usize| found.get(at).map(|n| n.as_str().parse::<usize>().unwrap_or(0));
         return lines(&library.docs[doc], doc, number(2).unwrap_or(0), number(3), raw);
     }
-    let hashes = text.bytes().take_while(|&byte| byte == b'#').count();
-    let heading = hashes >= 2 || (hashes == 1 && text[1..].starts_with([' ', '\t']));
-    if heading {
-        let title = text[hashes..].trim();
-        return by_heading(docs, library, title, Some(hashes), raw);
+    if let Some((title, level)) = heading_ref(text) {
+        return by_heading(docs, library, title, Some(level), raw);
     }
     if let Some((path, anchor)) = text.split_once('#') {
         let anchor = percent_decode_str(anchor).decode_utf8_lossy().into_owned();
@@ -252,6 +249,14 @@ fn by_heading(
     let files = library.everything(docs)?;
     let found = matches(library, &files, titled(title, level));
     pick(library, &files, found, raw, title, |heading| heading.title.clone())
+}
+
+/// The title and level of a REF written as a heading line, `## Title` or `# Title`; None for
+/// anything else, `#anchor` among them.
+pub(crate) fn heading_ref(text: &str) -> Option<(&str, usize)> {
+    let hashes = text.bytes().take_while(|&byte| byte == b'#').count();
+    let marked = hashes >= 2 || (hashes == 1 && text[1..].starts_with([' ', '\t']));
+    marked.then(|| (text[hashes..].trim(), hashes))
 }
 
 /// Whether a heading is titled `title`, in any case and with or without its marks, at `level`

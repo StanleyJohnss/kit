@@ -214,7 +214,7 @@ pub fn run(ctx: &Ctx, args: PutArgs) -> Result<()> {
                     if let Some(unreached) = error.downcast_ref::<Unreached>() {
                         entries.push(Entry::Failed(Failed {
                             host: args.alias.clone(),
-                            local: local.clone(),
+                            local: Some(local.clone()),
                             remote,
                             result: "failed",
                             errors: unreached.lines.clone(),
@@ -240,14 +240,17 @@ enum Entry {
     Failed(Failed),
 }
 
+/// A failure in `--json` of `put` and `get`: ssh could not connect or log in (its own lines),
+/// or one file could not be copied (the reason).
 #[derive(Serialize)]
 pub(super) struct Failed {
     pub(super) host: String,
-    pub(super) local: PathBuf,
+    /// Absolute in `get`; left out when the failure names no place here.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) local: Option<PathBuf>,
     pub(super) remote: String,
     /// `failed`.
     pub(super) result: &'static str,
-    /// ssh's own error lines.
     pub(super) errors: Vec<String>,
 }
 
@@ -274,6 +277,28 @@ pub(super) fn unreached(at: String, errors: &[&str]) -> anyhow::Error {
         let _ = writeln!(std::io::stderr(), "{line}");
     }
     Unreached { at, lines }.into()
+}
+
+/// The error for an ssh whose host script exited `code`, other than 0, with `errors` the lines
+/// it printed: ssh's own after a 255, sudo's refusal, else the last line and what `hint` adds.
+pub(super) fn failure(
+    host: &str,
+    sudo: bool,
+    at: &str,
+    code: i32,
+    errors: &[&str],
+    hint: impl Fn(&str) -> &'static str,
+) -> anyhow::Error {
+    match code {
+        255 => unreached(at.to_string(), errors),
+        code if sudo && sudo_refused(code, errors.last().copied()) => {
+            anyhow::anyhow!("{host}: sudo needs a password (sudo -n)")
+        }
+        code => match errors.last() {
+            Some(error) => anyhow::anyhow!("{at}: {error}{}", hint(error)),
+            None => anyhow::anyhow!("{at}: the host's script exited with {code}"),
+        },
+    }
 }
 
 /// Where and how the files go.
@@ -313,24 +338,16 @@ impl Target<'_> {
             .copied()
             .filter(|line| !line.starts_with("kit:put ") && !line.starts_with("kit:warn "))
             .collect();
-        match code {
-            0 => {}
-            255 => {
-                // ssh's own errors, such as a refused key, say why: put prints them on stderr
-                // as `ssh run` shows them, and `run` adds them to the failed file's `errors` in
-                // `--json`.
-                return Err(unreached(at, &errors));
-            }
-            code if self.sudo && sudo_refused(code, errors.last().copied()) => {
-                bail!("{}: sudo needs a password (sudo -n)", self.host)
-            }
-            code => match errors.last() {
-                Some(error) if error.ends_with(" is a directory") && !self.into => {
-                    bail!("{at}: {error}; end REMOTE with / to put the file in it")
+        if code != 0 {
+            // After a 255, ssh's own errors, such as a refused key, say why: `run` adds them to
+            // the failed file's `errors` in `--json`.
+            return Err(failure(self.host, self.sudo, &at, code, &errors, |error| {
+                if error.ends_with(" is a directory") && !self.into {
+                    "; end REMOTE with / to put the file in it"
+                } else {
+                    ""
                 }
-                Some(error) => bail!("{at}: {error}"),
-                None => bail!("{at}: the host's script exited with {code}"),
-            },
+            }));
         }
         let answer = lines.iter().find_map(|line| line.strip_prefix("kit:put "));
         let mut words = answer.unwrap_or_default().split(' ');
@@ -393,8 +410,12 @@ pub(super) fn sha256(file: &mut impl Read) -> std::io::Result<(String, u64)> {
         context.update(&buffer[..read]);
         bytes += read as u64;
     }
-    let hex = context.finish().as_ref().iter().map(|byte| format!("{byte:02x}")).collect();
-    Ok((hex, bytes))
+    Ok((hex(context.finish()), bytes))
+}
+
+/// A digest in lowercase hex, as `sha256sum` prints it.
+pub(super) fn hex(digest: ring::digest::Digest) -> String {
+    digest.as_ref().iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
 #[cfg(test)]

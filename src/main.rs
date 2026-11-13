@@ -241,6 +241,10 @@ fn quiet_broken_pipe() {
             return;
         }
         journal::keep(&info.to_string());
+        // A wait's check that panicked is reported in one line by the wait itself.
+        if std::thread::current().name() == Some(dev::CHECKER) {
+            return;
+        }
         default(info)
     }));
 }

@@ -24,5 +24,5 @@ Mistakes and the form that works:
 
 - A scratch script that cuts between two anchors, or `assert s.count(old)==1`: use `--from`/`--until`, or `--old A --new B --count 1`.
 - Two spans in one file without `--count 2` exit 1: lengthen the `--from` anchor or give `--count`.
-- A miss prints the anchor not found, the file and the closest line with its number; fix the spacing or quote it shows and run again. "(only the spacing differs)" means the text is there with other spaces or indent. A regex miss gives no closest line.
+- A miss prints the anchor not found, the file and the closest line with its number; fix the spacing or quote it shows and run again. "(only the spacing differs)" means the text is there with other spaces or indent. A regex miss gives no closest line. A later pair's miss is judged on the text the pairs before it left: "found in the file as read; pair N before it changed it" means an earlier pair consumed its text; "(in the text after pair 1)" says the closest line and its number are of that text.
 - Anchors and spans take no `-file` form; put a multi-line anchor in a `--pairs` table.

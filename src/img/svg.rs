@@ -28,6 +28,26 @@ pub fn draw(path: &Path, (width, height): (u32, u32)) -> Result<RgbaImage> {
     render(&parse(path)?, width, height)
 }
 
+/// Draws only the box `[x, y, w, h]` of an SVG, parsed by `parse`, drawn at `drawn`, at `to`: a
+/// crop enlarged from the vectors rather than from the pixels.
+pub fn draw_region(
+    tree: &usvg::Tree,
+    drawn: (u32, u32),
+    [x, y, w, h]: [u32; 4],
+    to: (u32, u32),
+) -> Result<RgbaImage> {
+    let mut pixmap = Pixmap::new(to.0, to.1).ok_or_else(|| anyhow!("cannot draw {to:?}"))?;
+    let own = tree.size();
+    // From the SVG's units to the drawn image's pixels, then to the result's, with the box's
+    // corner at the origin.
+    let (zx, zy) = (to.0 as f32 / w as f32, to.1 as f32 / h as f32);
+    let (sx, sy) = (drawn.0 as f32 / own.width() * zx, drawn.1 as f32 / own.height() * zy);
+    let transform = Transform::from_row(sx, 0.0, 0.0, sy, -(x as f32) * zx, -(y as f32) * zy);
+    resvg::render(tree, transform, &mut pixmap.as_mut());
+    let pixels = pixmap.take_demultiplied();
+    Ok(RgbaImage::from_raw(to.0, to.1, pixels).expect("a pixmap has width × height pixels"))
+}
+
 /// Draws SVG source read from `path`, at the size `size` picks from its own size.
 pub fn draw_source(
     path: &Path,
@@ -40,7 +60,8 @@ pub fn draw_source(
     render(&tree, width, height)
 }
 
-fn parse(path: &Path) -> Result<usvg::Tree> {
+/// Reads an SVG file into the tree `draw_region` draws.
+pub fn parse(path: &Path) -> Result<usvg::Tree> {
     let data = std::fs::read(path).map_err(|error| unreadable(path, &error))?;
     parse_data(path, &data)
 }
