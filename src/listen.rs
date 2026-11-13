@@ -228,7 +228,7 @@ pub fn described(pids: &[i32]) -> BTreeMap<i32, Process> {
 }
 
 /// The listening TCP sockets from lsof, which shows a user only their own processes' sockets;
-/// only those on `port` when it is given. Unverified on a Mac.
+/// only those on `port` when it is given.
 #[cfg(target_os = "macos")]
 fn sockets(port: Option<u16>) -> Result<Vec<Socket>> {
     use std::net::{Ipv4Addr, Ipv6Addr};
@@ -266,7 +266,7 @@ fn sockets(port: Option<u16>) -> Result<Vec<Socket>> {
 
 /// The output of lsof with `args`. lsof exits 1 when it finds nothing, and when one of the
 /// pids asked for has ended while it still prints the others, so exit 1 with output, or with
-/// none and only warnings, counts; any other failure is an error. Unverified on a Mac.
+/// none and only warnings, counts; any other failure is an error.
 #[cfg(target_os = "macos")]
 fn lsof(args: &[&str]) -> Result<String> {
     use anyhow::{Context, bail};
@@ -284,8 +284,8 @@ fn lsof(args: &[&str]) -> Result<String> {
     Ok(String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
-/// The command lines of processes `pids` from ps, and their directories from one lsof.
-/// Unverified on a Mac.
+/// The command lines of processes `pids` from ps, another user's too, and their directories
+/// from one lsof.
 #[cfg(target_os = "macos")]
 pub fn described(pids: &[i32]) -> BTreeMap<i32, Process> {
     use crate::output::short;
@@ -295,7 +295,9 @@ pub fn described(pids: &[i32]) -> BTreeMap<i32, Process> {
     if pids.is_empty() {
         return described;
     }
-    for listed in process::listing(process::user()).unwrap_or_default() {
+    // Another user's too, such as launchd as a restarted server's parent: ps shows every
+    // command, while lsof below shows its folder only to root.
+    for listed in process::commands().unwrap_or_default() {
         if let Some(process) = described.get_mut(&listed.pid) {
             process.command = Some(short(&String::from_utf8_lossy(&listed.command)));
         }

@@ -110,7 +110,7 @@ start time), so a server started meanwhile keeps its own. It never matches proce
 **`kit dev stop --port PORT [--force]`** stops what listens on TCP port PORT at an address
 loopback reaches (the listeners `ls --all` lists), for the servers `pkill -f` used to stop. kit
 finds the process by its socket, never by name (on Linux the inode in `/proc/net/tcp{,6}` and
-the `/proc/PID/fd` links; on the Mac `lsof`, unverified there), and prints a line per process
+the `/proc/PID/fd` links; on the Mac `lsof`), and prints a line per process
 group as it stops it: port, pid, command, folder, what it stopped (`its group`, or `the
 listener and its descendants`) and how many processes ran there when the stop began, or `--json` an
 array with `port`, `pid`, `command`, `folder`, `stopped`, `kit` and `descendants_only`. The
@@ -168,7 +168,7 @@ the port has a `kit port` lease that has not ended, and `not kit` otherwise. A s
 a process of another uid (another user's, or a rootless container's) has the pid `-` and neither command nor folder. On Linux kit reads
 `/proc/net/tcp` and `tcp6` and finds the pids through the `socket:[INODE]` links of its own
 processes' descriptors; on the Mac it runs `lsof`, which lists only the user's own sockets,
-and exits 3 without it (unverified on a Mac). `--json` prints the results of all three
+and exits 3 without it. `--json` prints the results of all three
 commands as structured data; for `start` it adds `started` (whether this call started the
 server) and `ready_after` (the seconds it took to answer, null when it was already running),
 each server has `idle_limit` (null when it is kept until `kit dev stop`), `idle` and
