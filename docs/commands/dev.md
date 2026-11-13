@@ -106,13 +106,6 @@ seconds. kit sends SIGKILL to the group itself only when the keeper is still the
 after that, or, for a server a kit older than this started without a keeper, SIGTERM and then
 SIGKILL after 5 seconds. It removes the pidfile when it still names that server (same pid and
 start time), so a server started meanwhile keeps its own. It never matches processes by name.
-When a running server's port still has a listener a second after the stop, it exits 1 naming
-its pid, command and folder and `kit dev stop --port PORT`, and `--json` gives the pid in
-`still_listening` (null otherwise). The keeper held the port's lock until it ended, so the
-listener is the server's; one of another kit process (a dev server, a lease) does not count. On
-the Mac this is a process of the server that left its group (`setsid`, a detached child), which
-only Linux's subreaper reaches; once a detached child's parent and the keeper have ended, the
-server counts as not running and `kit dev ls --all` shows the listener as `not kit`.
 
 **`kit dev stop --port PORT [--force]`** stops what listens on TCP port PORT at an address
 loopback reaches (the listeners `ls --all` lists), for the servers `pkill -f` used to stop. kit
