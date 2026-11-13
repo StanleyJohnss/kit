@@ -379,8 +379,7 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
         None => page::target_url(args.target.as_deref().unwrap_or_default())?,
     };
     // The steps start on the target, the server's once it starts.
-    let source =
-        args.steps.as_deref().map(|path| steps::source(path, "--steps")).transpose()?;
+    let source = args.steps.as_deref().map(|path| steps::source(path, "--steps")).transpose()?;
     let read = |url: &str| -> Result<Option<Steps>> {
         let read = |source| steps::read(source, url, false, args.mobile);
         source.as_ref().map(read).transpose()
