@@ -58,10 +58,27 @@ pub struct Head {
     pub branch: Option<String>,
 }
 
-/// Reads HEAD for `--on`: a HEAD with no commit yet has nothing to upload.
+/// Reads HEAD for `--on`: a HEAD with no commit yet has nothing to upload and exits 2; any
+/// other failure keeps git's message.
 pub fn head(root: &Path) -> Result<Head> {
-    let read = git(root, &["rev-parse", "HEAD", "--symbolic-full-name", "HEAD"])
-        .map_err(|_| usage("--on uploads HEAD's commit, and HEAD has none yet"))?;
+    let args = ["rev-parse", "HEAD", "--symbolic-full-name", "HEAD"];
+    let output = Command::new("git")
+        .arg("-C")
+        .arg(root)
+        .args(args)
+        .output()
+        .map_err(|_| missing("git is not on PATH"))?;
+    if !output.status.success() {
+        // Unborn: HEAD names a branch, and nothing resolves it.
+        let unborn = git(root, &["symbolic-ref", "-q", "HEAD"]).is_ok()
+            && git(root, &["rev-parse", "--verify", "--quiet", "HEAD"]).is_err();
+        if unborn {
+            return Err(usage("--on uploads HEAD's commit, and HEAD has none yet"));
+        }
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        bail!("git {}: {}", args.join(" "), stderr.trim());
+    }
+    let read = String::from_utf8_lossy(&output.stdout);
     let mut lines = read.lines().map(str::trim);
     let sha = lines.next().unwrap_or_default().to_owned();
     let branch = lines.next().filter(|name| name.starts_with("refs/")).map(str::to_owned);
@@ -98,8 +115,8 @@ struct Copy {
 }
 
 impl Copy {
-    /// HEAD and, for each of `bases`, its merge base with HEAD and every commit since that
-    /// descends from it on both sides, each with its whole tree, cut below the merge bases by
+    /// HEAD and, for each of `bases`, its best merge bases with HEAD and every commit since that
+    /// descends from them on both sides, each with its whole tree, cut below the merge bases by
     /// `.git/shallow`; so `git diff BASE...HEAD` and `git log` work there, and the pack holds
     /// about one tree and the changes since. A history merged in that does not descend from the
     /// merge base, an unrelated one or a branch forked before it, ships only the commits where
@@ -107,7 +124,8 @@ impl Copy {
     /// history.
     fn of(repo: &Path, head: &Head, bases: &[Base]) -> Result<Copy> {
         let mut setup = String::new();
-        let mut listed = git(repo, &["rev-list", "--parents", "--no-walk", &head.sha])?;
+        // HEAD, the merge bases and, added below, the joins: listed by one rev-list --no-walk.
+        let mut ends = vec![head.sha.clone()];
         // The commits since the merge bases, whose parents outside the list are joins.
         let mut since = String::new();
         let origin_head = git(repo, &["symbolic-ref", "-q", "refs/remotes/origin/HEAD"]);
@@ -115,10 +133,15 @@ impl Copy {
         for base in bases {
             let tip = format!("{}^{{commit}}", base.name);
             let tip = git(repo, &["rev-parse", "--verify", "--quiet", &tip])?.trim().to_owned();
-            let bottom = format!("^{}", base.merge_base);
-            let args = ["rev-list", "--parents", "--ancestry-path", &head.sha, &tip, &bottom];
+            // Every best merge base, so a criss-cross history ships the whole ancestry path;
+            // `base.merge_base` is one of them.
+            let merge_bases = git(repo, &["merge-base", "--all", &head.sha, &tip])?;
+            let bottoms: Vec<String> =
+                merge_bases.split_whitespace().map(|commit| format!("^{commit}")).collect();
+            let mut args = vec!["rev-list", "--parents", "--ancestry-path", &head.sha, &tip];
+            args.extend(bottoms.iter().map(String::as_str));
             since.push_str(&git(repo, &args)?);
-            listed.push_str(&git(repo, &["rev-list", "--parents", "--no-walk", &base.merge_base])?);
+            ends.extend(merge_bases.split_whitespace().map(str::to_owned));
             let full = git(repo, &["rev-parse", "--symbolic-full-name", &base.name])?;
             let full = full.trim();
             if full.starts_with("refs/") && !full.contains('\n') {
@@ -131,21 +154,18 @@ impl Copy {
         }
         // A parent of a commit since a merge base that the list lacks is where another history
         // joins: it ships, so every commit since keeps its parents, and is cut at itself below.
-        let mut joins: Vec<&str> = {
-            let lines = listed.lines().chain(since.lines());
-            let known: HashSet<&str> =
-                lines.filter_map(|line| line.split_whitespace().next()).collect();
+        let joins: Vec<String> = {
+            let firsts = since.lines().filter_map(|line| line.split_whitespace().next());
+            let known: HashSet<&str> = ends.iter().map(String::as_str).chain(firsts).collect();
             let parents = since.lines().flat_map(|line| line.split_whitespace().skip(1));
-            parents.filter(|parent| !known.contains(parent)).collect()
+            parents.filter(|parent| !known.contains(parent)).map(str::to_owned).collect()
         };
-        joins.sort_unstable();
-        joins.dedup();
-        if !joins.is_empty() {
-            let mut args = vec!["rev-list", "--parents", "--no-walk"];
-            args.extend(joins);
-            let joined = git(repo, &args)?;
-            listed.push_str(&joined);
-        }
+        ends.extend(joins);
+        ends.sort_unstable();
+        ends.dedup();
+        let mut args = vec!["rev-list", "--parents", "--no-walk"];
+        args.extend(ends.iter().map(String::as_str));
+        let mut listed = git(repo, &args)?;
         listed.push_str(&since);
         let commits: Vec<Vec<&str>> =
             listed.lines().map(|line| line.split_whitespace().collect()).collect();

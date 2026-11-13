@@ -194,9 +194,10 @@ e2e ok 95.4s runtime/kit/test/20261029-200418/e2e.log
   a failure as `FAILED` with that run's log. A run that gave no result of the code (cut short
   by a signal or an error in kit, or `not run`, as with busy slots) leaves the stage to this
   one, which gets what is left of the timeout after its wait. With less than 1 s or 5% of the
-  timeout left it does not start the stage, and when the stage runs out of that remainder it
-  is cut by the wait: both are `not run`, which says nothing of the code and is not handed to
-  runs still waiting, and so is a wait that runs out. The runs meet in `<state>/test/turns/`, a
+  timeout left it does not start the stage, and when the stage runs out of that remainder
+  after a wait of at least 5% of the timeout it is cut by the wait: both are `not run`, which
+  says nothing of the code and is not handed to runs still waiting, and so is a wait that runs
+  out. A timeout after a shorter wait is a failure, as in any run. The runs meet in `<state>/test/turns/`, a
   lock and a small result file per stage and code; files older than a week go, a lock only
   when no run holds it.
 - `--jobs N` runs up to N stages at once, 1 by default. A stage starts when a job is free and
@@ -316,13 +317,16 @@ e2e ok 95.4s runtime/kit/test/20261029-200418/e2e.log
   checks HEAD out in it, all within `--timeout`, prints `uploaded HEAD <sha12> to
   ALIAS:<folder>`, and runs each stage over its own ssh in the project's folder of that tree,
   its output in the local log. Output of the host's shell startup files lands in the logs too
-  and does not disturb the upload. Uncommitted changes stay here, with a warning. The repository
+  and does not disturb the upload. Uncommitted and untracked changes stay here: before
+  anything else, with `--plan` and an empty diff too, kit warns `uncommitted changes stay
+  here: commit them to test them on ALIAS` on stderr. The repository
   is a shallow copy at the real HEAD SHA, on HEAD's branch (detached when HEAD is), with
   origin's URL unless it holds a password, or a login in a URL with a scheme other than ssh,
   which may be a token. It holds HEAD and, for `--base` and origin's default branch, whichever
   resolve and also without `--changed`, their ref (`origin/main`, and `origin/HEAD` when the
-  local one points there), their merge base with HEAD and every commit since that descends from
-  it on both sides, each with its whole tree; a history merged in that does not descend from
+  local one points there), their merge bases with HEAD (every best one, as a criss-cross
+  history has several) and every commit since that descends from them on both sides, each
+  with its whole tree; a history merged in that does not descend from
   the merge base, an unrelated one or a branch forked before it, ships only the commits where
   it joins. `.git/shallow` cuts the history below the merge bases, at those joins and where a
   local shallow clone ends. So `git diff origin/main...HEAD`, `git log` down to the merge

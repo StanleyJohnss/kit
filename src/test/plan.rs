@@ -289,40 +289,33 @@ impl Plan<'_, '_> {
         };
         if let Some(code) = self.code {
             line.state = "never";
-            // The pass a run stands on, which `earlier` found already; else the newest result.
-            // A pass this code stood on keeps the kind of the pass it came from; a pass on
-            // targets is one on the same targets.
-            let stood = found.and_then(|result| result.via.clone());
-            let last = match stood {
-                Some(via) => Some(Ok(via)),
-                None => {
-                    let paths = stage.paths.0.as_ref().map(|(patterns, _)| &patterns[..]);
-                    let name = (self.folder, stage.name.as_str());
-                    let def = (&*stage.def(), paths);
-                    let last =
-                        checks::last(self.runs, code, self.machine, name, def, &stage.picked);
-                    last.map(|last| match last.stage.status.as_str() {
-                        "ok" | "targeted" => Ok(last.via()),
-                        _ => Err(last),
-                    })
+            // The newest result, which a run stands on when it passed. Whether it is on this
+            // code comes from the record: a pass this code stood on keeps the kind of the pass
+            // it came from, so a `carried` one may be on this code. A pass on targets is one on
+            // the same targets.
+            let paths = stage.paths.0.as_ref().map(|(patterns, _)| &patterns[..]);
+            let name = (self.folder, stage.name.as_str());
+            let def = (&*stage.def(), paths);
+            if let Some(last) =
+                checks::last(self.runs, code, self.machine, name, def, &stage.picked)
+            {
+                line.on_this_code = last.same;
+                match last.stage.status.as_str() {
+                    "ok" | "targeted" => {
+                        let via = last.via();
+                        line.state = if via.kind == "reused" { "passed" } else { "carried" };
+                        line.note = Some(stood_note(&via));
+                        (line.time, line.head) = (Some(via.time), Some(via.head));
+                        line.log = via.log;
+                        line.passed_targets = via.targets;
+                    }
+                    _ => {
+                        line.state = "failed";
+                        line.time = Some(last.run.time.clone());
+                        line.head = Some(last.run.head.clone());
+                        line.log = last.stage.log.clone();
+                    }
                 }
-            };
-            match last {
-                Some(Ok(via)) => {
-                    line.on_this_code = via.kind == "reused";
-                    line.state = if line.on_this_code { "passed" } else { "carried" };
-                    line.note = Some(stood_note(&via));
-                    (line.time, line.head, line.log) = (Some(via.time), Some(via.head), via.log);
-                    line.passed_targets = via.targets;
-                }
-                Some(Err(failed)) => {
-                    line.state = "failed";
-                    line.on_this_code = failed.same;
-                    line.time = Some(failed.run.time.clone());
-                    line.head = Some(failed.run.head.clone());
-                    line.log = failed.stage.log.clone();
-                }
-                None => {}
             }
         }
         // A pass stands for it, but the run runs it anyway.
@@ -622,18 +615,19 @@ pub fn duration(secs: f64) -> String {
     }
 }
 
-/// The commits of this branch: those since `base`, the merge base `--changed` diffed against,
-/// or else the merge base with origin's default branch; None on that branch itself or when git
-/// cannot tell.
-pub fn branch(root: &Path, base: Option<&str>) -> Option<HashSet<String>> {
+/// The commits of this branch up to `head`, the commit `--on` uploads, else HEAD: those since
+/// `base`, the merge base `--changed` diffed against, or else the merge base with origin's
+/// default branch; None on that branch itself or when git cannot tell.
+pub fn branch(root: &Path, base: Option<&str>, head: Option<&str>) -> Option<HashSet<String>> {
+    let head = head.unwrap_or("HEAD");
     let base = match base {
         Some(base) => base.to_owned(),
         None => {
             let name = default_branch(root).ok()?;
-            git(root, &["merge-base", "HEAD", &name]).ok()?.trim().to_owned()
+            git(root, &["merge-base", head, &name]).ok()?.trim().to_owned()
         }
     };
-    let list = git(root, &["rev-list", "--max-count=1000", &format!("{base}..HEAD")]).ok()?;
+    let list = git(root, &["rev-list", "--max-count=1000", &format!("{base}..{head}")]).ok()?;
     let heads: HashSet<String> = list.lines().map(str::to_owned).collect();
     (!heads.is_empty()).then_some(heads)
 }

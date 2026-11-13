@@ -46,7 +46,8 @@ pub struct Args {
     #[arg(long)]
     plan: bool,
     /// Run the stages whose paths match the files changed since the merge base with origin's
-    /// default branch, uncommitted and untracked files included.
+    /// default branch, uncommitted and untracked files included; with --on, only the committed
+    /// changes, as the host gets HEAD's commit.
     #[arg(long)]
     changed: bool,
     /// Run every stage.
@@ -615,7 +616,6 @@ pub fn run(ctx: &Ctx, mut args: Args) -> Result<()> {
     // another host the stages run on HEAD's tree exactly, so the record says clean and the
     // local changes need no hashing; kit uploads the commit it reads here, so its code, the
     // passes it reuses and the record all name the commit the stages run on.
-    let mut dirty_here = false;
     let mut before = None;
     // The commit `--on` uploads, which `--changed` and the plan diff too.
     let mut uploads = None;
@@ -627,7 +627,12 @@ pub fn run(ctx: &Ctx, mut args: Args) -> Result<()> {
         let code = tree.ok().map(|tree| tree.trim().to_owned());
         before = Some(checks::State::clean(head.sha.clone(), code));
         let status = git(root, &["status", "--porcelain", "--untracked-files=normal"]);
-        dirty_here = status.is_ok_and(|status| !status.trim().is_empty());
+        // Said first, as they pick no stage either: a plan or an empty diff hides them too.
+        if status.is_ok_and(|status| !status.trim().is_empty()) {
+            let alias = args.on.as_deref().unwrap_or_default();
+            let stay = "uncommitted changes stay here: commit them to test them on";
+            let _ = writeln!(io::stderr(), "kit: warning: {stay} {alias}");
+        }
         uploads = Some(head);
     }
     let commit = uploads.as_ref().map(|head| head.sha.as_str());
@@ -776,7 +781,7 @@ pub fn run(ctx: &Ctx, mut args: Args) -> Result<()> {
         };
         let merge_base = diffed.as_ref().map(|base| base.merge_base.as_str());
         let branch = stages.iter().zip(&earlier).any(targeted);
-        let branch = branch.then(|| plan::branch(root, merge_base)).flatten();
+        let branch = branch.then(|| plan::branch(root, merge_base, commit)).flatten();
         for ((stage, found), lines) in stages.iter().zip(&earlier).zip(&mut starts) {
             if found.is_some() {
                 continue;
@@ -834,9 +839,6 @@ pub fn run(ctx: &Ctx, mut args: Args) -> Result<()> {
                     upload.alias(),
                     upload.dir()
                 );
-            }
-            if dirty_here {
-                let _ = writeln!(io::stderr(), "kit: warning: uncommitted changes stay here");
             }
             Some(upload)
         }
@@ -944,12 +946,14 @@ pub fn run(ctx: &Ctx, mut args: Args) -> Result<()> {
                             return Ok(not_run(stage, &log, waited.as_secs_f64(), short("only")));
                         }
                         // Only now does the stage start: one that took another kit's result,
-                        // or had no time left, says no more than that.
+                        // or had no time left, says no more than that. Under one lock, as
+                        // print_stage takes it, so no result splits them.
                         if process::interrupted() == 0 && !starts.is_empty() {
+                            let mut out = io::stdout().lock();
                             for line in starts {
-                                println!("{line}");
+                                let _ = writeln!(out, "{line}");
                             }
-                            let _ = io::stdout().flush();
+                            let _ = out.flush();
                         }
                         let mut result = match upload {
                             Some(upload) => {
@@ -957,9 +961,11 @@ pub fn run(ctx: &Ctx, mut args: Args) -> Result<()> {
                             }
                             None => run_stage(stage, root, &log, &key, lock_key, vars, left),
                         }?;
-                        // A timeout after a wait, with less than the stage's own timeout, says
-                        // nothing of the code: the stage did not run, and waiters take the turn.
-                        if !waited.is_zero() && result.timed_out {
+                        // A timeout after a wait that cost at least 5% of the stage's timeout
+                        // says nothing of the code: the stage did not run, and waiters take the
+                        // turn. A shorter wait leaves it a failure, as in any run, so a stage
+                        // that hangs does not escape as not run.
+                        if !waited.is_zero() && waited >= timeout / 20 && result.timed_out {
                             result.note = Some(short("ran out of the"));
                             result.recorded = Some("not run");
                             result.errors.clear();
@@ -1336,13 +1342,15 @@ fn required(all: &[Stage], profile: Option<&str>) -> Vec<String> {
 /// A stage's line as it ends, with its targets, its note and, for a pass on targets, the reason
 /// of `--enough`.
 fn print_stage(result: &StageResult, enough: Option<&str>) {
+    // One lock for all its lines, so a stage's start lines from another thread cannot split them.
+    let mut out = io::stdout().lock();
     let mut line = match (&result.log, &result.via) {
         // A pass that stands for the stage: its note says which, then its log.
         (log, Some(_)) => {
             let note = result.note.as_deref().unwrap_or(result.status);
             let log = log.as_ref().map_or(String::new(), |log| format!(" (log {})", log.display()));
-            println!("{} {note}{log}", result.name);
-            let _ = io::stdout().flush();
+            let _ = writeln!(out, "{} {note}{log}", result.name);
+            let _ = out.flush();
             return;
         }
         (Some(log), None) => {
@@ -1360,11 +1368,11 @@ fn print_stage(result: &StageResult, enough: Option<&str>) {
         line.push_str("  ");
         line.push_str(&notes.join("; "));
     }
-    println!("{line}");
+    let _ = writeln!(out, "{line}");
     for error in &result.errors {
-        println!("  {}: {}", error.line, error.text);
+        let _ = writeln!(out, "  {}: {}", error.line, error.text);
     }
-    let _ = io::stdout().flush();
+    let _ = out.flush();
 }
 
 /// The result of a stage that a pass on this code, or one carried to it, stands for: a full
