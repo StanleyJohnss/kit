@@ -9,7 +9,7 @@ use anyhow::{Context, Result};
 
 use crate::Ctx;
 use crate::gitea::git;
-use crate::output::usage;
+use crate::output::{usage, usage_project};
 use crate::project::{absolute, folder, out_dir, words};
 use crate::{dev, img, process, task};
 
@@ -35,7 +35,7 @@ pub struct Other {
 /// REF that is not a commit and when kit's state directory lies inside the worktree.
 pub fn prepare(ctx: &Ctx, reference: &str, out: Option<&Path>) -> Result<Compare> {
     let project = ctx.project.as_ref().filter(|project| project.git);
-    let project = project.ok_or_else(|| usage("--compare runs in a git worktree"))?;
+    let project = project.ok_or_else(|| usage_project("--compare runs in a git worktree"))?;
     task::temporary_path(project.repo_root())?;
     let commit = Some(reference)
         .filter(|reference| !reference.starts_with('-'))

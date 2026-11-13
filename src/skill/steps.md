@@ -3,7 +3,8 @@
 `kit shot URL --steps FILE.toml` runs a scenario in one tab per width, scheme and engine. The
 file is TOML: an optional `on-open = "JS"`, run on every page kit opens or follows, and a list
 of `[[steps]]` (or `[[step]]`, not both), one action or check per step with the keys it takes.
-A mistake in the file exits 2 before the browser starts and names the step.
+A mistake in the file exits 2 before the browser starts and names the step. `kit probe URL --steps FILE.toml` runs a file without
+`shot` and `save-auth` steps and measures the page its last stage leaves.
 
 Selectors are CSS only, and they reach into open shadow roots (`x-form button`). There is no
 text selector (`text=`, `:has-text()`): click by text with `click-text = "..."`, and check text

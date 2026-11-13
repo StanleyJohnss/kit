@@ -7,7 +7,7 @@ use anyhow::Result;
 use serde::Serialize;
 
 use crate::Ctx;
-use crate::output::{missing, print_json, usage};
+use crate::output::{missing, print_json, usage_project};
 use crate::project::{out_base, state_dir};
 use crate::tools;
 
@@ -121,7 +121,7 @@ pub fn run(ctx: &Ctx) -> Result<()> {
         print_text(&report);
     }
     if let Some(error) = report.project.as_ref().and_then(|project| project.config_error.as_ref()) {
-        return Err(usage(format!("kit.toml: {error}")));
+        return Err(usage_project(format!("kit.toml: {error}")));
     }
     let absent: Vec<_> = report
         .tools
