@@ -111,7 +111,7 @@ pub struct Args {
     #[arg(long, default_value_t = 30, value_parser = clap::value_parser!(u64).range(1..))]
     timeout: u64,
     /// Widths to measure at once, each in a tab under a browser slot of its own; 1 measures
-    /// them in order [default: 4, or 1 with [page] setup].
+    /// them in order [default: 4, or 1 with [page] setup or --steps].
     #[arg(long, value_name = "N", value_parser = clap::value_parser!(u64).range(1..))]
     jobs: Option<u64>,
     /// Save a PNG of each finding shown, its box and 24 px around it, and add its path to the
@@ -332,7 +332,16 @@ struct Probe {
     #[serde(skip)]
     label: String,
     /// How long the parts of the width's visit took; `capture` is the measuring.
-    timings: Timings,
+    timings: Timed,
+}
+
+/// A width's timings: those of its visit, or with `--steps` only the measuring's, as the steps
+/// run the visit.
+#[derive(Serialize)]
+#[serde(untagged)]
+enum Timed {
+    Visit(Timings),
+    Measured { capture: u64 },
 }
 
 pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
@@ -380,13 +389,8 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
     if args.cls {
         setup.scripts.push(cls::observe());
     }
-    // The steps file's leading clock steps fix the Date of its first page already.
-    if let Some(clock) = steps.as_ref().and_then(|steps| steps.clock.clone()) {
-        if setup.clock.is_some() {
-            let from = if args.time.clock.is_some() { "--clock" } else { "[page] clock" };
-            eprintln!("kit: warning: the steps file's leading clock replaces {from}");
-        }
-        setup.clock = Some(clock);
+    if let Some(steps) = &steps {
+        steps.set_clock(&mut setup, args.time.clock.is_some());
     }
     let engines = page::engines(&args.engine);
     let opened: Vec<&str> = steps.as_ref().map_or(vec![&target], |steps| steps.urls().collect());
@@ -445,17 +449,21 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
     };
     let shown = if crops.is_some() { SHOWN } else { 0 };
     let stem = url_stem(&load.url);
-    let measuring =
-        Measure { args: &args, styles: &styles, crops: crops.as_deref(), shown, stem: &stem };
+    let measuring = Measure {
+        args: &args,
+        styles: &styles,
+        crops: crops.as_deref(),
+        shown,
+        stem: &stem,
+        timeout: load.timeout,
+    };
     if let Some(steps) = &steps {
         let views =
             widths.iter().map(|&width| View::new(width, args.height, None, args.mobile, false));
         let (jobs, _) = steps.jobs(args.jobs, true);
         let tabs = Tabs::take(jobs, load.timeout)?;
-        let timeout = load.timeout;
         let plan = Plan::for_steps(browsers, load, views.collect(), jobs);
-        let (probes, entries, failure) =
-            after_steps(&plan, steps, &measuring, &widths, timeout, &tabs);
+        let (probes, entries, failure) = after_steps(&plan, steps, &measuring, &tabs)?;
         drop(tabs);
         return report(ctx.json, probes, Some(entries), failure, &styles, plan.browsers());
     }
@@ -471,11 +479,14 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
             // after a reload get what the earlier attempts left, as the page load does.
             let deadline = Instant::now() + load.timeout;
             let visit = page::visit(browser, &load, view, async |page| {
-                measuring.page(page, view, width, engine, deadline).await
+                measuring.page(page, view, engine, deadline).await
             });
             let visit = visit.await.map_err(|error| error.context(format!("{width}px{tag}")))?;
             let (report, failed, took) = visit.value;
-            let timings = Timings { capture: millis(took), ..Timings::new(waited, visit.timings) };
+            let timings = Timed::Visit(Timings {
+                capture: millis(took),
+                ..Timings::new(waited, visit.timings)
+            });
             let mut warnings = visit.warnings;
             warnings.extend(visit.errors);
             warnings.extend(failed);
@@ -564,22 +575,24 @@ struct Measure<'a> {
     shown: usize,
     /// The crops' names start with it.
     stem: &'a str,
+    /// `--timeout`, which each width's load gets, and with `--steps` its measuring.
+    timeout: Duration,
 }
 
 /// What one view's measuring gives: the report, its warnings and how long it took.
 type Found = (Report, Vec<String>, Duration);
 
 impl Measure<'_> {
-    /// Measures the page as it is at `view`, whose crops `width` names; the crops and `--cls`
+    /// Measures the page as it is at `view`, whose width names its crops; the crops and `--cls`
     /// end at `deadline`.
     async fn page(
         &self,
         page: &Page,
         view: View,
-        width: u32,
         engine: Engine,
         deadline: Instant,
     ) -> Result<Found, Stop> {
+        let width = view.width;
         let args = self.args;
         let options = serde_json::json!({
             "selects": args.select,
@@ -626,86 +639,57 @@ impl Measure<'_> {
     }
 }
 
-/// `--steps`: measures each view's page once its last stage's steps passed, in its slot.
+/// `--steps`: measures each view's page once its last stage's steps passed, in its slot, and
+/// keeps what it found by engine and the view's place in `--width`.
 struct Probed<'a> {
     measure: &'a Measure<'a>,
-    widths: &'a [u32],
-    engine: Engine,
-    timeout: Duration,
-    found: RefCell<Vec<Option<Found>>>,
+    found: RefCell<Vec<(Engine, usize, View, Found)>>,
 }
 
 impl After for Probed<'_> {
-    fn begin(&self, index: usize) {
-        self.found.borrow_mut()[index] = None;
+    fn forget(&self, engine: Engine, index: usize) {
+        self.found.borrow_mut().retain(|&(other, at, ..)| (other, at) != (engine, index));
     }
 
     fn after<'p>(
         &'p self,
         page: &'p Page,
+        engine: Engine,
         index: usize,
         view: View,
     ) -> futures::future::LocalBoxFuture<'p, Result<(), Stop>> {
         Box::pin(async move {
-            let width = self.widths[index];
-            let deadline = Instant::now() + self.timeout;
-            let measured = self.measure.page(page, view, width, self.engine, deadline).await?;
-            self.found.borrow_mut()[index] = Some(measured);
+            let deadline = Instant::now() + self.measure.timeout;
+            let measured = self.measure.page(page, view, engine, deadline).await?;
+            self.forget(engine, index);
+            self.found.borrow_mut().push((engine, index, view, measured));
             Ok(())
         })
     }
 }
 
 /// Runs the steps at each width in each engine, as kit shot --steps does, and measures the page
-/// each width's steps leave. Returns the probes, the steps' lines and the run's failure.
+/// each width's steps leave, at the size its `viewport` steps left. Returns the probes in the
+/// engines' order, then the widths', the steps' lines and the run's failure.
 fn after_steps(
     plan: &Plan,
     steps: &Steps,
     measure: &Measure,
-    widths: &[u32],
-    timeout: Duration,
     tabs: &Tabs,
-) -> (Vec<Probe>, Vec<steps::Entry>, Option<anyhow::Error>) {
-    let (mut probes, mut entries, mut failures) = (Vec::new(), Vec::new(), Vec::new());
-    for &(engine, ref found) in plan.browsers() {
-        let probed = Probed {
-            measure,
-            widths,
-            engine,
-            timeout,
-            found: RefCell::new(widths.iter().map(|_| None).collect()),
-        };
-        let launch = Launch::new(engine, found, timeout);
-        let ran = page::run(launch, async |browser| {
-            steps::run(browser, plan, steps, engine, tabs, Some(&probed)).await
-        });
+) -> Result<(Vec<Probe>, Vec<steps::Entry>, Option<anyhow::Error>)> {
+    let probed = Probed { measure, found: RefCell::new(Vec::new()) };
+    let (entries, failure) = steps::run_engines(plan, steps, tabs, Some(&probed))?;
+    let mut found = probed.found.into_inner();
+    let order = |engine: Engine| plan.browsers().iter().position(|&(other, _)| other == engine);
+    found.sort_by_key(|&(engine, index, ..)| (order(engine), index));
+    let probes = found.into_iter().map(|(engine, _, view, (report, warnings, took))| {
         let tag = page::engine_tag(plan.browsers(), engine);
-        for (index, measured) in probed.found.into_inner().into_iter().enumerate() {
-            let Some((report, warnings, took)) = measured else { continue };
-            let width = widths[index];
-            let timings = Timings { capture: millis(took), ..Timings::default() };
-            let label = format!("{width}{tag}");
-            let differs = Vec::new();
-            probes.push(Probe { width, engine, report, warnings, differs, label, timings });
-        }
-        match ran {
-            Ok((more, Ok(failure))) => {
-                entries.extend(more);
-                failures.extend(failure.map(|failure| vec![failure]));
-            }
-            // An error that stops every view, as a bad selector, stops every engine too.
-            Ok((more, Err(errors))) => {
-                entries.extend(more);
-                failures.push(errors);
-                break;
-            }
-            Err(error) => {
-                failures.push(vec![error]);
-                break;
-            }
-        }
-    }
-    (probes, entries, views::failure(failures))
+        let (width, differs) = (view.width, Vec::new());
+        let timings = Timed::Measured { capture: millis(took) };
+        let label = format!("{width}{tag}");
+        Probe { width, engine, report, warnings, differs, label, timings }
+    });
+    Ok((probes.collect(), entries, failure))
 }
 
 /// Saves a crop of each finding the text output shows, in the order of its lines, as

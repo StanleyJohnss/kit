@@ -29,12 +29,14 @@ use crate::views::{self, Tabs};
 /// What runs on a view's page once the steps of its last stage passed, as `kit probe --steps`
 /// measures it there.
 pub trait After {
-    /// Drops what an earlier attempt at the view gave, which a fresh tab starts over.
-    fn begin(&self, index: usize);
-    /// Runs on the page of the view at `index`, as the steps left it at `view`.
+    /// Drops what `after` gave for the view at `index` in `engine`: a fresh tab starts the view
+    /// over, a failure after it leaves the view failed, or the run does not list the view.
+    fn forget(&self, engine: Engine, index: usize);
+    /// Runs on the page of the view at `index` in `engine`, as the steps left it at `view`.
     fn after<'p>(
         &'p self,
         page: &'p Page,
+        engine: Engine,
         index: usize,
         view: View,
     ) -> futures::future::LocalBoxFuture<'p, Result<(), Stop>>;
@@ -344,6 +346,18 @@ impl Steps {
             return (1, every);
         }
         (jobs, every)
+    }
+
+    /// Gives `setup` the clock of the file's leading clock steps, which fix the Date of its
+    /// first page already, and warns when it replaces `--clock` (`flagged`) or `[page] clock`.
+    pub fn set_clock(&self, setup: &mut page::Setup, flagged: bool) {
+        if let Some(clock) = self.clock.clone() {
+            if setup.clock.is_some() {
+                let from = if flagged { "--clock" } else { "[page] clock" };
+                eprintln!("kit: warning: the steps file's leading clock replaces {from}");
+            }
+            setup.clock = Some(clock);
+        }
     }
 
     /// The URLs the steps open, in their order.
@@ -1179,7 +1193,8 @@ pub fn outcome(entries: &[Entry], failure: Option<anyhow::Error>) -> Result<()> 
 struct Run<'a> {
     plan: &'a Plan,
     steps: &'a Steps,
-    /// The view's place in the plan's views, and what runs after its last stage.
+    /// The engine, the view's place in the plan's views, and what runs after its last stage.
+    engine: Engine,
     index: usize,
     after: Option<&'a dyn After>,
     /// The view as a `viewport` step last set it.
@@ -1303,6 +1318,7 @@ pub async fn run(
         let run = Run {
             plan,
             steps,
+            engine,
             index,
             after,
             view: Cell::new(view),
@@ -1344,7 +1360,11 @@ pub async fn run(
         let name = label(&plan.views[index]);
         failures.extend(errors.iter().map(|error| format!("{name}, {error:#}")));
     }
-    if fatal.is_some() {
+    if let Some(fatal) = fatal {
+        // What `after` gave for the unlisted views goes with their lines.
+        if let Some(after) = after {
+            (fatal..plan.views.len()).for_each(|index| after.forget(engine, index));
+        }
         let mut errors: Vec<_> = results.into_iter().filter_map(Result::err).collect();
         errors.extend(joined(failures));
         return (out, Err(errors));
@@ -1383,6 +1403,41 @@ pub async fn run(
         }
     }
     (out, Ok(joined(failures)))
+}
+
+/// Runs the steps in each engine of the plan, one after the other under the same slots, and
+/// returns their lines and the run's failure. An error that stops every view, as a bad selector,
+/// stops the engines after it too; a browser that fails to start ends the run after what those
+/// before it did, and is the error when nothing ran before it.
+pub fn run_engines(
+    plan: &Plan,
+    steps: &Steps,
+    tabs: &Tabs,
+    after: Option<&dyn After>,
+) -> Result<(Vec<Entry>, Option<anyhow::Error>)> {
+    let (mut entries, mut failures) = (Vec::new(), Vec::new());
+    for &(engine, ref found) in &plan.browsers {
+        let launch = page::Launch::new(engine, found, plan.load.timeout);
+        match page::run(launch, async |browser| {
+            run(browser, plan, steps, engine, tabs, after).await
+        }) {
+            Ok((more, Ok(failure))) => {
+                entries.extend(more);
+                failures.extend(failure.map(|failure| vec![failure]));
+            }
+            Ok((more, Err(errors))) => {
+                entries.extend(more);
+                failures.push(errors);
+                break;
+            }
+            Err(error) if entries.is_empty() && failures.is_empty() => return Err(error),
+            Err(error) => {
+                failures.push(vec![error]);
+                break;
+            }
+        }
+    }
+    Ok((entries, views::failure(failures)))
 }
 
 /// The failed steps as one error, or None without any.
@@ -1449,9 +1504,7 @@ async fn run_view(
         }
         run.view.set(view);
         run.forget(start);
-        if let Some(after) = run.after {
-            after.begin(run.index);
-        }
+        run.forget_after();
         failures.borrow_mut().clear();
         notes.borrow_mut().clear();
         run.swapped.set(false);
@@ -1534,7 +1587,7 @@ async fn run_view(
                 let last = run.steps.stages.last().is_some_and(|last| std::ptr::eq(last, stage));
                 match (result, run.after) {
                     (Ok(Ok(())), Some(after)) if last => {
-                        after.after(page, run.index, run.view.get()).await.map(Ok)
+                        after.after(page, run.engine, run.index, run.view.get()).await.map(Ok)
                     }
                     (result, _) => result,
                 }
@@ -1544,7 +1597,18 @@ async fn run_view(
                     notes.borrow_mut().extend(visit.warnings.into_iter().chain(visit.errors));
                     failures.borrow_mut().extend(visit.value.err());
                 }
+                // A flag of `after` the page cannot take, as a bad `kit probe --select`, stops
+                // the run with exit 2.
+                Err(Stop::Failed(error))
+                    if matches!(error.downcast_ref(), Some(Fail::Usage(_))) =>
+                {
+                    if let Some(page) = fresh {
+                        page.close(browser).await;
+                    }
+                    return Err(Stop::Failed(error));
+                }
                 Err(Stop::Failed(error)) => {
+                    run.forget_after();
                     failures.borrow_mut().push(error.context(stage.label.clone()))
                 }
                 // A stage that a failed step ended is over, and a navigation after it changes
@@ -1588,6 +1652,10 @@ async fn run_view(
         Err(error) if matches!(error.downcast_ref(), Some(Fail::Usage(_))) => return Err(error),
         result => result,
     };
+    // A view whose last attempt failed, as one more reload than kit follows, is not measured.
+    if result.is_err() {
+        run.forget_after();
+    }
     let mut seen = HashSet::new();
     for note in notes.into_inner() {
         if seen.insert(note.clone()) {
@@ -1601,6 +1669,13 @@ async fn run_view(
 }
 
 impl Run<'_> {
+    /// Drops what `after` gave for the view.
+    fn forget_after(&self) {
+        if let Some(after) = self.after {
+            after.forget(self.engine, self.index);
+        }
+    }
+
     /// Drops the lines from `from` on and deletes the files of their captures, which show a
     /// document that a reload replaced.
     fn forget(&self, from: usize) {
