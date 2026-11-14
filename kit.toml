@@ -52,4 +52,5 @@ rule = [
   { section = "docs/commands/ssh.md", paths = ["src/ssh.rs", "src/ssh/**"] },
   { section = "docs/commands/deploy.md", paths = ["src/deploy.rs", "src/deploy.sh"] },
   { section = "docs/commands/db.md", paths = ["src/db.rs", "src/db/**"] },
+  { section = "docs/commands/hook.md", paths = ["src/hook.rs", "src/sessions/gaps.rs", "src/shell.rs"] },
 ]
