@@ -53,7 +53,8 @@ transcript study AGENTS.md describes.
   raw, so a body prints as Markdown; otherwise a string prints as a JSON string, so a line
   break cannot split a value. A number, bool, null, object or array prints as compact JSON.
   Each value takes a line, every element of a `[]` too; with more than one `--field` each line
-  is `PATH: value`, in the order of the flags. After a `[]` an element the rest of the path
+  is `PATH: value`, in the order of the flags, and PATH is the concrete path
+  (`stages[2].targets`) when any of them has `[]`, so a line names its element. After a `[]` an element the rest of the path
   does not fit, such as an object without the key, is skipped: `--field '[].detail'` prints
   the elements that have one. A malformed path exits 2 before the command runs. A path that
   reaches nothing in the JSON, a key the command leaves out when empty included, prints none of the fields, lets the command finish (`kit pr open --field number`

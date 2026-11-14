@@ -210,18 +210,27 @@ pub fn text(value: &Value, raw: bool) -> String {
 }
 
 /// The lines `paths` pick from `value`, each ending in a newline: a value per line, an element
-/// of `[]` included, as `PATH: value` when there are several paths. A string prints raw only
+/// of `[]` included, as `PATH: value` when there are several paths, PATH being the concrete
+/// path (`stages[2].targets`) when any of them has `[]`. A string prints raw only
 /// for one path without `[]`; elsewhere it prints as a JSON string, so a line break in it
 /// cannot split a value over lines.
 pub fn render(value: &Value, paths: &[Path]) -> Result<String, String> {
     let mut out = String::new();
     let raw = matches!(paths, [path] if !path.many());
+    // With several paths and a `[]` among them, a line names the element it came from, since
+    // the elements a path skips would otherwise shift one path's lines against another's.
+    let concrete = paths.iter().any(Path::many);
     for path in paths {
         let values =
             path.select(value).map_err(|error| format!("--field {}: {error}", path.text))?;
-        for (_, value) in values {
+        for (at, value) in values {
             if paths.len() > 1 {
-                let _ = write!(out, "{}: ", path.text);
+                let label = match (concrete, at.is_empty()) {
+                    (false, _) => path.text.as_str(),
+                    (true, true) => ".",
+                    (true, false) => at.as_str(),
+                };
+                let _ = write!(out, "{label}: ");
             }
             out.push_str(&text(value, raw));
             out.push('\n');
