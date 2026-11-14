@@ -97,9 +97,10 @@ prints one transcript's entries in file order, so an agent reads a session witho
 its own:
 
 - SESSION is a session id or a prefix of it (a Claude file's name, the uuid at the end of a
-  Codex `rollout-<time>-<uuid>`), a subagent's `agent-<id>` or a prefix of it, or the path of a
-  `.jsonl` or `.jsonl.zst` file (Codex's when its name starts with `rollout-`, it is compressed
-  or its first line is a `session_meta`). An OpenCode session is its id (`ses_…`) or a prefix
+  Codex `rollout-<time>-<uuid>`), a subagent's `agent-<id>` or a prefix of it, as `grep`
+  places it too (`9216e145/agent-a8893bec`, the session's prefix before the slash), or the
+  path of a `.jsonl` or `.jsonl.zst` file (Codex's when its name starts with `rollout-`, it is
+  compressed or its first line is a `session_meta`). An OpenCode session is its id (`ses_…`) or a prefix
   of it, a child session's too, or the path `show` prints, the database's followed by the id.
   kit looks for it by file name among the sources below
   without reading them, in every project: `--project` does not apply. A whole id wins over the

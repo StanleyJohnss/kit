@@ -42,8 +42,9 @@ $ kit issue ls --state all
     through the next heading of the same or a higher level, subsections included, in the order
     given, each once (a section inside another one given prints as part of it). HEADING is
     matched as `kit docs show` matches a heading: `'## Tasks'` at that level, `Tasks` at any
-    level, in any case and with or without its marks, or `#tasks`, an anchor (an empty `#` exits 2). When several
-    headings match, the first is meant (`#tasks-1` names the second). A heading the body lacks
+    level, in any case and with or without its marks, or `#tasks`, an anchor, or a section
+    number as one, `#7` for `## 7. Bonus` (an empty `#` exits 2). When several headings match,
+    the first is meant (`#tasks-1` names the second). A heading the body lacks
     exits 2 and lists the body's headings with their sizes. Headings inside code fences and
     HTML comments are not headings.
   - `--max-bytes N` (16384 by default, as in `kit docs`) stops the printed text, body or
