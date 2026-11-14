@@ -25,6 +25,7 @@ transcript study AGENTS.md describes.
 | `kit run`: builds and tests with their whole output | [run.md](commands/run.md) |
 | `kit test`: test selection | [test.md](commands/test.md) |
 | `kit sessions`: transcripts | [sessions.md](commands/sessions.md) |
+| `kit sessions cmds`, `scripts`, `gaps`: counts | [sessions-counts.md](commands/sessions-counts.md) |
 | `kit replace`: text in files | [replace.md](commands/replace.md) |
 | `kit docs`: sections of a project's docs | [docs.md](commands/docs.md) |
 | `kit ssh run`, `read`, `put`, `diff`, `get`: servers | [ssh.md](commands/ssh.md) |
