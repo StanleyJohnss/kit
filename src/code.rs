@@ -1,16 +1,16 @@
 //! `kit code`: reads source files by line ranges, from the working tree or a commit, in this
 //! checkout or in another one by absolute path. It only reads.
 
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::{Command as Process, Stdio};
 
 use anyhow::Result;
 
 use crate::Ctx;
-use crate::docs::Docs;
-use crate::output::{missing, usage};
-use crate::project::{absolute, home};
+use crate::docs::{Docs, from_home};
+use crate::output::usage;
+use crate::project::{absolute, git, home};
 
 mod show;
 
@@ -29,14 +29,13 @@ pub fn run(ctx: &Ctx, command: Command) -> Result<()> {
 
 /// A file a REF names, read whole.
 pub struct Source {
-    /// How kit prints its path: from the current directory when it lies inside, else from `~`,
-    /// else absolute, so the ref names the same file when run again.
+    /// How kit prints its path, so the ref names the same file when run again: in the working
+    /// tree from the current directory when it lies inside; at a REV from the toplevel when the
+    /// file is in the current directory's repository; else from `~`, else absolute.
     pub path: String,
     /// The revision as given and its commit, for a file read at one.
     pub rev: Option<(String, String)>,
-    /// What tells two reads apart: the commit (empty for the working tree) and the file.
-    pub key: (String, PathBuf),
-    pub text: String,
+    pub lines: Vec<String>,
 }
 
 impl Source {
@@ -54,11 +53,23 @@ impl Source {
     }
 }
 
-/// Where relative paths start: the current directory, then the project root and the
-/// repository's toplevel.
+/// Where the file of a REF is.
+pub enum Spot {
+    /// A file of the working tree.
+    Tree(PathBuf),
+    /// `rel` from the toplevel `top`, at the commit `sha` of `rev`, printed as `path`.
+    Rev { top: PathBuf, rel: String, rev: String, sha: String, path: String },
+}
+
+/// Where relative paths start: in the working tree the current directory, then the project
+/// root and the repository's toplevel; at a REV the toplevel, as in `git show REV:PATH`.
 pub struct Places {
     cwd: PathBuf,
     roots: Vec<PathBuf>,
+    /// The toplevel of the current directory's repository, else the project's.
+    top: Option<PathBuf>,
+    /// The commits of the revisions resolved so far, by toplevel and revision.
+    shas: HashMap<(PathBuf, String), String>,
 }
 
 impl Places {
@@ -66,12 +77,14 @@ impl Places {
         let cwd = std::env::current_dir()?;
         let roots = ctx.project.iter();
         let roots = roots.flat_map(|project| [project.root.clone(), project.repo_root().into()]);
-        Ok(Places { cwd, roots: roots.collect() })
+        let top = git(&cwd, &["rev-parse", "--show-toplevel"]).map(PathBuf::from);
+        let top = top.or_else(|| ctx.project.as_ref().map(|project| project.repo_root().into()));
+        Ok(Places { cwd, roots: roots.collect(), top, shas: HashMap::new() })
     }
 
     /// The file `head` names, `[REV:]PATH`, at its own revision, else at `at`, else in the
     /// working tree; `raw`, the whole REF, names it in errors.
-    pub fn source(&self, head: &str, at: Option<&str>, raw: &str) -> Result<Source> {
+    pub fn locate(&mut self, head: &str, at: Option<&str>, raw: &str) -> Result<Spot> {
         // A path that holds a colon itself names a file of the working tree.
         let own = head
             .split_once(':')
@@ -80,29 +93,88 @@ impl Places {
             Some((rev, path)) => (Some(rev), path),
             None => (at, head),
         };
-        match rev {
-            Some(rev) => self.at(rev, path, raw),
-            None => {
-                let Some(file) = self.file(path) else {
-                    let folder = self.candidates(path).iter().any(|path| path.is_dir());
-                    let what = if folder { "a folder, not a file" } else { "no such file" };
-                    return Err(usage(format!("{raw}: {what}")));
-                };
-                let text = fs::read(&file).map_err(|error| usage(format!("{raw}: {error}")))?;
-                let text = text_of(text, raw)?;
-                let key = (String::new(), file.canonicalize().unwrap_or_else(|_| file.clone()));
-                Ok(Source { path: self.shown(&file), rev: None, key, text })
+        if let Some(rev) = rev {
+            return self.at(rev, path, raw);
+        }
+        let Some(file) = self.file(path) else {
+            let folder = self.candidates(path).iter().any(|path| path.is_dir());
+            let what = if folder { "a folder, not a file" } else { "no such file" };
+            return Err(usage(format!("{raw}: {what}")));
+        };
+        Ok(Spot::Tree(file))
+    }
+
+    /// The files at `spots`, each REF beside its spot: every file read once, the ones at a
+    /// commit in one `git cat-file --batch` per repository. Returns the files and the index
+    /// of each spot's.
+    pub fn read(&self, spots: &[(Spot, &str)]) -> Result<(Vec<Source>, Vec<usize>)> {
+        // Each file once, by its commit (empty for the working tree) and path, with the spot
+        // that named it first.
+        let mut keys: Vec<(&str, PathBuf)> = Vec::new();
+        let mut firsts: Vec<usize> = Vec::new();
+        let mut index = Vec::new();
+        for (at, (spot, _)) in spots.iter().enumerate() {
+            let key = match spot {
+                Spot::Tree(file) => ("", file.canonicalize().unwrap_or_else(|_| file.clone())),
+                Spot::Rev { top, rel, sha, .. } => (sha.as_str(), top.join(rel)),
+            };
+            index.push(keys.iter().position(|known| *known == key).unwrap_or_else(|| {
+                keys.push(key);
+                firsts.push(at);
+                keys.len() - 1
+            }));
+        }
+        let mut specs: Vec<(&Path, Vec<usize>, Vec<String>)> = Vec::new();
+        for (file, &at) in firsts.iter().enumerate() {
+            let Spot::Rev { top, rel, sha, .. } = &spots[at].0 else { continue };
+            let spec = format!("{sha}:{rel}");
+            match specs.iter_mut().find(|(known, ..)| known == top) {
+                Some((_, files, names)) => {
+                    files.push(file);
+                    names.push(spec);
+                }
+                None => specs.push((top, vec![file], vec![spec])),
             }
+        }
+        let mut blobs: Vec<Option<Vec<u8>>> = vec![None; keys.len()];
+        for (top, files, names) in specs {
+            for (file, blob) in files.into_iter().zip(Docs::blobs(top, &names)?) {
+                blobs[file] = blob;
+            }
+        }
+        let mut sources = Vec::new();
+        for (file, &at) in firsts.iter().enumerate() {
+            let (spot, raw) = &spots[at];
+            sources.push(match spot {
+                Spot::Tree(path) => {
+                    let bytes = fs::read(path).map_err(|error| usage(format!("{raw}: {error}")))?;
+                    Source { path: self.shown(path), rev: None, lines: lines_of(bytes, raw)? }
+                }
+                Spot::Rev { rev, sha, path, .. } => {
+                    let Some(blob) = blobs[file].take() else {
+                        return Err(usage(format!("{raw}: {path} is not a file at {rev}")));
+                    };
+                    let rev = Some((rev.clone(), sha.clone()));
+                    Source { path: path.clone(), rev, lines: lines_of(blob, raw)? }
+                }
+            });
+        }
+        Ok((sources, index))
+    }
+
+    /// `path` with `~/` expanded.
+    fn expanded(path: &str) -> PathBuf {
+        match (path.strip_prefix("~/"), home()) {
+            (Some(rest), Ok(home)) => home.join(rest),
+            _ => PathBuf::from(path),
         }
     }
 
-    /// The absolute paths `path` may name: itself when absolute (`~/` expanded), else from the
-    /// current directory, the project root and the toplevel, in that order.
+    /// The absolute paths `path` may name in the working tree: itself when absolute (`~/`
+    /// expanded), else from the current directory, the project root and the toplevel, in that
+    /// order.
     fn candidates(&self, path: &str) -> Vec<PathBuf> {
-        let expanded = match (path.strip_prefix("~/"), home()) {
-            (Some(rest), Ok(home)) => home.join(rest),
-            _ => PathBuf::from(path),
-        };
+        let expanded = Places::expanded(path);
         if expanded.is_absolute() {
             return vec![absolute(&expanded)];
         }
@@ -121,83 +193,63 @@ impl Places {
         self.candidates(path).into_iter().find(|path| path.is_file())
     }
 
-    /// The file `path` names at `rev`, in the repository that holds the path, which may be
-    /// another checkout.
-    fn at(&self, rev: &str, path: &str, raw: &str) -> Result<Source> {
-        // The repository the revision is missing in, and whether one has it.
-        let (mut no_rev, mut has_rev) = (None, false);
-        for candidate in self.candidates(path) {
-            // The folder nearest the file that exists now: the file may be only in the commit.
-            let Some(dir) = candidate.ancestors().find(|dir| dir.is_dir()) else { continue };
-            let Ok(top) = git(dir, &["rev-parse", "--show-toplevel"]) else { continue };
-            let top = PathBuf::from(top.trim_end());
-            let real = dir.canonicalize().unwrap_or_else(|_| dir.to_owned());
-            let (Ok(inside), Ok(below)) = (real.strip_prefix(&top), candidate.strip_prefix(dir))
-            else {
-                continue;
-            };
-            let rel = inside.join(below);
-            let spec = format!("{rev}^{{commit}}");
-            let verify = ["rev-parse", "--verify", "--quiet", "--end-of-options", spec.as_str()];
-            let Ok(sha) = git(&top, &verify) else {
-                no_rev.get_or_insert(top);
-                continue;
-            };
-            has_rev = true;
-            let sha = sha.trim().to_owned();
-            let spec = format!("{sha}:{}", rel.to_string_lossy());
-            let [blob] = <[Option<Vec<u8>>; 1]>::try_from(Docs::blobs(&top, &[spec])?)
-                .unwrap_or_else(|_| unreachable!("one blob read"));
-            if let Some(blob) = blob {
-                let (path, key) = (self.shown(&candidate), (sha.clone(), top.join(&rel)));
-                let text = text_of(blob, raw)?;
-                return Ok(Source { path, rev: Some((rev.to_owned(), sha)), key, text });
+    /// Where `path` is at `rev`, read as git reads `REV:PATH`: an absolute path in the
+    /// repository that holds it, which may be another checkout; `./PATH` and `../PATH` from the
+    /// current directory; another relative path from the toplevel.
+    fn at(&mut self, rev: &str, path: &str, raw: &str) -> Result<Spot> {
+        let in_none = || usage(format!("{raw}: {path} is in no git repository, so not at {rev}"));
+        let expanded = Places::expanded(path);
+        let from_cwd =
+            [".", ".."].contains(&path) || path.starts_with("./") || path.starts_with("../");
+        let file = match &self.top {
+            _ if expanded.is_absolute() => absolute(&expanded),
+            _ if from_cwd => absolute(&self.cwd.join(&expanded)),
+            Some(top) => absolute(&top.join(&expanded)),
+            None => return Err(in_none()),
+        };
+        // The folder nearest the file that exists now: the file may be only in the commit.
+        let dir = file.ancestors().find(|dir| dir.is_dir()).ok_or_else(in_none)?;
+        let top = PathBuf::from(git(dir, &["rev-parse", "--show-toplevel"]).ok_or_else(in_none)?);
+        let real = dir.canonicalize().unwrap_or_else(|_| dir.to_owned());
+        let (Ok(inside), Ok(below)) = (real.strip_prefix(&top), file.strip_prefix(dir)) else {
+            return Err(in_none());
+        };
+        let rel = inside.join(below).to_string_lossy().into_owned();
+        let key = (top.clone(), rev.to_owned());
+        let sha = match self.shas.get(&key) {
+            Some(sha) => sha.clone(),
+            None => {
+                let spec = format!("{rev}^{{commit}}");
+                let verify =
+                    ["rev-parse", "--verify", "--quiet", "--end-of-options", spec.as_str()];
+                let Some(sha) = git(&top, &verify) else {
+                    return Err(usage(format!("{raw}: no revision {rev} in {}", self.shown(&top))));
+                };
+                self.shas.insert(key, sha.clone());
+                sha
             }
-        }
-        Err(usage(match no_rev {
-            _ if has_rev => format!("{raw}: {path} is not a file at {rev}"),
-            Some(top) => format!("{raw}: no revision {rev} in {}", self.shown(&top)),
-            None => format!("{raw}: {path} is in no git repository, so not at {rev}"),
-        }))
+        };
+        let path = if self.top.as_ref() == Some(&top) { rel.clone() } else { from_home(&file) };
+        Ok(Spot::Rev { top, rel, rev: rev.to_owned(), sha, path })
     }
 
     /// `path` from the current directory when it lies inside, else from `~`, else absolute.
     fn shown(&self, path: &Path) -> String {
-        if let Ok(rel) = path.strip_prefix(&self.cwd)
-            && !rel.as_os_str().is_empty()
-        {
-            return rel.to_string_lossy().into_owned();
-        }
-        match home().ok().and_then(|home| path.strip_prefix(home).ok().map(Path::to_owned)) {
-            Some(rest) => format!("~/{}", rest.display()),
-            None => path.display().to_string(),
+        match path.strip_prefix(&self.cwd) {
+            Ok(rel) if !rel.as_os_str().is_empty() => rel.to_string_lossy().into_owned(),
+            _ => from_home(path),
         }
     }
 }
 
-/// A file's bytes as text; a binary file, one with a NUL byte, is refused.
-fn text_of(bytes: Vec<u8>, raw: &str) -> Result<String> {
+/// A file's lines; a binary file, one with a NUL byte, is refused.
+fn lines_of(bytes: Vec<u8>, raw: &str) -> Result<Vec<String>> {
     if bytes.contains(&0) {
         return Err(usage(format!("{raw}: a binary file")));
     }
-    Ok(match String::from_utf8(bytes) {
+    let text = match String::from_utf8(bytes) {
         Ok(text) => text,
         Err(error) => String::from_utf8_lossy(error.as_bytes()).into_owned(),
-    })
-}
-
-/// The output of a git command in `dir`; an error when it fails.
-fn git(dir: &Path, args: &[&str]) -> Result<String> {
-    let output = Process::new("git")
-        .arg("-C")
-        .arg(dir)
-        .args(args)
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output()
-        .map_err(|_| missing("git is not on PATH"))?;
-    if !output.status.success() {
-        anyhow::bail!("git {} failed", args.join(" "));
-    }
-    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+    };
+    Ok(text.lines().map(str::to_owned).collect())
 }

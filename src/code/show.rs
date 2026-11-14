@@ -70,9 +70,9 @@ struct Report {
 }
 
 pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
-    let places = Places::new(ctx)?;
-    let mut sources: Vec<Source> = Vec::new();
-    let mut ranges: Vec<Range> = Vec::new();
+    let mut places = Places::new(ctx)?;
+    let mut spots = Vec::new();
+    let mut spans = Vec::new();
     for raw in &args.refs {
         let (head, span) = match SPAN.captures(raw) {
             Some(found) => {
@@ -81,19 +81,18 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
             }
             None => (raw.as_str(), None),
         };
-        let source = places.source(head, args.at.as_deref(), raw)?;
-        let file = match sources.iter().position(|known| known.key == source.key) {
-            Some(file) => file,
-            None => {
-                sources.push(source);
-                sources.len() - 1
-            }
-        };
-        let lines = sources[file].text.lines().count();
+        spots.push((places.locate(head, args.at.as_deref(), raw)?, raw.as_str()));
+        spans.push(span);
+    }
+    let (sources, files) = places.read(&spots)?;
+    let mut ranges: Vec<Range> = Vec::new();
+    for ((raw, span), file) in args.refs.iter().zip(spans).zip(files) {
+        let lines = sources[file].lines.len();
         let (from, to) = match span {
             None => (1, lines),
             Some((Some(line), None)) if (1..=lines).contains(&line) => {
-                (line.saturating_sub(args.context).max(1), (line + args.context).min(lines))
+                let to = line.saturating_add(args.context).min(lines);
+                (line.saturating_sub(args.context).max(1), to)
             }
             Some((Some(from), Some(to))) if from >= 1 && from <= to && from <= lines => {
                 (from, to.min(lines))
@@ -129,23 +128,40 @@ fn merged(mut ranges: Vec<Range>) -> Vec<Range> {
 }
 
 /// Prints the ranges under `limit` bytes, unless not `print`, and returns them as `--json`
-/// gives them. The first range prints at least its first line, cut to the limit, so the rest
-/// moves on; a range that starts no line within the limit goes to the rest whole.
+/// gives them. The first range prints at least the head of its first line, cut to the limit,
+/// and the rest names that line again with a `--max-bytes` it fits in; a range that starts no
+/// line within the limit goes to the rest whole.
 fn emit(sources: &[Source], ranges: &[Range], limit: usize, print: bool) -> Report {
     let mut shown = Vec::new();
     let mut printed = 0;
     let mut rest: Vec<String> = Vec::new();
     let mut left = 0;
+    // The limit of the rest command: more than this one when a line is longer.
+    let mut needed = limit;
+    let entry = |source: &Source, from: usize, to: usize, text: String, cut: bool| Shown {
+        reference: if to == 0 { source.name() } else { source.reference(from, to) },
+        path: source.path.clone(),
+        rev: source.rev.as_ref().map(|(rev, _)| rev.clone()),
+        commit: source.rev.as_ref().map(|(_, sha)| sha.clone()),
+        from,
+        to,
+        lines: source.lines.len(),
+        text,
+        cut,
+    };
     for range in ranges {
         let source = &sources[range.file];
-        let lines: Vec<&str> = source.text.lines().collect();
+        let lines = &source.lines;
         if lines.is_empty() {
-            if rest.is_empty() {
-                let header = format!("{}  empty", source.name());
+            let header = format!("{}  empty", source.name());
+            if rest.is_empty() && (printed == 0 || printed + header.len() < limit) {
                 printed += header.len() + 1;
                 if print {
                     println!("{header}");
                 }
+                shown.push(entry(source, 0, 0, String::new(), false));
+            } else {
+                rest.push(quote(&source.name()));
             }
             continue;
         }
@@ -158,28 +174,37 @@ fn emit(sources: &[Source], ranges: &[Range], limit: usize, print: bool) -> Repo
             |to: usize| format!("{}  of {} lines", source.reference(range.from, to), lines.len());
         let mut room = limit.saturating_sub(printed + header(range.to).len() + 1);
         let mut body: Vec<String> = Vec::new();
+        // The head of a line cut inside, when the first line is over the whole limit.
+        let mut head = None;
         if rest.is_empty() {
             for (at, line) in all.iter().enumerate() {
-                let line = number(at, line);
-                if line.len() < room {
-                    room -= line.len() + 1;
-                    body.push(line);
-                } else if printed == 0 && body.is_empty() {
-                    // A line over the whole limit, as in minified code: its head.
-                    let mut end = room.min(line.len());
-                    while !line.is_char_boundary(end) {
+                let numbered = number(at, line);
+                if numbered.len() < room {
+                    room -= numbered.len() + 1;
+                    body.push(numbered);
+                    continue;
+                }
+                if printed == 0 && body.is_empty() {
+                    // As in minified code: its head now, the whole line in the rest.
+                    let mut end = room.min(numbered.len());
+                    while !numbered.is_char_boundary(end) {
                         end -= 1;
                     }
-                    body.push(line[..end].to_owned());
-                    break;
-                } else {
-                    break;
+                    // The number before the text is ASCII, so the cut falls on a boundary
+                    // of the text too.
+                    let margin = numbered.len() - line.len();
+                    head = Some(line[..end.saturating_sub(margin)].to_owned());
+                    body.push(numbered[..end].to_owned());
+                    needed = needed.max(header(range.to).len() + numbered.len() + 2);
                 }
+                break;
             }
         }
-        if body.len() < all.len() {
-            let next = range.from + body.len();
-            left += all[body.len()..].iter().map(|line| line.len() + 1).sum::<usize>();
+        let whole = body.len() - usize::from(head.is_some());
+        if whole < all.len() {
+            let next = range.from + whole;
+            left += all[whole..].iter().map(|line| line.len() + 1).sum::<usize>();
+            left -= head.as_ref().map_or(0, String::len);
             rest.push(quote(&source.reference(next, range.to)));
         }
         if body.is_empty() {
@@ -194,24 +219,15 @@ fn emit(sources: &[Source], ranges: &[Range], limit: usize, print: bool) -> Repo
                 println!("{line}");
             }
         }
-        let text = all[..body.len()].join("\n");
-        shown.push(Shown {
-            reference: source.reference(range.from, last),
-            path: source.path.clone(),
-            rev: source.rev.as_ref().map(|(rev, _)| rev.clone()),
-            commit: source.rev.as_ref().map(|(_, sha)| sha.clone()),
-            from: range.from,
-            to: last,
-            lines: lines.len(),
-            text,
-            cut: last < range.to,
-        });
+        let cut = last < range.to || head.is_some();
+        let text = head.unwrap_or_else(|| all[..whole].join("\n"));
+        shown.push(entry(source, range.from, last, text, cut));
     }
     let rest = (!rest.is_empty()).then(|| {
         let mut words = vec!["kit code show".to_owned()];
         words.extend(rest);
-        if limit as u64 != LIMIT {
-            words.push(format!("--max-bytes {limit}"));
+        if needed as u64 != LIMIT {
+            words.push(format!("--max-bytes {needed}"));
         }
         words.join(" ")
     });

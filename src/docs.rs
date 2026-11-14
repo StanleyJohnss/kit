@@ -423,10 +423,7 @@ impl Docs {
     fn shown(&self, loc: &Loc) -> String {
         match loc {
             Loc::Rel(rel) => rel.clone(),
-            Loc::Abs(path) => match home().ok().and_then(|home| path.strip_prefix(home).ok()) {
-                Some(rest) => format!("~/{}", rest.display()),
-                None => path.display().to_string(),
-            },
+            Loc::Abs(path) => from_home(path),
         }
     }
 
@@ -525,6 +522,14 @@ impl Docs {
             return Err(anyhow!("git {}: {}", args.join(" "), stderr.trim()));
         }
         Ok(output.stdout)
+    }
+}
+
+/// An absolute `path` as kit prints it: from `~` when it lies there, else whole.
+pub(crate) fn from_home(path: &Path) -> String {
+    match home().ok().and_then(|home| path.strip_prefix(home).ok().map(Path::to_owned)) {
+        Some(rest) => format!("~/{}", rest.display()),
+        None => path.display().to_string(),
     }
 }
 
