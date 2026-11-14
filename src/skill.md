@@ -65,7 +65,7 @@ When a command falls a little short, use its hatch instead of a scratch script (
 
 - `kit ssh run|read|put|diff ALIAS`: scripts, reads and copies on a host over ssh.
 - `kit deploy [rollback|unlock|list]`: releases on the `[deploy]` host; only the owner deploys.
-- `kit sessions grep|show|cmds|scripts|gaps|cost`: Claude Code and Codex transcripts and their tokens.
+- `kit sessions grep|show|cmds|scripts|gaps|cost|chains`: Claude Code and Codex transcripts and tokens.
 - `kit hook [--check COMMAND]`: PreToolUse hook on Bash; denies or hints manual work kit covers.
 
 Names agents guess that do not exist: `pr list` and `pr view` (`kit pr ls`, `kit pr show`),

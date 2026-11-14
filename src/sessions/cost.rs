@@ -16,7 +16,7 @@ use super::{
 use crate::Ctx;
 use crate::output::{cut, print_json};
 use crate::project::home;
-use crate::transcripts::Kind;
+use crate::transcripts::{Kind, Source};
 use crate::usage::{self, Agent, Tokens, Turn};
 
 #[derive(Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
@@ -146,31 +146,16 @@ struct Section {
 
 pub(super) fn run(ctx: &Ctx, args: Args, scope: &Scope) -> Result<()> {
     let sources = sources(Some(args.since.start))?;
-    let home = home().map(|home| home.to_string_lossy().into_owned()).unwrap_or_default();
-    // A turn copied into several files counts once, in the first agent that holds it.
-    let (agents, failed) = usage::read_all(&sources.iter().collect::<Vec<_>>(), &home);
-    for (source, error) in failed {
-        eprintln!("kit: {}: {error}", source.path.display());
-    }
-    let mut seen = HashSet::new();
+    let (agents, counts) = counted(&sources, scope, args.since.start, false);
     let mut kept = Vec::new();
-    for agent in &agents {
+    for (agent, counts) in agents.iter().zip(&counts) {
         for (at, turn) in agent.turns.iter().enumerate() {
+            if !counts[at] {
+                continue;
+            }
             let pause = at.checked_sub(1).and_then(|before| {
                 Some(millis(&turn.time)?.saturating_sub(millis(&agent.turns[before].time)?))
             });
-            if !seen.insert((tool(agent.kind), turn.key.as_str())) {
-                continue;
-            }
-            if let Some(only) = scope.only() {
-                if only.project != turn.project {
-                    continue;
-                }
-                only.found.store(true, Ordering::Relaxed);
-            }
-            if seconds(&turn.time).is_none_or(|time| time < args.since.start) {
-                continue;
-            }
             kept.push(Kept { agent, turn, units: turn.units(), first: at == 0, pause });
         }
     }
@@ -198,7 +183,44 @@ pub(super) fn run(ctx: &Ctx, args: Args, scope: &Scope) -> Result<()> {
     Ok(())
 }
 
-fn tool(kind: Kind) -> &'static str {
+/// Every source's agents in `usage::read_all`'s order, the shell calls' command lines with
+/// them when `commands` asks, and for each agent whether each of its turns counts: its first
+/// copy among all the agents, of the scope, since `since`. `cost` and `chains` count the same
+/// turns, so a split by agents adds up to the whole.
+pub(super) fn counted(
+    sources: &[Source],
+    scope: &Scope,
+    since: u64,
+    commands: bool,
+) -> (Vec<Agent>, Vec<Vec<bool>>) {
+    let home = home().map(|home| home.to_string_lossy().into_owned()).unwrap_or_default();
+    let (agents, failed) = usage::read_all(&sources.iter().collect::<Vec<_>>(), &home, commands);
+    for (source, error) in failed {
+        eprintln!("kit: {}: {error}", source.path.display());
+    }
+    let mut seen = HashSet::new();
+    let counts = agents
+        .iter()
+        .map(|agent| {
+            let counts = agent.turns.iter().map(|turn| {
+                if !seen.insert((tool(agent.kind), turn.key.as_str())) {
+                    return false;
+                }
+                if let Some(only) = scope.only() {
+                    if only.project != turn.project {
+                        return false;
+                    }
+                    only.found.store(true, Ordering::Relaxed);
+                }
+                seconds(&turn.time).is_some_and(|time| time >= since)
+            });
+            counts.collect()
+        })
+        .collect();
+    (agents, counts)
+}
+
+pub(super) fn tool(kind: Kind) -> &'static str {
     match kind {
         Kind::Claude => "Claude Code",
         Kind::Codex => "Codex",
@@ -209,7 +231,7 @@ fn tool(kind: Kind) -> &'static str {
 /// A session's or an agent's place as `grep` prints it, `9216e145/agent-a8893bec`. A Codex
 /// id keeps 13 characters, as its first 8 are the time to about a minute, which sessions
 /// started together share.
-fn label(kind: Kind, session: &str, agent: Option<&str>) -> String {
+pub(super) fn label(kind: Kind, session: &str, agent: Option<&str>) -> String {
     let codex = |id: &str| id.get(..13).unwrap_or(id).to_owned();
     match (kind, agent) {
         (Kind::Codex, Some(agent)) => format!("{}/{}", codex(session), codex(agent)),
@@ -466,7 +488,7 @@ fn columns(key: &str, width: usize, sum: &Sum) -> String {
 }
 
 /// A count with thousands separated: `69,965`.
-fn count(n: u64) -> String {
+pub(super) fn count(n: u64) -> String {
     let digits = n.to_string();
     let mut out = String::new();
     for (at, c) in digits.chars().enumerate() {

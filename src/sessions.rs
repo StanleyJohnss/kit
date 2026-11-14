@@ -25,6 +25,7 @@ use crate::project::{absolute, home};
 use crate::transcripts::{self, Item, Only, Role};
 use crate::{Ctx, output, shell, ssh, tools};
 
+mod chains;
 mod cost;
 pub(crate) mod gaps;
 
@@ -41,6 +42,9 @@ pub enum Command {
     /// Show where the limits went: tokens and weighted units per tool, with main sessions and
     /// subagents, context, tool calls, cold cache and the top sessions and agents.
     Cost(cost::Args),
+    /// Rank the pairs and triples of consecutive one-call turns by tool, program and subcommand:
+    /// the candidates for one command.
+    Chains(chains::Args),
     /// Print one session's entries in order, the last 50 by default, or its subagents.
     Show(ShowArgs),
 }
@@ -181,6 +185,7 @@ pub fn run(ctx: &Ctx, command: Command, project: Option<&Path>) -> Result<()> {
         Command::Scripts(args) => args.all,
         Command::Gaps(args) => args.all,
         Command::Cost(args) => args.all,
+        Command::Chains(args) => args.all,
         // One session is named by its id, whatever project it is.
         Command::Show(_) => false,
     };
@@ -204,6 +209,7 @@ pub fn run(ctx: &Ctx, command: Command, project: Option<&Path>) -> Result<()> {
         Command::Scripts(args) => &args.remote,
         Command::Gaps(args) => &args.remote,
         Command::Cost(args) => &args.remote,
+        Command::Chains(args) => &args.remote,
         Command::Show(args) => &args.remote,
     };
     if let Some(host) = &at.host {
@@ -216,6 +222,7 @@ pub fn run(ctx: &Ctx, command: Command, project: Option<&Path>) -> Result<()> {
         Command::Scripts(args) => scripts(ctx, args, &scope),
         Command::Gaps(args) => gaps::run(ctx, args, &scope),
         Command::Cost(args) => cost::run(ctx, args, &scope),
+        Command::Chains(args) => chains::run(ctx, args, &scope),
         Command::Show(args) => show(ctx, args),
     }
 }
@@ -333,6 +340,15 @@ fn remote_words(json: bool, command: &Command, project: Option<&str>) -> Vec<Str
             words.push(format!("--since={}", args.since.value));
             let by = clap::ValueEnum::to_possible_value(&args.by);
             words.extend(by.map(|by| format!("--by={}", by.get_name())));
+            words.push(format!("--limit={}", args.limit));
+            scope(&mut words);
+        }
+        Command::Chains(args) => {
+            words.push("chains".to_owned());
+            words.push(format!("--since={}", args.since.value));
+            let agents = clap::ValueEnum::to_possible_value(&args.agents);
+            words.extend(agents.map(|agents| format!("--agents={}", agents.get_name())));
+            words.extend(args.matching.iter().map(|regex| format!("--match={}", regex.as_str())));
             words.push(format!("--limit={}", args.limit));
             scope(&mut words);
         }
@@ -1039,9 +1055,7 @@ fn cmds(ctx: &Ctx, args: CmdsArgs, scope: &Scope) -> Result<()> {
         let commands = if call.programs.is_empty() { &none } else { &call.programs };
         let units = (units, 1.0 / commands.len() as f64);
         for (program, sub) in commands {
-            let share = programs.entry(program).or_default();
-            share.0 += 1;
-            share.1 += u64::from(sub.is_some());
+            tally(programs.entry(program).or_default(), sub.is_some());
             let entry = stats.entry((program, sub.as_deref())).or_default();
             entry.count += 1;
             entry.errors += u64::from(error);
@@ -1055,11 +1069,7 @@ fn cmds(ctx: &Ctx, args: CmdsArgs, scope: &Scope) -> Result<()> {
     }
     let mut rows: HashMap<String, Stats> = HashMap::new();
     for ((program, sub), found) in stats {
-        let (count, with_sub) = programs[program];
-        let command = match sub {
-            Some(sub) if with_sub * 3 >= count * 2 => format!("{program} {sub}"),
-            _ => program.to_owned(),
-        };
+        let command = command_name(program, sub, programs[program]);
         let row = rows.entry(command.clone()).or_default();
         row.command = command;
         row.count += found.count;
@@ -1204,6 +1214,23 @@ fn matched(
 /// orders its matches by the same rule.
 fn newer_copy(copy: (&str, &Path), kept: (&str, &Path)) -> bool {
     (Reverse(copy.0), copy.1) < (Reverse(kept.0), kept.1)
+}
+
+/// Counts a command in its program's share, `(count, with_sub)`: `cmds` and `chains` count
+/// every command of every shell call of the scope and time, whichever agents they print.
+fn tally(share: &mut (u64, u64), sub: bool) {
+    share.0 += 1;
+    share.1 += u64::from(sub);
+}
+
+/// A command's row in `cmds` and its step in `chains`: `git diff` when two thirds of the
+/// program's commands (`count`, `with_sub`, as `tally` counts them) have a subcommand, else
+/// `git`.
+fn command_name(program: &str, sub: Option<&str>, (count, with_sub): (u64, u64)) -> String {
+    match sub {
+        Some(sub) if with_sub * 3 >= count * 2 => format!("{program} {sub}"),
+        _ => program.to_owned(),
+    }
 }
 
 /// The first `limit` rows and the count of the rest.

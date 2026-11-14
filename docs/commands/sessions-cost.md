@@ -116,15 +116,68 @@ largest first. Claude lines that start with `{"type":"` and are no `user`, `assi
 - Claude: an assistant line's `message.id`, `message.model`, `timestamp`, `cwd` (the project)
   and `message.usage`: `input_tokens`, `cache_creation_input_tokens`, of which
   `cache_creation.ephemeral_1h_input_tokens` are 1-hour writes and the rest 5-minute ones,
-  `cache_read_input_tokens`, `output_tokens` and `speed`; its `tool_use` blocks are its calls,
-  and a user line's `tool_result` gives a call's output size.
+  `cache_read_input_tokens`, `output_tokens` and `speed`; its `tool_use` blocks are its calls
+  (a Bash call's `input.command` its command line), and a user line's `tool_result` gives a
+  call's output size.
 - Codex: `turn_context`'s `model` and `cwd`; `token_count`'s `last_token_usage`, whose
   `input_tokens` hold `cached_input_tokens` (reads) and `cache_write_input_tokens` (writes,
   counted as 5-minute ones), and `output_tokens`, reasoning included; `function_call` and
-  `custom_tool_call` items are the calls of the turn that follows them.
+  `custom_tool_call` items are the calls of the turn that follows them; the shell calls are
+  `exec_command`, its `arguments.cmd`, and the `cmd` literals of an `exec` call.
 - OpenCode: an assistant message's `modelID`, `tokens.input`, `tokens.cache.write`,
   `tokens.cache.read`, `tokens.output` and `tokens.reasoning` (added to output), and its `tool`
-  parts.
+  parts, a `shell` part's `state.input.command` its command line.
 
 On box (8 cores, 11 GB of Claude transcripts, 212 MB of Codex), `--all --since 14d` takes 3.5 s
 with the files in the page cache and 9 s without, and 125 MB of memory, in a debug build.
+
+## Chains
+
+`kit sessions chains [--since 14d] [--project NAME | --all] [--agents all|main|sub]
+[--match REGEX] [--limit N] [--host ALIAS]` reads the same turns and ranks the pairs and triples
+of consecutive turns of one agent's file that each issued exactly one tool call: the candidates
+for one command. A step is the call's tool (`Read`, `Edit`, `Agent`), or for a shell call the
+program and subcommand of its main command, the first simple command with a program that no
+pipe feeds (`cd dir && grep x f | head` is `grep`), named by the rule of `cmds` over the same
+commands: `git show` when two thirds of the program's commands in all the shell calls of the
+scope and `--since` have a subcommand, whatever `--agents` takes, else `git`. A Codex `exec` call
+with several commands is its first. A shell call with only `cd`, or an `exec` call whose
+commands kit cannot read, is its tool: `Bash`, `exec`. Pairs and triples are overlapping windows, so three `sed` turns in a
+row are two `sed → sed` pairs and one triple. A turn with no call or several, one outside the
+scope or `--since`, or a copy a resumed file holds of a turn counted elsewhere ends a chain.
+
+```
+$ kit sessions chains --all --agents sub --limit 2
+subagents: 72,260 turns in 2,848 agents, 882M units; 66,932 turns (92%) with one call
+         units   count  pairs
+         75.8M   3,529  grep → sed
+                        kit sessions show 790fbb6b/agent-a679e277 --entry 53
+                        kit sessions show 790fbb6b/agent-af5ca458 --entry 34
+         69.4M   2,818  grep → grep
+                        kit sessions show 9ded5a63/agent-ababa1d2 --entry 439
+                        kit sessions show b092f40a/agent-a3406bcd --entry 260
+         units   count  triples
+         43.9M   1,271  grep → sed → grep
+                        kit sessions show b092f40a/agent-ad828356 --entry 133
+                        kit sessions show fc27a39e/agent-abcb8cae --entry 57
+         36.3M   1,040  git show → git show → git show
+                        kit sessions show aeb93afd/agent-a27fa614 --entry 8
+                        kit sessions show aeb93afd/agent-a6cfa513 --entry 14
+4,371 more pairs, 15,113 more triples: raise --limit
+since 14d, 3279 files read, all projects
+```
+
+A chain's units are the sum of its turns' units, each turn's units counted in every window it
+is part of; rows rank by units, then count. The first line counts the turns and agents
+`--agents` takes; a turn copied into several files counts once among all the agents, in the
+file `cost` counts it in, before `--agents` picks, so the main sessions' and the subagents'
+turns add up to all. An empty triples section is left out. Each row prints the two dearest instances of different agents as the command
+that opens the chain's first call: a Claude subagent as `SESSION/agent-ID`, a Codex or
+OpenCode subagent by its own id. `--match` keeps the chains with a step the regular expression
+finds, in a shell step's main command as `cmds --match` reads it (the raw words, then the words
+from the program's on) or in another step's tool name: `--match 'git show \S+:'` keeps the
+chains around a `git show REV:FILE`. `--limit` (15) applies to the pairs and to the triples.
+`--json` prints `pairs` and `triples` (`steps`, `count`, `units`, `examples` with `session`,
+`agent`, `entry`, `units` and `show`), `rest_pairs`, `rest_triples`, `turns`, `single` (those
+with one call), `agents`, `units` and `of`. On box `--all --since 14d` takes 4.9 s and 175 MB
+in a debug build.
