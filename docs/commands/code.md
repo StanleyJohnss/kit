@@ -20,8 +20,9 @@ numbered.
   `PATH` alone prints the whole file, under the limit. A TO past the file's end stops at it.
 - **Paths.** In the working tree a relative PATH is looked up from the current directory, then
   from the project root and the repository's toplevel. At a REV it is read as
-  `git show REV:PATH` reads it: from the toplevel of the current directory's repository (else
-  the project's), and `./PATH` or `../PATH` from the current directory. An absolute or `~/`
+  `git show REV:PATH` reads it: from the toplevel of the project kit found (the current
+  directory's repository unless `--project` names another), and `./PATH` or `../PATH` from
+  the current directory. An absolute or `~/`
   PATH may lie in another checkout: its own repository resolves REV and holds the file, so
   `origin/main:~/dev/acme-dashboard/backend/app.py:1-80` reads that checkout's `origin/main`.
   A path that holds a colon and exists in the working tree is a path, not `REV:PATH`.
@@ -40,7 +41,7 @@ numbered.
   then each line as `  123  text`, the numbers right-aligned to the range's last line. PATH is
   printed so a header is a REF that prints the same lines again: in the working tree from the
   current directory when the file lies inside it, at a REV from the toplevel when the file is
-  in the current directory's repository, else from `~` or `/`. An empty file prints
+  in the current directory's repository and that is the project's, else from `~` or `/`. An empty file prints
   `[REV:]PATH  empty`.
 - **The limit.** Output stops at `--max-bytes`, 16 KB by default (the limit of `kit docs show`),
   at a whole line. A last line names the rest:

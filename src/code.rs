@@ -31,7 +31,8 @@ pub fn run(ctx: &Ctx, command: Command) -> Result<()> {
 pub struct Source {
     /// How kit prints its path, so the ref names the same file when run again: in the working
     /// tree from the current directory when it lies inside; at a REV from the toplevel when the
-    /// file is in the current directory's repository; else from `~`, else absolute.
+    /// file is in the current directory's repository and that is the project's; else from `~`,
+    /// else absolute.
     pub path: String,
     /// The revision as given and its commit, for a file read at one.
     pub rev: Option<(String, String)>,
@@ -62,12 +63,16 @@ pub enum Spot {
 }
 
 /// Where relative paths start: in the working tree the current directory, then the project
-/// root and the repository's toplevel; at a REV the toplevel, as in `git show REV:PATH`.
+/// root and the repository's toplevel; at a REV the project's toplevel, as in
+/// `git show REV:PATH`.
 pub struct Places {
     cwd: PathBuf,
     roots: Vec<PathBuf>,
-    /// The toplevel of the current directory's repository, else the project's.
+    /// The toplevel of the project kit found (by default the current directory's).
     top: Option<PathBuf>,
+    /// Whether `top` is the toplevel of the current directory's repository, so a ref from it
+    /// runs again from here with no `--project`.
+    top_here: bool,
     /// The commits of the revisions resolved so far, by toplevel and revision.
     shas: HashMap<(PathBuf, String), String>,
 }
@@ -77,9 +82,11 @@ impl Places {
         let cwd = std::env::current_dir()?;
         let roots = ctx.project.iter();
         let roots = roots.flat_map(|project| [project.root.clone(), project.repo_root().into()]);
-        let top = git(&cwd, &["rev-parse", "--show-toplevel"]).map(PathBuf::from);
-        let top = top.or_else(|| ctx.project.as_ref().map(|project| project.repo_root().into()));
-        Ok(Places { cwd, roots: roots.collect(), top, shas: HashMap::new() })
+        let here = git(&cwd, &["rev-parse", "--show-toplevel"]).map(PathBuf::from);
+        let top = ctx.project.as_ref().map(|project| PathBuf::from(project.repo_root()));
+        let top = top.or_else(|| here.clone());
+        let top_here = here.is_some() && here == top;
+        Ok(Places { cwd, roots: roots.collect(), top, top_here, shas: HashMap::new() })
     }
 
     /// The file `head` names, `[REV:]PATH`, at its own revision, else at `at`, else in the
@@ -195,7 +202,7 @@ impl Places {
 
     /// Where `path` is at `rev`, read as git reads `REV:PATH`: an absolute path in the
     /// repository that holds it, which may be another checkout; `./PATH` and `../PATH` from the
-    /// current directory; another relative path from the toplevel.
+    /// current directory; another relative path from the project's toplevel.
     fn at(&mut self, rev: &str, path: &str, raw: &str) -> Result<Spot> {
         let in_none = || usage(format!("{raw}: {path} is in no git repository, so not at {rev}"));
         let expanded = Places::expanded(path);
@@ -229,7 +236,11 @@ impl Places {
                 sha
             }
         };
-        let path = if self.top.as_ref() == Some(&top) { rel.clone() } else { from_home(&file) };
+        let path = if self.top_here && self.top.as_ref() == Some(&top) {
+            rel.clone()
+        } else {
+            from_home(&file)
+        };
         Ok(Spot::Rev { top, rel, rev: rev.to_owned(), sha, path })
     }
 
