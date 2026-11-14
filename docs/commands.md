@@ -41,6 +41,20 @@ transcript study AGENTS.md describes.
   project, else of the project around the current directory, and with `--all` (or outside any
   project) of every project. `--json` prints the results as JSON. Both go before or after the
   command, and for `kit run` before its program.
+- `--field PATH` (repeatable, global like `--json`, which it implies) prints only what PATH
+  picks from the command's JSON, as text, in place of a `--json | python3 -c` pass. PATH is
+  dotted keys and array indexes, `[]` for every element: `kit pr show 128 --field body`,
+  `kit pr show --field head.sha`, `kit dev ls --field '[].url'`,
+  `kit probe URL --field '[0].targets[].text'`. A string prints raw, so a body prints as
+  Markdown; a number, bool, null, object or array prints as compact JSON. Each value takes a
+  line, every element of a `[]` too; with more than one `--field` each line is `PATH: value`,
+  in the order of the flags. A path the JSON lacks exits 2 and names where it stopped and what
+  is there (`no key "nme" at "checks[0]"; keys: name, ok`; `no [3] at "checks": 2 items`), and
+  prints none of the fields; the command's work is done by then (`kit pr open --field number`
+  has opened the PR). A command that succeeds without printing JSON exits 2 too. A key with `.`
+  or `[` in it cannot be named. A path starting with `body` or `comments` makes `kit pr show`
+  and `kit issue show` fetch them, as `--body` and `--comments` do, and
+  `kit sessions … --host` narrows the other machine's JSON here.
 - The project root is the nearest directory with a `kit.toml` from the current directory up to
   the worktree root (`git rev-parse --show-toplevel`), else the worktree root, so a linked
   worktree is a project of its own and a folder of a monorepo, such as `landings/sundial`, can

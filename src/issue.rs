@@ -204,7 +204,10 @@ pub fn run(ctx: &Ctx, command: Command) -> Result<()> {
             list(ctx, &repo, state, label.as_deref(), query.as_deref(), limit)
         }
         Command::File(args) => file(ctx, &repo, args),
-        Command::Show { number, comments, select } => show(ctx, &repo, number, comments, &select),
+        Command::Show { number, comments, select } => {
+            let comments = comments || crate::output::field_wanted("comments");
+            show(ctx, &repo, number, comments, &select)
+        }
         Command::Comment(args) => {
             comment_command(&repo, args, |repo, number| read(repo, number).map(drop))?
                 .print(ctx.json)

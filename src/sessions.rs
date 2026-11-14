@@ -238,7 +238,14 @@ fn remote(
     let script = format!("sh -c {}", shell::quote(&script));
     let null = Stdio::null();
     let answer = ssh::call(&ssh, host, host, &script, null, false, true, timeout, "")?;
-    io::stdout().write_all(&answer.stdout)?;
+    // --field narrows the whole JSON of the other kit here, as print_json does a local one.
+    if output::has_fields() && answer.code == 0 {
+        let value: Value = serde_json::from_slice(&answer.stdout)
+            .with_context(|| format!("{host}: kit sessions printed no JSON"))?;
+        print_json(&value)?;
+    } else {
+        io::stdout().write_all(&answer.stdout)?;
+    }
     for line in String::from_utf8_lossy(&answer.stderr).lines() {
         eprintln!("{line}");
     }
