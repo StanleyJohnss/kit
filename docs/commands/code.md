@@ -73,16 +73,22 @@ grep needs no second call.
   current directory, an absolute or `~/` PATH in its own repository), and its files are the
   blobs `git ls-tree -r` lists at that commit, read in one `git cat-file --batch` per
   repository. A PATH that names nothing exits 2. Binary files (a NUL byte) and symbolic links
-  are skipped. The working tree's files are read on up to 8 threads.
+  are skipped, and so are the files over 2 MB a folder holds, as generated or minified; a file
+  a PATH names is searched whatever its size. The working tree's files are read on up to 8
+  threads, and a NUL byte in a file's first 8000, as `git grep` tells binary files, leaves the
+  rest unread.
 - **Definitions.** By the file's extension: Python (`.py`, `.pyi`) `def`, `async def` and
   `class` blocks by indentation, where lines inside brackets or a triple-quoted string continue
   the line before; Rust (`.rs`) items (`fn`, `impl`, `struct`, `enum`, `trait`, `mod`, `type`,
   `const`, `static`, `macro_rules!`) and TS/JS (`.ts`, `.tsx`, `.js`, `.jsx`, `.mjs`, `.cjs`,
   `.mts`, `.cts`) functions, classes, interfaces, enums, types, methods, `const`s that hold a
   function, an object or an array, and `test`, `it` and `describe` blocks, from their first line to where their braces close or a
-  `;` before any brace, comments and strings left out of the count; Markdown (`.md`) sections
-  as `kit docs` reads them, each to its first subheading. A definition starts at the
-  decorators, attributes and comments right above it. A match takes the innermost definition
+  `;` before any brace, comments and strings (Rust's raw `r#"…"#` too) left out of the count;
+  in TS/JS also to the first line outside every bracket that ends in no operator and that no
+  line starting with one (`| B`, `&& ready`, `.then(next)`) continues; Markdown (`.md`)
+  sections as `kit docs` reads them, each to its first subheading. A definition starts at the
+  decorators, attributes (a Rust attribute over several lines whole) and comments right above
+  it. A match takes the innermost definition
   that holds it; a match in none, or in a file of another kind, prints `--context` lines on
   each side, 15 by default, the median of the `grep -A` agents use.
 - **The cap.** A definition over 80 lines prints its first 80 when the match is among its first
@@ -101,13 +107,15 @@ grep needs no second call.
   CALL such as `kit code find 'useState\(' frontend --skip 12`. `--skip N` leaves out the
   first N matches; the call starts at the first match whose range did not print whole, so that
   range prints again in full. When not even the first range printed whole, CALL is the
-  `kit code show` command for the rest, as `kit code show` names it.
+  `kit code show` command for what is left of the ranges up to the first match's, as
+  `kit code show` names it, followed by `, then kit code find ... --skip N` for the matches
+  after them when there are any.
 - **Exit codes.** 0 when something matched, 1 when nothing did (`no match for PATTERN in N
   files`), 2 for a bad PATTERN, REV or PATH.
 - **`--json`** prints `searched`, `files` (with matches), `matches`, `skipped`, `hits` (the
   printed matches as `[REV:]PATH:LINE`), `ranges` as `kit code show --json` gives them,
-  `definitions_left` (the refs the cap left out), `matches_left` and `rest` (the command, or
-  null).
+  `definitions_left` (the refs the cap left out), `matches_left` and `rest` (the command, the
+  two joined by `, then ` when the first range was cut, or null).
 
 The hook gives no hint for `grep -n` with `sed -n` in one command: the study found those calls
 already batch a known range with an unrelated grep.

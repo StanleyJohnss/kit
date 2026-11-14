@@ -138,24 +138,12 @@ impl Places {
                 keys.len() - 1
             }));
         }
-        let mut specs: Vec<(&Path, Vec<usize>, Vec<String>)> = Vec::new();
-        for (file, &at) in firsts.iter().enumerate() {
-            let Spot::Rev { top, rel, sha, .. } = &spots[at].0 else { continue };
-            let spec = format!("{sha}:{rel}");
-            match specs.iter_mut().find(|(known, ..)| known == top) {
-                Some((_, files, names)) => {
-                    files.push(file);
-                    names.push(spec);
-                }
-                None => specs.push((top, vec![file], vec![spec])),
-            }
-        }
         let mut blobs: Vec<Option<Vec<u8>>> = vec![None; keys.len()];
-        for (top, files, names) in specs {
-            for (file, blob) in files.into_iter().zip(Docs::blobs(top, &names)?) {
-                blobs[file] = blob;
-            }
-        }
+        let specs = firsts.iter().enumerate().filter_map(|(file, &at)| match &spots[at].0 {
+            Spot::Rev { top, rel, sha, .. } => Some((file, top.as_path(), format!("{sha}:{rel}"))),
+            Spot::Tree(_) => None,
+        });
+        Places::blobs(specs, |file, blob| blobs[file] = blob)?;
         let mut sources = Vec::new();
         for (file, &at) in firsts.iter().enumerate() {
             let (spot, raw) = &spots[at];
@@ -174,6 +162,28 @@ impl Places {
             });
         }
         Ok((sources, index))
+    }
+
+    /// Hands `each` the contents of the blobs `specs` name, each `(INDEX, TOPLEVEL, REV:PATH)`,
+    /// with its index, None for a missing one: one `git cat-file --batch` per repository.
+    fn blobs<'a>(
+        specs: impl IntoIterator<Item = (usize, &'a Path, String)>,
+        mut each: impl FnMut(usize, Option<Vec<u8>>),
+    ) -> Result<()> {
+        let mut batches: Vec<(&Path, Vec<usize>, Vec<String>)> = Vec::new();
+        for (at, top, spec) in specs {
+            match batches.iter_mut().find(|(known, ..)| *known == top) {
+                Some((_, ats, names)) => {
+                    ats.push(at);
+                    names.push(spec);
+                }
+                None => batches.push((top, vec![at], vec![spec])),
+            }
+        }
+        for (top, ats, names) in batches {
+            Docs::each_blob(top, &names, |index, blob| each(ats[index], blob))?;
+        }
+        Ok(())
     }
 
     /// `path` with `~/` expanded.

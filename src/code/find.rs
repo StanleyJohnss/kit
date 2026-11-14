@@ -3,18 +3,18 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::{Command as Process, Stdio};
 
-use anyhow::{Result, anyhow};
-use regex::{RegexBuilder, bytes};
+use anyhow::Result;
+use regex::{Regex, RegexBuilder, bytes};
 use serde::Serialize;
 
 use super::show::{self, Range, Shown};
 use super::{Places, Source, Spot, defs, lines_of};
 use crate::Ctx;
-use crate::docs::{Docs, LIMIT, from_home, quote, size};
-use crate::output::{Fail, missing, print_json, usage};
+use crate::docs::{LIMIT, from_home, git_files, quote, size};
+use crate::output::{Fail, print_json, usage};
 use crate::project::git;
 
 #[derive(clap::Args)]
@@ -58,6 +58,8 @@ struct File {
     path: String,
     rev: Option<(String, String)>,
     from: From,
+    /// Whether a PATH named the file itself, so it is searched whatever its size.
+    named: bool,
 }
 
 enum From {
@@ -65,6 +67,9 @@ enum From {
     /// A blob of the repository at the toplevel.
     Blob(PathBuf, String),
 }
+
+/// The size past which a file a folder holds is skipped, as generated or minified.
+const BIG: u64 = 2 << 20;
 
 #[derive(Serialize, Default)]
 struct Report {
@@ -91,13 +96,16 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
     let bad = |error: regex::Error| usage(format!("PATTERN: {error}"));
     let line =
         RegexBuilder::new(&source).case_insensitive(args.ignore_case).build().map_err(bad)?;
-    // Whether a file matches at all: a match of a line is one in the file around it.
+    // Whether a file matches at all: a match of a line is one in the file around it, unless
+    // the pattern anchors to the whole text (`\A`, `\z`) or turns a flag off, as `(?-m)`.
+    let anchors = Regex::new(r"\\[Az]|\(\?[A-Za-z]*-").expect("valid regex");
     let whole = bytes::RegexBuilder::new(&source)
         .case_insensitive(args.ignore_case)
         .multi_line(true)
         .crlf(true)
         .build()
         .map_err(bad)?;
+    let whole = (args.fixed_strings || !anchors.is_match(&source)).then_some(&whole);
     let mut places = Places::new(ctx)?;
     let given = match args.paths.is_empty() {
         true => vec![".".to_owned()],
@@ -108,7 +116,7 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
     for raw in &given {
         list(&mut places, raw, args.at.as_deref(), &mut files, &mut seen)?;
     }
-    let texts = contents(&files, &whole)?;
+    let texts = contents(&files, whole)?;
     let mut sources: Vec<Source> = Vec::new();
     let mut hits: Vec<(usize, usize)> = Vec::new();
     for (file, text) in files.into_iter().zip(texts) {
@@ -170,7 +178,7 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
             }
             None => {
                 let from = line.saturating_sub(args.context).max(1);
-                let to = (line + args.context).min(source.lines.len());
+                let to = line.saturating_add(args.context).min(source.lines.len());
                 ranges.push(Range { file, from, to });
             }
         }
@@ -191,16 +199,18 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
         None => ranges.len(),
         Some(_) => report.ranges.iter().take_while(|range| !range.cut).count(),
     };
+    // The range that holds each match.
     let mut range = 0;
-    let done = computed
+    let held: Vec<usize> = computed
         .iter()
-        .take_while(|&&(file, line)| {
+        .map(|&(file, line)| {
             while ranges[range].file != file || ranges[range].to < line {
                 range += 1;
             }
-            range < complete
+            range
         })
-        .count();
+        .collect();
+    let done = held.iter().take_while(|&&range| range < complete).count();
     let mut definitions_left: Vec<String> = Vec::new();
     for (&(file, _), &span) in shown.iter().zip(&long).take(done) {
         let Some((from, to)) = span else { continue };
@@ -228,8 +238,19 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
     let left = &shown[done..];
     let rest = match (left.is_empty(), done) {
         (true, _) => None,
-        // Nothing printed whole, so the same call would print the same.
-        (false, 0) => report.rest.clone(),
+        // Nothing printed whole, so the same call would print the same: `kit code show` prints
+        // what is left of the ranges to the first match's, then a call skips their matches.
+        (false, 0) => {
+            let first = held[0];
+            let within = held.iter().take_while(|&&range| range <= first).count();
+            let show = show::emit(&sources, &ranges[..=first], limit, &marks, false).rest;
+            match within < shown.len() {
+                true => {
+                    show.map(|show| format!("{show}, then {}", command(&args, args.skip + within)))
+                }
+                false => show,
+            }
+        }
         (false, _) => Some(command(&args, args.skip + done)),
     };
     let plural = |n: usize, one: &str, many: &str| match n {
@@ -297,85 +318,69 @@ fn list(
             "" => ".",
             rel => rel,
         };
-        let entries = git_list(&top, &["ls-tree", "-r", "-z", "--full-tree", &sha, "--", spec])?;
-        if entries.is_empty() {
+        // Links and submodules hold no text to search.
+        let paths = git_files(&top, Some(&sha), spec, false)?;
+        if paths.is_empty() {
             return Err(usage(format!("{raw}: not at {at}")));
         }
-        for entry in entries {
-            // `MODE TYPE ID<TAB>PATH`; links and submodules hold no text to search.
-            let Some((meta, path)) = entry.split_once('\t') else { continue };
-            let words: Vec<&str> = meta.split(' ').collect();
-            let [mode, "blob", id] = words[..] else { continue };
-            if mode == "120000" || !seen.insert((top.join(path), sha.clone())) {
+        let named = paths.len() == 1 && paths[0].0 == spec;
+        for (path, id) in paths {
+            if !seen.insert((top.join(&path), sha.clone())) {
                 continue;
             }
             let shown = match places.top_here && places.top.as_ref() == Some(&top) {
-                true => path.to_owned(),
-                false => from_home(&top.join(path)),
+                true => path.clone(),
+                false => from_home(&top.join(&path)),
             };
-            let from = From::Blob(top.clone(), id.to_owned());
-            files.push(File { path: shown, rev: Some((rev.clone(), sha.clone())), from });
+            let from = From::Blob(top.clone(), id);
+            let rev = Some((rev.clone(), sha.clone()));
+            files.push(File { path: shown, rev, from, named });
         }
         return Ok(());
     }
     let Some(found) = places.candidates(raw).into_iter().find(|path| path.exists()) else {
         return Err(usage(format!("{raw}: no such file or folder")));
     };
-    let mut push = |file: PathBuf| {
+    let mut push = |file: PathBuf, named: bool| {
         let key = file.canonicalize().unwrap_or_else(|_| file.clone());
         if seen.insert((key, String::new())) {
-            files.push(File { path: places.shown(&file), rev: None, from: From::Tree(file) });
+            let path = places.shown(&file);
+            files.push(File { path, rev: None, from: From::Tree(file), named });
         }
     };
     if found.is_file() {
-        push(found);
+        push(found, true);
         return Ok(());
     }
     let no_git = || usage(format!("{raw}: a folder in no git repository; name its files"));
     let top = PathBuf::from(git(&found, &["rev-parse", "--show-toplevel"]).ok_or_else(no_git)?);
     let real = found.canonicalize()?;
     let rel = real.strip_prefix(&top).map_err(|_| no_git())?.to_string_lossy().into_owned();
-    let spec = format!(":(literal){rel}");
-    let mut command = vec!["ls-files", "-co", "--exclude-standard", "-z", "--"];
-    if !rel.is_empty() {
-        command.push(&spec);
-    }
-    for path in git_list(&top, &command)? {
-        let file = top.join(path);
-        if fs::symlink_metadata(&file).is_ok_and(|meta| meta.is_file()) {
-            push(file);
-        }
+    let spec = match rel.is_empty() {
+        true => ".".to_owned(),
+        false => format!(":(literal){rel}"),
+    };
+    for (path, _) in git_files(&top, None, &spec, false)? {
+        push(top.join(path), false);
     }
     Ok(())
 }
 
-/// The NUL-separated entries `git ARGS` prints in `top`.
-fn git_list(top: &Path, args: &[&str]) -> Result<Vec<String>> {
-    let output = Process::new("git")
-        .arg("-C")
-        .arg(top)
-        .args(args)
-        .stdin(Stdio::null())
-        .output()
-        .map_err(|_| missing("git is not on PATH"))?;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(anyhow!("git {}: {}", args.join(" "), stderr.trim()));
-    }
-    let entries = output.stdout.split(|&byte| byte == 0).filter(|entry| !entry.is_empty());
-    Ok(entries.map(|entry| String::from_utf8_lossy(entry).into_owned()).collect())
-}
-
-/// The contents of the files `whole` matches, None for the rest and for binary files: the
-/// working tree's read on several threads, each repository's blobs in one batch.
-fn contents(files: &[File], whole: &bytes::Regex) -> Result<Vec<Option<Vec<u8>>>> {
-    let keep = |text: Vec<u8>| (!text.contains(&0) && whole.is_match(&text)).then_some(text);
+/// The contents of the files `whole` matches, None for the rest, for binary files (a NUL byte)
+/// and for files a folder holds over `BIG`: the working tree's read on several threads, each
+/// repository's blobs in one batch.
+fn contents(files: &[File], whole: Option<&bytes::Regex>) -> Result<Vec<Option<Vec<u8>>>> {
+    let keep = |named: bool, text: Vec<u8>| {
+        let fits = named || text.len() as u64 <= BIG;
+        let matches = || whole.is_none_or(|whole| whole.is_match(&text));
+        (fits && !text.contains(&0) && matches()).then_some(text)
+    };
     let mut texts: Vec<Option<Vec<u8>>> = vec![None; files.len()];
-    let tree: Vec<(usize, &PathBuf)> = files
+    let tree: Vec<(usize, &File, &PathBuf)> = files
         .iter()
         .enumerate()
         .filter_map(|(at, file)| match &file.from {
-            From::Tree(path) => Some((at, path)),
+            From::Tree(path) => Some((at, file, path)),
             From::Blob(..) => None,
         })
         .collect();
@@ -385,8 +390,10 @@ fn contents(files: &[File], whole: &bytes::Regex) -> Result<Vec<Option<Vec<u8>>>
         let readers: Vec<_> = parts
             .map(|part| {
                 scope.spawn(move || {
-                    let read = |&(at, path): &(usize, &PathBuf)| (at, fs::read(path).ok());
-                    part.iter().map(read).map(|(at, text)| (at, text.and_then(keep))).collect()
+                    let read = |&(at, file, path): &(usize, &File, &PathBuf)| {
+                        (at, read(path, file.named).and_then(|text| keep(file.named, text)))
+                    };
+                    part.iter().map(read).collect()
                 })
             })
             .collect();
@@ -397,21 +404,29 @@ fn contents(files: &[File], whole: &bytes::Regex) -> Result<Vec<Option<Vec<u8>>>
             }
         }
     });
-    let mut batches: Vec<(&Path, Vec<usize>, Vec<String>)> = Vec::new();
-    for (at, file) in files.iter().enumerate() {
-        let From::Blob(top, id) = &file.from else { continue };
-        match batches.iter_mut().find(|(known, ..)| known == top) {
-            Some((_, ats, ids)) => {
-                ats.push(at);
-                ids.push(id.clone());
-            }
-            None => batches.push((top, vec![at], vec![id.clone()])),
-        }
-    }
-    for (top, ats, ids) in batches {
-        Docs::each_blob(top, &ids, |index, blob| texts[ats[index]] = blob.and_then(keep))?;
-    }
+    let blobs = files.iter().enumerate().filter_map(|(at, file)| match &file.from {
+        From::Blob(top, spec) => Some((at, top.as_path(), spec.clone())),
+        From::Tree(_) => None,
+    });
+    Places::blobs(blobs, |at, blob| texts[at] = blob.and_then(|text| keep(files[at].named, text)))?;
     Ok(texts)
+}
+
+/// A file of the working tree, None when it is over `BIG` and not `named`, or binary as
+/// `git grep` tells: a NUL byte in its first 8000, which leave the rest unread.
+fn read(path: &Path, named: bool) -> Option<Vec<u8>> {
+    let mut file = fs::File::open(path).ok()?;
+    let size = file.metadata().ok()?.len();
+    if !named && size > BIG {
+        return None;
+    }
+    let mut text = Vec::with_capacity(size as usize + 1);
+    (&mut file).take(8000).read_to_end(&mut text).ok()?;
+    if text.contains(&0) {
+        return None;
+    }
+    file.read_to_end(&mut text).ok()?;
+    Some(text)
 }
 
 /// The call that prints the matches after the first `skip`.
