@@ -792,9 +792,9 @@ fn codex(line: &Value, meta: &mut Meta, home: &str, emit: &mut impl FnMut(Item))
             (role, key, None, message)
         }
         Some("function_call") => {
-            let arguments = serde_json::from_str(text(&payload["arguments"])).unwrap_or_default();
             shell = payload["name"] == "exec_command";
-            (Role::Command, call, Some(&payload["name"]), self::arguments(&arguments, "cmd"))
+            let command = function_call(text(&payload["arguments"]));
+            (Role::Command, call, Some(&payload["name"]), command)
         }
         Some("custom_tool_call") => {
             let input = self::text(&payload["input"]);
@@ -889,6 +889,12 @@ fn text(value: &Value) -> &str {
     value.as_str().unwrap_or_default()
 }
 
+/// A Codex `function_call`'s text from its arguments, a JSON object in a string: an
+/// `exec_command`'s `cmd`, else the text arguments one per line.
+pub(crate) fn function_call(arguments: &str) -> String {
+    self::arguments(&serde_json::from_str(arguments).unwrap_or_default(), "cmd")
+}
+
 /// A shell call's command, or the text arguments of any other tool, one per line.
 fn arguments(input: &Value, command: &str) -> String {
     if let Some(command) = input[command].as_str() {
@@ -910,6 +916,11 @@ struct Exec {
     patches: Vec<String>,
     /// The input with its patches cut out, so a patch is found once.
     rest: String,
+}
+
+/// The shell commands of a Codex `exec` call, one per line, as `cmds` reads them.
+pub(crate) fn exec_commands(input: &str) -> Option<String> {
+    exec(input).commands
 }
 
 /// Reads an `exec` call's input literal by literal, past `//` and `/* */` comments and regular

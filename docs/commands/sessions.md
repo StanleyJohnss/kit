@@ -5,7 +5,7 @@ and the sessions in OpenCode's database, each of which counts as a file read.
 About 4,000 commands in ~500 sessions read transcripts, ~1,300 of them inline Python that wrote
 a parser again.
 
-`grep`, `cmds`, `scripts`, `gaps` and `cost` read the entries of one project: `--project`'s, else the project
+`grep`, `cmds`, `scripts`, `gaps`, `cost` and `chains` read the entries of one project: `--project`'s, else the project
 around the current directory. Outside any project (`~/dev`, a Claude job folder) and with
 `--all` they read every project; `--all` with `--project` exits 2. A Codex file of another
 project is left at its `session_meta` line. The last line names the scope and counts the files
