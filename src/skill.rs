@@ -64,6 +64,14 @@ pub fn sheet(name: &str) -> Option<&'static str> {
     entry(name).map(|(_, text)| text)
 }
 
+/// How many sheets there are.
+pub const COUNT: usize = SHEETS.len();
+
+/// The place of the sheet called `name` among `names`.
+pub fn index(name: &str) -> Option<usize> {
+    SHEETS.iter().position(|(sheet, _)| *sheet == name)
+}
+
 /// The names of the sheets.
 pub fn names() -> Vec<&'static str> {
     SHEETS.iter().map(|(name, _)| *name).collect()
@@ -72,13 +80,18 @@ pub fn names() -> Vec<&'static str> {
 /// The sheet of the top-level command in kit's arguments, the first word that is neither a
 /// flag nor the value of `--project`; None when that word names no sheet or there is none.
 pub fn command_of(args: impl IntoIterator<Item = OsString>) -> Option<&'static str> {
-    let mut args = args.into_iter().skip(1);
-    while let Some(arg) = args.next() {
+    command_at(args).map(|(_, name)| name)
+}
+
+/// That word's place among the arguments, and its sheet, as `command_of` finds them.
+pub fn command_at(args: impl IntoIterator<Item = OsString>) -> Option<(usize, &'static str)> {
+    let mut args = args.into_iter().enumerate().skip(1);
+    while let Some((at, arg)) = args.next() {
         let arg = arg.to_str()?;
         if arg == "--project" {
             args.next();
         } else if !arg.starts_with('-') {
-            return entry(arg).map(|(name, _)| name);
+            return entry(arg).map(|(name, _)| (at, name));
         }
     }
     None
@@ -114,7 +127,7 @@ mod tests {
     use super::{CORE, SHEETS};
 
     /// Flags the text names once for every command.
-    const SHARED: [&str; 6] = ["help", "version", "json", "project", "out", "timeout"];
+    const SHARED: [&str; 7] = ["help", "version", "json", "field", "project", "out", "timeout"];
 
     // Every session that loads the skill reads all of the core, and the sheets of the commands
     // it uses. The caps sit a little above the sizes, so that growth is a choice made here.

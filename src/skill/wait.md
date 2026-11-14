@@ -8,7 +8,7 @@
 - `--gone REGEX` matches command lines as `pgrep -f` does and never counts kit or its parents, so `kit wait --gone 'cargo build'` does not match itself.
 - `--until -- PROGRAM ARGS` runs the program every second, with no shell, until it exits 0; pass `sh -c 'A | B'` for a pipe. Flags of kit go before the `--`.
 - `--host ALIAS` runs the check of `--url`, `--port`, `--file`, `--pid`, `--gone` or `--until` on the host over ssh, every 2 seconds.
-- Output is one line with what kit saw and the time (`runtime/dev.log matches /RE/ on line 7: … after 1.8s`); with `--json`: `target`, `ready`, `seconds`, `last`, `marker`, `exit`.
+- Output is one line with what kit saw and the time (`runtime/dev.log matches /RE/ on line 7: … after 1.8s`); with `--json`: `target`, `ready`, `seconds`, `last`, `marker`, `exit`; `--field seconds` prints one as text.
 
 Invocations:
 

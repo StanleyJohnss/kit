@@ -617,13 +617,19 @@ pub fn duration(secs: f64) -> String {
 
 /// The commits of this branch up to `head`, the commit `--on` uploads, else HEAD: those since
 /// `base`, the merge base `--changed` diffed against, or else the merge base with origin's
-/// default branch; None on that branch itself or when git cannot tell.
-pub fn branch(root: &Path, base: Option<&str>, head: Option<&str>) -> Option<HashSet<String>> {
+/// default branch (`task`'s base without an origin); None on that branch itself or when git
+/// cannot tell.
+pub fn branch(
+    root: &Path,
+    task: &crate::task::TaskConfig,
+    base: Option<&str>,
+    head: Option<&str>,
+) -> Option<HashSet<String>> {
     let head = head.unwrap_or("HEAD");
     let base = match base {
         Some(base) => base.to_owned(),
         None => {
-            let name = default_branch(root).ok()?;
+            let name = default_branch(root, task).ok()?;
             git(root, &["merge-base", head, &name]).ok()?.trim().to_owned()
         }
     };

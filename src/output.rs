@@ -4,6 +4,8 @@ use std::fmt;
 use std::io::Write;
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use serde::Serialize;
@@ -136,6 +138,10 @@ pub fn exit(result: anyhow::Result<()>, sheet: Option<&str>) -> ExitCode {
             if !quiet {
                 eprintln!("kit: {error:#}");
             }
+            // A --field that reached nothing, after the command's own error.
+            if let Some(failure) = take_field_failure() {
+                eprintln!("kit: {failure}");
+            }
             match error.downcast_ref::<Fail>() {
                 Some(Fail::Usage { sheet: own, .. }) => {
                     match own {
@@ -155,8 +161,76 @@ pub fn exit(result: anyhow::Result<()>, sheet: Option<&str>) -> ExitCode {
     ExitCode::from(code)
 }
 
+/// The paths of `--field`, set once before the command runs.
+static FIELDS: OnceLock<Vec<crate::field::Path>> = OnceLock::new();
+
+/// Parses the `--field` paths; a bad one exits 2.
+pub fn set_fields(paths: &[String]) -> anyhow::Result<()> {
+    let paths = paths.iter().map(|path| crate::field::Path::parse(path).map_err(usage));
+    let _ = FIELDS.set(paths.collect::<anyhow::Result<_>>()?);
+    Ok(())
+}
+
+/// Whether `--field` narrows the JSON output.
+pub fn has_fields() -> bool {
+    FIELDS.get().is_some()
+}
+
+/// Whether the command printed any JSON, so `--field` had something to pick from.
+static PRINTED: AtomicBool = AtomicBool::new(false);
+
+/// The first `--field` path that reached nothing in the printed JSON. The command goes on and
+/// finishes its work; `check_fields` and `exit` report it at the end.
+static FIELD_FAILURE: Mutex<Option<String>> = Mutex::new(None);
+
+fn take_field_failure() -> Option<String> {
+    FIELD_FAILURE.lock().ok()?.take()
+}
+
+/// A command that succeeded with `--field` but printed no JSON exits 2: the command has no
+/// JSON output, and what it printed is its text. One whose `--field` reached nothing in its
+/// JSON exits 1 with the keys there, since that depends on the data; a failed command keeps
+/// its own error and exit code, and `exit` adds the field's message after it.
+pub fn check_fields(result: anyhow::Result<()>) -> anyhow::Result<()> {
+    if result.is_ok() && has_fields() && !PRINTED.load(Ordering::Relaxed) {
+        return Err(usage("--field: this command prints no JSON to pick from"));
+    }
+    if result.is_ok()
+        && let Some(failure) = take_field_failure()
+    {
+        return Err(anyhow::anyhow!(failure));
+    }
+    result
+}
+
+/// Whether a `--field` path starts with `key`, so a command that leaves it out of its JSON
+/// unless a flag asks, as `kit pr show` does `body` without `--body`, puts it in.
+pub fn field_wanted(key: &str) -> bool {
+    let starts = |path: &crate::field::Path| matches!(path.steps.first(), Some(crate::field::Step::Key(first)) if first == key);
+    FIELDS.get().is_some_and(|paths| paths.iter().any(starts))
+}
+
+/// What `--json` prints for `value`: the pretty JSON, or with `--field` the fields it picks,
+/// one value per line. A field the value lacks prints nothing and is recorded for the exit, so
+/// the command still finishes what it does after printing.
+pub fn json_text(value: &impl Serialize) -> anyhow::Result<String> {
+    PRINTED.store(true, Ordering::Relaxed);
+    let Some(paths) = FIELDS.get() else {
+        return Ok(serde_json::to_string_pretty(value)? + "\n");
+    };
+    match crate::field::render(&serde_json::to_value(value)?, paths) {
+        Ok(text) => Ok(text),
+        Err(failure) => {
+            if let Ok(mut first) = FIELD_FAILURE.lock() {
+                first.get_or_insert(failure);
+            }
+            Ok(String::new())
+        }
+    }
+}
+
 pub fn print_json(value: &impl Serialize) -> anyhow::Result<()> {
-    println!("{}", serde_json::to_string_pretty(value)?);
+    print!("{}", json_text(value)?);
     Ok(())
 }
 
