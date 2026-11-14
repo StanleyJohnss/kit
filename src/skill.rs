@@ -64,6 +64,14 @@ pub fn sheet(name: &str) -> Option<&'static str> {
     entry(name).map(|(_, text)| text)
 }
 
+/// How many sheets there are.
+pub const COUNT: usize = SHEETS.len();
+
+/// The place of the sheet called `name` among `names`.
+pub fn index(name: &str) -> Option<usize> {
+    SHEETS.iter().position(|(sheet, _)| *sheet == name)
+}
+
 /// The names of the sheets.
 pub fn names() -> Vec<&'static str> {
     SHEETS.iter().map(|(name, _)| *name).collect()

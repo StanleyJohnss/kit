@@ -35,11 +35,13 @@ share of repeats, the average output in bytes and the time the calls took:
 - A call is an error when Claude marks its result `is_error`, or Codex reports "Process exited
   with code N", an `exec` "Script failed" or "Script error", or an `"exit_code"` that is not 0,
   or OpenCode gives the call the status `error` or an `exit` that is not 0. A call that runs
-  kit is an error also when a whole line of its output is the pointer kit prints after a usage
-  error (exit 2), since a pipe such as `kit pr list | head` hides the exit code: `kit: see kit
-  skill CMD` for a kit command of the call whose sheet is CMD, or the bare pointer or
+  kit is an error also when its output ends with the pointer kit prints at column 0 after a
+  usage error (exit 2), since a pipe such as `kit pr list | head` hides the exit code: among the
+  pointer lines after the output's last other line, `kit: see kit skill CMD` for a kit command
+  of the call whose sheet is CMD, or, as the very last line, the bare pointer or
   `kit: see kit skill steps` for any kit command. So `kit sessions show` that reprints another
-  call's `kit: see kit skill replace` is no error. A call's error and output size count for
+  call's pointer indented, and `kit issue show` of a body that quotes one, are no error. A
+  call's error and output size count for
   every command in it, so `head` after a failing command shares its error.
 - A call's time runs from the call's timestamp to its result's, to the millisecond, and counts
   for every command in it, as its error does. `time` is the total, `median` and `p90` the

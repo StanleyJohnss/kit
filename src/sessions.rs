@@ -391,12 +391,28 @@ enum Piece<'a> {
     Call { key: String, file: &'a Path, call: Call },
     Found { key: String, found: Found<'a> },
     Edit { key: String, file: &'a Path, agent: u64, time: Option<u64> },
-    Result { key: String, error: bool, hints: u64, bytes: usize, time: Option<u64> },
+    Result { key: String, outcome: Outcome },
 }
 
-/// What `cmds` keeps of a call's output: whether it failed, the sheets kit's usage hints in it
-/// name (see `hints`), its size in bytes and its time.
-type Outcome = (bool, u64, usize, Option<u64>);
+/// What `cmds` keeps of a call's output.
+#[derive(Clone, Copy, Default)]
+struct Outcome {
+    /// Whether its result says it failed.
+    error: bool,
+    /// The sheets named by kit's usage pointers that end it (see `hints`).
+    hints: u64,
+    /// Its size in bytes.
+    bytes: usize,
+    time: Option<u64>,
+}
+
+impl Outcome {
+    /// Whether the call failed: its result says so, or kit printed the usage pointer of one of
+    /// the call's kit commands.
+    fn failed(self, kit: u64) -> bool {
+        self.error || self.hints & kit != 0
+    }
+}
 
 /// The line kit prints after a usage error (exit 2), `output::usage`'s pointer.
 const USAGE_HINT: &str = "kit: see kit skill";
@@ -405,28 +421,37 @@ const USAGE_HINT: &str = "kit: see kit skill";
 /// file prints whatever command read it.
 const ANY_KIT: u64 = 1 << 63;
 
+const _: () = assert!(crate::skill::COUNT < 63, "a sheet's bit would take ANY_KIT's");
+
 /// The bit of a sheet, by its place among `skill::names`.
 fn sheet_bit(sheet: &str) -> u64 {
-    let at = crate::skill::names().iter().position(|name| *name == sheet);
-    at.map_or(0, |at| 1 << at.min(62))
+    crate::skill::index(sheet).map_or(0, |at| 1 << at)
 }
 
-/// The sheets named by the lines of a call's output that are kit's usage pointer, as bits: a
-/// kit command that exited 2, even when a pipe (`kit pr list | head`) hid its exit code. A line
-/// counts only whole, as kit prints it, so a transcript or a doc quoting it inside a line does not.
+/// The sheets named by kit's usage pointers that end a call's output, as bits: a kit command
+/// that exited 2, even when a pipe (`kit pr list | head`) hid its exit code. Kit prints the
+/// pointer at column 0 as the last line of its output, so only the pointer lines after every
+/// other line count, not one quoted inside a line, indented (`kit sessions show`) or followed
+/// by other output. The bare and `steps` pointers, which any kit command may print, count only
+/// as the very last line.
 fn hints(output: &str) -> u64 {
-    let names = crate::skill::names();
-    output.lines().fold(0, |bits, line| {
-        let Some(rest) = line.trim().strip_prefix(USAGE_HINT) else { return bits };
-        let bit = match rest.strip_prefix(' ') {
-            None if rest.is_empty() => ANY_KIT,
+    if !output.contains(USAGE_HINT) {
+        return 0;
+    }
+    let mut lines = output.lines().rev().map(str::trim_end).filter(|line| !line.is_empty());
+    let (mut bits, mut last) = (0, true);
+    while let Some(rest) = lines.next().and_then(|line| line.strip_prefix(USAGE_HINT)) {
+        bits |= match rest.strip_prefix(' ') {
+            None if !rest.is_empty() => break,
+            None if last => ANY_KIT,
+            Some("steps") if last => ANY_KIT,
+            None => 0,
             Some(rest) if rest.starts_with("NAME, one of: ") => sheet_bit("skill"),
-            Some("steps") => ANY_KIT,
-            Some(sheet) if names.contains(&sheet) => sheet_bit(sheet),
-            _ => 0,
+            Some(sheet) => sheet_bit(sheet),
         };
-        bits | bit
-    })
+        last = false;
+    }
+    bits
 }
 
 /// The bits a call's kit commands answer to (see `hints`): each one's sheet, and `ANY_KIT`.
@@ -439,12 +464,6 @@ fn kit_bits<'a>(commands: impl IntoIterator<Item = &'a shell::Simple>) -> u64 {
         let args = command.words[at..].iter().map(OsString::from);
         bits | ANY_KIT | crate::skill::command_of(args).map_or(0, sheet_bit)
     })
-}
-
-/// Whether a call failed: its result says so, or kit printed the usage pointer of one of the
-/// call's kit commands.
-fn failed(outcome: Outcome, kit: u64) -> bool {
-    outcome.0 || outcome.1 & kit != 0
 }
 
 /// A shell call, for `cmds` without `--match`.
@@ -866,11 +885,10 @@ fn cmds(ctx: &Ctx, args: CmdsArgs, scope: &Scope) -> Result<()> {
             Role::Command if item.shell => {
                 let commands = shell::split(&item.text);
                 if let Some(regex) = &matching {
-                    let kit = kit_bits(&commands);
                     // The raw words first, so `^VAR=` still finds them, then the words from the
                     // program's word on, the command `cmds` counts, so `^uv run` finds
                     // `timeout 60 uv run` and `.venv/bin/uv run` as the `uv run` row does.
-                    let commands = commands.iter().filter_map(|command| {
+                    let matches = commands.iter().filter_map(|command| {
                         let (_, from) = gaps::from_program(command)?;
                         let text = command.words.join(" ");
                         if let Some(at) = regex.find(&text).map(|found| found.range()) {
@@ -879,8 +897,8 @@ fn cmds(ctx: &Ctx, args: CmdsArgs, scope: &Scope) -> Result<()> {
                         let at = regex.find(&from)?.range();
                         Some((from, at))
                     });
-                    let commands = commands.collect::<Vec<_>>();
-                    return (!commands.is_empty()).then(|| Piece::Found {
+                    let matches = matches.collect::<Vec<_>>();
+                    return (!matches.is_empty()).then(|| Piece::Found {
                         key: item.key,
                         found: Found {
                             millis: millis(&item.time),
@@ -888,8 +906,8 @@ fn cmds(ctx: &Ctx, args: CmdsArgs, scope: &Scope) -> Result<()> {
                             project: item.project,
                             session: item.session,
                             source,
-                            commands,
-                            kit,
+                            commands: matches,
+                            kit: kit_bits(&commands),
                         },
                     });
                 }
@@ -912,10 +930,12 @@ fn cmds(ctx: &Ctx, args: CmdsArgs, scope: &Scope) -> Result<()> {
             _ if unsure => None,
             Role::Output => Some(Piece::Result {
                 key: item.key,
-                error: item.error,
-                hints: hints(&item.text),
-                bytes: item.text.len(),
-                time: if item.untimed { None } else { millis(&item.time) },
+                outcome: Outcome {
+                    error: item.error,
+                    hints: hints(&item.text),
+                    bytes: item.text.len(),
+                    time: if item.untimed { None } else { millis(&item.time) },
+                },
             }),
             _ => None,
         }
@@ -946,8 +966,8 @@ fn cmds(ctx: &Ctx, args: CmdsArgs, scope: &Scope) -> Result<()> {
                 let place = order(&mut clocks, (agent, file), time);
                 steps.push(Step { agent, place, key, text: None, edits: true });
             }
-            Piece::Result { key, error, hints, bytes, time } => {
-                results.insert(key, (error, hints, bytes, time));
+            Piece::Result { key, outcome } => {
+                results.insert(key, outcome);
             }
         }
     }
@@ -959,8 +979,7 @@ fn cmds(ctx: &Ctx, args: CmdsArgs, scope: &Scope) -> Result<()> {
     let mut stats: HashMap<(&str, Option<&str>), Stats> = HashMap::new();
     for (key, call) in &calls {
         let outcome = results.get(key).copied().unwrap_or_default();
-        let (_, _, bytes, done) = outcome;
-        let error = failed(outcome, call.kit);
+        let (bytes, done, error) = (outcome.bytes, outcome.time, outcome.failed(call.kit));
         let took = done.zip(call.time).map(|(done, time)| done.saturating_sub(time));
         let repeat = repeated.contains(key.as_str());
         for (program, sub) in &call.programs {
@@ -1040,7 +1059,7 @@ fn matched(
     let mut days: HashMap<(&str, &str), Day> = HashMap::new();
     for (key, call) in found {
         let outcome = results.get(key).copied().unwrap_or_default();
-        let (error, done) = (failed(outcome, call.kit), outcome.3);
+        let (error, done) = (outcome.failed(call.kit), outcome.time);
         let day = call.time.get(..10).unwrap_or(&call.time);
         let row = days.entry((day, &call.project)).or_insert_with(|| Day {
             day: day.to_owned(),
