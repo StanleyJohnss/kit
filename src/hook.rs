@@ -18,7 +18,7 @@ use serde_json::{Value, json};
 use crate::Ctx;
 use crate::output::print_json;
 use crate::project::{Project, state_dir};
-use crate::sessions::gaps::Classifier;
+use crate::sessions::gaps::{Classifier, id};
 use crate::shell::{self, Simple, word};
 
 #[derive(clap::Args)]
@@ -60,37 +60,48 @@ const CLASSES: [(&str, Mode); 15] = [
     ("kit-head", Mode::Hint),
 ];
 
-/// The hint classes of `kit sessions gaps`, by its class names, and their kit forms.
+/// The hint classes of `kit sessions gaps`, by their ids there, and their kit forms.
 const HINTS: [(&str, &str, &str); 8] = [
-    ("sed -n A,Bp on Markdown", "docs-range", ""),
+    (id::DOCS_RANGE, "docs-range", ""),
     (
-        "sed -i, perl -i",
+        id::IN_PLACE,
         "in-place",
         "`kit replace FILE --old TEXT --new TEXT` edits all or nothing and needs no Read (multi-line: `--old-file`, `--new-file`, `--pairs F.toml`)",
     ),
-    ("git worktree add|remove", "worktree", ""),
-    ("git -C worktrees/ status", "worktree-status", "`kit task ls` reads every task worktree"),
+    (id::WORKTREE, "worktree", ""),
+    (id::WORKTREE_STATUS, "worktree-status", "`kit task ls` reads every task worktree"),
     (
-        "convert, magick, sips",
+        id::IMAGE,
         "image",
         "`kit img convert|crop|zoom|sheet|info FILE...` does this in kit, no ImageMagick",
     ),
     (
-        "ffmpeg, ffprobe",
+        id::FFMPEG,
         "ffmpeg",
         "`kit film probe MP4`, `kit film look MP4 --at T` and `kit film web MP4 --profile 16x9` cover probes, frames and encodes",
     ),
     (
-        "ssh",
+        id::SSH,
         "ssh",
         "`kit ssh read ALIAS --unit U | --file PATH | --ls PATH | --ps` reads a host, `kit ssh run ALIAS -- PROGRAM ARGS` runs there",
     ),
     (
-        "transcript readers",
+        id::TRANSCRIPTS,
         "transcripts",
         "`kit sessions grep TEXT` and `kit sessions show SESSION` read transcripts without a parser",
     ),
 ];
+
+/// The programs some class needs (the interpreters for `rewrite`): a line that runs none of them
+/// and names no transcript folder falls in no class, and the classifier is not built for it.
+const PROGRAMS: [&str; 26] = [
+    "sleep", "tea", "pkill", "cargo", "uv", "python", "python2", "python3", "pytest", "pnpm",
+    "npm", "node", "nodejs", "bun", "deno", "ruby", "perl", "kit", "sed", "git", "convert",
+    "magick", "sips", "ffmpeg", "ffprobe", "ssh",
+];
+
+/// What a transcript reader's path holds (see the class in gaps).
+const TRANSCRIPT_PATHS: [&str; 3] = [".claude", ".codex/sessions", "opencode.db"];
 
 /// A class a command line falls in, its mode and the kit form.
 #[derive(Serialize)]
@@ -98,6 +109,10 @@ struct Found {
     class: &'static str,
     mode: Mode,
     kit: String,
+    /// The repository a `tea` call names (`--repo`, the endpoint's OWNER/REPO); None for the
+    /// current one.
+    #[serde(skip)]
+    repo: Option<String>,
 }
 
 /// `kit hook --check COMMAND`: the classes and the decision, under the project's `[hook]`.
@@ -108,7 +123,7 @@ pub fn check(ctx: &Ctx, line: &str) -> Result<()> {
             eprintln!("kit: warning: [hook] {name}: no such class");
         }
     }
-    let found = with_modes(classify(line, &Classifier::new()), config);
+    let found = with_modes(classify(line), ctx.project.as_ref());
     let deny = found.iter().any(|found| found.mode == Mode::Deny);
     if ctx.json {
         let decision = if deny {
@@ -142,13 +157,10 @@ fn mode_name(mode: Mode) -> &'static str {
 }
 
 /// The hook itself: reads the JSON on stdin and prints a denial, a hint or nothing. It exits 0
-/// on any error or panic, so the call runs.
+/// on any error or panic, so the call runs; exit 2 would block it.
 pub fn serve() -> ExitCode {
     if std::io::stdin().is_terminal() {
-        eprintln!(
-            "kit hook reads a PreToolUse hook's JSON on stdin; try kit hook --check 'COMMAND'"
-        );
-        return ExitCode::from(2);
+        return ExitCode::SUCCESS;
     }
     let mut input = String::new();
     if std::io::stdin().take(4 << 20).read_to_string(&mut input).is_err() {
@@ -170,12 +182,15 @@ fn answer(input: &str, dir: &Path) -> Option<Value> {
         return None;
     }
     let line = input["tool_input"]["command"].as_str()?;
-    let found = classify(line, &Classifier::new());
+    let found = classify(line);
     if found.is_empty() {
         return None;
     }
     let project = input["cwd"].as_str().and_then(|cwd| Project::find(Path::new(cwd)));
-    let found = with_modes(found, project.as_ref().map(|project| &project.config.hook));
+    let found = with_modes(found, project.as_ref());
+    if found.is_empty() {
+        return None;
+    }
     let state = State::open(dir, input["session_id"].as_str()?, input["agent_id"].as_str())?;
     let denied = found.iter().filter(|found| found.mode == Mode::Deny);
     let reasons = denied.map(|found| found.kit.as_str()).collect::<Vec<_>>();
@@ -205,16 +220,29 @@ fn answer(input: &str, dir: &Path) -> Option<Value> {
     Some(json!({ "hookSpecificOutput": output }))
 }
 
-/// The modes `[hook]` sets, the classes it turns off left out.
-fn with_modes(found: Vec<Found>, config: Option<&HookConfig>) -> Vec<Found> {
+/// The modes the project's `[hook]` sets, the classes it turns off left out, and so is a `tea`
+/// call on a repository other than origin's.
+fn with_modes(found: Vec<Found>, project: Option<&Project>) -> Vec<Found> {
+    let config = project.map(|project| &project.config.hook);
+    let origin = project.and_then(|project| project.slug.as_deref());
     let mut found = found;
     for found in &mut found {
         if let Some(mode) = config.and_then(|config| config.get(found.class)) {
             found.mode = *mode;
         }
     }
-    found.retain(|found| found.mode != Mode::Off);
+    found.retain(|found| {
+        found.mode != Mode::Off && found.repo.as_deref().is_none_or(|repo| origin_is(repo, origin))
+    });
     found
+}
+
+/// Whether tea's `--repo NAME` or `OWNER/REPO` names origin's repository.
+fn origin_is(name: &str, origin: Option<&str>) -> bool {
+    let Some(origin) = origin else { return false };
+    let repo = origin.split_once('/').map_or(origin, |(_, repo)| repo);
+    let name = name.trim_end_matches('/');
+    name.eq_ignore_ascii_case(origin) || !name.contains('/') && name.eq_ignore_ascii_case(repo)
 }
 
 fn hashed(value: impl Hash) -> u64 {
@@ -273,16 +301,26 @@ fn prune(dir: &Path) {
 }
 
 /// The classes of a command line, each once, with their default modes.
-fn classify(line: &str, classifier: &Classifier) -> Vec<Found> {
+fn classify(line: &str) -> Vec<Found> {
     let commands = shell::split(line);
+    let programs = commands.iter().filter_map(|c| shell::program(&c.words));
+    let mut programs = programs.map(|(p, _)| p.rsplit('/').next().unwrap_or_default().to_owned());
+    if !programs.any(|p| PROGRAMS.contains(&p.as_str()))
+        && !TRANSCRIPT_PATHS.iter().any(|path| line.contains(path))
+    {
+        return Vec::new();
+    }
+    let classifier = Classifier::new();
     let mut found: Vec<Found> = Vec::new();
+    // The repository the first tea call names.
+    let mut tea_repo = None;
     let mut add = |class: &'static str, kit: String| {
         if found.iter().all(|found| found.class != class) {
             let mode = CLASSES.iter().find(|(name, _)| *name == class).map_or(Mode::Off, |c| c.1);
-            found.push(Found { class, mode, kit });
+            found.push(Found { class, mode, kit, repo: None });
         }
     };
-    let looped = commands.iter().any(|c| keyword(c, &["while", "until", "for"]));
+    let loops = loops(&commands);
     let mut fed: Option<&str> = None;
     for (at, command) in commands.iter().enumerate() {
         fed = if command.heredoc { Some(&command.body) } else { fed.filter(|_| command.piped) };
@@ -303,16 +341,18 @@ fn classify(line: &str, classifier: &Classifier) -> Vec<Found> {
         let piped = piped.collect::<Vec<_>>();
         let into = |names: &[&str]| piped.iter().any(|p| names.contains(&p.as_str()));
         let classes = classifier.classes(command);
-        let has = |name: &str| classes.contains(&name);
-        if has("sleep") && (looped || seconds(args) > 2.0) {
-            add("sleep", sleep_form(&commands, at, looped));
+        let has = |id: &str| classes.contains(&id);
+        let poll = polling(&commands, &loops, at);
+        if has(id::SLEEP) && (poll.is_some() || seconds(args) > 2.0) {
+            add("sleep", sleep_form(&commands, at, poll));
         }
-        if (has("tea api") || has("tea pulls|pr|issues|issue|comment"))
-            && let Some(kit) = tea(sub.as_deref(), args)
+        if (has(id::TEA_API) || has(id::TEA))
+            && let Some((kit, repo)) = tea(sub.as_deref(), args)
         {
+            tea_repo.get_or_insert(repo);
             add("tea", format!("kit has this Gitea operation: `{kit}`."));
         }
-        if has("pkill") && full(args) {
+        if has(id::PKILL) && full(args) {
             add(
                 "pkill",
                 "`pkill -f` matches its own shell's command line and has killed agents' shells: stop a dev server with `kit dev stop [NAME]`, or what listens on a port with `kit dev stop --port N`.".to_owned(),
@@ -351,7 +391,57 @@ fn classify(line: &str, classifier: &Classifier) -> Vec<Found> {
             }
         }
     }
+    if let Some(tea) = found.iter_mut().find(|found| found.class == "tea") {
+        tea.repo = tea_repo.flatten();
+    }
     found
+}
+
+/// The word that opens a command after `do`, `then`, `else`, `elif` and `{`, with its index.
+fn opener(command: &Simple) -> Option<(usize, &str)> {
+    let lead = |w: &String| matches!(w.as_str(), "do" | "then" | "else" | "elif" | "{");
+    let at = command.words.iter().position(|w| !lead(w))?;
+    Some((at, command.words[at].as_str()))
+}
+
+/// For each command, the index of the `while`, `until` or `for` command of the innermost loop
+/// around it, from that loop's opening to its `done`.
+fn loops(commands: &[Simple]) -> Vec<Option<usize>> {
+    let mut open = Vec::new();
+    let mut around = Vec::new();
+    for (at, command) in commands.iter().enumerate() {
+        around.push(open.last().copied());
+        match opener(command).map(|(_, word)| word) {
+            Some("while" | "until" | "for") => open.push(at),
+            Some("done") => {
+                open.pop();
+            }
+            _ => {}
+        }
+    }
+    around
+}
+
+/// The loop around command `at` that polls, the innermost first: a `while` or `until`, or a
+/// `for` whose body breaks out of it (`break`, `exit`, `return`).
+fn polling(commands: &[Simple], loops: &[Option<usize>], at: usize) -> Option<usize> {
+    let mut start = loops[at];
+    while let Some(loop_at) = start {
+        let polls = match opener(&commands[loop_at]) {
+            Some((_, "for")) => commands.iter().zip(loops).any(|(command, around)| {
+                let program = shell::program(&command.words);
+                *around == Some(loop_at)
+                    && program
+                        .is_some_and(|(p, _)| matches!(p.as_str(), "break" | "exit" | "return"))
+            }),
+            _ => true,
+        };
+        if polls {
+            return Some(loop_at);
+        }
+        start = loops[loop_at];
+    }
+    None
 }
 
 /// A hint's text, with the command's own values where the form takes them.
@@ -392,19 +482,18 @@ fn seconds(args: &[String]) -> f64 {
     args.iter().filter(|arg| !arg.starts_with('-')).map(|arg| one(arg)).sum()
 }
 
-/// Whether a command starts with one of `words`, the shell's keywords.
-fn keyword(command: &Simple, words: &[&str]) -> bool {
-    command.words.first().is_some_and(|first| words.contains(&first.as_str()))
-}
-
-/// The `kit wait` form for a sleep: by the loop's condition, or by what runs after the sleep.
-fn sleep_form(commands: &[Simple], at: usize, looped: bool) -> String {
+/// The `kit wait` form for a sleep: by the condition of the loop it polls in (`poll`), or by
+/// what runs after the sleep.
+fn sleep_form(commands: &[Simple], at: usize, poll: Option<usize>) -> String {
     let lead = "a blind `sleep` costs turns and the harness may block it; wait for the condition:";
-    // The check: the loop's condition with its pipe, or the command after the sleep.
-    let first = if looped {
-        commands.iter().position(|c| keyword(c, &["while", "until"]))
-    } else {
-        Some(at + 1)
+    let looped = poll.is_some();
+    // The check: the loop's condition with its pipe (a `for` loop has none), or the command
+    // after the sleep.
+    let first = match poll {
+        Some(start) => {
+            Some(start).filter(|at| opener(&commands[*at]).is_some_and(|o| o.1 != "for"))
+        }
+        None => Some(at + 1),
     };
     let check = match first.filter(|first| *first < commands.len()) {
         Some(first) => {
@@ -414,8 +503,9 @@ fn sleep_form(commands: &[Simple], at: usize, looped: bool) -> String {
         None => &[],
     };
     let ends_true = check.first().is_none_or(|c| {
-        let negated = c.words.get(1).is_some_and(|w| w == "!");
-        !looped || (c.words.first().is_some_and(|w| w == "until") != negated)
+        let Some((at, word)) = opener(c) else { return true };
+        let negated = c.words.get(at + 1).is_some_and(|w| w == "!");
+        !looped || ((word == "until") != negated)
     });
     let named = check.first().filter(|_| check.len() == 1 || !looped);
     let form = named.and_then(|c| wait_for(&c.words, ends_true)).or_else(|| {
@@ -461,68 +551,167 @@ fn wait_for(words: &[String], ends_true: bool) -> Option<String> {
     let kit = match (program.as_str(), ends_true) {
         ("curl" | "wget", true) => {
             let url = args.iter().find(|w| w.contains("://") || w.starts_with("localhost"))?;
-            format!("kit wait --url {} --timeout 60", word(url))
+            let url = if url.contains("://") { url.clone() } else { format!("http://{url}") };
+            format!("kit wait --url {} --timeout 60", arg(&url))
         }
-        ("grep", true) if plain.len() >= 2 => format!(
-            "kit wait --file {} --contains {} --timeout 60",
-            word(plain[plain.len() - 1]),
-            word(plain[0])
-        ),
-        ("cat" | "tail" | "grep", true) => {
-            format!("kit wait --file {} --quiet 5 --timeout 60", word(plain.last()?))
+        ("grep", true) => {
+            let (pattern, file) = fixed_grep(args)?;
+            format!("kit wait --file {} --contains {} --timeout 60", arg(file), arg(pattern))
+        }
+        ("cat" | "tail", true) => {
+            format!("kit wait --file {} --quiet 5 --timeout 60", arg(plain.last()?))
         }
         ("test" | "[" | "[[", true) if flag("-f") || flag("-e") || flag("-s") => {
             let nonempty = if flag("-s") { " --nonempty" } else { "" };
-            format!("kit wait --file {}{nonempty} --timeout 60", word(plain.first()?))
+            format!("kit wait --file {}{nonempty} --timeout 60", arg(plain.first()?))
         }
-        ("pgrep", false) => format!("kit wait --gone {} --timeout 60", word(plain.last()?)),
+        ("pgrep", false) => format!("kit wait --gone {} --timeout 60", arg(plain.last()?)),
         ("kill", false) if flag("-0") => {
-            format!("kit wait --pid {} --timeout 60", word(plain.last()?))
+            format!("kit wait --pid {} --timeout 60", arg(plain.last()?))
         }
         _ => return None,
     };
     Some(kit)
 }
 
-/// The kit form of a tea call, None for one kit has no operation for (releases, reviews).
-fn tea(sub: Option<&str>, args: &[String]) -> Option<String> {
+/// A word for the shell: one with a `$` expansion or a backtick substitution in double quotes,
+/// so it still expands, any other as `shell::word` writes it.
+fn arg(w: &str) -> String {
+    if !w.contains(['$', '`']) {
+        return word(w);
+    }
+    if w.contains("$(") || w.contains('`') {
+        // A substitution keeps its own quotes inside double quotes.
+        return format!("\"{w}\"");
+    }
+    format!("\"{}\"", w.replace('\\', "\\\\").replace('"', "\\\""))
+}
+
+/// The pattern and the file of a `grep` that looks for fixed text in one file: options only
+/// `-q`, `-s` and `-F` (in a cluster too, or long) and `-e PATTERN`, and a pattern with no
+/// regex character unless `-F`.
+fn fixed_grep(args: &[String]) -> Option<(&str, &str)> {
+    let (mut fixed, mut pattern, mut rest, mut options) = (false, None, Vec::new(), true);
+    let mut words = args.iter();
+    while let Some(w) = words.next() {
+        let w = w.as_str();
+        match w {
+            "--" if options => options = false,
+            "-e" | "--regexp" if options && pattern.is_none() => {
+                pattern = Some(words.next()?.as_str());
+            }
+            "--quiet" | "--silent" if options => {}
+            "--fixed-strings" if options => fixed = true,
+            _ if options && w.starts_with('-') && w.len() > 1 => {
+                let letters = w.strip_prefix('-')?;
+                if !letters.chars().all(|c| matches!(c, 'q' | 's' | 'F')) {
+                    return None;
+                }
+                fixed |= letters.contains('F');
+            }
+            _ => rest.push(w),
+        }
+    }
+    let (pattern, file) = match (pattern, rest.as_slice()) {
+        (Some(pattern), [file]) => (pattern, *file),
+        (None, [pattern, file]) => (*pattern, *file),
+        _ => return None,
+    };
+    let regex = pattern.contains(['.', '[', ']', '*', '^', '$', '\\']);
+    (!pattern.is_empty() && (fixed || !regex)).then_some((pattern, file))
+}
+
+/// The kit form of a tea call and the repository it names (None for the current one); None for
+/// a call kit has no operation for (releases, reviews, labels, another `--login`).
+fn tea(sub: Option<&str>, args: &[String]) -> Option<(String, Option<String>)> {
+    // An option's value, `--repo R` or `--repo=R`.
+    let value = |short: &str, long: &str| {
+        args.iter().enumerate().find_map(|(at, w)| match w.strip_prefix(long) {
+            Some(rest) if rest.starts_with('=') => Some(rest[1..].to_owned()),
+            _ if w == short || w == long => args.get(at + 1).cloned(),
+            _ => None,
+        })
+    };
+    if value("-l", "--login").is_some() {
+        return None;
+    }
+    let repo = value("-r", "--repo");
     let op = args.get(1).map(String::as_str).filter(|w| !w.starts_with('-'));
     let number = |w: &str| w.trim_start_matches('#').parse::<u64>().is_ok();
     let n = args.iter().skip(2).find(|w| number(w)).map_or("N", String::as_str);
+    // The options the call gives besides the repository's; kit has only its own.
+    let options = args.iter().skip(2).filter(|w| w.starts_with('-'));
+    let options = options.map(|w| w.split('=').next().unwrap_or_default());
+    let options = options.filter(|w| !matches!(*w, "-r" | "--repo" | "-o" | "--output"));
+    let options = options.collect::<Vec<_>>();
+    let only = |kit: &[&str]| options.iter().all(|option| kit.contains(option));
+    let title = options.iter().any(|option| matches!(*option, "-t" | "--title"));
     let pr = matches!(sub?, "pulls" | "pr");
     let kit = match (sub?, op) {
-        ("api", _) => return api(&args[1..]),
+        ("api", _) => return api(&args[1..], repo),
         ("comment", _) => format!("kit issue comment {} --body-file F", op.unwrap_or("N")),
         (_, None | Some("ls" | "list")) if pr => "kit pr ls --state open".into(),
         (_, Some(w)) if pr && number(w) => format!("kit pr show {w} --comments"),
-        (_, Some("create" | "c")) if pr => "kit pr open --body-file F --title T".into(),
-        (_, Some("edit" | "e")) if pr => format!("kit pr update {n} --body-file F"),
-        (_, Some("close")) if pr => format!("kit pr close {n}"),
-        (_, Some("merge" | "m")) if pr => format!("kit pr merge {n} --head FULLSHA"),
+        (_, Some("create" | "c"))
+            if pr && only(&["-t", "--title", "-d", "--description", "-b", "--base"]) =>
+        {
+            "kit pr open --body-file F --title T".into()
+        }
+        (_, Some("edit" | "e"))
+            if pr && !options.is_empty() && only(&["-t", "--title", "-d", "--description"]) =>
+        {
+            let what = if options.len() == 1 && title { "--title T" } else { "--body-file F" };
+            format!("kit pr update {n} {what}")
+        }
+        (_, Some("close")) if pr && only(&[]) => format!("kit pr close {n}"),
+        (_, Some("merge" | "m")) if pr && only(&[]) => format!("kit pr merge {n} --head FULLSHA"),
         ("issues" | "issue", None | Some("ls" | "list")) => "kit issue ls".into(),
         ("issues" | "issue", Some(w)) if number(w) => format!("kit issue show {w} --comments"),
-        ("issues" | "issue", Some("create" | "c")) => {
+        ("issues" | "issue", Some("create" | "c"))
+            if only(&["-t", "--title", "-d", "--description"]) =>
+        {
             "kit issue new --title T --body-file F".into()
         }
-        ("issues" | "issue", Some("edit" | "e")) => format!("kit issue edit {n} --body-file F"),
-        ("issues" | "issue", Some("close")) => format!("kit issue close {n}"),
+        ("issues" | "issue", Some("edit" | "e"))
+            if !options.is_empty() && only(&["-d", "--description"]) =>
+        {
+            format!("kit issue edit {n} --body-file F")
+        }
+        ("issues" | "issue", Some("close")) if only(&[]) => format!("kit issue close {n}"),
         _ => return None,
     };
-    Some(kit)
+    Some((kit, repo))
 }
 
-/// The kit form of `tea api`'s endpoint and method, for the pulls and issues kit covers.
-fn api(args: &[String]) -> Option<String> {
+/// The kit form of `tea api`'s endpoint, method and fields, for the pulls and issues kit
+/// covers, and the repository it names (`{owner}/{repo}` is `repo`, tea's `--repo`).
+fn api(args: &[String], repo: Option<String>) -> Option<(String, Option<String>)> {
     let (mut method, mut body, mut path) = (None, false, None);
+    // The body's fields; None when a `--data` holds what the hook cannot read (`@FILE`).
+    let mut fields = Some(Vec::new());
     let mut words = args.iter();
     while let Some(w) = words.next() {
         match w.as_str() {
             "-X" | "--method" => method = words.next().map(|m| m.to_uppercase()),
-            "-f" | "-F" | "-d" | "--field" | "--Field" | "--data" => {
+            "-f" | "-F" | "--field" | "--Field" => {
                 body = true;
-                words.next();
+                let field = words.next().map(|f| f.split_once('=').unwrap_or((f, "")));
+                if let (Some(list), Some((key, value))) = (fields.as_mut(), field) {
+                    list.push((key.to_owned(), value.to_owned()));
+                }
             }
-            "-H" | "--header" | "-o" | "--output" | "-r" | "--repo" | "-l" | "--login" => {
+            "-d" | "--data" => {
+                body = true;
+                let data = words.next().and_then(|d| serde_json::from_str::<Value>(d).ok());
+                let data = data.as_ref().and_then(Value::as_object);
+                fields = fields.zip(data).map(|(mut list, data)| {
+                    for (key, value) in data {
+                        list.push((key.clone(), value.as_str().unwrap_or_default().to_owned()));
+                    }
+                    list
+                });
+            }
+            "-H" | "--header" | "-o" | "--output" | "-r" | "--repo" => {
                 words.next();
             }
             w if w.starts_with("-X") => method = Some(w[2..].to_uppercase()),
@@ -534,23 +723,56 @@ fn api(args: &[String]) -> Option<String> {
     let method = method.unwrap_or_else(|| if body { "POST" } else { "GET" }.into());
     let path = path?.split('?').next()?;
     let parts = path.split('/').filter(|part| !part.is_empty()).collect::<Vec<_>>();
-    let at = parts.iter().position(|part| matches!(*part, "pulls" | "issues"))?;
-    let pr = parts[at] == "pulls";
+    let parts = parts.strip_prefix(&["api", "v1"][..]).unwrap_or(&parts[..]);
+    let ["repos", owner, name, kind @ ("pulls" | "issues"), rest @ ..] = parts else {
+        return None;
+    };
+    let named = if owner.starts_with('{') || name.starts_with('{') {
+        repo
+    } else {
+        Some(format!("{owner}/{name}"))
+    };
+    let pr = *kind == "pulls";
     let noun = if pr { "pr" } else { "issue" };
-    let kit = match (method.as_str(), &parts[at + 1..]) {
+    let number = |w: &str| w.parse::<u64>().is_ok();
+    // Whether the body sets only `kit`'s fields; an unread `--data` counts as kit's.
+    let only = |kit: &[&str]| {
+        fields.as_ref().is_none_or(|list| list.iter().all(|(key, _)| kit.contains(&key.as_str())))
+    };
+    let state = fields.iter().flatten().find(|(key, _)| key == "state");
+    let state = state.map(|(_, value)| value.as_str());
+    let (edit, edits): (_, &[&str]) =
+        if pr { ("pr update", &["body", "title", "base"]) } else { ("issue edit", &["body"]) };
+    let kit = match (method.as_str(), rest) {
         ("GET", []) => format!("kit {noun} ls"),
-        ("POST", []) if pr => "kit pr open --body-file F --title T".into(),
-        ("POST", []) => "kit issue new --title T --body-file F".into(),
-        ("GET", [n]) => format!("kit {noun} show {n}"),
-        ("PATCH", [n]) if pr => format!("kit pr update {n} --body-file F` or `kit pr close {n}"),
-        ("PATCH", [n]) => format!("kit issue edit {n} --body-file F` or `kit issue close {n}"),
-        ("GET", [n, "comments"]) => format!("kit {noun} show {n} --comments"),
-        ("POST", [n, "comments"]) => format!("kit {noun} comment {n} --body-file F"),
-        ("PATCH", ["comments", id]) => format!("kit issue comment N --edit {id} --body-file F"),
-        ("POST", [n, "merge"]) if pr => format!("kit pr merge {n} --head FULLSHA"),
+        ("POST", []) if pr && only(&["title", "body", "base", "head"]) => {
+            "kit pr open --body-file F --title T".into()
+        }
+        ("POST", []) if !pr && only(&["title", "body"]) => {
+            "kit issue new --title T --body-file F".into()
+        }
+        ("GET", [n]) if number(n) => format!("kit {noun} show {n}"),
+        ("PATCH", [n]) if number(n) && fields.is_none() => {
+            format!("kit {edit} {n} --body-file F` or `kit {noun} close {n}")
+        }
+        ("PATCH", [n]) if number(n) && state == Some("closed") && only(&["state"]) => {
+            format!("kit {noun} close {n}")
+        }
+        ("PATCH", [n]) if number(n) && state.is_none() && !only(&[]) && only(edits) => {
+            let what = if only(&["title"]) { "--title T" } else { "--body-file F" };
+            format!("kit {edit} {n} {what}")
+        }
+        ("GET", [n, "comments"]) if number(n) => format!("kit {noun} show {n} --comments"),
+        ("POST", [n, "comments"]) if number(n) && only(&["body"]) => {
+            format!("kit {noun} comment {n} --body-file F")
+        }
+        ("PATCH", ["comments", id]) if number(id) && only(&["body"]) => {
+            format!("kit issue comment N --edit {id} --body-file F")
+        }
+        ("POST", [n, "merge"]) if pr && number(n) => format!("kit pr merge {n} --head FULLSHA"),
         _ => return None,
     };
-    Some(kit)
+    Some((kit, named))
 }
 
 /// Whether `pkill` matches full command lines: `-f`, in a cluster too, or `--full`.
@@ -623,7 +845,7 @@ mod tests {
     use super::*;
 
     fn mode(line: &str) -> Option<(&'static str, Mode)> {
-        let found = classify(line, &Classifier::new());
+        let found = classify(line);
         found.first().map(|found| (found.class, found.mode))
     }
 
@@ -649,6 +871,11 @@ mod tests {
         for line in ["sleep 2", "tea releases ls", "tea api repos/o/r/releases", "pkill vite"] {
             assert_eq!(mode(line), None, "{line}");
         }
+        // Every class of gaps the hook keys on keeps its id there.
+        let ids = [id::SLEEP, id::TEA_API, id::TEA, id::PKILL];
+        for id in ids.into_iter().chain(HINTS.map(|(id, ..)| id)) {
+            assert!(crate::sessions::gaps::has_id(id), "{id}");
+        }
     }
 
     #[test]
@@ -667,8 +894,10 @@ mod tests {
 
     #[test]
     fn unreadable_input_passes() {
-        let dir = std::env::temp_dir();
+        // A directory of its own: making the state prunes old files in it.
+        let dir = std::env::temp_dir().join(format!("kit-hook-input-{}", std::process::id()));
         assert_eq!(answer("not json", &dir), None);
         assert_eq!(answer(r#"{"tool_name":"Bash","tool_input":{}}"#, &dir), None);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

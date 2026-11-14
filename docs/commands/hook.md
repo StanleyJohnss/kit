@@ -8,10 +8,13 @@ registers it; kit changes no settings file.
 
 - **`kit hook`** reads one PreToolUse input (`session_id`, `agent_id` in a subagent, `cwd`,
   `tool_name`, `tool_input.command`). Any other event or tool, a command in no class, input it
-  cannot read, any error and a panic print nothing and exit 0, so the call runs. A bad
-  argument exits 1, not 2: exit 2 from a PreToolUse hook blocks the call. It reads no
-  transcript and uses no network; the classifier compiles in a few milliseconds, and a call
-  that falls in a class reads `kit.toml` from `cwd` (Project::find, two git calls).
+  cannot read, any error and a panic print nothing and exit 0, so the call runs; so does a
+  terminal on stdin. A bad argument exits 1, not 2: exit 2 from a PreToolUse hook blocks the
+  call. It reads no transcript and uses no network. A line that runs none of the programs the
+  classes need (`sleep`, `tea`, `pkill`, the builds, the interpreters, `kit`, `sed`, `git`,
+  `ssh`, the image and video tools) and names no transcript folder gets no answer before the
+  classifier is built; the classifier compiles in a few milliseconds, and a call that falls in
+  a class reads `kit.toml` from `cwd` (Project::find, two git calls).
 - It prints at most one JSON object and never `"allow"`, so the decisions of other hooks on
   the same event, such as `bash-guard.py` on the Mac, stand:
   - a denial: `{"hookSpecificOutput": {"hookEventName": "PreToolUse",
@@ -38,16 +41,25 @@ registers it; kit changes no settings file.
 
 Denied by default, where the kit form saves turns or prevents a wrong result:
 
-- `sleep`: `sleep` over 2 seconds (any unreadable duration counts as long), and any
-  `until`, `while` or `for` loop with a `sleep`. The reason names the `kit wait` mode for the
-  check: `--url URL` for `curl` or `wget`, `--file F --contains TEXT` for `grep TEXT F`,
-  `--file F` (`--nonempty` for `-s`) for `test -f F` or `[ ! -f F ]` in `while`, `--gone RE`
-  for `while pgrep -f RE`, `--pid N` for `while kill -0 N`, else `--until -- sh -c 'CHECK'` with
-  the loop's condition and its pipe; a sleep with no check lists the modes.
+- `sleep`: `sleep` over 2 seconds (any unreadable duration counts as long), and any `sleep`
+  inside a loop that polls: an `until` or `while` loop, or a `for` loop whose body breaks out
+  (`break`, `exit`, `return`). A short sleep elsewhere on the line, after a `for` loop or in
+  one that only iterates, passes. The reason names the `kit wait` mode for the check:
+  `--url URL` for `curl` or `wget` (`http://` added to a bare `localhost:PORT`),
+  `--file F --contains TEXT` for `grep TEXT F` with fixed text (options only `-q`, `-s`, `-F`
+  and `-e TEXT`, and no regex character without `-F`), `--file F` (`--nonempty` for `-s`) for
+  `test -f F` or `[ ! -f F ]` in `while`, `--gone RE` for `while pgrep -f RE`, `--pid N` for
+  `while kill -0 N`, else `--until -- sh -c 'CHECK'` with the loop's condition and its pipe; a
+  sleep with no check lists the modes. A word with `$` or a backtick stays in double quotes,
+  so `--pid "$PID"` still expands.
 - `tea`: `tea api` on the pulls and issues endpoints kit covers (list, show, open, comment,
   edit, close, merge; the method from `-X` or a body flag) and `tea pulls|pr|issues|issue`
-  `ls`, `N`, `create`, `edit`, `close`, `merge`, `tea comment`. Releases, reviews, checkout
-  and the rest pass.
+  `ls`, `N`, `create`, `edit`, `close`, `merge`, `tea comment`, on origin's repository: a
+  `--repo` or an endpoint's OWNER/REPO that names another (`{owner}/{repo}` takes `--repo`)
+  and any `--login` pass. Only what kit does is denied: a body, a PR title or base, closing;
+  labels, assignees, milestones, an issue's title, `state=open` and other fields or options
+  pass, and so do ids that are not numbers (`issues/search`). A `--data @FILE` the hook
+  cannot read counts as an edit. Releases, reviews, checkout and the rest pass.
 - `pkill`: `pkill -f` and `--full`, which match the agent's own shell: `kit dev stop [NAME]` or
   `kit dev stop --port N`. A plain `pkill NAME` passes.
 - `piped-build`: `cargo build|test|clippy`, `uv run pytest`, `python -m pytest|unittest`,
