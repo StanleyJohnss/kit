@@ -296,6 +296,61 @@ fn unchanged(change: &Change, content: bool) -> bool {
     same && (!content || read(&change.path).is_ok_and(|(data, _)| hash(&data) == change.hash))
 }
 
+/// The words after `kit replace` of a call with its texts as positional words, which clap
+/// refused, rewritten with --old and --new: `FILE OLD NEW` when only the first word names an
+/// existing file or folder, `OLD NEW PATH...` when only the words after the first two do or
+/// are globs. A usage error that gives the two commands it may mean when neither fits; None
+/// when the call uses a text flag, `--`, or has fewer than three positional words, so clap's
+/// error stands. `command` is replace's, which tells a flag's value from a positional word.
+pub fn positional(command: &clap::Command, tail: &[String]) -> Option<Result<Vec<String>>> {
+    const TEXT: [&str; 7] =
+        ["--old", "--old-file", "--new", "--new-file", "--from", "--pairs", "--section"];
+    let text =
+        |word: &String| word == "--" || TEXT.contains(&word.split('=').next().unwrap_or(word));
+    if tail.iter().any(text) {
+        return None;
+    }
+    let plain = crate::plain_words(command, tail);
+    let words = plain.iter().map(|&at| tail[at].as_str()).collect::<Vec<_>>();
+    let flags = tail.iter().enumerate().filter(|(at, _)| !plain.contains(at));
+    let flags = flags.map(|(_, flag)| flag.clone()).collect::<Vec<_>>();
+    let n = words.len();
+    if n < 3 {
+        return None;
+    }
+    // A reading runs only when it is the one possible: its paths are files that exist as
+    // written (no glob, which could match files meant as text), and its texts name no path.
+    // Any other call is refused with both forms, so a guess never writes a file.
+    let file = |word: &&str| {
+        !word.contains(['*', '?', '[']) && fs::metadata(word).is_ok_and(|meta| meta.is_file())
+    };
+    let text = |word: &&str| fs::metadata(word).is_err();
+    let call = |paths: &[&str], old: &str, new: &str| {
+        let mut call = paths.iter().map(|path| path.to_string()).collect::<Vec<_>>();
+        call.extend(["--old".to_owned(), old.to_owned(), "--new".to_owned(), new.to_owned()]);
+        call.extend(flags.iter().cloned());
+        call
+    };
+    let texts_last = call(&words[..n - 2], words[n - 2], words[n - 1]);
+    let texts_first = call(&words[2..], words[0], words[1]);
+    if n == 3 && file(&words[0]) && text(&words[1]) && text(&words[2]) {
+        return Some(Ok(texts_last));
+    }
+    if text(&words[0]) && text(&words[1]) && words[2..].iter().all(file) {
+        return Some(Ok(texts_first));
+    }
+    // No reading is clear: both, for the agent to pick.
+    let shown = |call: &[String]| {
+        let call = call.iter().map(|word| crate::shell::word(word)).collect::<Vec<_>>();
+        format!("kit replace {}", call.join(" "))
+    };
+    Some(Err(usage(format!(
+        "kit replace takes the texts as --old and --new, after the paths: {}, or {}",
+        shown(&texts_last),
+        shown(&texts_first)
+    ))))
+}
+
 #[derive(Serialize)]
 struct Report<'a> {
     files: Vec<&'a Change>,
@@ -1009,6 +1064,29 @@ mod tests {
         let (_, written, failure) = replace(&[target(&a)], &edit(Some(2))).unwrap();
         assert!(failure.is_none() && written == Written::All);
         assert_eq!(fs::read_to_string(&a).unwrap(), "new new\n");
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// An old text with a glob character and a PATH that does not exist is refused, instead of
+    /// read as FILE OLD NEW, which would expand the old text over files and write them.
+    #[test]
+    fn glob_old_text_is_no_file() {
+        let dir = std::env::temp_dir().join(format!("kit-replace-glob-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let (file, notes) = (dir.join("foo1.txt"), dir.join("notes.md"));
+        fs::write(&file, "bar\n").unwrap();
+        let command = clap::Command::new("replace");
+        let old = dir.join("foo*").display().to_string();
+        let tail = [old, "bar".to_owned(), notes.display().to_string()];
+        assert!(positional(&command, &tail).unwrap().is_err());
+        fs::write(&notes, "").unwrap();
+        let call = positional(&command, &tail).unwrap().unwrap();
+        assert_eq!(call[..3], [tail[2].clone(), "--old".to_owned(), tail[0].clone()]);
+        // A glob is never taken as a path: it could match the file meant as text.
+        fs::write(dir.join("a1"), "x\n").unwrap();
+        let glob = |name: &str| dir.join(name).display().to_string();
+        let tail = [glob("src*.rs"), "x".to_owned(), glob("a[0-9]")];
+        assert!(positional(&command, &tail).unwrap().is_err());
         fs::remove_dir_all(&dir).unwrap();
     }
 

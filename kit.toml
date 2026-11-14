@@ -43,6 +43,7 @@ rule = [
   { section = "docs/commands/site.md", paths = ["src/site.rs", "src/site.js", "src/site/**", "src/sronly.js", "src/name.js", "src/origin.rs"] },
   { section = "docs/commands/run.md", paths = ["src/run.rs", "src/capture.rs"] },
   { section = "docs/commands/test.md", paths = ["src/test.rs", "src/test/**"] },
+  { section = "docs/commands/detach.md", paths = ["src/detach.rs", "src/run.rs", "src/test.rs", "src/wait.rs", "src/slots.rs", "src/task.rs"] },
   { section = "docs/commands/sessions.md", paths = ["src/sessions.rs", "src/transcripts.rs", "src/shell.rs"] },
   { section = "docs/commands/sessions-counts.md", paths = ["src/sessions.rs", "src/sessions/**", "src/transcripts.rs", "src/shell.rs", "src/usage.rs"] },
   { section = "docs/commands/sessions-cost.md", paths = ["src/sessions/cost.rs", "src/usage.rs", "src/transcripts.rs"] },

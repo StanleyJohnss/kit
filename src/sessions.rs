@@ -1821,16 +1821,31 @@ fn find(session: &str) -> Result<(transcripts::Source, Vec<transcripts::Source>)
         let found = found.ok_or_else(|| usage(format!("{session}: no such OpenCode session")))?;
         return Ok((found, opencode));
     }
-    if session.contains('/') || session.ends_with(".jsonl") || session.ends_with(".jsonl.zst") {
+    // A subagent as `grep` places it, `9216e145/agent-a8893bec`, unless a file has that path.
+    let placed = session.split_once('/').filter(|(parent, agent)| {
+        !parent.is_empty() && agent.starts_with("agent-") && !agent.contains('/') && !path.exists()
+    });
+    if placed.is_none()
+        && (session.contains('/') || session.ends_with(".jsonl") || session.ends_with(".jsonl.zst"))
+    {
         let source = transcripts::source(Path::new(session));
         return Ok((source.map_err(|error| usage(format!("{session}: {error}")))?, Vec::new()));
     }
+    let (parent, id) = placed.unwrap_or(("", session));
     let sources = transcripts::sources(None)?;
-    let found = sources.iter().filter(|source| session_id(&source.path).starts_with(session));
+    // A subagent's file lies under its session's folder, `<session>/subagents/…`.
+    let under = |source: &&transcripts::Source| {
+        let mut dirs = source.path.ancestors();
+        let subagents = dirs.find(|dir| dir.file_name().is_some_and(|name| name == "subagents"));
+        let folder = subagents.and_then(Path::parent).and_then(Path::file_name);
+        parent.is_empty() || folder.is_some_and(|name| name.to_string_lossy().starts_with(parent))
+    };
+    let found = sources.iter().filter(|source| session_id(&source.path).starts_with(id));
+    let found = found.filter(under);
     let mut found = found.cloned().collect::<Vec<_>>();
     // A whole id wins over the longer ids it starts.
-    if found.iter().any(|source| session_id(&source.path) == session) {
-        found.retain(|source| session_id(&source.path) == session);
+    if found.iter().any(|source| session_id(&source.path) == id) {
+        found.retain(|source| session_id(&source.path) == id);
     }
     if found.len() > 1 {
         let mut paths =
