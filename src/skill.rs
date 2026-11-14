@@ -15,6 +15,7 @@ const CORE: &str = include_str!("skill.md");
 /// The sheets, by the top-level command's name as typed, and `steps` for the grammar of
 /// `kit shot --steps` files.
 const SHEETS: &[(&str, &str)] = &[
+    ("code", include_str!("skill/code.md")),
     ("db", include_str!("skill/db.md")),
     ("deploy", include_str!("skill/deploy.md")),
     ("dev", include_str!("skill/dev.md")),

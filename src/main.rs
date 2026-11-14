@@ -21,6 +21,7 @@ mod body;
 mod browser;
 mod capture;
 mod checks;
+mod code;
 mod css;
 mod db;
 mod deploy;
@@ -183,6 +184,9 @@ enum Command {
     /// Find and print sections of the project's Markdown docs, by the anchors Gitea gives them.
     #[command(subcommand)]
     Docs(docs::Command),
+    /// Print numbered line ranges of source files, at a revision or in another checkout.
+    #[command(subcommand)]
+    Code(code::Command),
     /// Claude Code's PreToolUse hook on Bash: denies or hints manual work kit covers.
     Hook(hook::Args),
     /// Not a command: steps files run through `kit shot URL --steps FILE`.
@@ -440,6 +444,7 @@ fn kit_main() -> ExitCode {
         Command::Replace(args) => replace::run(&ctx, args),
         Command::Sessions(command) => sessions::run(&ctx, command, cli.project.as_deref()),
         Command::Docs(command) => docs::run(&ctx, command),
+        Command::Code(command) => code::run(&ctx, command),
         Command::Hook(args) => hook::check(&ctx, args.check.as_deref().unwrap_or_default()),
         Command::Steps { .. } | Command::ShotSteps { .. } => unreachable!("answered above"),
     });

@@ -24,6 +24,7 @@ mod refs;
 pub(crate) use refs::{anchor_at, heading_ref, titled};
 mod rules;
 mod show;
+pub(crate) use show::quote;
 
 #[derive(clap::Subcommand)]
 pub enum Command {
@@ -451,7 +452,7 @@ impl Docs {
                     };
                     specs.push(format!("{sha}:./{rel}"));
                 }
-                self.blobs(&specs)?
+                Docs::blobs(&self.root, &specs)?
                     .into_iter()
                     .zip(locs)
                     .map(|(blob, loc)| {
@@ -472,11 +473,12 @@ impl Docs {
     }
 
     /// The contents of the blobs `specs` name, None for a missing one, from one
-    /// `git cat-file --batch`; the names go in from a thread, so a large answer never blocks it.
-    fn blobs(&self, specs: &[String]) -> Result<Vec<Option<Vec<u8>>>> {
+    /// `git cat-file --batch` in `root`; the names go in from a thread, so a large answer never
+    /// blocks it. `kit code` reads its revisions with it too.
+    pub(crate) fn blobs(root: &Path, specs: &[String]) -> Result<Vec<Option<Vec<u8>>>> {
         let mut child = Process::new("git")
             .arg("-C")
-            .arg(&self.root)
+            .arg(root)
             .args(["cat-file", "--batch"])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())

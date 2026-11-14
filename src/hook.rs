@@ -42,7 +42,7 @@ pub enum Mode {
 pub type HookConfig = BTreeMap<String, Mode>;
 
 /// The classes and their default modes.
-const CLASSES: [(&str, Mode); 15] = [
+const CLASSES: [(&str, Mode); 16] = [
     ("sleep", Mode::Deny),
     ("tea", Mode::Deny),
     ("pkill", Mode::Deny),
@@ -50,6 +50,7 @@ const CLASSES: [(&str, Mode); 15] = [
     ("piped-kit", Mode::Deny),
     ("rewrite", Mode::Deny),
     ("docs-range", Mode::Hint),
+    ("rev-range", Mode::Hint),
     ("in-place", Mode::Hint),
     ("worktree", Mode::Hint),
     ("worktree-status", Mode::Hint),
@@ -321,6 +322,8 @@ fn classify(line: &str) -> Vec<Found> {
         }
     };
     let loops = loops(&commands);
+    // The `kit code show` refs of the `git show REV:FILE | sed -n` reads on the line.
+    let mut rev_refs: Vec<String> = Vec::new();
     let mut fed: Option<&str> = None;
     for (at, command) in commands.iter().enumerate() {
         fed = if command.heredoc { Some(&command.body) } else { fed.filter(|_| command.piped) };
@@ -390,6 +393,27 @@ fn classify(line: &str) -> Vec<Found> {
                 add(class, hint(class, text, sub.as_deref(), args));
             }
         }
+        let next = commands.get(at + 1).filter(|next| next.piped);
+        if has(id::REV_RANGE)
+            && let Some(lines) = next.and_then(|next| ranges(&next.words))
+        {
+            let refs = lines.and_then(|lines| rev_range(args, &lines));
+            let refs = refs.unwrap_or_else(|| vec!["REV:FILE:A-B".to_owned()]);
+            for found in refs {
+                if !rev_refs.contains(&found) {
+                    rev_refs.push(found);
+                }
+            }
+        }
+    }
+    if !rev_refs.is_empty() {
+        add(
+            "rev-range",
+            format!(
+                "`kit code show {}` prints those lines numbered, several ranges and files in one call (`--at REV` for every REF).",
+                rev_refs.join(" ")
+            ),
+        );
     }
     if let Some(tea) = found.iter_mut().find(|found| found.class == "tea") {
         tea.repo = tea_repo.flatten();
@@ -841,6 +865,71 @@ fn kit_args(args: &[String]) -> Vec<&str> {
     kept
 }
 
+/// The lines a `sed -n` or `head` that reads a pipe prints: None for another command, Some(None)
+/// for a script kit cannot read; `sed -n 'A,Bp;Cp'`, `head -N`, `head -n N`, `--lines=N`.
+fn ranges(words: &[String]) -> Option<Option<Vec<(usize, usize)>>> {
+    let start = shell::program_at(words)?;
+    let (program, _) = shell::program(words)?;
+    let args = &words[start + 1..];
+    let number = |w: &str| w.parse::<usize>().ok().filter(|n| *n > 0);
+    match program.as_str() {
+        "sed" if args.iter().any(|w| w == "-n") => {
+            let scripts = args.iter().filter(|w| *w != "-n").collect::<Vec<_>>();
+            let [script] = scripts[..] else { return Some(None) };
+            let one = |part: &str| {
+                let part = part.trim().strip_suffix('p')?;
+                match part.split_once(',') {
+                    Some((from, to)) => Some((number(from)?, number(to)?)),
+                    None => number(part).map(|line| (line, line)),
+                }
+            };
+            Some(script.split(';').filter(|p| !p.trim().is_empty()).map(one).collect())
+        }
+        "head" => {
+            let count = match args {
+                [] => Some(10),
+                [n] if n.starts_with("--lines=") => number(&n["--lines=".len()..]),
+                [n] if n.starts_with("-n") => number(&n[2..]),
+                [n] => n.strip_prefix('-').and_then(number),
+                [flag, n] if flag == "-n" => number(n),
+                _ => None,
+            };
+            Some(count.map(|n| vec![(1, n)]))
+        }
+        _ => None,
+    }
+}
+
+/// The `kit code show` refs of `git [-C DIR] show REV:FILE` (`args` after `git`) for `lines`:
+/// `REV:DIR/FILE:A-B`; None when the call names no one REV:FILE or a word has a `$`.
+fn rev_range(args: &[String], lines: &[(usize, usize)]) -> Option<Vec<String>> {
+    let mut dir = None;
+    let mut words = args.iter();
+    while let Some(w) = words.next() {
+        match w.as_str() {
+            "-C" => dir = Some(words.next()?.as_str()),
+            "-c" => {
+                words.next();
+            }
+            "show" => break,
+            _ => return None,
+        }
+    }
+    let specs = words.filter(|w| !w.starts_with('-')).collect::<Vec<_>>();
+    let [spec] = specs[..] else { return None };
+    let (rev, file) =
+        spec.split_once(':').filter(|(rev, file)| !rev.is_empty() && !file.is_empty())?;
+    if [rev, file, dir.unwrap_or_default()].iter().any(|w| w.contains(['$', '`'])) {
+        return None;
+    }
+    let file = file.strip_prefix("./").unwrap_or(file);
+    let file = match dir {
+        Some(dir) => format!("{}/{file}", dir.trim_end_matches('/')),
+        None => file.to_owned(),
+    };
+    Some(lines.iter().map(|(from, to)| word(&format!("{rev}:{file}:{from}-{to}"))).collect())
+}
+
 /// Whether a kit command's exit code carries its result.
 fn exit_coded(args: &[&str]) -> bool {
     match (args.first().copied(), args.get(1).copied()) {
@@ -885,7 +974,7 @@ mod tests {
             assert_eq!(mode(line), None, "{line}");
         }
         // Every class of gaps the hook keys on keeps its id there.
-        let ids = [id::SLEEP, id::TEA_API, id::TEA, id::PKILL];
+        let ids = [id::SLEEP, id::TEA_API, id::TEA, id::PKILL, id::REV_RANGE];
         for id in ids.into_iter().chain(HINTS.map(|(id, ..)| id)) {
             assert!(crate::sessions::gaps::has_id(id), "{id}");
         }
