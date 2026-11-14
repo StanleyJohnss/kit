@@ -318,7 +318,9 @@ pub fn positional(command: &clap::Command, tail: &[String]) -> Option<Result<Vec
     if n < 3 {
         return None;
     }
-    let path = |word: &&str| word.contains(['*', '?', '[']) || fs::metadata(word).is_ok();
+    // A glob counts only as a PATH: the first word of OLD NEW PATH may hold one as its text.
+    let exists = |word: &&str| fs::metadata(word).is_ok();
+    let path = |word: &&str| word.contains(['*', '?', '[']) || exists(word);
     let call = |paths: &[&str], old: &str, new: &str| {
         let mut call = paths.iter().map(|path| path.to_string()).collect::<Vec<_>>();
         call.extend(["--old".to_owned(), old.to_owned(), "--new".to_owned(), new.to_owned()]);
@@ -327,10 +329,10 @@ pub fn positional(command: &clap::Command, tail: &[String]) -> Option<Result<Vec
     };
     let texts_last = call(&words[..n - 2], words[n - 2], words[n - 1]);
     let texts_first = call(&words[2..], words[0], words[1]);
-    if n == 3 && path(&words[0]) && !path(&words[2]) {
+    if n == 3 && exists(&words[0]) && !path(&words[2]) {
         return Some(Ok(texts_last));
     }
-    if !path(&words[0]) && !path(&words[1]) && words[2..].iter().all(path) {
+    if !exists(&words[0]) && !exists(&words[1]) && words[2..].iter().all(path) {
         return Some(Ok(texts_first));
     }
     // No reading is clear: both, for the agent to pick.
@@ -1058,6 +1060,24 @@ mod tests {
         let (_, written, failure) = replace(&[target(&a)], &edit(Some(2))).unwrap();
         assert!(failure.is_none() && written == Written::All);
         assert_eq!(fs::read_to_string(&a).unwrap(), "new new\n");
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// An old text with a glob character and a PATH that does not exist is refused, instead of
+    /// read as FILE OLD NEW, which would expand the old text over files and write them.
+    #[test]
+    fn glob_old_text_is_no_file() {
+        let dir = std::env::temp_dir().join(format!("kit-replace-glob-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let (file, notes) = (dir.join("foo1.txt"), dir.join("notes.md"));
+        fs::write(&file, "bar\n").unwrap();
+        let command = clap::Command::new("replace");
+        let old = dir.join("foo*").display().to_string();
+        let tail = [old, "bar".to_owned(), notes.display().to_string()];
+        assert!(positional(&command, &tail).unwrap().is_err());
+        fs::write(&notes, "").unwrap();
+        let call = positional(&command, &tail).unwrap().unwrap();
+        assert_eq!(call[..3], [tail[2].clone(), "--old".to_owned(), tail[0].clone()]);
         fs::remove_dir_all(&dir).unwrap();
     }
 
