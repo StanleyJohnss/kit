@@ -168,7 +168,7 @@ fn python_continued(lines: &[String]) -> Vec<bool> {
 /// the qualifiers.
 static RUST: LazyLock<Regex> = LazyLock::new(|| {
     let qualifiers = r#"(?:(?:default|async|const|unsafe|extern(?:\s+"[^"]*")?)\s+)*"#;
-    let items = r"(?:fn|impl|struct|enum|trait|mod|union|type|static|const|macro_rules!)\b";
+    let items = r"(?:(?:fn|impl|struct|enum|trait|mod|union|type|static|const)\b|macro_rules!)";
     Regex::new(&format!(r"^\s*(?:pub(?:\([^)]*\))?\s+)?{qualifiers}{items}")).expect("valid regex")
 });
 
@@ -190,9 +190,12 @@ const STATEMENTS: [&str; 12] = [
     "await",
 ];
 
+/// The starts of a TS/JS line that continues the line before.
+const LEADS: [&str; 14] = ["|", "&", ".", "?", ":", "+", "-", "*", "/", "%", "=", ">", "^", ","];
+
 /// Rust and TS/JS definitions: from a definition's first line to where its braces close, or
 /// to a `;` before any brace; in TS/JS also to the first line that ends outside every bracket
-/// and continues nothing.
+/// and continues nothing, by its end or the next line's start.
 fn braced(kind: Kind, lines: &[String]) -> Vec<Def> {
     let (code, inside) = stripped(kind, lines);
     let mut found = Vec::new();
@@ -212,14 +215,42 @@ fn braced(kind: Kind, lines: &[String]) -> Vec<Def> {
         while first > 0 {
             let text = lines[first - 1].trim_start();
             let attribute = ["#[", "//", "@", "/*", "*"].iter().any(|lead| text.starts_with(lead));
-            if !attribute {
-                break;
+            if attribute {
+                first -= 1;
+                continue;
             }
-            first -= 1;
+            // The lines of an attribute over several, from `#[cfg(any(` to `))]`.
+            match attribute_head(&code, first - 1) {
+                Some(head) => first = head,
+                None => break,
+            }
         }
         found.push((first + 1, at + 1, last + 1));
     }
     found
+}
+
+/// The first line of the attribute over several lines that ends at `end`: the line from which
+/// the brackets close by `end`, when it starts with `#[`, within 30 lines.
+fn attribute_head(code: &[String], end: usize) -> Option<usize> {
+    if !code[end].trim_end().ends_with(']') {
+        return None;
+    }
+    // The brackets that close from here down to `end`, less those that open.
+    let mut open = 0isize;
+    for at in (end.saturating_sub(30)..=end).rev() {
+        for c in code[at].chars() {
+            match c {
+                '(' | '[' | '{' => open -= 1,
+                ')' | ']' | '}' => open += 1,
+                _ => {}
+            }
+        }
+        if open <= 0 {
+            return (open == 0 && code[at].trim_start().starts_with("#[")).then_some(at);
+        }
+    }
+    None
 }
 
 /// The last line of the definition that starts at `at`, None when no brace or end comes
@@ -248,7 +279,13 @@ fn block_end(kind: Kind, code: &[String], at: usize) -> Option<usize> {
         let continues =
             ["=", ">", ",", "(", "|", "&", "?", ":", "{"].iter().any(|tail| text.ends_with(tail));
         if kind == Kind::Script && depth == 0 && !continues && !text.trim().is_empty() {
-            return Some(end);
+            // A next line that starts with an operator or `.` continues this one: `| B`,
+            // `&& ready`, `.then(next)`.
+            let next =
+                code[end + 1..].iter().map(|line| line.trim_start()).find(|line| !line.is_empty());
+            if !next.is_some_and(|next| LEADS.iter().any(|lead| next.starts_with(lead))) {
+                return Some(end);
+            }
         }
         if !braced && end >= at + 30 {
             return None;
@@ -265,6 +302,8 @@ fn stripped(kind: Kind, lines: &[String]) -> (Vec<String>, Vec<bool>) {
         Code,
         Comment,
         Text(char),
+        /// A Rust raw string, which ends at a quote and this many `#`.
+        Raw(usize),
     }
     let mut state = State::Code;
     let mut code = Vec::with_capacity(lines.len());
@@ -292,11 +331,25 @@ fn stripped(kind: Kind, lines: &[String]) -> (Vec<String>, Vec<bool>) {
                         state = State::Code;
                     }
                 }
+                State::Raw(hashes) => {
+                    let closes = chars[at + 1..].iter().take(hashes).filter(|&&c| c == '#');
+                    if c == '"' && closes.count() == hashes {
+                        kept.push(c);
+                        state = State::Code;
+                        at += hashes;
+                    }
+                }
                 State::Code => match c {
                     '/' if next == Some('/') => break,
                     '/' if next == Some('*') => {
                         state = State::Comment;
                         at += 1;
+                    }
+                    'r' if kind == Kind::Rust && raw(&chars, at).is_some() => {
+                        let hashes = raw(&chars, at).unwrap_or_default();
+                        kept.push('"');
+                        state = State::Raw(hashes);
+                        at += hashes + 1;
                     }
                     '"' | '`' => {
                         kept.push(c);
@@ -327,4 +380,17 @@ fn stripped(kind: Kind, lines: &[String]) -> (Vec<String>, Vec<bool>) {
         code.push(kept);
     }
     (code, inside)
+}
+
+/// The `#` count of the Rust raw string whose `r` is at `at`: `r"`, `r#"` or `br"`, after no
+/// other part of a name.
+fn raw(chars: &[char], at: usize) -> Option<usize> {
+    let name = |at: usize| chars[at].is_alphanumeric() || chars[at] == '_';
+    let after_name = match at {
+        0 => false,
+        1 => name(0) && chars[0] != 'b',
+        _ => name(at - 1) && (chars[at - 1] != 'b' || name(at - 2)),
+    };
+    let hashes = chars[at + 1..].iter().take_while(|&&c| c == '#').count();
+    (!after_name && chars.get(at + 1 + hashes) == Some(&'"')).then_some(hashes)
 }
