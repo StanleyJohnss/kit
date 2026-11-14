@@ -239,9 +239,23 @@ fn remote(
     let script = format!("sh -c {}", shell::quote(&script));
     let null = Stdio::null();
     let answer = ssh::call(&ssh, host, host, &script, null, false, true, timeout, "")?;
-    io::stdout().write_all(&answer.stdout)?;
+    // --field narrows the whole JSON of the other kit here, as print_json does a local one,
+    // whatever it exited with; a failed kit that printed no JSON passes its output on as is.
+    let parsed = match output::has_fields() {
+        true => Some(serde_json::from_slice::<Value>(&answer.stdout)),
+        false => None,
+    };
+    match &parsed {
+        Some(Ok(value)) => print_json(value)?,
+        _ => io::stdout().write_all(&answer.stdout)?,
+    }
     for line in String::from_utf8_lossy(&answer.stderr).lines() {
         eprintln!("{line}");
+    }
+    if answer.code == 0
+        && let Some(Err(error)) = parsed
+    {
+        return Err(error).with_context(|| format!("{host}: kit sessions printed no JSON"));
     }
     match answer.code {
         0 => Ok(()),

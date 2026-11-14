@@ -122,7 +122,7 @@ mod tests {
     use super::{CORE, SHEETS};
 
     /// Flags the text names once for every command.
-    const SHARED: [&str; 6] = ["help", "version", "json", "project", "out", "timeout"];
+    const SHARED: [&str; 7] = ["help", "version", "json", "field", "project", "out", "timeout"];
 
     // Every session that loads the skill reads all of the core, and the sheets of the commands
     // it uses. The caps sit a little above the sizes, so that growth is a choice made here.
