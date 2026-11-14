@@ -17,6 +17,7 @@ use crate::db::DbConfig;
 use crate::deploy::DeployConfig;
 use crate::dev::DevConfig;
 use crate::docs::DocsConfig;
+use crate::hook::HookConfig;
 use crate::output::usage_project;
 use crate::page::PageConfig;
 use crate::shot::ShotConfig;
@@ -51,6 +52,8 @@ pub struct Config {
     pub test: TestConfig,
     #[serde(default)]
     pub slots: SlotsConfig,
+    #[serde(default)]
+    pub hook: HookConfig,
 }
 
 pub struct Project {

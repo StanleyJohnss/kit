@@ -2,21 +2,20 @@
 //! issued one tool call, keyed by tool, program and subcommand and ranked by the units they
 //! spent. A frequent chain is a candidate for one command.
 
-use std::collections::{HashMap, HashSet};
-use std::sync::atomic::Ordering;
+use std::collections::HashMap;
+use std::path::Path;
 
 use anyhow::Result;
 use regex::Regex;
 use serde::Serialize;
 use serde_json::json;
 
-use super::cost::{count, first_copy, label, short, tool, whole};
-use super::{Remote, Scope, Since, command_name, gaps, limit, numbers, pattern, place, seconds};
+use super::cost::{self, count, label, short, whole};
+use super::{Remote, Scope, Since, command_name, gaps, limit, numbers, pattern, place, tally};
 use crate::Ctx;
 use crate::output::print_json;
-use crate::project::home;
-use crate::transcripts::{self, Kind, Role, Source};
-use crate::usage::{self, Agent, Call, Turn};
+use crate::transcripts::{Kind, Role};
+use crate::usage::{Agent, Call};
 use crate::{sessions, shell};
 
 /// The examples a chain keeps, the dearest of different agents.
@@ -114,49 +113,53 @@ struct Example {
 
 pub(super) fn run(ctx: &Ctx, args: Args, scope: &Scope) -> Result<()> {
     let sources = sessions::sources(Some(args.since.start))?;
-    let home = home().map(|home| home.to_string_lossy().into_owned()).unwrap_or_default();
-    let mut agents: Vec<(&Source, Agent)> =
-        transcripts::parallel(&sources, |source, read| match usage::read(source, &home, true) {
-            Ok(agent) => read.push((source, agent)),
-            Err(error) => eprintln!("kit: {}: {error}", source.path.display()),
-        });
-    // A turn copied into several files counts once, in the file `cost` counts it in.
-    agents.sort_by(|a, b| first_copy(&a.1, &b.1));
-    let mut seen = HashSet::new();
+    // The turns `cost` counts, each copy once among all the agents before `--agents` picks
+    // some, so main sessions' and subagents' turns add up to all.
+    let (agents, counts) = cost::counted(&sources, scope, args.since.start, true);
     let (mut turns, mut single, mut units, mut counted) = (0u64, 0u64, 0.0, 0usize);
     let mut programs: HashMap<String, (u64, u64)> = HashMap::new();
     let mut runs: Vec<(usize, Vec<Option<Pending>>)> = Vec::new();
-    for (at, (_, agent)) in agents.iter().enumerate() {
+    for (at, (agent, counts)) in agents.iter().zip(&counts).enumerate() {
         let wanted = match args.agents {
             Agents::All => true,
             Agents::Main => agent.agent.is_none(),
             Agents::Sub => agent.agent.is_some(),
         };
-        if !wanted {
-            continue;
-        }
         let (mut steps, before) = (Vec::with_capacity(agent.turns.len()), turns);
         for (index, turn) in agent.turns.iter().enumerate() {
-            if !kept(&mut seen, agent.kind, turn, scope, args.since.start) {
+            if !counts[index] {
                 steps.push(None);
+                continue;
+            }
+            let split = turn.calls.iter().map(|call| {
+                let commands = call.command.as_deref().map(shell::split);
+                commands.unwrap_or_default()
+            });
+            let split = split.collect::<Vec<_>>();
+            // Every command of every agent's shell calls weighs in its program's subcommand
+            // share, as in `cmds`, so a step's label does not depend on `--agents`.
+            for command in split.iter().flatten() {
+                if let Some((program, sub)) = shell::program(&command.words) {
+                    tally(programs.entry(program).or_default(), sub.is_some());
+                }
+            }
+            if !wanted {
                 continue;
             }
             let spent = turn.units();
             (turns, units) = (turns + 1, units + spent);
-            let [call] = turn.calls.as_slice() else {
+            let ([call], [commands]) = (turn.calls.as_slice(), split.as_slice()) else {
                 steps.push(None);
                 continue;
             };
             single += 1;
-            let (raw, matched) = raw(call, args.matching.as_ref());
-            if let Raw::Shell(program, sub) = &raw {
-                let share = programs.entry(program.clone()).or_default();
-                (share.0, share.1) = (share.0 + 1, share.1 + u64::from(sub.is_some()));
-            }
+            let (raw, matched) = raw(call, commands, args.matching.as_ref());
             steps.push(Some((raw, spent, matched, index)));
         }
-        counted += usize::from(turns > before);
-        runs.push((at, steps));
+        if wanted {
+            counted += usize::from(turns > before);
+            runs.push((at, steps));
+        }
     }
     // The labels, each once: `grep`, `git show`, `Read`.
     let mut labels: Vec<String> = Vec::new();
@@ -197,24 +200,25 @@ pub(super) fn run(ctx: &Ctx, args: Args, scope: &Scope) -> Result<()> {
     }
     let mut ranked: Vec<(Vec<u32>, Chain)> = chains.into_iter().collect();
     ranked.sort_by(|(a_key, a), (b_key, b)| {
-        let names = |key: &[u32]| key.iter().map(|id| &labels[*id as usize]).collect::<Vec<_>>();
+        let name = |id: &u32| &labels[*id as usize];
         (b.units.total_cmp(&a.units))
             .then(b.count.cmp(&a.count))
-            .then_with(|| names(a_key).cmp(&names(b_key)))
+            .then_with(|| a_key.iter().map(name).cmp(b_key.iter().map(name)))
     });
     let (pairs, triples): (Vec<_>, Vec<_>) =
         ranked.into_iter().partition(|(key, _)| key.len() == 2);
     let (pairs, rest_pairs) = limit(pairs, args.limit);
     let (triples, rest_triples) = limit(triples, args.limit);
-    // The entry numbers of the examples printed, from their files read again.
-    let first = |agent: usize, turn: usize| -> (&Source, &Call) {
-        let (source, agent) = &agents[agent];
-        (source, &agent.turns[turn].calls[0])
+    // The entry numbers of the examples printed, from their files read again: each agent's
+    // own, an OpenCode session's path ending in its id.
+    let first = |agent: usize, turn: usize| -> (&Path, &Call) {
+        let agent = &agents[agent];
+        (&agent.path, &agent.turns[turn].calls[0])
     };
     let wanted = pairs.iter().chain(&triples).flat_map(|(_, chain)| &chain.examples);
     let wanted = wanted.map(|&(_, agent, turn)| {
-        let (source, call) = first(agent, turn);
-        (&source.path, Role::Command, &call.id)
+        let (path, call) = first(agent, turn);
+        (path, Role::Command, &call.id)
     });
     let entries = numbers(&sources, wanted);
     let row = |(key, chain): (Vec<u32>, Chain)| Row {
@@ -225,9 +229,9 @@ pub(super) fn run(ctx: &Ctx, args: Args, scope: &Scope) -> Result<()> {
             .examples
             .iter()
             .map(|&(units, at, turn)| {
-                let (source, call) = first(at, turn);
-                let agent = &agents[at].1;
-                let entry = entries.get(&(source.path.clone(), Role::Command, call.id.clone()));
+                let (path, call) = first(at, turn);
+                let agent = &agents[at];
+                let entry = entries.get(&(path.to_owned(), Role::Command, call.id.clone()));
                 Example {
                     session: agent.session.clone(),
                     agent: agent.agent.clone(),
@@ -266,6 +270,9 @@ pub(super) fn run(ctx: &Ctx, args: Args, scope: &Scope) -> Result<()> {
         count(single)
     );
     for (name, rows) in [("pairs", &pairs), ("triples", &triples)] {
+        if rows.is_empty() {
+            continue;
+        }
         println!("{:>14} {:>7}  {name}", "units", "count");
         for row in rows {
             println!("{:>14} {:>7}  {}", short(row.units), count(row.count), row.steps.join(" → "));
@@ -275,36 +282,17 @@ pub(super) fn run(ctx: &Ctx, args: Args, scope: &Scope) -> Result<()> {
         }
     }
     if rest_pairs + rest_triples > 0 {
-        println!("{rest_pairs} more pairs, {rest_triples} more triples: raise --limit");
+        let (pairs, triples) = (count(rest_pairs as u64), count(rest_triples as u64));
+        println!("{pairs} more pairs, {triples} more triples: raise --limit");
     }
     println!("since {}, {}", args.since.value, scope.read(sources.len()));
     Ok(())
 }
 
-/// Whether a turn counts, as `cost` counts it: its first copy, of the scope, since `--since`.
-fn kept<'a>(
-    seen: &mut HashSet<(&'static str, &'a str)>,
-    kind: Kind,
-    turn: &'a Turn,
-    scope: &Scope,
-    since: u64,
-) -> bool {
-    if !seen.insert((tool(kind), turn.key.as_str())) {
-        return false;
-    }
-    if let Some(only) = scope.only() {
-        if only.project != turn.project {
-            return false;
-        }
-        only.found.store(true, Ordering::Relaxed);
-    }
-    seconds(&turn.time).is_some_and(|time| time >= since)
-}
-
-/// A call's step and whether `--match` finds it. A shell call is its main command: the first
-/// with a program that no pipe feeds, so `cd dir && grep x f | head` is `grep`.
-fn raw(call: &Call, matching: Option<&Regex>) -> (Raw, bool) {
-    let commands = call.command.as_deref().map(shell::split).unwrap_or_default();
+/// A call's step and whether `--match` finds it, from its shell commands, none for another
+/// tool. A shell call is its main command: the first with a program that no pipe feeds, so
+/// `cd dir && grep x f | head` is `grep`.
+fn raw(call: &Call, commands: &[shell::Simple], matching: Option<&Regex>) -> (Raw, bool) {
     let mut main = commands.iter().filter(|command| !command.piped);
     let main = main.find_map(|command| Some((command, shell::program(&command.words)?)));
     let Some((command, (program, sub))) = main else {

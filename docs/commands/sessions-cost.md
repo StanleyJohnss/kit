@@ -138,8 +138,9 @@ with the files in the page cache and 9 s without, and 125 MB of memory, in a deb
 of consecutive turns of one agent's file that each issued exactly one tool call: the candidates
 for one command. A step is the call's tool (`Read`, `Edit`, `Agent`), or for a shell call the
 program and subcommand of its main command, the first simple command with a program that no
-pipe feeds (`cd dir && grep x f | head` is `grep`), named by the rule of `cmds`: `git show`
-when two thirds of the program's steps have a subcommand, else `git`. A Codex `exec` call
+pipe feeds (`cd dir && grep x f | head` is `grep`), named by the rule of `cmds` over the same
+commands: `git show` when two thirds of the program's commands in all the shell calls of the
+scope and `--since` have a subcommand, whatever `--agents` takes, else `git`. A Codex `exec` call
 with several commands is its first. A shell call with only `cd`, or an `exec` call whose
 commands kit cannot read, is its tool: `Bash`, `exec`. Pairs and triples are overlapping windows, so three `sed` turns in a
 row are two `sed → sed` pairs and one triple. A turn with no call or several, one outside the
@@ -147,28 +148,30 @@ scope or `--since`, or a copy a resumed file holds of a turn counted elsewhere e
 
 ```
 $ kit sessions chains --all --agents sub --limit 2
-subagents: 72,198 turns in 2,845 agents, 881M units; 66,835 turns (92%) with one call
+subagents: 72,260 turns in 2,848 agents, 882M units; 66,932 turns (92%) with one call
          units   count  pairs
-         75.9M   3,523  grep → sed
+         75.8M   3,529  grep → sed
                         kit sessions show 790fbb6b/agent-a679e277 --entry 53
                         kit sessions show 790fbb6b/agent-af5ca458 --entry 34
-         69.2M   2,808  grep → grep
+         69.4M   2,818  grep → grep
                         kit sessions show 9ded5a63/agent-ababa1d2 --entry 439
                         kit sessions show b092f40a/agent-a3406bcd --entry 260
          units   count  triples
-         43.8M   1,266  grep → sed → grep
+         43.9M   1,271  grep → sed → grep
                         kit sessions show b092f40a/agent-ad828356 --entry 133
                         kit sessions show fc27a39e/agent-abcb8cae --entry 57
-         35.9M   1,123  sed → grep → sed
-                        kit sessions show 790fbb6b/agent-a679e277 --entry 50
-                        kit sessions show 790fbb6b/agent-adca5d6c --entry 30
-4341 more pairs, 15067 more triples: raise --limit
-since 14d, 3274 files read, all projects
+         36.3M   1,040  git show → git show → git show
+                        kit sessions show aeb93afd/agent-a27fa614 --entry 8
+                        kit sessions show aeb93afd/agent-a6cfa513 --entry 14
+4,371 more pairs, 15,113 more triples: raise --limit
+since 14d, 3279 files read, all projects
 ```
 
 A chain's units are the sum of its turns' units, each turn's units counted in every window it
 is part of; rows rank by units, then count. The first line counts the turns and agents
-`--agents` takes. Each row prints the two dearest instances of different agents as the command
+`--agents` takes; a turn copied into several files counts once among all the agents, in the
+file `cost` counts it in, before `--agents` picks, so the main sessions' and the subagents'
+turns add up to all. An empty triples section is left out. Each row prints the two dearest instances of different agents as the command
 that opens the chain's first call: a Claude subagent as `SESSION/agent-ID`, a Codex or
 OpenCode subagent by its own id. `--match` keeps the chains with a step the regular expression
 finds, in a shell step's main command as `cmds --match` reads it (the raw words, then the words
@@ -176,5 +179,5 @@ from the program's on) or in another step's tool name: `--match 'git show \S+:'`
 chains around a `git show REV:FILE`. `--limit` (15) applies to the pairs and to the triples.
 `--json` prints `pairs` and `triples` (`steps`, `count`, `units`, `examples` with `session`,
 `agent`, `entry`, `units` and `show`), `rest_pairs`, `rest_triples`, `turns`, `single` (those
-with one call), `agents`, `units` and `of`. On box `--all --since 14d` takes 4.9 s and 172 MB
+with one call), `agents`, `units` and `of`. On box `--all --since 14d` takes 4.9 s and 175 MB
 in a debug build.

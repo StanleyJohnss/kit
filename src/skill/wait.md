@@ -1,6 +1,7 @@
 # kit wait
 
 - `kit wait --url URL [--status N] | --port P | --file F [--nonempty] [--contains TEXT]... [--match REGEX]... [--quiet S] [--tail N] | --pid N | --gone REGEX | --changed PATH | --ref REF | --until -- PROGRAM ARGS [--host ALIAS]`: instead of `sleep`, `curl` retries and `until grep` loops; the first marker found ends the wait; `--ref origin/NAME` waits for a push, `--until` for a program to exit 0, `--host` waits on a server.
+- `kit wait --run [ID]` waits for a run of `kit test --detach` or `kit run --detach` (without ID, the one that goes on in this worktree, else its last run; several are listed, exit 2), up to `--timeout` 230 by default, and prints what the call prints, a last line `ID exited N after Ss` and the run's exit code. Still running at the timeout: the stages that ended, a `running:` line per stage with its log's last line, the command to wait again, exit 124.
 - `--timeout S` (30 by default) bounds every wait; on a timeout kit exits 1 and names the last thing it saw. Give a long job its own: `--timeout 600`.
 - `--file F` alone waits for the file to exist. With `--contains`/`--match` it waits for a line, and a line already there ends it at once; `--quiet S` ends when F stops changing for S seconds (a job stopped writing its log); `--nonempty` needs a byte (a directory an entry); `--tail N` prints the file's last N lines after the result.
 - `--changed PATH` waits for a change made after the wait starts, not for one already there; for a file that is old now, that is the next write.
@@ -20,6 +21,7 @@ Invocations:
 
 Mistakes:
 
+- `kit test … &` and `until grep -q '^EXIT' F; do sleep 5; done`: start it with `--detach` and wait with `kit wait --run`, each wait under 4 minutes.
 - `sleep 30; cat out.log`, `sleep N && curl …` and `until grep -q …; do sleep 1; done` run into the harness's sleep block or waste turns; use `kit wait --file out.log --contains TEXT` or `--quiet`.
 - A `--contains` marker for success alone hangs to the timeout when the job fails; add the failure text as a second `--contains` or `--match`.
 - `kit wait --file F --status 200`: `--status` goes with `--url`; `--contains`, `--match`, `--quiet`, `--nonempty` and `--tail` go with `--file`. Others exit 2.

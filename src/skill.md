@@ -15,7 +15,7 @@ errors with `2>/dev/null`.
 ## Conventions
 
 - One operation is one command with flags and paths, no shell. It waits inside itself, bounded by `--timeout`, so you need no `sleep`.
-- Output is one line per result (path, width×height, bytes, warnings); `--json` prints the same as JSON. `--field PATH` (repeatable, on every command) prints only those fields as text, a string raw: `kit pr show 128 --field body`, `--field head.sha`, `--field '[].url'`, `--field 'checks[0].name'`; with several, `PATH: value` lines. With several fields or a `[]` a string prints as a JSON string. A path that reaches nothing exits 1 with the keys there, after the command has done its work; a malformed one exits 2. Use it instead of `--json | python3 -c`.
+- Output is one line per result (path, width×height, bytes, warnings); `--json` prints the same as JSON. `--field PATH` (repeatable, on every command) prints only those fields as text, a string raw: `kit pr show 128 --field body`, `--field '[].url'`; several fields print `PATH: value` lines, strings JSON-quoted as after `[]`. A path that reaches nothing exits 1 with the keys there, after the command has done its work; a malformed one exits 2. Use it instead of `--json | python3 -c`.
 - Exit codes: 0 done, 1 a check found problems, 2 bad arguments (an error about the flags ends with `see kit skill CMD`), 3 a missing tool (`kit doctor` says which).
 - Results go to `--out`, else `$CLAUDE_JOB_DIR/tmp/kit/`, else the project's `runtime/kit/` when git ignores `runtime/`, else the system temporary directory. An existing `--out F` is refused with exit 2 and the message names the next free file (`home-2.log`): rerun with that. Only `kit replace`, `kit init` and `kit task sync` write tracked files.
 - The project is found from the current directory, or from `--project DIR|NAME`: a value that is no directory is a project name, a folder of `~/dev` or `~/Documents/Codex`, so `kit --project toolkit task ls` works from anywhere (an unknown name exits 2 with the closest names). Its settings live in `kit.toml` at its root.
@@ -42,7 +42,7 @@ When a command falls a little short, use its hatch instead of a scratch script (
 ## Local runs
 
 - `kit dev start|stop|ls|serve`: the project's dev server on a free port per worktree.
-- `kit wait --url|--port|--file|--pid|--gone|--changed|--ref|--until`: a bounded wait instead of `sleep` and retry loops.
+- `kit wait --url|--port|--file|--pid|--gone|--changed|--ref|--until|--run`: a bounded wait instead of `sleep` and retry loops; `--run` waits for a `--detach` run of `kit test` or `kit run`.
 - `kit port`: a leased free port; `kit slots`: load and the holders of kit's slots.
 - `kit test --changed|--all|--rerun-failed`: the `[test.NAME]` stages a change touches, one line per stage.
 - `kit run -- PROGRAM ARGS...`: a long build or test, its output in a log, head and tail printed.
@@ -64,7 +64,8 @@ When a command falls a little short, use its hatch instead of a scratch script (
 
 - `kit ssh run|read|put|diff ALIAS`: scripts, reads and copies on a host over ssh.
 - `kit deploy [rollback|unlock|list]`: releases on the `[deploy]` host; only the owner deploys.
-- `kit sessions grep|show|cmds|scripts|gaps|cost`: search Claude Code and Codex transcripts and their token usage.
+- `kit sessions grep|show|cmds|scripts|gaps|cost|chains`: Claude Code and Codex transcripts and tokens.
+- `kit hook [--check COMMAND]`: PreToolUse hook on Bash; denies or hints manual work kit covers.
 
 Names agents guess that do not exist: `pr list` and `pr view` (`kit pr ls`, `kit pr show`),
 `issue view` (`kit issue show`), `docs search` (`kit docs find`), `dev list` (`kit dev ls`),

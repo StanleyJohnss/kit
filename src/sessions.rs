@@ -27,7 +27,7 @@ use crate::{Ctx, output, shell, ssh, tools};
 
 mod chains;
 mod cost;
-mod gaps;
+pub(crate) mod gaps;
 
 #[derive(clap::Subcommand)]
 pub enum Command {
@@ -433,7 +433,7 @@ fn sources(since: Option<u64>) -> Result<Vec<transcripts::Source>> {
 /// A shell call's commands, the commands `--match` finds in one, a call that changes files
 /// without the shell, or a call's output.
 enum Piece<'a> {
-    Call { key: String, file: &'a Path, call: Call },
+    Call { key: String, source: &'a transcripts::Source, call: Call },
     Found { key: String, found: Found<'a> },
     Edit { key: String, file: &'a Path, agent: u64, time: Option<u64> },
     Result { key: String, outcome: Outcome },
@@ -621,6 +621,14 @@ struct Example {
 struct Stats {
     command: String,
     count: u64,
+    /// The units of its commands, and the part of them their outputs kept in context.
+    #[serde(serialize_with = "cost::whole")]
+    units: f64,
+    #[serde(serialize_with = "cost::whole")]
+    kept_units: f64,
+    /// Some of its calls' transcripts could not be read for their units.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    unread: bool,
     errors: u64,
     /// Commands of calls that repeat the agent's previous identical call with no file change
     /// between.
@@ -630,6 +638,9 @@ struct Stats {
     #[serde(flatten)]
     times: Times,
 }
+
+/// The `cmds` row of the calls whose commands name no program, such as a lone assignment.
+const NO_PROGRAM: &str = "(no program)";
 
 /// Claude's, Codex's and OpenCode's tools that change files without the shell.
 const EDIT_TOOLS: [&str; 8] =
@@ -885,7 +896,7 @@ fn lead<'a>(pieces: &[Piece<'a>]) -> HashMap<(u64, &'a Path), (u64, i32)> {
     let mut first: HashMap<(u64, &'a Path), (Option<u64>, i32)> = HashMap::new();
     for piece in pieces {
         let (at, time) = match piece {
-            Piece::Call { file, call, .. } => ((call.agent, *file), call.time),
+            Piece::Call { source, call, .. } => ((call.agent, source.path.as_path()), call.time),
             Piece::Edit { file, agent, time, .. } => ((*agent, *file), *time),
             _ => continue,
         };
@@ -965,7 +976,7 @@ fn cmds(ctx: &Ctx, args: CmdsArgs, scope: &Scope) -> Result<()> {
                     edits: commands.iter().any(edits),
                     kit: kit_bits(&commands),
                 };
-                Some(Piece::Call { key: item.key, file: &source.path, call })
+                Some(Piece::Call { key: item.key, source, call })
             }
             Role::Command
                 if item.tool.as_deref().is_some_and(|tool| EDIT_TOOLS.contains(&tool)) =>
@@ -987,11 +998,14 @@ fn cmds(ctx: &Ctx, args: CmdsArgs, scope: &Scope) -> Result<()> {
     });
     let (mut calls, mut results, mut found) = (HashMap::new(), HashMap::new(), HashMap::new());
     let mut steps = Vec::new();
+    // The transcript each call was kept from, for its units.
+    let mut held: HashMap<String, &transcripts::Source> = HashMap::new();
     let mut clocks = lead(&pieces);
     for piece in pieces {
         match piece {
-            Piece::Call { key, file, call } => {
-                let place = order(&mut clocks, (call.agent, file), call.time);
+            Piece::Call { key, source, call } => {
+                let place = order(&mut clocks, (call.agent, &source.path), call.time);
+                held.insert(key.clone(), source);
                 if call.time.is_some() || call.edits {
                     let (agent, text, edits) =
                         (call.agent, call.time.map(|_| call.text), call.edits);
@@ -1020,6 +1034,15 @@ fn cmds(ctx: &Ctx, args: CmdsArgs, scope: &Scope) -> Result<()> {
         return matched(ctx, &sources, &found, &results, args.limit, scope);
     }
     let repeated = repeats(&steps);
+    let home = home().map(|home| home.to_string_lossy().into_owned()).unwrap_or_default();
+    // Only the transcripts that held a counted call are read again for the units.
+    let mut used = held.values().copied().collect::<Vec<_>>();
+    used.sort_by_key(|source| std::ptr::from_ref(*source) as usize);
+    used.dedup_by(|a, b| std::ptr::eq(*a, *b));
+    let spent = crate::usage::spent(&used, &home);
+    spent.warn();
+    // A call whose commands name no program still counts, in a row of its own.
+    let none = vec![(NO_PROGRAM.to_owned(), None)];
     let mut programs: HashMap<&str, (u64, u64)> = HashMap::new();
     let mut stats: HashMap<(&str, Option<&str>), Stats> = HashMap::new();
     for (key, call) in &calls {
@@ -1027,15 +1050,20 @@ fn cmds(ctx: &Ctx, args: CmdsArgs, scope: &Scope) -> Result<()> {
         let (bytes, done, error) = (outcome.bytes, outcome.time, outcome.failed(call.kit));
         let took = done.zip(call.time).map(|(done, time)| done.saturating_sub(time));
         let repeat = repeated.contains(key.as_str());
-        for (program, sub) in &call.programs {
-            let share = programs.entry(program).or_default();
-            share.0 += 1;
-            share.1 += u64::from(sub.is_some());
+        // A call's units are split evenly among its commands.
+        let units = spent.of([key.as_str()], held[key]);
+        let commands = if call.programs.is_empty() { &none } else { &call.programs };
+        let units = (units, 1.0 / commands.len() as f64);
+        for (program, sub) in commands {
+            tally(programs.entry(program).or_default(), sub.is_some());
             let entry = stats.entry((program, sub.as_deref())).or_default();
             entry.count += 1;
             entry.errors += u64::from(error);
             entry.repeats += u64::from(repeat);
             entry.bytes += bytes as u64;
+            entry.units += units.0.total() * units.1;
+            entry.kept_units += units.0.kept * units.1;
+            entry.unread |= units.0.unread;
             entry.times.add(took, 1);
         }
     }
@@ -1048,10 +1076,16 @@ fn cmds(ctx: &Ctx, args: CmdsArgs, scope: &Scope) -> Result<()> {
         row.errors += found.errors;
         row.repeats += found.repeats;
         row.bytes += found.bytes;
+        row.units += found.units;
+        row.kept_units += found.kept_units;
+        row.unread |= found.unread;
         row.times.merge(found.times);
     }
     let mut rows = rows.into_values().collect::<Vec<_>>();
-    rows.sort_by(|a, b| b.count.cmp(&a.count).then_with(|| a.command.cmp(&b.command)));
+    rows.sort_by(|a, b| {
+        let rank = |row: &Stats| (row.units.round() as u64, row.count);
+        rank(b).cmp(&rank(a)).then_with(|| a.command.cmp(&b.command))
+    });
     let total = rows.iter().map(|row| row.count).sum::<u64>();
     let (mut rows, rest) = limit(rows, args.limit);
     rows.iter_mut().for_each(|row| row.times.finish());
@@ -1066,14 +1100,15 @@ fn cmds(ctx: &Ctx, args: CmdsArgs, scope: &Scope) -> Result<()> {
         return Ok(());
     }
     println!(
-        "{:>8} {:>7} {:>7} {:>10} {:>7} {:>7} {:>7}  command",
-        "count", "errors", "repeats", "avg bytes", "time", "median", "p90"
+        "{:>7} {:>8} {:>7} {:>7} {:>10} {:>7} {:>7} {:>7}  command",
+        "units", "count", "errors", "repeats", "avg bytes", "time", "median", "p90"
     );
     for row in &rows {
         let share = |part: u64| part as f64 * 100.0 / row.count as f64;
         let (errors, repeats) = (share(row.errors), share(row.repeats));
         println!(
-            "{:>8} {errors:>6.1}% {repeats:>6.1}% {:>10} {}  {}",
+            "{:>7} {:>8} {errors:>6.1}% {repeats:>6.1}% {:>10} {}  {}",
+            cost::short(row.units) + if row.unread { "?" } else { "" },
             row.count,
             row.bytes / row.count,
             row.times.columns(),
@@ -1181,8 +1216,16 @@ fn newer_copy(copy: (&str, &Path), kept: (&str, &Path)) -> bool {
     (Reverse(copy.0), copy.1) < (Reverse(kept.0), kept.1)
 }
 
+/// Counts a command in its program's share, `(count, with_sub)`: `cmds` and `chains` count
+/// every command of every shell call of the scope and time, whichever agents they print.
+fn tally(share: &mut (u64, u64), sub: bool) {
+    share.0 += 1;
+    share.1 += u64::from(sub);
+}
+
 /// A command's row in `cmds` and its step in `chains`: `git diff` when two thirds of the
-/// program's calls (`count`, `with_sub`) have a subcommand, else `git`.
+/// program's commands (`count`, `with_sub`, as `tally` counts them) have a subcommand, else
+/// `git`.
 fn command_name(program: &str, sub: Option<&str>, (count, with_sub): (u64, u64)) -> String {
     match sub {
         Some(sub) if with_sub * 3 >= count * 2 => format!("{program} {sub}"),
@@ -1239,6 +1282,8 @@ struct Script<'a> {
     name: String,
     path: String,
     runs: u64,
+    /// The keys of the calls that ran it, counted in `runs`.
+    ran: Vec<String>,
     /// The writing call's time and key.
     time: String,
     key: String,
@@ -1372,12 +1417,16 @@ fn script_files(found: Vec<Scratch>) -> Vec<Script> {
     let mut credited = HashSet::new();
     let scripts = files.into_iter().map(|((scope, path), (writer, at))| {
         let file = file_name(path);
-        let runs =
-            if credited.insert((scope, file)) { ran[&(scope, file)].len() as u64 } else { 0 };
+        let ran = if credited.insert((scope, file)) {
+            ran[&(scope, file)].iter().map(|key| (*key).to_owned()).collect()
+        } else {
+            Vec::new()
+        };
         Script {
             name: name(file),
             path: path.to_owned(),
-            runs,
+            runs: ran.len() as u64,
+            ran,
             time: writer.time.clone(),
             key: writer.key.clone(),
             origin: writer.origin.clone(),
@@ -1818,16 +1867,31 @@ fn find(session: &str) -> Result<(transcripts::Source, Vec<transcripts::Source>)
         let found = found.ok_or_else(|| usage(format!("{session}: no such OpenCode session")))?;
         return Ok((found, opencode));
     }
-    if session.contains('/') || session.ends_with(".jsonl") || session.ends_with(".jsonl.zst") {
+    // A subagent as `grep` places it, `9216e145/agent-a8893bec`, unless a file has that path.
+    let placed = session.split_once('/').filter(|(parent, agent)| {
+        !parent.is_empty() && agent.starts_with("agent-") && !agent.contains('/') && !path.exists()
+    });
+    if placed.is_none()
+        && (session.contains('/') || session.ends_with(".jsonl") || session.ends_with(".jsonl.zst"))
+    {
         let source = transcripts::source(Path::new(session));
         return Ok((source.map_err(|error| usage(format!("{session}: {error}")))?, Vec::new()));
     }
+    let (parent, id) = placed.unwrap_or(("", session));
     let sources = transcripts::sources(None)?;
-    let found = sources.iter().filter(|source| session_id(&source.path).starts_with(session));
+    // A subagent's file lies under its session's folder, `<session>/subagents/…`.
+    let under = |source: &&transcripts::Source| {
+        let mut dirs = source.path.ancestors();
+        let subagents = dirs.find(|dir| dir.file_name().is_some_and(|name| name == "subagents"));
+        let folder = subagents.and_then(Path::parent).and_then(Path::file_name);
+        parent.is_empty() || folder.is_some_and(|name| name.to_string_lossy().starts_with(parent))
+    };
+    let found = sources.iter().filter(|source| session_id(&source.path).starts_with(id));
+    let found = found.filter(under);
     let mut found = found.cloned().collect::<Vec<_>>();
     // A whole id wins over the longer ids it starts.
-    if found.iter().any(|source| session_id(&source.path) == session) {
-        found.retain(|source| session_id(&source.path) == session);
+    if found.iter().any(|source| session_id(&source.path) == id) {
+        found.retain(|source| session_id(&source.path) == id);
     }
     if found.len() > 1 {
         let mut paths =

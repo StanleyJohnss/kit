@@ -3,7 +3,6 @@
 //! or day, with the split by main sessions and subagents, largest context, tool calls per turn,
 //! turns that rewrote a cold cache, and the top sessions and agents.
 
-use std::cmp::Reverse;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::Ordering;
 
@@ -17,7 +16,7 @@ use super::{
 use crate::Ctx;
 use crate::output::{cut, print_json};
 use crate::project::home;
-use crate::transcripts::{self, Kind};
+use crate::transcripts::{Kind, Source};
 use crate::usage::{self, Agent, Tokens, Turn};
 
 #[derive(Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
@@ -147,34 +146,16 @@ struct Section {
 
 pub(super) fn run(ctx: &Ctx, args: Args, scope: &Scope) -> Result<()> {
     let sources = sources(Some(args.since.start))?;
-    let home = home().map(|home| home.to_string_lossy().into_owned()).unwrap_or_default();
-    let mut agents =
-        transcripts::parallel(&sources, |source, read| match usage::read(source, &home, false) {
-            Ok(agent) => read.push(agent),
-            Err(error) => eprintln!("kit: {}: {error}", source.path.display()),
-        });
-    // A turn copied into several files counts once, in the file that holds the most turns (a
-    // resumed session's newest), so the result does not depend on the threads.
-    agents.sort_by(first_copy);
-    let mut seen = HashSet::new();
+    let (agents, counts) = counted(&sources, scope, args.since.start, false);
     let mut kept = Vec::new();
-    for agent in &agents {
+    for (agent, counts) in agents.iter().zip(&counts) {
         for (at, turn) in agent.turns.iter().enumerate() {
+            if !counts[at] {
+                continue;
+            }
             let pause = at.checked_sub(1).and_then(|before| {
                 Some(millis(&turn.time)?.saturating_sub(millis(&agent.turns[before].time)?))
             });
-            if !seen.insert((tool(agent.kind), turn.key.as_str())) {
-                continue;
-            }
-            if let Some(only) = scope.only() {
-                if only.project != turn.project {
-                    continue;
-                }
-                only.found.store(true, Ordering::Relaxed);
-            }
-            if seconds(&turn.time).is_none_or(|time| time < args.since.start) {
-                continue;
-            }
             kept.push(Kept { agent, turn, units: turn.units(), first: at == 0, pause });
         }
     }
@@ -202,14 +183,41 @@ pub(super) fn run(ctx: &Ctx, args: Args, scope: &Scope) -> Result<()> {
     Ok(())
 }
 
-/// The order in which agents' files keep the turns they share: the file that holds the most
-/// turns first, then by session and agent.
-pub(super) fn first_copy(a: &Agent, b: &Agent) -> std::cmp::Ordering {
-    (Reverse(a.turns.len()), &a.session, &a.agent).cmp(&(
-        Reverse(b.turns.len()),
-        &b.session,
-        &b.agent,
-    ))
+/// Every source's agents in `usage::read_all`'s order, the shell calls' command lines with
+/// them when `commands` asks, and for each agent whether each of its turns counts: its first
+/// copy among all the agents, of the scope, since `since`. `cost` and `chains` count the same
+/// turns, so a split by agents adds up to the whole.
+pub(super) fn counted(
+    sources: &[Source],
+    scope: &Scope,
+    since: u64,
+    commands: bool,
+) -> (Vec<Agent>, Vec<Vec<bool>>) {
+    let home = home().map(|home| home.to_string_lossy().into_owned()).unwrap_or_default();
+    let (agents, failed) = usage::read_all(&sources.iter().collect::<Vec<_>>(), &home, commands);
+    for (source, error) in failed {
+        eprintln!("kit: {}: {error}", source.path.display());
+    }
+    let mut seen = HashSet::new();
+    let counts = agents
+        .iter()
+        .map(|agent| {
+            let counts = agent.turns.iter().map(|turn| {
+                if !seen.insert((tool(agent.kind), turn.key.as_str())) {
+                    return false;
+                }
+                if let Some(only) = scope.only() {
+                    if only.project != turn.project {
+                        return false;
+                    }
+                    only.found.store(true, Ordering::Relaxed);
+                }
+                seconds(&turn.time).is_some_and(|time| time >= since)
+            });
+            counts.collect()
+        })
+        .collect();
+    (agents, counts)
 }
 
 pub(super) fn tool(kind: Kind) -> &'static str {
@@ -492,12 +500,14 @@ pub(super) fn count(n: u64) -> String {
     out
 }
 
-/// A token count or units, short: `986`, `612K`, `45.6M`, `1,397M`.
+/// A token count or units, short: `986`, `612K`, `45.6M`, `1,397M`. The tier is the one the
+/// rounded number fits, so 999.6 is `1K` and 999,600 is `1.0M`.
 pub(super) fn short(n: f64) -> String {
+    let (thousands, tenths) = ((n / 1_000.0).round(), (n / 100_000.0).round());
     match n {
-        _ if n < 1_000.0 => format!("{n:.0}"),
-        _ if n < 1_000_000.0 => format!("{:.0}K", n / 1_000.0),
-        _ if n < 100_000_000.0 => format!("{:.1}M", n / 1_000_000.0),
+        _ if n.round() < 1_000.0 => format!("{n:.0}"),
+        _ if thousands < 1_000.0 => format!("{thousands:.0}K"),
+        _ if tenths < 1_000.0 => format!("{:.1}M", tenths / 10.0),
         _ => format!("{}M", count((n / 1_000_000.0).round() as u64)),
     }
 }

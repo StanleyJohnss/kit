@@ -3,8 +3,10 @@
 //! calls it issued and the size of what they returned. Like `transcripts`, it only reads.
 
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io;
+use std::path::PathBuf;
+use std::ptr;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -46,7 +48,8 @@ pub struct Call {
     /// The key `transcripts` gives its command item, so `show` finds its entry.
     pub id: String,
     pub tool: String,
-    /// The bytes of its result as the transcript stores it, JSON escapes included; 0 without one.
+    /// The bytes of its result's text, as `transcripts::output` reads it; 0 without one. An
+    /// image in a result counts 0.
     pub output: u64,
     /// A shell call's command line, the commands of a Codex `exec` call one per line: what
     /// `transcripts` marks `shell`. None for other tools.
@@ -65,6 +68,8 @@ pub struct Turn {
     /// Claude's fast mode, which costs twice the price.
     pub fast: bool,
     pub calls: Vec<Call>,
+    /// The first turn after a compaction in its file, whose context starts anew.
+    pub compacted: bool,
 }
 
 /// Dollars per million tokens: input, 5-minute and 1-hour cache writes, cache reads, output.
@@ -132,13 +137,167 @@ impl Turn {
     /// The turn's weighted units: each kind of token at its model's price over an Opus 5.5
     /// input token's, twice that in fast mode, five times for Haiku 5.5 past 100K of context.
     pub fn units(&self) -> f64 {
-        let price = price(&self.model);
         let t = &self.tokens;
         let counts = [t.input, t.write_5m, t.write_1h, t.read, t.output];
-        let dollars: f64 = counts.iter().zip(price.per).map(|(n, per)| *n as f64 * per).sum();
+        counts.iter().zip(self.weights()).map(|(n, weight)| *n as f64 * weight).sum()
+    }
+
+    /// The units of one token of each kind in this turn: input, 5-minute and 1-hour cache
+    /// writes, cache reads, output.
+    fn weights(&self) -> [f64; 5] {
+        let price = price(&self.model);
         let fast = if self.fast { 2.0 } else { 1.0 };
-        let long = if price.of == "claude-haiku-5-5" && t.context() > 100_000 { 5.0 } else { 1.0 };
-        dollars / UNIT * fast * long
+        let long = price.of == "claude-haiku-5-5" && self.tokens.context() > 100_000;
+        let long = if long { 5.0 } else { 1.0 };
+        price.per.map(|per| per / UNIT * fast * long)
+    }
+}
+
+/// What a tool call cost, in units: its share of the turn that issued it, and its output kept
+/// in the agent's context by the turns after that. `unread` marks a sum that misses a call
+/// whose transcript could not be read for its units.
+#[derive(Clone, Copy, Default)]
+pub struct Spent {
+    pub turn: f64,
+    pub kept: f64,
+    pub unread: bool,
+}
+
+impl Spent {
+    pub fn total(&self) -> f64 {
+        self.turn + self.kept
+    }
+
+    pub fn add(&mut self, other: Spent, share: f64) {
+        self.turn += other.turn * share;
+        self.kept += other.kept * share;
+        self.unread |= other.unread;
+    }
+}
+
+/// The tokens an output of so many bytes takes in the context, about four bytes a token.
+const BYTES_PER_TOKEN: f64 = 4.0;
+
+impl Agent {
+    /// Each tool call's units, by call id. A turn's units go to the calls it issued, split
+    /// evenly. A call's output, its bytes over four in tokens, is a cache write in the next turn
+    /// (plain input when that turn wrote no cache, as Codex's turns do) and a cache read in each
+    /// one after it, at those turns' prices, up to the end of the file or the next compaction.
+    pub fn spent(&self) -> Vec<(&str, Spent)> {
+        let turns = &self.turns;
+        let same = |at: usize| turns.get(at).is_some_and(|turn| !turn.compacted);
+        // What a token in the context costs from turn `at` to the end of its stretch.
+        let mut reads = vec![0.0; turns.len() + 1];
+        for at in (0..turns.len()).rev() {
+            let rest = if same(at + 1) { reads[at + 1] } else { 0.0 };
+            reads[at] = turns[at].weights()[3] + rest;
+        }
+        let mut spent = Vec::new();
+        for (at, turn) in turns.iter().enumerate() {
+            if turn.calls.is_empty() {
+                continue;
+            }
+            let share = turn.units() / turn.calls.len() as f64;
+            let kept = if same(at + 1) {
+                let next = &turns[at + 1];
+                let weights = next.weights();
+                let tokens = &next.tokens;
+                let write = match (tokens.write_5m, tokens.write_1h) {
+                    (0, 0) => weights[0],
+                    (minutes, hour) if hour > minutes => weights[2],
+                    _ => weights[1],
+                };
+                write + if same(at + 2) { reads[at + 2] } else { 0.0 }
+            } else {
+                0.0
+            };
+            for call in &turn.calls {
+                let tokens = call.output as f64 / BYTES_PER_TOKEN;
+                spent.push((
+                    call.id.as_str(),
+                    Spent { turn: share, kept: tokens * kept, unread: false },
+                ));
+            }
+        }
+        spent
+    }
+}
+
+/// Every source's turns, read on every core, and the sources that could not be read with the
+/// error. The agents come in one order, the most turns first, then by session and agent, so
+/// that a turn or a call copied into several files counts in the first file that holds it (a
+/// resumed session's newest, which keeps an output in its context longest), whatever the
+/// threads did. The shell calls' command lines come with them when `commands` asks.
+pub fn read_all<'a>(
+    sources: &[&'a Source],
+    home: &str,
+    commands: bool,
+) -> (Vec<Agent>, Vec<(&'a Source, io::Error)>) {
+    let read = transcripts::parallel(sources, |source, read| {
+        read.push((*source, self::read(source, home, commands)));
+    });
+    let (mut agents, mut failed) = (Vec::new(), Vec::new());
+    for (source, result) in read {
+        match result {
+            Ok(agent) => agents.push(agent),
+            Err(error) => failed.push((source, error)),
+        }
+    }
+    agents.sort_by(|a, b| {
+        let (a_turns, b_turns) =
+            (std::cmp::Reverse(a.turns.len()), std::cmp::Reverse(b.turns.len()));
+        (a_turns, &a.session, &a.agent, &a.path).cmp(&(b_turns, &b.session, &b.agent, &b.path))
+    });
+    (agents, failed)
+}
+
+/// The units of the tool calls in some transcripts, by call id, and the transcripts that could
+/// not be read for them.
+pub struct Units<'a> {
+    calls: HashMap<String, Spent>,
+    unread: Vec<&'a Source>,
+}
+
+/// The units of every tool call in the sources, each call counted in the first agent of
+/// `read_all` that holds it.
+pub fn spent<'a>(sources: &[&'a Source], home: &str) -> Units<'a> {
+    let (agents, failed) = read_all(sources, home, false);
+    let mut calls = HashMap::new();
+    for agent in &agents {
+        for (id, spent) in agent.spent() {
+            calls.entry(id.to_owned()).or_insert(spent);
+        }
+    }
+    Units { calls, unread: failed.into_iter().map(|(source, _)| source).collect() }
+}
+
+impl Units<'_> {
+    /// What the calls of these item keys cost, each call once (a Codex patch is part of its
+    /// `exec` call); a key found in `source` without units is marked unread when that
+    /// transcript could not be read.
+    pub fn of<'k>(&self, keys: impl IntoIterator<Item = &'k str>, source: &Source) -> Spent {
+        let mut calls = HashSet::new();
+        let mut sum = Spent::default();
+        for key in keys {
+            let call = transcripts::call_of(key);
+            if !calls.insert(call) {
+                continue;
+            }
+            match self.calls.get(call) {
+                Some(spent) => sum.add(*spent, 1.0),
+                None => sum.unread |= self.unread.iter().any(|unread| ptr::eq(*unread, source)),
+            }
+        }
+        sum
+    }
+
+    /// Warns once when transcripts could not be read for the units, which `sessions` has read
+    /// before and warned about when it failed then.
+    pub fn warn(&self) {
+        if !self.unread.is_empty() {
+            let count = self.unread.len();
+            eprintln!("kit: {count} transcripts could not be read for units; their rows show `?`");
+        }
     }
 }
 
@@ -154,6 +313,9 @@ pub struct Agent {
     pub title: String,
     /// Its turns in file order.
     pub turns: Vec<Turn>,
+    /// Its source's path: an OpenCode session's is the database's joined with the session id,
+    /// so each agent has its own.
+    pub path: PathBuf,
 }
 
 /// One transcript's turns, with the shell calls' command lines when `commands` asks for them;
@@ -165,15 +327,12 @@ pub fn read(source: &Source, home: &str, commands: bool) -> io::Result<Agent> {
         agent: agent_name(source),
         title: String::new(),
         turns: Vec::new(),
+        path: source.path.clone(),
     };
     match source.kind {
-        Kind::Claude => claude(source, home, &mut agent)?,
-        Kind::Codex => codex(source, home, &mut agent)?,
-        Kind::OpenCode => opencode(source, &mut agent),
-    }
-    if !commands {
-        let calls = agent.turns.iter_mut().flat_map(|turn| &mut turn.calls);
-        calls.for_each(|call| call.command = None);
+        Kind::Claude => claude(source, home, commands, &mut agent)?,
+        Kind::Codex => codex(source, home, commands, &mut agent)?,
+        Kind::OpenCode => opencode(source, commands, &mut agent),
     }
     Ok(agent)
 }
@@ -241,11 +400,12 @@ struct Block<'a> {
 /// A Claude file: an assistant message is several lines, one per content block, each with the
 /// usage so far, so a turn takes the largest of each count. Titles come from `ai-title` and
 /// `custom-title` lines, the latest of each, a custom one first.
-fn claude(source: &Source, home: &str, agent: &mut Agent) -> io::Result<()> {
+fn claude(source: &Source, home: &str, commands: bool, agent: &mut Agent) -> io::Result<()> {
     let mut reader = transcripts::lines(&source.path)?;
     let mut turns: HashMap<String, usize> = HashMap::new();
     let mut calls: HashMap<String, (usize, usize)> = HashMap::new();
     let (mut ai_title, mut custom_title, mut prompt) = (None, None, None);
+    let mut compacted = false;
     let mut line = Vec::new();
     while {
         line.clear();
@@ -297,6 +457,7 @@ fn claude(source: &Source, home: &str, agent: &mut Agent) -> io::Result<()> {
                         tokens: Tokens::default(),
                         fast: false,
                         calls: Vec::new(),
+                        compacted: std::mem::take(&mut compacted),
                     });
                     agent.turns.len() - 1
                 });
@@ -314,7 +475,7 @@ fn claude(source: &Source, home: &str, agent: &mut Agent) -> io::Result<()> {
                     {
                         calls.insert(id.clone(), (at, turn.calls.len()));
                         let tool = block.name.unwrap_or_default();
-                        let input = block.input.filter(|_| tool == "Bash");
+                        let input = block.input.filter(|_| commands && tool == "Bash");
                         let command = value(input)["command"].as_str().map(str::to_owned);
                         turn.calls.push(Call { id, tool, output: 0, command });
                     }
@@ -325,6 +486,7 @@ fn claude(source: &Source, home: &str, agent: &mut Agent) -> io::Result<()> {
                 let Some(content) = message.content else { continue };
                 // Injected lines and the summary that continues a compacted session.
                 let typed = parsed.meta != Some(true) && parsed.compact != Some(true);
+                compacted |= parsed.compact == Some(true);
                 if typed && prompt.is_none() {
                     prompt = serde_json::from_str::<String>(content.get()).ok();
                 }
@@ -335,7 +497,7 @@ fn claude(source: &Source, home: &str, agent: &mut Agent) -> io::Result<()> {
                     }
                     let id = block.tool_use_id.filter(|_| block.kind == "tool_result");
                     if let Some(&(turn, call)) = id.and_then(|id| calls.get(&id)) {
-                        let bytes = block.content.map_or(0, |content| content.get().len());
+                        let bytes = transcripts::output(&value(block.content)).len();
                         agent.turns[turn].calls[call].output = bytes as u64;
                     }
                 }
@@ -412,16 +574,21 @@ fn value(raw: Option<&RawValue>) -> Value {
     raw.and_then(|raw| serde_json::from_str(raw.get()).ok()).unwrap_or_default()
 }
 
+/// A raw JSON string's text; empty for anything else.
+fn string(raw: Option<&RawValue>) -> String {
+    raw.and_then(|raw| serde_json::from_str(raw.get()).ok()).unwrap_or_default()
+}
+
 /// A Codex file: each `token_count` event whose running total grew is a turn, with the calls
 /// made since the one before. The model comes from `turn_context`. A session whose
 /// `thread_source` is other than `user` is a subagent, of the session its
 /// `source.subagent.thread_spawn.parent_thread_id` names.
-fn codex(source: &Source, home: &str, agent: &mut Agent) -> io::Result<()> {
+fn codex(source: &Source, home: &str, commands: bool, agent: &mut Agent) -> io::Result<()> {
     let mut reader = transcripts::lines(&source.path)?;
     let (mut model, mut cwd, mut total) = (String::new(), String::new(), None);
     let mut pending: Vec<Call> = Vec::new();
     let mut calls: HashMap<String, (usize, usize)> = HashMap::new();
-    let mut started = false;
+    let (mut started, mut compacted) = (false, false);
     let mut line = Vec::new();
     while {
         line.clear();
@@ -431,6 +598,10 @@ fn codex(source: &Source, home: &str, agent: &mut Agent) -> io::Result<()> {
         let (Some(kind), Some(payload)) = (parsed.kind.as_deref(), parsed.payload) else {
             continue;
         };
+        if kind == "compacted" {
+            compacted = true;
+            continue;
+        }
         if !matches!(kind, "session_meta" | "turn_context" | "response_item" | "event_msg") {
             continue;
         }
@@ -460,17 +631,15 @@ fn codex(source: &Source, home: &str, agent: &mut Agent) -> io::Result<()> {
             }
             ("response_item", Some(call @ ("function_call" | "custom_tool_call"))) => {
                 let tool = payload.name.unwrap_or_default();
-                // The shell calls `transcripts` reads: `exec_command`, an `exec` call's commands.
-                let command = match (call, tool.as_str()) {
-                    ("function_call", "exec_command") => {
-                        let arguments = value(payload.arguments);
-                        let arguments =
-                            serde_json::from_str::<Value>(arguments.as_str().unwrap_or_default());
-                        arguments.ok().and_then(|value| value["cmd"].as_str().map(str::to_owned))
+                // The shell calls `transcripts` marks, read as it reads them: `exec_command`, an
+                // `exec` call's commands.
+                let command = match (commands, call, tool.as_str()) {
+                    (true, "function_call", "exec_command") => {
+                        Some(transcripts::function_call(&string(payload.arguments)))
                     }
-                    ("custom_tool_call", "exec") => transcripts::exec_commands(
-                        value(payload.input).as_str().unwrap_or_default(),
-                    ),
+                    (true, "custom_tool_call", "exec") => {
+                        transcripts::exec_commands(&string(payload.input))
+                    }
                     _ => None,
                 };
                 let id = payload.call_id.unwrap_or_default();
@@ -521,6 +690,7 @@ fn codex(source: &Source, home: &str, agent: &mut Agent) -> io::Result<()> {
                     tokens,
                     fast: false,
                     calls: std::mem::take(&mut pending),
+                    compacted: std::mem::take(&mut compacted),
                 });
             }
             _ => {}
@@ -531,16 +701,18 @@ fn codex(source: &Source, home: &str, agent: &mut Agent) -> io::Result<()> {
 
 /// An OpenCode session: each assistant message with `tokens` is a turn, its `tool` parts its
 /// calls. A child session is a subagent.
-fn opencode(source: &Source, agent: &mut Agent) {
+fn opencode(source: &Source, commands: bool, agent: &mut Agent) {
     let Some(session) = &source.session else { return };
     agent.session = session.root().to_owned();
     agent.agent = (!session.parents.is_empty()).then(|| session.id.clone());
     agent.title = session.title.clone();
+    let mut compacted = false;
     for (id, kind, created, data) in session.messages() {
         let Ok(data) = serde_json::from_slice::<Value>(data) else { continue };
         if kind == "user" && agent.title.is_empty() {
             agent.title = data["text"].as_str().unwrap_or_default().to_owned();
         }
+        compacted |= kind == "compaction";
         let tokens = &data["tokens"];
         if kind != "assistant" || !tokens.is_object() {
             continue;
@@ -548,16 +720,17 @@ fn opencode(source: &Source, agent: &mut Agent) {
         let count = |value: &Value| value.as_u64().unwrap_or_default();
         let model = data["modelID"].as_str().or(data["model"]["modelID"].as_str());
         let millis = data["time"]["created"].as_i64().or(created);
+        // A call's id is the one `transcripts` gives its command.
         let parts = data["content"].as_array().into_iter().flatten().enumerate();
-        let calls = parts.filter(|(_, part)| part["type"] == "tool").map(|(index, part)| {
+        let calls = parts.filter(|(_, part)| part["type"] == "tool").map(|(at, part)| {
             let tool = part["name"].as_str().unwrap_or_default().to_owned();
-            let command = part["state"]["input"]["command"].as_str().filter(|_| tool == "shell");
+            let command = part["state"]["input"]["command"].as_str();
+            let command = command.filter(|_| commands && tool == "shell").map(str::to_owned);
             Call {
-                // The key `transcripts` gives the part.
-                id: format!("{id}:{index}"),
+                id: transcripts::part_key(id, at),
                 tool,
                 output: transcripts::output(&part["state"]["content"]).len() as u64,
-                command: command.map(str::to_owned),
+                command,
             }
         });
         agent.turns.push(Turn {
@@ -574,6 +747,7 @@ fn opencode(source: &Source, agent: &mut Agent) {
             },
             fast: false,
             calls: calls.collect(),
+            compacted: std::mem::take(&mut compacted),
         });
     }
 }
