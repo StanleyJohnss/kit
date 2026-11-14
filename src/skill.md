@@ -48,11 +48,12 @@ When a command falls a little short, use its hatch instead of a scratch script (
 - `kit run -- PROGRAM ARGS...`: a long build or test, its output in a log, head and tail printed.
 - `kit replace PATH... --old TEXT --new TEXT`: all-or-nothing replacement instead of `sed -i`; also `--old-file`/`--new-file`, `--from`/`--until`/`--through` for a span, `--regex`, `--pairs F.toml`, `--section`.
 - `kit docs show|find|toc|for|check`: Markdown doc sections by ref, heading or search.
+- `kit code show REF...`: numbered lines, at a REV too.
 - `kit json SRC [PATH...]`: JSON and TOML values, `--shape`, `--keys-diff A B`.
-- `kit db query --sql SQL`: read-only SQL through psql, locally, in a container or on a host.
-- `kit db scratch start|sql|ls|stop`: a throwaway PostgreSQL in docker per worktree, instead of `docker run postgres` and `pg_isready` loops.
+- `kit db query --sql SQL`: read-only SQL, locally, in a container or on a host.
+- `kit db scratch start|sql|ls|stop`: a throwaway PostgreSQL per worktree, instead of `docker run postgres`.
 - `kit init NAME`: a new project with a Gitea origin.
-- `kit doctor`: the programs, project and output directory kit finds.
+- `kit doctor`: the programs, project and output folder kit finds.
 - `kit skill [NAME]`: this text, or a command's sheet.
 
 ## Gitea and tasks

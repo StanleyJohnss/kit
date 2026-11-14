@@ -147,6 +147,7 @@ pub(crate) mod id {
     pub(crate) const WORKTREE_STATUS: &str = "worktree-status";
     pub(crate) const DOCS_RANGE: &str = "docs-range";
     pub(crate) const TRANSCRIPTS: &str = "transcripts";
+    pub(crate) const REV_RANGE: &str = "rev-range";
 }
 
 /// Whether a class of `CLASSES` has the id.
@@ -164,7 +165,7 @@ const IMG: &str = r"(^|/)kit (img|gallery)( |$)";
 
 /// The #234 rows first, in its order, then the added classes. Commands are counted, scripts as
 /// files (and the inline scripts of a call).
-const CLASSES: [Class; 20] = [
+const CLASSES: [Class; 21] = [
     class("tea api", "kit pr, issue", PR_ISSUE, Some("^tea api"), &[], None).id(id::TEA_API),
     class(
         "tea pulls|pr|issues|issue|comment",
@@ -226,6 +227,15 @@ const CLASSES: [Class; 20] = [
         None,
     )
     .id(id::DOCS_RANGE),
+    class(
+        "git show REV:FILE",
+        "kit code show",
+        r"(^|/)kit code( |$)",
+        Some(r"^git (-[Cc] \S+ )*show( \S+)* [^\s:-][^\s:]*:[^\s:]"),
+        &[],
+        None,
+    )
+    .id(id::REV_RANGE),
     class(
         "transcript readers",
         "kit sessions",
