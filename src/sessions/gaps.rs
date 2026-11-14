@@ -3,19 +3,23 @@
 
 use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::fs;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::Result;
 use regex::{Regex, RegexSet};
 use serde::Serialize;
 use serde_json::json;
 
+use super::cost::short;
 use super::{
     Example, Origin, Remote, Scope, Scratch, Since, agent_name, folded, limit, newer_copy, numbers,
     place, scratch_of, script_files, seconds, session_of, since, sources, wanted,
 };
 use crate::output::{cut, print_json};
+use crate::project::home;
 use crate::transcripts::{self, Role, Source};
+use crate::usage::{self, Spent};
 use crate::{Ctx, shell};
 
 #[derive(clap::Args)]
@@ -551,6 +555,8 @@ struct Newest<'a> {
 #[derive(Default)]
 struct Tally<'a> {
     calls: u64,
+    /// The units of the calls in the window, the writing and running calls of scripts.
+    spent: Spent,
     previous: u64,
     runs: u64,
     projects: HashMap<String, u64>,
@@ -558,18 +564,19 @@ struct Tally<'a> {
 }
 
 impl<'a> Tally<'a> {
-    /// Counts `calls` of a project in the window or the one before; `newest` builds the example
-    /// when this call is the newest so far.
+    /// Counts `calls` of a project in the window or the one before, and their units in the
+    /// window; `newest` builds the example when this call is the newest so far.
     fn add(
         &mut self,
         now: bool,
-        calls: u64,
+        (calls, spent): (u64, Spent),
         project: &str,
         at: (&str, &str),
         newest: impl FnOnce() -> Newest<'a>,
     ) {
         if now {
             self.calls += calls;
+            self.spent.add(spent, 1.0);
             *self.projects.entry(project.to_owned()).or_default() += calls;
         } else {
             self.previous += calls;
@@ -592,6 +599,9 @@ struct Row {
     /// The covering kit command, its calls in the window, and the share of the class in the
     /// calls of both, in percent.
     kit: Option<&'static str>,
+    /// The units of its calls, whole, and the part of them its outputs kept in context.
+    units: u64,
+    kept_units: u64,
     calls: u64,
     kit_calls: Option<u64>,
     share: Option<f64>,
@@ -675,6 +685,15 @@ pub(super) fn run(ctx: &Ctx, args: Args, scope: &Scope) -> Result<()> {
         }
     }
     let scripts = script_files(written);
+    // The units of the calls, from the files the window's calls can be in.
+    let start_time = UNIX_EPOCH + Duration::from_secs(start);
+    let recent = sources.iter().filter(|source| {
+        let modified = fs::metadata(&source.path).and_then(|meta| meta.modified());
+        modified.ok().is_none_or(|modified| modified >= start_time)
+    });
+    let home = home().map(|home| home.to_string_lossy().into_owned()).unwrap_or_default();
+    let spent = usage::spent(&recent.cloned().collect::<Vec<_>>(), &home);
+    let units = |key: &str| spent.get(key).copied().unwrap_or_default();
 
     let mut classes: Vec<Tally> = CLASSES.iter().map(|_| Tally::default()).collect();
     let mut covers = vec![0u64; patterns.set.len()];
@@ -698,11 +717,11 @@ pub(super) fn run(ctx: &Ctx, args: Args, scope: &Scope) -> Result<()> {
             }
             counted[patterns.owner[*found]] = true;
             let tally = &mut classes[patterns.owner[*found]];
-            tally.add(hit.now, *count, &hit.project, at, || make(text));
+            tally.add(hit.now, (*count, units(key)), &hit.project, at, || make(text));
         }
         for ((class, tally), counted) in CLASSES.iter().zip(&mut classes).zip(counted) {
             if !counted && class.content.is_some_and(|bit| hit.inline >> bit & 1 == 1) {
-                tally.add(hit.now, 1, &hit.project, at, || make(&hit.text));
+                tally.add(hit.now, (1, units(key)), &hit.project, at, || make(&hit.text));
                 tally.runs += u64::from(hit.now);
             }
         }
@@ -723,20 +742,23 @@ pub(super) fn run(ctx: &Ctx, args: Args, scope: &Scope) -> Result<()> {
             text: script.path.clone(),
         };
         let at = (script.time.as_str(), script.key.as_str());
+        // A script costs the call that wrote it and the calls that ran it.
+        let mut cost = units(&script.key);
+        script.ran.iter().for_each(|key| cost.add(units(key), 1.0));
         let mut covered = script.content.mask != 0;
         for (class, tally) in CLASSES.iter().zip(&mut classes) {
             let by_name = class.words.iter().any(|word| words.contains(word));
             let by_content = class.content.is_some_and(|bit| script.content.mask >> bit & 1 == 1);
             if by_name || by_content {
                 covered = true;
-                tally.add(now, 1, project, at, make);
+                tally.add(now, (1, cost), project, at, make);
                 tally.runs += if now { script.runs } else { 0 };
             }
         }
         if !covered {
             let id = (script.name.clone(), script.content.main.clone());
             let tally = uncovered.entry(id).or_default();
-            tally.add(now, 1, project, at, make);
+            tally.add(now, (1, cost), project, at, make);
             tally.runs += if now { script.runs } else { 0 };
         }
     }
@@ -762,6 +784,8 @@ pub(super) fn run(ctx: &Ctx, args: Args, scope: &Scope) -> Result<()> {
         Row {
             class: name,
             kit: kit.map(|(kit, _)| kit),
+            units: tally.spent.total().round() as u64,
+            kept_units: tally.spent.kept.round() as u64,
             calls: tally.calls,
             kit_calls: kit.map(|(_, kit)| kit),
             share,
@@ -781,13 +805,16 @@ pub(super) fn run(ctx: &Ctx, args: Args, scope: &Scope) -> Result<()> {
         let scripted = !class.words.is_empty() || class.content.is_some();
         rows.push(build(class.name.to_owned(), Some(kit), scripted, tally));
     }
+    // The most units first, then #234's order.
+    rows.sort_by_key(|row| Reverse(row.units));
     let mut gaps = uncovered
         .into_iter()
         .filter(|(_, tally)| tally.calls > 0)
         .map(|((name, main), tally)| build(format!("{name} ({main})"), None, true, tally))
         .collect::<Vec<_>>();
     gaps.sort_by(|a, b| {
-        (b.calls, b.runs).cmp(&(a.calls, a.runs)).then_with(|| a.class.cmp(&b.class))
+        let rank = |row: &Row| (row.units, row.calls, row.runs);
+        rank(b).cmp(&rank(a)).then_with(|| a.class.cmp(&b.class))
     });
     let total = gaps.iter().map(|row| row.calls).sum::<u64>();
     let (mut gaps, rest) = limit(gaps, args.limit);
@@ -817,13 +844,14 @@ pub(super) fn run(ctx: &Ctx, args: Args, scope: &Scope) -> Result<()> {
         return Ok(());
     }
     println!(
-        "{:>6} {:>6} {:>6} {:>6}  {:<38} {:<22} projects, newest",
-        "calls", "share", "prev", "change", "class", "kit command"
+        "{:>6} {:>6} {:>6} {:>6} {:>6}  {:<38} {:<22} projects, newest",
+        "units", "calls", "share", "prev", "change", "class", "kit command"
     );
     for row in &rows {
         let kit = row.kit.unwrap_or_default();
         println!(
-            "{:>6} {} {:>6} {}  {:<38} {kit:<22} {}",
+            "{:>6} {:>6} {} {:>6} {}  {:<38} {kit:<22} {}",
+            short(row.units as f64),
             row.calls,
             percent(row.share),
             row.previous,
@@ -833,12 +861,13 @@ pub(super) fn run(ctx: &Ctx, args: Args, scope: &Scope) -> Result<()> {
         );
     }
     println!(
-        "{:>6} {:>6} {:>6} {:>6}  uncovered scripts: name (main import or command)",
-        "files", "runs", "prev", "change"
+        "{:>6} {:>6} {:>6} {:>6} {:>6}  uncovered scripts: name (main import or command)",
+        "units", "files", "runs", "prev", "change"
     );
     for row in &gaps {
         println!(
-            "{:>6} {:>6} {:>6} {}  {:<38} {}",
+            "{:>6} {:>6} {:>6} {:>6} {}  {:<38} {}",
+            short(row.units as f64),
             row.calls,
             row.runs.unwrap_or_default(),
             row.previous,

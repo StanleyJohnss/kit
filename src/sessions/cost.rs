@@ -59,7 +59,7 @@ struct Sum {
 }
 
 /// Units in JSON as a whole number.
-fn whole<S: serde::Serializer>(units: &f64, serializer: S) -> Result<S::Ok, S::Error> {
+pub(super) fn whole<S: serde::Serializer>(units: &f64, serializer: S) -> Result<S::Ok, S::Error> {
     serializer.serialize_u64(units.round() as u64)
 }
 
@@ -489,7 +489,7 @@ fn count(n: u64) -> String {
 }
 
 /// A token count or units, short: `986`, `612K`, `45.6M`, `1,397M`.
-fn short(n: f64) -> String {
+pub(super) fn short(n: f64) -> String {
     match n {
         _ if n < 1_000.0 => format!("{n:.0}"),
         _ if n < 1_000_000.0 => format!("{:.0}K", n / 1_000.0),

@@ -62,6 +62,8 @@ pub struct Turn {
     /// Claude's fast mode, which costs twice the price.
     pub fast: bool,
     pub calls: Vec<Call>,
+    /// The first turn after a compaction in its file, whose context starts anew.
+    pub compacted: bool,
 }
 
 /// Dollars per million tokens: input, 5-minute and 1-hour cache writes, cache reads, output.
@@ -129,14 +131,105 @@ impl Turn {
     /// The turn's weighted units: each kind of token at its model's price over an Opus 5.5
     /// input token's, twice that in fast mode, five times for Haiku 5.5 past 100K of context.
     pub fn units(&self) -> f64 {
-        let price = price(&self.model);
         let t = &self.tokens;
         let counts = [t.input, t.write_5m, t.write_1h, t.read, t.output];
-        let dollars: f64 = counts.iter().zip(price.per).map(|(n, per)| *n as f64 * per).sum();
-        let fast = if self.fast { 2.0 } else { 1.0 };
-        let long = if price.of == "claude-haiku-5-5" && t.context() > 100_000 { 5.0 } else { 1.0 };
-        dollars / UNIT * fast * long
+        counts.iter().zip(self.weights()).map(|(n, weight)| *n as f64 * weight).sum()
     }
+
+    /// The units of one token of each kind in this turn: input, 5-minute and 1-hour cache
+    /// writes, cache reads, output.
+    fn weights(&self) -> [f64; 5] {
+        let price = price(&self.model);
+        let fast = if self.fast { 2.0 } else { 1.0 };
+        let long = price.of == "claude-haiku-5-5" && self.tokens.context() > 100_000;
+        let long = if long { 5.0 } else { 1.0 };
+        price.per.map(|per| per / UNIT * fast * long)
+    }
+}
+
+/// What a tool call cost, in units: its share of the turn that issued it, and its output kept
+/// in the agent's context by the turns after that.
+#[derive(Clone, Copy, Default)]
+pub struct Spent {
+    pub turn: f64,
+    pub kept: f64,
+}
+
+impl Spent {
+    pub fn total(&self) -> f64 {
+        self.turn + self.kept
+    }
+
+    pub fn add(&mut self, other: Spent, share: f64) {
+        self.turn += other.turn * share;
+        self.kept += other.kept * share;
+    }
+}
+
+/// The tokens an output of so many bytes takes in the context, about four bytes a token.
+const BYTES_PER_TOKEN: f64 = 4.0;
+
+impl Agent {
+    /// Each tool call's units, by call id. A turn's units go to the calls it issued, split
+    /// evenly. A call's output, its bytes over four in tokens, is a cache write in the next turn
+    /// and a cache read in each one after it, at those turns' prices, up to the end of the file
+    /// or the next compaction.
+    pub fn spent(&self) -> Vec<(&str, Spent)> {
+        let turns = &self.turns;
+        let same = |at: usize| turns.get(at).is_some_and(|turn| !turn.compacted);
+        // What a token in the context costs from turn `at` to the end of its stretch.
+        let mut reads = vec![0.0; turns.len() + 1];
+        for at in (0..turns.len()).rev() {
+            let rest = if same(at + 1) { reads[at + 1] } else { 0.0 };
+            reads[at] = turns[at].weights()[3] + rest;
+        }
+        let mut spent = Vec::new();
+        for (at, turn) in turns.iter().enumerate() {
+            if turn.calls.is_empty() {
+                continue;
+            }
+            let share = turn.units() / turn.calls.len() as f64;
+            let kept = if same(at + 1) {
+                let next = &turns[at + 1];
+                let weights = next.weights();
+                let hour = next.tokens.write_1h > next.tokens.write_5m;
+                let write = if hour { weights[2] } else { weights[1] };
+                write + if same(at + 2) { reads[at + 2] } else { 0.0 }
+            } else {
+                0.0
+            };
+            for call in &turn.calls {
+                let tokens = call.output as f64 / BYTES_PER_TOKEN;
+                spent.push((call.id.as_str(), Spent { turn: share, kept: tokens * kept }));
+            }
+        }
+        spent
+    }
+}
+
+/// The units of every tool call in the sources, by call id. A call copied into several files
+/// counts in the one that holds the most turns, as `sessions cost` counts its turn, since a
+/// resumed session's file keeps the output in its context longer.
+pub fn spent(sources: &[Source], home: &str) -> HashMap<String, Spent> {
+    let mut agents =
+        transcripts::parallel(sources, |source, read| match self::read(source, home) {
+            Ok(agent) => {
+                let spent = agent.spent().into_iter().map(|(id, spent)| (id.to_owned(), spent));
+                let spent = spent.collect::<Vec<_>>();
+                read.push((agent.turns.len(), agent.session, agent.agent, spent));
+            }
+            Err(error) => eprintln!("kit: {}: {error}", source.path.display()),
+        });
+    agents.sort_by(|a, b| {
+        (std::cmp::Reverse(a.0), &a.1, &a.2).cmp(&(std::cmp::Reverse(b.0), &b.1, &b.2))
+    });
+    let mut calls = HashMap::new();
+    for (_, _, _, spent) in agents {
+        for (id, spent) in spent {
+            calls.entry(id).or_insert(spent);
+        }
+    }
+    calls
 }
 
 /// One agent's transcript: a session's own file, a Claude subagent's, a Codex session or an
@@ -236,6 +329,7 @@ fn claude(source: &Source, home: &str, agent: &mut Agent) -> io::Result<()> {
     let mut turns: HashMap<String, usize> = HashMap::new();
     let mut calls: HashMap<String, (usize, usize)> = HashMap::new();
     let (mut ai_title, mut custom_title, mut prompt) = (None, None, None);
+    let mut compacted = false;
     let mut line = Vec::new();
     while {
         line.clear();
@@ -287,6 +381,7 @@ fn claude(source: &Source, home: &str, agent: &mut Agent) -> io::Result<()> {
                         tokens: Tokens::default(),
                         fast: false,
                         calls: Vec::new(),
+                        compacted: std::mem::take(&mut compacted),
                     });
                     agent.turns.len() - 1
                 });
@@ -313,6 +408,7 @@ fn claude(source: &Source, home: &str, agent: &mut Agent) -> io::Result<()> {
                 let Some(content) = message.content else { continue };
                 // Injected lines and the summary that continues a compacted session.
                 let typed = parsed.meta != Some(true) && parsed.compact != Some(true);
+                compacted |= parsed.compact == Some(true);
                 if typed && prompt.is_none() {
                     prompt = serde_json::from_str::<String>(content.get()).ok();
                 }
@@ -404,7 +500,7 @@ fn codex(source: &Source, home: &str, agent: &mut Agent) -> io::Result<()> {
     let (mut model, mut cwd, mut total) = (String::new(), String::new(), None);
     let mut pending: Vec<Call> = Vec::new();
     let mut calls: HashMap<String, (usize, usize)> = HashMap::new();
-    let mut started = false;
+    let (mut started, mut compacted) = (false, false);
     let mut line = Vec::new();
     while {
         line.clear();
@@ -414,6 +510,10 @@ fn codex(source: &Source, home: &str, agent: &mut Agent) -> io::Result<()> {
         let (Some(kind), Some(payload)) = (parsed.kind.as_deref(), parsed.payload) else {
             continue;
         };
+        if kind == "compacted" {
+            compacted = true;
+            continue;
+        }
         if !matches!(kind, "session_meta" | "turn_context" | "response_item" | "event_msg") {
             continue;
         }
@@ -494,6 +594,7 @@ fn codex(source: &Source, home: &str, agent: &mut Agent) -> io::Result<()> {
                     tokens,
                     fast: false,
                     calls: std::mem::take(&mut pending),
+                    compacted: std::mem::take(&mut compacted),
                 });
             }
             _ => {}
@@ -509,11 +610,13 @@ fn opencode(source: &Source, agent: &mut Agent) {
     agent.session = session.root().to_owned();
     agent.agent = (!session.parents.is_empty()).then(|| session.id.clone());
     agent.title = session.title.clone();
+    let mut compacted = false;
     for (id, kind, created, data) in session.messages() {
         let Ok(data) = serde_json::from_slice::<Value>(data) else { continue };
         if kind == "user" && agent.title.is_empty() {
             agent.title = data["text"].as_str().unwrap_or_default().to_owned();
         }
+        compacted |= kind == "compaction";
         let tokens = &data["tokens"];
         if kind != "assistant" || !tokens.is_object() {
             continue;
@@ -521,9 +624,10 @@ fn opencode(source: &Source, agent: &mut Agent) {
         let count = |value: &Value| value.as_u64().unwrap_or_default();
         let model = data["modelID"].as_str().or(data["model"]["modelID"].as_str());
         let millis = data["time"]["created"].as_i64().or(created);
-        let parts = data["content"].as_array().into_iter().flatten();
-        let calls = parts.filter(|part| part["type"] == "tool").map(|part| Call {
-            id: part["id"].as_str().unwrap_or_default().to_owned(),
+        // A call's id is the one `transcripts` gives its command: the message's and its index.
+        let parts = data["content"].as_array().into_iter().flatten().enumerate();
+        let calls = parts.filter(|(_, part)| part["type"] == "tool").map(|(at, part)| Call {
+            id: format!("{id}:{at}"),
             tool: part["name"].as_str().unwrap_or_default().to_owned(),
             output: transcripts::output(&part["state"]["content"]).len() as u64,
         });
@@ -541,6 +645,7 @@ fn opencode(source: &Source, agent: &mut Agent) {
             },
             fast: false,
             calls: calls.collect(),
+            compacted: std::mem::take(&mut compacted),
         });
     }
 }

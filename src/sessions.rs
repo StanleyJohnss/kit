@@ -605,6 +605,11 @@ struct Example {
 struct Stats {
     command: String,
     count: u64,
+    /// The units of its commands, and the part of them their outputs kept in context.
+    #[serde(serialize_with = "cost::whole")]
+    units: f64,
+    #[serde(serialize_with = "cost::whole")]
+    kept_units: f64,
     errors: u64,
     /// Commands of calls that repeat the agent's previous identical call with no file change
     /// between.
@@ -1004,6 +1009,8 @@ fn cmds(ctx: &Ctx, args: CmdsArgs, scope: &Scope) -> Result<()> {
         return matched(ctx, &sources, &found, &results, args.limit, scope);
     }
     let repeated = repeats(&steps);
+    let home = home().map(|home| home.to_string_lossy().into_owned()).unwrap_or_default();
+    let spent = crate::usage::spent(&sources, &home);
     let mut programs: HashMap<&str, (u64, u64)> = HashMap::new();
     let mut stats: HashMap<(&str, Option<&str>), Stats> = HashMap::new();
     for (key, call) in &calls {
@@ -1011,6 +1018,9 @@ fn cmds(ctx: &Ctx, args: CmdsArgs, scope: &Scope) -> Result<()> {
         let (bytes, done, error) = (outcome.bytes, outcome.time, outcome.failed(call.kit));
         let took = done.zip(call.time).map(|(done, time)| done.saturating_sub(time));
         let repeat = repeated.contains(key.as_str());
+        // A call's units are split evenly among its commands.
+        let units = spent.get(key).copied().unwrap_or_default();
+        let units = (units, 1.0 / call.programs.len().max(1) as f64);
         for (program, sub) in &call.programs {
             let share = programs.entry(program).or_default();
             share.0 += 1;
@@ -1020,6 +1030,8 @@ fn cmds(ctx: &Ctx, args: CmdsArgs, scope: &Scope) -> Result<()> {
             entry.errors += u64::from(error);
             entry.repeats += u64::from(repeat);
             entry.bytes += bytes as u64;
+            entry.units += units.0.total() * units.1;
+            entry.kept_units += units.0.kept * units.1;
             entry.times.add(took, 1);
         }
     }
@@ -1036,10 +1048,15 @@ fn cmds(ctx: &Ctx, args: CmdsArgs, scope: &Scope) -> Result<()> {
         row.errors += found.errors;
         row.repeats += found.repeats;
         row.bytes += found.bytes;
+        row.units += found.units;
+        row.kept_units += found.kept_units;
         row.times.merge(found.times);
     }
     let mut rows = rows.into_values().collect::<Vec<_>>();
-    rows.sort_by(|a, b| b.count.cmp(&a.count).then_with(|| a.command.cmp(&b.command)));
+    rows.sort_by(|a, b| {
+        let rank = |row: &Stats| (row.units.round() as u64, row.count);
+        rank(b).cmp(&rank(a)).then_with(|| a.command.cmp(&b.command))
+    });
     let total = rows.iter().map(|row| row.count).sum::<u64>();
     let (mut rows, rest) = limit(rows, args.limit);
     rows.iter_mut().for_each(|row| row.times.finish());
@@ -1054,14 +1071,15 @@ fn cmds(ctx: &Ctx, args: CmdsArgs, scope: &Scope) -> Result<()> {
         return Ok(());
     }
     println!(
-        "{:>8} {:>7} {:>7} {:>10} {:>7} {:>7} {:>7}  command",
-        "count", "errors", "repeats", "avg bytes", "time", "median", "p90"
+        "{:>7} {:>8} {:>7} {:>7} {:>10} {:>7} {:>7} {:>7}  command",
+        "units", "count", "errors", "repeats", "avg bytes", "time", "median", "p90"
     );
     for row in &rows {
         let share = |part: u64| part as f64 * 100.0 / row.count as f64;
         let (errors, repeats) = (share(row.errors), share(row.repeats));
         println!(
-            "{:>8} {errors:>6.1}% {repeats:>6.1}% {:>10} {}  {}",
+            "{:>7} {:>8} {errors:>6.1}% {repeats:>6.1}% {:>10} {}  {}",
+            cost::short(row.units),
             row.count,
             row.bytes / row.count,
             row.times.columns(),
@@ -1218,6 +1236,8 @@ struct Script<'a> {
     name: String,
     path: String,
     runs: u64,
+    /// The keys of the calls that ran it, counted in `runs`.
+    ran: Vec<String>,
     /// The writing call's time and key.
     time: String,
     key: String,
@@ -1351,12 +1371,16 @@ fn script_files(found: Vec<Scratch>) -> Vec<Script> {
     let mut credited = HashSet::new();
     let scripts = files.into_iter().map(|((scope, path), (writer, at))| {
         let file = file_name(path);
-        let runs =
-            if credited.insert((scope, file)) { ran[&(scope, file)].len() as u64 } else { 0 };
+        let ran = if credited.insert((scope, file)) {
+            ran[&(scope, file)].iter().map(|key| (*key).to_owned()).collect()
+        } else {
+            Vec::new()
+        };
         Script {
             name: name(file),
             path: path.to_owned(),
-            runs,
+            runs: ran.len() as u64,
+            ran,
             time: writer.time.clone(),
             key: writer.key.clone(),
             origin: writer.origin.clone(),
