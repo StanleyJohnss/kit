@@ -977,6 +977,14 @@ mod tests {
         for (line, class) in denied {
             assert_eq!(mode(line), Some((class, Mode::Deny)), "{line}");
         }
+        // A loop polling a run started in the background, in a subshell too, gets `kit run`.
+        for line in [
+            "cargo build > /tmp/b.log 2>&1 & while kill -0 $! 2>/dev/null; do sleep 5; done; tail -5 /tmp/b.log",
+            "(cargo build > /tmp/b.log 2>&1) & while kill -0 $! 2>/dev/null; do sleep 5; done; tail -5 /tmp/b.log",
+        ] {
+            let found = classify(line, None);
+            assert!(found[0].kit.contains("kit run --detach"), "{line}: {}", found[0].kit);
+        }
         // What kit does not cover runs.
         for line in ["sleep 2", "tea releases ls", "tea api repos/o/r/releases", "pkill vite"] {
             assert_eq!(mode(line), None, "{line}");

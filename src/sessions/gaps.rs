@@ -56,6 +56,9 @@ struct Class {
     /// The covering kit command, as printed, and the regex of its calls (see `cmds --match`).
     kit: &'static str,
     cover: &'static str,
+    /// The regex of the other kit forms the hook's denial names, which count as a kit form
+    /// after it in `by_class` but not in the share (`kit run` for `sleep`); empty for none.
+    also: &'static str,
     /// The regex of the commands it counts (see `cmds --match`).
     command: Option<&'static str>,
     /// The words of the script names it counts: `edit-1.py` has `edit`.
@@ -124,7 +127,7 @@ const fn class(
     words: &'static [&'static str],
     content: Option<usize>,
 ) -> Class {
-    Class { name, id: "", kit, cover, command, words, content, check: None }
+    Class { name, id: "", kit, cover, also: "", command, words, content, check: None }
 }
 
 impl Class {
@@ -211,7 +214,8 @@ const CLASSES: [Class; 23] = [
         ..class("sed -i, perl -i", "kit replace", REPLACE, Some("^(sed|perl) "), &[], None)
     }
     .id(id::IN_PLACE),
-    class("sleep", "kit wait, dev, test", WAIT, Some("^sleep"), &[], None).id(id::SLEEP),
+    Class { also: RUN, ..class("sleep", "kit wait, dev, test", WAIT, Some("^sleep"), &[], None) }
+        .id(id::SLEEP),
     class("pkill", "kit dev", WAIT, Some("^pkill"), &[], None).id(id::PKILL),
     class("ssh", "kit ssh, deploy", r"(^|/)kit (ssh|deploy)( |$)", Some("^ssh "), &[], None)
         .id(id::SSH),
@@ -823,15 +827,18 @@ fn events<'a>(sources: &[&'a Source], scope: &Scope, start: u64) -> Vec<Event<'a
 /// The hook's events by class of `CLASSES`: denials, kit forms after one, repeats after one, and
 /// hints. An event counts in each class it names, and of two rows of one class (`tea api`,
 /// `tea`) in the one whose commands the call holds. A kit form is a next call the hook did not
-/// deny that the row's kit command pattern matches, for a pipe class one not piped into
-/// `tail`, `head` or `grep`.
+/// deny that the row's kit command pattern or its `also` matches, for a pipe class one not
+/// piped into `tail`, `head` or `grep`.
 fn by_class(events: &[Event], classifier: &Classifier) -> Vec<[u64; 4]> {
     let mut counts = vec![[0; 4]; CLASSES.len()];
     if events.is_empty() {
         return counts;
     }
-    let covers = CLASSES.iter().map(|class| Regex::new(class.cover).expect("a fixed pattern"));
-    let covers = covers.collect::<Vec<_>>();
+    let covers = CLASSES.iter().map(|class| match class.also {
+        "" => Regex::new(class.cover),
+        also => Regex::new(&format!("{}|{also}", class.cover)),
+    });
+    let covers = covers.map(|cover| cover.expect("a fixed pattern")).collect::<Vec<_>>();
     for event in events {
         let commands = shell::split(&event.command);
         let ids = commands.iter().flat_map(|command| classifier.classes(command));

@@ -242,7 +242,8 @@ command, and the rows of the adoption check (#234):
   commands are not counted either, so no kit call is a hit of theirs. Once the hook has denied
   or hinted a call in the window of the scope, four columns follow: `denied` counts its
   denials, `to-kit` those where the agent's next shell call was not denied and runs the row's
-  kit command as gaps matches it (`kit wait`, `dev` or `test` for `sleep`, `kit pr` or `issue`
+  kit command as gaps matches it, or another kit form its denial names (`kit wait`, `dev`,
+  `test` or `run` for `sleep`, `kit pr` or `issue`
   for `tea`, `kit replace` for `rewrite` and `in-place`, `kit run` or `test` for
   `piped-build`, any kit command for `piped-kit` and `kit-head`; for the three pipe classes
   one not piped into `tail`, `head` or `grep`), `repeat` those where it is the same command,
