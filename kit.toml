@@ -48,7 +48,7 @@ rule = [
   { section = "docs/commands/sessions-cost.md", paths = ["src/sessions/cost.rs", "src/usage.rs", "src/transcripts.rs"] },
   { section = "docs/commands/replace.md", paths = ["src/replace.rs"] },
   { section = "docs/commands/docs.md", paths = ["src/docs.rs", "src/docs/**", "src/markdown.rs"] },
-  { section = "docs/commands/json.md", paths = ["src/json.rs", "src/json/**"] },
+  { section = "docs/commands/json.md", paths = ["src/json.rs", "src/field.rs"] },
   { section = "docs/commands/ssh.md", paths = ["src/ssh.rs", "src/ssh/**"] },
   { section = "docs/commands/deploy.md", paths = ["src/deploy.rs", "src/deploy.sh"] },
   { section = "docs/commands/db.md", paths = ["src/db.rs", "src/db/**"] },

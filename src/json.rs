@@ -10,12 +10,9 @@ use anyhow::{Result, anyhow};
 use serde::Serialize;
 use serde_json::Value;
 
+use crate::field::{self, Path};
 use crate::output::{print_json, size, usage};
 use crate::{Ctx, output};
-
-mod path;
-
-use path::Path;
 
 #[derive(clap::Args)]
 pub struct Args {
@@ -94,13 +91,17 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
         let values: Vec<Picked> = picked
             .iter()
             .flat_map(|(_, found)| found.iter())
-            .map(|(at, value)| Picked { path: at.clone(), value })
+            .map(|(at, value)| Picked {
+                path: if at.is_empty() { "." } else { at.as_str() },
+                value,
+            })
             .collect();
         return print_json(&Values { source, format, values });
     }
-    // One value prints whole and pretty; several, one per line, objects compact, after their
-    // concrete path when there are several PATHs.
-    let several = picked.len() > 1 || picked[0].1.len() != 1;
+    // One PATH without `[]` prints its value whole, pretty and a string raw, as `--field`
+    // does; otherwise each value is a line of compact JSON, after its concrete path when there
+    // are several PATHs, so a line break in a string cannot split it.
+    let several = picked.len() > 1 || picked[0].0.many();
     let mut text = String::new();
     for (_, found) in &picked {
         for (at, value) in found {
@@ -109,11 +110,10 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
                 text.push_str(": ");
             }
             match value {
-                Value::String(string) => text.push_str(string),
                 Value::Array(_) | Value::Object(_) if !several => {
                     text.push_str(&serde_json::to_string_pretty(value)?)
                 }
-                other => text.push_str(&other.to_string()),
+                other => text.push_str(&field::text(other, !several)),
             }
             text.push('\n');
         }
@@ -130,7 +130,7 @@ struct Values<'a> {
 
 #[derive(Serialize)]
 struct Picked<'a> {
-    path: String,
+    path: &'a str,
     value: &'a Value,
 }
 
@@ -142,10 +142,8 @@ fn print_bounded(text: &str, limit: u64, narrower: &str) -> Result<()> {
         print!("{text}");
         return Ok(());
     }
-    let end = match text[..limit].rfind('\n') {
-        Some(at) => at + 1,
-        None => (0..=limit).rev().find(|&at| text.is_char_boundary(at)).unwrap_or(0),
-    };
+    let limit = (0..=limit).rev().find(|&at| text.is_char_boundary(at)).unwrap_or(0);
+    let end = text[..limit].rfind('\n').map_or(limit, |at| at + 1);
     let shown = &text[..end];
     print!("{shown}");
     if !shown.ends_with('\n') {
@@ -166,6 +164,9 @@ fn print_bounded(text: &str, limit: u64, narrower: &str) -> Result<()> {
 fn load(ctx: &Ctx, source: &str, format: Option<Format>) -> Result<(Value, Format)> {
     let (name, text) = read(ctx, source)?;
     let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
+    if text.trim().is_empty() {
+        return Err(anyhow!("{source}: no input, the text is empty"));
+    }
     let by_name = match name.rsplit_once('.').map(|(_, ext)| ext.to_ascii_lowercase()) {
         Some(ext) if ext == "toml" => Some(Format::Toml),
         Some(ext) if ["json", "jsonl", "ndjson", "geojson", "har"].contains(&ext.as_str()) => {
@@ -182,14 +183,16 @@ fn load(ctx: &Ctx, source: &str, format: Option<Format>) -> Result<(Value, Forma
         }
         // Neither the flag nor the name says: JSON, else TOML, and the error of the one the
         // text looks like.
-        None => match (json(text), toml(text)) {
-            (Ok(value), _) => Ok((value, Format::Json)),
-            (Err(_), Ok(value)) => Ok((value, Format::Toml)),
-            (Err(json), Err(toml)) => {
-                let looks_json = text.trim_start().starts_with(['{', '[', '"']);
-                let error = if looks_json { json } else { toml };
-                Err(anyhow!("{source}: neither JSON nor TOML: {error}"))
-            }
+        None => match json(text) {
+            Ok(value) => Ok((value, Format::Json)),
+            Err(json) => match toml(text) {
+                Ok(value) => Ok((value, Format::Toml)),
+                Err(toml) => {
+                    let looks_json = text.trim_start().starts_with(['{', '[', '"']);
+                    let error = if looks_json { json } else { toml };
+                    Err(anyhow!("{source}: neither JSON nor TOML: {error}"))
+                }
+            },
         },
     }
 }
@@ -213,8 +216,11 @@ fn read(ctx: &Ctx, source: &str) -> Result<(String, String)> {
     else {
         return Err(usage(format!("{source}: no such file; a file in a revision is REV:PATH")));
     };
+    if rev.starts_with('-') {
+        return Err(usage(format!("{source}: a revision cannot start with `-`")));
+    }
     let output = Command::new("git")
-        .arg("show")
+        .args(["show", "--end-of-options"])
         .arg(source)
         .current_dir(&ctx.start)
         .output()
@@ -365,7 +371,7 @@ impl Shape {
             each.rows(&format!("{at}[]"), None, rows);
         }
         for (key, inner) in &self.keys {
-            inner.rows(&path::join(at, key), Some(self.objects), rows);
+            inner.rows(&field::join(at, key), Some(self.objects), rows);
         }
     }
 }
@@ -403,7 +409,7 @@ impl Keys {
     /// object is one place, not one per key inside it.
     fn lacking(&self, other: &Keys, at: &str, out: &mut Vec<Missing>) {
         for (key, inner) in &self.keys {
-            let here = path::join(at, key);
+            let here = field::join(at, key);
             match other.keys.get(key) {
                 Some(theirs) => inner.lacking(theirs, &here, out),
                 None => out.push(Missing { path: here, keys_under: inner.count() }),

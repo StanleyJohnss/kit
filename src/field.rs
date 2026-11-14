@@ -82,48 +82,73 @@ impl Path {
     }
 
     /// The values the path reaches in `value`, with the concrete path of each: one, or one per
-    /// element for each `[]`. The error names where the path stopped and what is there: an
-    /// object's keys, an array's length.
+    /// element for each `[]`. After a `[]`, an element the rest of the path does not fit, such
+    /// as an object without the key, is skipped, so a key only some elements have still picks
+    /// theirs. The error, when nothing is left, names where the path stopped and what is there:
+    /// an object's keys, an array's length.
     pub fn select<'v>(&self, value: &'v Value) -> Result<Vec<(String, &'v Value)>, String> {
         let mut found = vec![(String::new(), value)];
+        let mut each = false;
         for step in &self.steps {
             let mut next = Vec::new();
+            let mut first_miss = None;
             for (at, value) in found {
-                let here = || if at.is_empty() { "the top".to_owned() } else { at.clone() };
-                match (step, value) {
-                    (Step::Key(key), Value::Object(map)) => match map.get(key) {
-                        Some(inner) => next.push((join(&at, key), inner)),
-                        None => {
-                            let (here, keys) = (here(), keys(map));
-                            return Err(format!("no key {key:?} at {here}; keys: {keys}"));
-                        }
-                    },
+                let hit = match (step, value) {
+                    (Step::Each, Value::Array(items)) => {
+                        let each = items.iter().enumerate();
+                        next.extend(each.map(|(i, inner)| (format!("{at}[{i}]"), inner)));
+                        continue;
+                    }
+                    (Step::Key(key), Value::Object(map)) => {
+                        map.get(key).map(|inner| (join(&at, key), inner))
+                    }
                     (Step::Index(index), Value::Array(items)) => {
-                        let len = items.len() as i64;
-                        let at_index = if *index < 0 { len + index } else { *index };
-                        match usize::try_from(at_index).ok().and_then(|i| items.get(i)) {
-                            Some(inner) => next.push((format!("{at}[{at_index}]"), inner)),
-                            None => {
-                                return Err(format!("no [{index}] at {}: {len} items", here()));
-                            }
-                        }
+                        at_index(items, *index).map(|(i, inner)| (format!("{at}[{i}]"), inner))
                     }
-                    (Step::Each, Value::Array(items)) => next.extend(
-                        items.iter().enumerate().map(|(i, inner)| (format!("{at}[{i}]"), inner)),
-                    ),
-                    (step, value) => {
-                        let wanted = match step {
-                            Step::Key(key) => format!("key {key:?}"),
-                            Step::Index(index) => format!("[{index}]"),
-                            Step::Each => "[]".to_owned(),
-                        };
-                        return Err(format!("no {wanted} at {}: it is {}", here(), kind(value)));
-                    }
+                    _ => None,
+                };
+                match hit {
+                    Some(hit) => next.push(hit),
+                    None if !each => return Err(miss(step, &at, value)),
+                    None if first_miss.is_none() => first_miss = Some(miss(step, &at, value)),
+                    None => {}
                 }
             }
+            if let (true, Some(miss)) = (next.is_empty(), first_miss) {
+                return Err(miss);
+            }
+            each |= *step == Step::Each;
             found = next;
         }
         Ok(found)
+    }
+}
+
+/// The element `index` points at, counting from the end when negative, with its index.
+fn at_index(items: &[Value], index: i64) -> Option<(usize, &Value)> {
+    let at = if index < 0 { items.len() as i64 + index } else { index };
+    let at = usize::try_from(at).ok()?;
+    Some((at, items.get(at)?))
+}
+
+/// Why `step` reaches nothing in `value` at `at`.
+fn miss(step: &Step, at: &str, value: &Value) -> String {
+    let here = if at.is_empty() { "the top" } else { at };
+    match (step, value) {
+        (Step::Key(key), Value::Object(map)) => {
+            format!("no key {key:?} at {here}; keys: {}", keys(map))
+        }
+        (Step::Index(index), Value::Array(items)) => {
+            format!("no [{index}] at {here}: {} items", items.len())
+        }
+        (step, value) => {
+            let wanted = match step {
+                Step::Key(key) => format!("key {key:?}"),
+                Step::Index(index) => format!("[{index}]"),
+                Step::Each => "[]".to_owned(),
+            };
+            format!("no {wanted} at {here}: it is {}", kind(value))
+        }
     }
 }
 

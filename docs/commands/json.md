@@ -18,7 +18,8 @@ It is a reading command: it never writes a file.
   `REV:PATH` for a file as it is in a git revision, read with `git show REV:PATH` from the
   current directory, so PATH is relative to the repository root unless it starts with `./`. A
   file that exists wins over the `REV:PATH` reading of the same name. A missing file or
-  revision exits 2 with git's reason.
+  revision exits 2 with git's reason, and so does a REV starting with `-`. Empty or blank
+  input exits 1 with `no input, the text is empty`, as a document that does not parse does.
 - The format comes from `--format`, else the extension (`.toml`; `.json`, `.jsonl`,
   `.ndjson`, `.geojson`, `.har`), else the text: JSON if it parses, else TOML; when neither
   parses the error is that of the format the text looks like (`{`, `[` or `"` first: JSON).
@@ -33,26 +34,29 @@ A PATH is dotted keys, `[N]` for an element (`[-1]` the last), `[]` for every el
 writes it, and `.` alone is the whole value. Examples: `components.schemas.User`,
 `items[].id`, `releases[-1].tag`, `"en.US".title`. A malformed PATH exits 2.
 
-A PATH that reaches nothing exits 1 and says where it stopped: `no key "x" at nav; keys: about,
-home` (the first 20 keys, and how many more), `no [5] at items: 3 items`, or `no key "id" at
-items[0]: it is a string`.
+After a `[]` an element the rest of the PATH does not fit is skipped, so `items[].x` prints
+the `x` of the elements that have one, the rows `--shape` marks `in 1 of 2`. A PATH that
+reaches nothing exits 1 and says where it stopped: `no key "x" at nav; keys: about, home` (the
+first 20 keys, and how many more), `no [5] at items: 3 items`, or `no key "id" at items[0]: it
+is a string`.
 
-The `--field PATH` flag of the `--json` commands reads the same syntax; the two evaluators are
-to share one module (`src/json/path.rs`).
+The `--field PATH` flag of the `--json` commands reads the same syntax through the same module
+(`src/field.rs`), with the same exit codes.
 
 ## Output
 
-- One value prints whole: a string raw, a number, bool or null as JSON, an object or array as
-  indented JSON.
-- Several values, from a `[]` or from several PATHs, print one per line with objects and
-  arrays compact. With several PATHs each line starts with the concrete path:
-  `items[3].id: 5`.
+- One PATH without `[]` prints its value whole: a string raw, a number, bool or null as JSON,
+  an object or array as indented JSON.
+- A `[]` or several PATHs print one value per line as compact JSON, a string quoted, so a line
+  break inside it cannot split a value; a `[]` does so even when it reaches one element. With
+  several PATHs each line starts with the concrete path: `items[3].id: 5`.
 - **`--max-bytes N`** (default 8192) cuts the text at N bytes in whole lines, or inside the
   first line when it alone is longer, and ends with a line naming the limit, what is left in
   bytes and lines, and the `--max-bytes` that prints it all:
   `[cut at the 8 KB limit, 133 KB in 12961 lines left: --max-bytes 144365 prints all; --shape
   for the structure, or a PATH]`.
-- `--json` prints `{"source", "format", "values": [{"path", "value"}]}` uncut.
+- `--json` prints `{"source", "format", "values": [{"path", "value"}]}` uncut; the path of
+  the whole value is `.`.
 
 ## The shape
 
