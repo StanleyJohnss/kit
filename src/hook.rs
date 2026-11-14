@@ -423,8 +423,12 @@ fn loops(commands: &[Simple]) -> Vec<Option<usize>> {
 }
 
 /// The loop around command `at` that polls, the innermost first: a `while` or `until`, or a
-/// `for` whose body breaks out of it (`break`, `exit`, `return`).
+/// `for` whose body breaks out of it (`break`, `exit`, `return`). A `while` or `until` command
+/// is inside its own loop: its condition runs on every pass.
 fn polling(commands: &[Simple], loops: &[Option<usize>], at: usize) -> Option<usize> {
+    if opener(&commands[at]).is_some_and(|(_, word)| matches!(word, "while" | "until")) {
+        return Some(at);
+    }
     let mut start = loops[at];
     while let Some(loop_at) = start {
         let polls = match opener(&commands[loop_at]) {
@@ -507,6 +511,9 @@ fn sleep_form(commands: &[Simple], at: usize, poll: Option<usize>) -> String {
         let negated = c.words.get(at + 1).is_some_and(|w| w == "!");
         !looped || ((word == "until") != negated)
     });
+    // A sleep in the loop's own condition leaves no check to name.
+    let own = first.is_some_and(|first| (first..first + check.len()).contains(&at));
+    let check = if own { &[] } else { check };
     let named = check.first().filter(|_| check.len() == 1 || !looped);
     let form = named.and_then(|c| wait_for(&c.words, ends_true)).or_else(|| {
         // A loop's condition kit cannot name: `--until` runs it as it is.
@@ -521,7 +528,7 @@ fn sleep_form(commands: &[Simple], at: usize, poll: Option<usize>) -> String {
         for command in check {
             let start = shell::program_at(&command.words)?;
             let words = command.words[start..].iter();
-            let words = words.map(|w| if plain(w) { w.clone() } else { word(w) });
+            let words = words.map(|w| if plain(w) { w.clone() } else { arg(w) });
             parts.push(words.collect::<Vec<_>>().join(" "));
         }
         let text = parts.join(" | ");
@@ -529,6 +536,10 @@ fn sleep_form(commands: &[Simple], at: usize, poll: Option<usize>) -> String {
         Some(format!("kit wait --until --timeout 60 -- sh -c {}", shell::quote(&text)))
     });
     match form {
+        // `sh -c` sees only exported variables.
+        Some(form) if form.contains("-- sh -c") && form.contains('$') => {
+            format!("{lead} `{form}`, with the variables it reads exported.")
+        }
         Some(form) => format!("{lead} `{form}`."),
         None => format!(
             "{lead} `kit wait --file F --contains TEXT`, `--url URL`, `--pid N`, `--gone REGEX` or `--until -- PROGRAM ARGS`, with `--timeout S`."
@@ -854,6 +865,8 @@ mod tests {
         let denied = [
             ("sleep 30", "sleep"),
             ("until curl -fs localhost:4321; do sleep 1; done", "sleep"),
+            ("while sleep 1; do curl -sf http://x && break; done", "sleep"),
+            ("until sleep 1 && curl -sf x; do :; done", "sleep"),
             ("tea api repos/o/r/pulls/5", "tea"),
             ("tea pulls create --title x", "tea"),
             ("pkill -f 'vite dev'", "pkill"),

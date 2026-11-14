@@ -49,8 +49,9 @@ Denied by default, where the kit form saves turns or prevents a wrong result:
   `--file F --contains TEXT` for `grep TEXT F` with fixed text (options only `-q`, `-s`, `-F`
   and `-e TEXT`, and no regex character without `-F`), `--file F` (`--nonempty` for `-s`) for
   `test -f F` or `[ ! -f F ]` in `while`, `--gone RE` for `while pgrep -f RE`, `--pid N` for
-  `while kill -0 N`, else `--until -- sh -c 'CHECK'` with the loop's condition and its pipe; a
-  sleep with no check lists the modes. A word with `$` or a backtick stays in double quotes,
+  `while kill -0 N`, else `--until -- sh -c 'CHECK'` with the loop's condition and its pipe (and
+  a note to export the variables a CHECK with `$` reads); a sleep in the loop's own condition
+  (`while sleep 1; do ...`) or with no check lists the modes. A word with `$` or a backtick stays in double quotes,
   so `--pid "$PID"` still expands.
 - `tea`: `tea api` on the pulls and issues endpoints kit covers (list, show, open, comment,
   edit, close, merge; the method from `-X` or a body flag) and `tea pulls|pr|issues|issue`
