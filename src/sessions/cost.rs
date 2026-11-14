@@ -220,8 +220,10 @@ fn tool(kind: Kind) -> &'static str {
 /// id keeps 13 characters, as its first 8 are the time to about a minute, which sessions
 /// started together share.
 fn label(kind: Kind, session: &str, agent: Option<&str>) -> String {
-    match kind {
-        Kind::Codex => session.get(..13).unwrap_or(session).to_owned(),
+    let codex = |id: &str| id.get(..13).unwrap_or(id).to_owned();
+    match (kind, agent) {
+        (Kind::Codex, Some(agent)) => format!("{}/{}", codex(session), codex(agent)),
+        (Kind::Codex, None) => codex(session),
         _ => place(session, agent, None),
     }
 }
@@ -322,12 +324,16 @@ fn section(kind: Kind, turns: &[&Kept], agents: &[Agent], by: By, most: u64) -> 
             })
             .collect(),
     };
+    // Past --limit, the newest days stay, printed in order.
     if by == By::Day {
-        table.sort_by(|a, b| a.key.cmp(&b.key));
+        table.sort_by(|a, b| b.key.cmp(&a.key));
     } else {
         table.sort_by(by_units);
     }
-    let (table, rest) = limit(table, most);
+    let (mut table, rest) = limit(table, most);
+    if by == By::Day {
+        table.reverse();
+    }
     let part = |(name, agents, sum)| Part { name, agents: Some(agents), sum };
     let [main, subagents] = parts.map(part);
     let calls = ["0", "1", "2+"].into_iter().zip(calls);
@@ -376,14 +382,18 @@ fn print(section: &Section, by: By) {
         By::Model => "model",
         By::Day => "day",
     };
+    // The key column fits the longest key up to 48 characters, so the places of a session's
+    // OpenCode children, 41 characters, stay whole and apart.
+    let keys = section.rows.iter().map(|row| row.key.chars().count());
+    let width = keys.max().unwrap_or_default().clamp(24, 48);
     println!(
-        "{name:<24} {:>7} {:>7} {:>7} {:>7} {:>7} {:>7} {:>7} {:>6}",
+        "{name:<width$} {:>7} {:>7} {:>7} {:>7} {:>7} {:>7} {:>7} {:>6}",
         "turns", "input", "write5m", "write1h", "read", "output", "units", "context"
     );
     for row in &section.rows {
         let title = row.title.as_deref().filter(|title| !title.is_empty());
         let title = title.map(|title| format!("  {}", cut(title, 60))).unwrap_or_default();
-        println!("{}{title}", columns(&cut(&row.key, 24), &row.sum));
+        println!("{}{title}", columns(&cut(&row.key, width), width, &row.sum));
     }
     if section.rest > 0 {
         println!("{} more: raise --limit", section.rest);
@@ -449,11 +459,11 @@ fn print(section: &Section, by: By) {
 }
 
 /// A row's numbers in the table's columns.
-fn columns(key: &str, sum: &Sum) -> String {
+fn columns(key: &str, width: usize, sum: &Sum) -> String {
     let t = &sum.tokens;
     let n = |value: u64| short(value as f64);
     format!(
-        "{key:<24} {:>7} {:>7} {:>7} {:>7} {:>7} {:>7} {:>7} {:>6}",
+        "{key:<width$} {:>7} {:>7} {:>7} {:>7} {:>7} {:>7} {:>7} {:>6}",
         count(sum.turns),
         n(t.input),
         n(t.write_5m),

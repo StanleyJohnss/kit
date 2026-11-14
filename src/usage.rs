@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use serde_json::value::RawValue;
 
+use crate::sessions::{agent_meta, agent_name, session_id};
 use crate::transcripts::{self, Kind, Source, project};
 
 /// The tokens of a turn, or of a sum of turns.
@@ -154,12 +155,10 @@ pub struct Agent {
 
 /// One transcript's turns; an error when the file cannot be read.
 pub fn read(source: &Source, home: &str) -> io::Result<Agent> {
-    let id = id(source);
-    let sub = source.path.components().any(|part| part.as_os_str() == "subagents");
     let mut agent = Agent {
         kind: source.kind,
-        session: id.clone(),
-        agent: (source.kind == Kind::Claude && sub).then_some(id),
+        session: session_id(&source.path).to_owned(),
+        agent: agent_name(source),
         title: String::new(),
         turns: Vec::new(),
     };
@@ -169,13 +168,6 @@ pub fn read(source: &Source, home: &str) -> io::Result<Agent> {
         Kind::OpenCode => opencode(source, &mut agent),
     }
     Ok(agent)
-}
-
-/// A file's name without `.jsonl` or `.jsonl.zst`.
-fn id(source: &Source) -> String {
-    let name = source.path.file_name().unwrap_or_default().to_string_lossy();
-    let stem = name.strip_suffix(".zst").unwrap_or(&name);
-    stem.strip_suffix(".jsonl").unwrap_or(stem).to_owned()
 }
 
 #[derive(Deserialize)]
@@ -188,9 +180,10 @@ struct ClaudeLine<'a> {
     session: Option<String>,
     #[serde(rename = "isMeta")]
     meta: Option<bool>,
+    #[serde(rename = "isCompactSummary")]
+    compact: Option<bool>,
     #[serde(rename = "requestId")]
     request: Option<String>,
-    uuid: Option<String>,
     #[serde(borrow)]
     message: Option<ClaudeMessage<'a>>,
     #[serde(rename = "aiTitle")]
@@ -249,11 +242,9 @@ fn claude(source: &Source, home: &str, agent: &mut Agent) -> io::Result<()> {
         io::BufRead::read_until(&mut reader, b'\n', &mut line)? > 0
     } {
         // Lines such as `api-request-blob` hold no turn.
-        if let Some(rest) = line.strip_prefix(b"{\"type\":\"") {
-            let kept: [&[u8]; 4] = [b"user\"", b"assistant\"", b"ai-title\"", b"custom-title\""];
-            if !kept.iter().any(|kind| rest.starts_with(kind)) {
-                continue;
-            }
+        let kept: [&[u8]; 4] = [b"user\"", b"assistant\"", b"ai-title\"", b"custom-title\""];
+        if transcripts::skipped(&line, &kept) {
+            continue;
         }
         let Ok(parsed) = serde_json::from_slice::<ClaudeLine>(&line) else { continue };
         match parsed.kind.as_deref() {
@@ -262,21 +253,29 @@ fn claude(source: &Source, home: &str, agent: &mut Agent) -> io::Result<()> {
             Some("assistant") => {
                 let Some(message) = parsed.message else { continue };
                 let Some(usage) = message.usage else { continue };
-                let Some(key) = message.id.or(parsed.request).or(parsed.uuid) else { continue };
+                let model = message.model.unwrap_or_default();
+                let write = usage.cache_creation_input_tokens.unwrap_or_default();
+                let (input, read) = (usage.input_tokens, usage.cache_read_input_tokens);
+                let (input, read) = (input.unwrap_or_default(), read.unwrap_or_default());
+                // Without an id, the lines of one message share its session, model and input
+                // counts, which differ between its requests as the context grows.
+                let key = message.id.or(parsed.request).unwrap_or_else(|| {
+                    let session = parsed.session.as_deref().unwrap_or_default();
+                    format!("{session}:{model}:{input}:{write}:{read}")
+                });
                 // A subagent's lines hold its session's id; a resumed session's file keeps its
                 // own, which the lines it copied do not hold.
                 if let Some(session) = parsed.session.filter(|_| agent.agent.is_some()) {
                     agent.session = session;
                 }
-                let write = usage.cache_creation_input_tokens.unwrap_or_default();
                 let hour =
                     usage.cache_creation.and_then(|created| created.ephemeral_1h_input_tokens);
                 let hour = hour.unwrap_or_default().min(write);
                 let tokens = Tokens {
-                    input: usage.input_tokens.unwrap_or_default(),
+                    input,
                     write_5m: write - hour,
                     write_1h: hour,
-                    read: usage.cache_read_input_tokens.unwrap_or_default(),
+                    read,
                     output: usage.output_tokens.unwrap_or_default(),
                 };
                 let at = *turns.entry(key.clone()).or_insert_with(|| {
@@ -284,7 +283,7 @@ fn claude(source: &Source, home: &str, agent: &mut Agent) -> io::Result<()> {
                         key,
                         time: parsed.timestamp.unwrap_or_default(),
                         project: project(parsed.cwd.as_deref().unwrap_or_default(), home),
-                        model: message.model.unwrap_or_default(),
+                        model,
                         tokens: Tokens::default(),
                         fast: false,
                         calls: Vec::new(),
@@ -312,11 +311,13 @@ fn claude(source: &Source, home: &str, agent: &mut Agent) -> io::Result<()> {
             Some("user") => {
                 let Some(message) = parsed.message else { continue };
                 let Some(content) = message.content else { continue };
-                if parsed.meta != Some(true) && prompt.is_none() {
+                // Injected lines and the summary that continues a compacted session.
+                let typed = parsed.meta != Some(true) && parsed.compact != Some(true);
+                if typed && prompt.is_none() {
                     prompt = serde_json::from_str::<String>(content.get()).ok();
                 }
                 for block in blocks(Some(content)) {
-                    if block.kind == "text" && parsed.meta != Some(true) && prompt.is_none() {
+                    if block.kind == "text" && typed && prompt.is_none() {
                         prompt = block.text;
                         continue;
                     }
@@ -330,13 +331,8 @@ fn claude(source: &Source, home: &str, agent: &mut Agent) -> io::Result<()> {
             _ => {}
         }
     }
-    // A subagent's `agentType` and `description` stand beside its file.
-    let meta = agent.agent.as_ref().and_then(|id| {
-        let meta = std::fs::read(source.path.with_file_name(format!("{id}.meta.json"))).ok()?;
-        let meta = serde_json::from_slice::<Value>(&meta).ok()?;
-        let field = |name: &str| meta[name].as_str().unwrap_or_default().to_owned();
-        Some(format!("{}: {}", field("agentType"), field("description")))
-    });
+    let meta = agent.agent.as_ref().and_then(|_| agent_meta(&source.path));
+    let meta = meta.map(|(kind, description)| format!("{kind}: {description}"));
     agent.title = custom_title.or(ai_title).or(meta).or(prompt).unwrap_or_default();
     Ok(())
 }
@@ -347,9 +343,62 @@ fn blocks(content: Option<&RawValue>) -> Vec<Block<'_>> {
     content.and_then(|raw| serde_json::from_str(raw).ok()).unwrap_or_default()
 }
 
+#[derive(Deserialize)]
+struct CodexLine<'a> {
+    #[serde(rename = "type", borrow)]
+    kind: Option<Cow<'a, str>>,
+    timestamp: Option<String>,
+    #[serde(borrow)]
+    payload: Option<&'a RawValue>,
+}
+
+/// The fields of the payloads `codex` reads; the rest are skipped unbuilt.
+#[derive(Deserialize)]
+struct CodexPayload<'a> {
+    #[serde(rename = "type", borrow)]
+    kind: Option<Cow<'a, str>>,
+    id: Option<String>,
+    cwd: Option<String>,
+    model: Option<String>,
+    #[serde(borrow)]
+    thread_source: Option<Cow<'a, str>>,
+    #[serde(borrow)]
+    source: Option<&'a RawValue>,
+    call_id: Option<String>,
+    name: Option<String>,
+    #[serde(borrow)]
+    role: Option<Cow<'a, str>>,
+    #[serde(borrow)]
+    output: Option<&'a RawValue>,
+    #[serde(borrow)]
+    content: Option<&'a RawValue>,
+    info: Option<CodexInfo>,
+}
+
+#[derive(Deserialize)]
+struct CodexInfo {
+    total_token_usage: Option<CodexUsage>,
+    last_token_usage: Option<CodexUsage>,
+}
+
+#[derive(Deserialize)]
+struct CodexUsage {
+    total_tokens: Option<u64>,
+    input_tokens: Option<u64>,
+    cached_input_tokens: Option<u64>,
+    cache_write_input_tokens: Option<u64>,
+    output_tokens: Option<u64>,
+}
+
+/// A raw JSON value built, Null when absent or invalid.
+fn value(raw: Option<&RawValue>) -> Value {
+    raw.and_then(|raw| serde_json::from_str(raw.get()).ok()).unwrap_or_default()
+}
+
 /// A Codex file: each `token_count` event whose running total grew is a turn, with the calls
 /// made since the one before. The model comes from `turn_context`. A session whose
-/// `thread_source` is other than `user` is a subagent.
+/// `thread_source` is other than `user` is a subagent, of the session its
+/// `source.subagent.thread_spawn.parent_thread_id` names.
 fn codex(source: &Source, home: &str, agent: &mut Agent) -> io::Result<()> {
     let mut reader = transcripts::lines(&source.path)?;
     let (mut model, mut cwd, mut total) = (String::new(), String::new(), None);
@@ -361,64 +410,82 @@ fn codex(source: &Source, home: &str, agent: &mut Agent) -> io::Result<()> {
         line.clear();
         io::BufRead::read_until(&mut reader, b'\n', &mut line)? > 0
     } {
-        let Ok(value) = serde_json::from_slice::<Value>(&line) else { continue };
-        let payload = &value["payload"];
-        let text = |value: &Value| value.as_str().unwrap_or_default().to_owned();
-        match (value["type"].as_str(), payload["type"].as_str()) {
+        let Ok(parsed) = serde_json::from_slice::<CodexLine>(&line) else { continue };
+        let (Some(kind), Some(payload)) = (parsed.kind.as_deref(), parsed.payload) else {
+            continue;
+        };
+        if !matches!(kind, "session_meta" | "turn_context" | "response_item" | "event_msg") {
+            continue;
+        }
+        let Ok(payload) = serde_json::from_str::<CodexPayload>(payload.get()) else { continue };
+        match (kind, payload.kind.as_deref()) {
             // A forked session repeats its parent's meta line after its own.
-            (Some("session_meta"), _) if !started => {
+            ("session_meta", _) if !started => {
                 started = true;
-                agent.session = text(&payload["id"]);
-                cwd = text(&payload["cwd"]);
-                let thread = payload["thread_source"].as_str().unwrap_or("user");
-                agent.agent = (thread != "user").then(|| agent.session.clone());
-            }
-            (Some("turn_context"), _) => {
-                model = text(&payload["model"]);
-                if let Some(dir) = payload["cwd"].as_str() {
-                    cwd = dir.to_owned();
+                if let Some(id) = payload.id {
+                    agent.session = id;
+                }
+                cwd = payload.cwd.unwrap_or_default();
+                if payload.thread_source.as_deref().unwrap_or("user") != "user" {
+                    agent.agent = Some(agent.session.clone());
+                    let spawn = value(payload.source);
+                    let parent = spawn.pointer("/subagent/thread_spawn/parent_thread_id");
+                    if let Some(parent) = parent.and_then(Value::as_str) {
+                        agent.session = parent.to_owned();
+                    }
                 }
             }
-            (Some("response_item"), Some("function_call" | "custom_tool_call")) => {
-                let (id, tool) = (text(&payload["call_id"]), text(&payload["name"]));
-                pending.push(Call { id, tool, output: 0 });
+            ("turn_context", _) => {
+                model = payload.model.unwrap_or_default();
+                if let Some(dir) = payload.cwd {
+                    cwd = dir;
+                }
             }
-            (Some("response_item"), Some("function_call_output" | "custom_tool_call_output")) => {
-                if let Some(&(turn, call)) = calls.get(payload["call_id"].as_str().unwrap_or("")) {
-                    let bytes = transcripts::output(&payload["output"]).len() as u64;
+            ("response_item", Some("function_call" | "custom_tool_call")) => {
+                let (id, tool) = (payload.call_id, payload.name);
+                pending.push(Call {
+                    id: id.unwrap_or_default(),
+                    tool: tool.unwrap_or_default(),
+                    output: 0,
+                });
+            }
+            ("response_item", Some("function_call_output" | "custom_tool_call_output")) => {
+                let call = payload.call_id.as_deref().and_then(|id| calls.get(id));
+                if let Some(&(turn, call)) = call {
+                    let bytes = transcripts::output(&value(payload.output)).len() as u64;
                     agent.turns[turn].calls[call].output = bytes;
                 }
             }
-            (Some("response_item"), Some("message")) if agent.title.is_empty() => {
-                let message = transcripts::output(&payload["content"]);
-                let injected = transcripts::INJECTED.iter().any(|lead| message.starts_with(lead));
-                if payload["role"] == "user" && !injected {
+            ("response_item", Some("message"))
+                if agent.title.is_empty() && payload.role.as_deref() == Some("user") =>
+            {
+                let message = transcripts::output(&value(payload.content));
+                if !transcripts::INJECTED.iter().any(|lead| message.starts_with(lead)) {
                     agent.title = message;
                 }
             }
-            (Some("event_msg"), Some("token_count")) => {
-                let info = &payload["info"];
-                let running = info["total_token_usage"]["total_tokens"].as_u64();
-                let last = &info["last_token_usage"];
-                if running.is_none() || running == total || last.is_null() {
+            ("event_msg", Some("token_count")) => {
+                let Some(info) = payload.info else { continue };
+                let running = info.total_token_usage.and_then(|usage| usage.total_tokens);
+                let Some(last) = info.last_token_usage else { continue };
+                if running.is_none() || running == total {
                     continue;
                 }
                 total = running;
-                let count = |name: &str| last[name].as_u64().unwrap_or_default();
-                let (read, write) =
-                    (count("cached_input_tokens"), count("cache_write_input_tokens"));
+                let (read, write) = (last.cached_input_tokens, last.cache_write_input_tokens);
+                let (read, write) = (read.unwrap_or_default(), write.unwrap_or_default());
                 let tokens = Tokens {
-                    input: count("input_tokens").saturating_sub(read + write),
+                    input: last.input_tokens.unwrap_or_default().saturating_sub(read + write),
                     write_5m: write,
                     write_1h: 0,
                     read,
-                    output: count("output_tokens"),
+                    output: last.output_tokens.unwrap_or_default(),
                 };
                 let at = agent.turns.len();
                 for (n, call) in pending.iter().enumerate() {
                     calls.insert(call.id.clone(), (at, n));
                 }
-                let time = text(&value["timestamp"]);
+                let time = parsed.timestamp.unwrap_or_default();
                 agent.turns.push(Turn {
                     key: format!("{time}:{}", running.unwrap_or_default()),
                     time,

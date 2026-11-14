@@ -36,7 +36,8 @@ units do not add up; a tool without turns in the window has none.
 
 - A turn is one request to the model. A Claude Code message takes several transcript lines,
   one per content block, each with the same `message.usage`: it counts once, by `message.id`
-  (else `requestId`), with the largest of each count. A Codex turn is an `event_msg` of type
+  (else `requestId`, else its session, model and input counts, which its lines share and the
+  growing context makes differ between requests), with the largest of each count. A Codex turn is an `event_msg` of type
   `token_count` whose `total_token_usage.total_tokens` grew, with its `last_token_usage`. An
   OpenCode turn is an assistant message with `tokens`. A turn copied into several files (a
   resumed session, a forked Codex session) counts once, in the file with the most turns. A
@@ -45,11 +46,13 @@ units do not add up; a tool without turns in the window has none.
   file, a Claude subagent's, a Codex or OpenCode session) and its units. The table has one row
   per `--by` key, the most units first (days in order): `project` (default), `session` (a
   session with its subagents, with its title), `agent` (one transcript, `session/agent-<id>` as
-  `grep` prints it, with its title), `model` or `day` (UTC). Its columns: turns; input read past
-  the cache; cache writes for 5 minutes and for an hour; cache reads; output; units; the largest
-  context of a turn, its whole input. Past `--limit` rows the rest are counted.
+  `grep` prints it, with its title), `model` or `day` (UTC). Its columns: the key, as wide as
+  the longest up to 48 characters; turns; input read past the cache; cache writes for 5 minutes
+  and for an hour; cache reads; output; units; the largest context of a turn, its whole input.
+  Past `--limit` rows the rest are counted; by day the newest days stay.
 - The summary splits the units into main sessions and subagents (a Claude file under
-  `subagents/`, a Codex session whose `thread_source` is not `user`, an OpenCode child session),
+  `subagents/`, a Codex session whose `thread_source` is not `user`, which joins the session its
+  `source.subagent.thread_spawn.parent_thread_id` names, an OpenCode child session),
   the agents by the largest context of their turns (under 100K, 100–200K, 200–400K, more), and
   the turns by their tool calls (0, 1, 2 or more `tool_use` blocks, Codex calls since the turn
   before, OpenCode `tool` parts).
@@ -59,9 +62,10 @@ units do not add up; a tool without turns in the window has none.
   pause since the turn before them, median and 90th percentile.
 - Then the top sessions and agents by units, `--limit` of each, with their project and title:
   Claude's latest `custom-title`, else its `ai-title`, a subagent's `agentType: description`
-  from its `.meta.json`, else the first prompt; a Codex session's first prompt that is no
-  injected instruction; an OpenCode session's title. A Codex id keeps 13 characters, as its
-  first 8 are its start time to about a minute.
+  from its `.meta.json`, else the first prompt that is no `isMeta` line or compaction summary;
+  a Codex session's first prompt that is no injected instruction; an OpenCode session's title.
+  A Codex id keeps 13 characters, as its first 8 are its start time to about a minute; a Codex
+  subagent's place is `session/agent`.
 - `--json` prints `sections`, each with `tool`, the totals (`turns`, `input`, `write_5m`,
   `write_1h`, `read`, `output`, `units`, `max_context`), `agents`, `rows` and `rest`, `main` and
   `subagents`, `context` and `calls` (each part with `name`, `agents` where it counts agents, and

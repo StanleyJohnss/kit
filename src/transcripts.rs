@@ -340,7 +340,9 @@ fn read(
         line.clear();
         reader.read_until(b'\n', &mut line)? > 0
     } {
-        if skipped(&line) || named.as_ref().is_some_and(|name| name.find(&line).is_none()) {
+        if skipped(&line, &CONVERSATION)
+            || named.as_ref().is_some_and(|name| name.find(&line).is_none())
+        {
             continue;
         }
         // A Claude session moves between folders, so each line counts by its own one.
@@ -689,11 +691,13 @@ impl Read for Zstd {
     }
 }
 
-/// Lines Claude starts with a `type` that holds no conversation, such as `api-request-blob`,
-/// which repeats the whole request: they are left unparsed.
-fn skipped(line: &[u8]) -> bool {
+/// The line types `read` keeps: the conversation's.
+const CONVERSATION: [&[u8]; 4] = [b"user\"", b"assistant\"", b"response_item\"", b"session_meta\""];
+
+/// Lines Claude starts with a `type` other than those `kept` (each with its closing quote),
+/// such as `api-request-blob`, which repeats the whole request: they are left unparsed.
+pub(crate) fn skipped(line: &[u8], kept: &[&[u8]]) -> bool {
     let Some(rest) = line.strip_prefix(b"{\"type\":\"") else { return false };
-    let kept: [&[u8]; 4] = [b"user\"", b"assistant\"", b"response_item\"", b"session_meta\""];
     !kept.iter().any(|kind| rest.starts_with(kind))
 }
 
