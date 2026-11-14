@@ -41,24 +41,57 @@ pub enum Mode {
 /// `[hook]` in kit.toml: a class's mode by its name, `sleep = "hint"`.
 pub type HookConfig = BTreeMap<String, Mode>;
 
-/// The classes and their default modes.
-const CLASSES: [(&str, Mode); 15] = [
-    ("sleep", Mode::Deny),
-    ("tea", Mode::Deny),
-    ("pkill", Mode::Deny),
-    ("piped-build", Mode::Deny),
-    ("piped-kit", Mode::Deny),
-    ("rewrite", Mode::Deny),
-    ("docs-range", Mode::Hint),
-    ("in-place", Mode::Hint),
-    ("worktree", Mode::Hint),
-    ("worktree-status", Mode::Hint),
-    ("image", Mode::Hint),
-    ("ffmpeg", Mode::Hint),
-    ("ssh", Mode::Hint),
-    ("transcripts", Mode::Hint),
-    ("kit-head", Mode::Hint),
+/// The classes, their default modes and the kit commands of their forms (none: any kit
+/// command), which `kit sessions gaps` looks for in the call after a denial.
+const CLASSES: [(&str, Mode, &[&str]); 15] = [
+    ("sleep", Mode::Deny, &["wait", "dev", "test", "run"]),
+    ("tea", Mode::Deny, &["pr", "issue"]),
+    ("pkill", Mode::Deny, &["dev"]),
+    ("piped-build", Mode::Deny, &["run", "test"]),
+    ("piped-kit", Mode::Deny, &[]),
+    ("rewrite", Mode::Deny, &["replace"]),
+    ("docs-range", Mode::Hint, &["docs"]),
+    ("in-place", Mode::Hint, &["replace"]),
+    ("worktree", Mode::Hint, &["task"]),
+    ("worktree-status", Mode::Hint, &["task"]),
+    ("image", Mode::Hint, &["img"]),
+    ("ffmpeg", Mode::Hint, &["film", "render"]),
+    ("ssh", Mode::Hint, &["ssh", "deploy"]),
+    ("transcripts", Mode::Hint, &["sessions"]),
+    ("kit-head", Mode::Hint, &[]),
 ];
+
+/// How Claude Code's tool result of a denial starts.
+pub(crate) const DENIED: &str = "PreToolUse:Bash hook error: kit hook: ";
+
+/// A class's mode under the project's `[hook]`; None for no class of the hook.
+pub(crate) fn mode(class: &str, project: Option<&Project>) -> Option<Mode> {
+    let default = CLASSES.iter().find(|(name, ..)| *name == class)?.1;
+    let config = project.and_then(|project| project.config.hook.get(class));
+    Some(config.copied().unwrap_or(default))
+}
+
+/// The classes whose text the hook's answer `told` (a denial's reason or a hint) holds for a
+/// command line.
+pub(crate) fn told(classifier: &Classifier, line: &str, told: &str) -> Vec<&'static str> {
+    let found = classify(line, Some(classifier)).into_iter();
+    found.filter(|found| told.contains(&found.kit)).map(|found| found.class).collect()
+}
+
+/// Whether a command line runs the kit form of a class: a kit command of the class's.
+pub(crate) fn follows(class: &str, line: &str) -> bool {
+    let Some((.., kit)) = CLASSES.iter().find(|(name, ..)| *name == class) else { return false };
+    shell::split(line).iter().any(|command| {
+        let (Some(at), Some((program, _))) =
+            (shell::program_at(&command.words), shell::program(&command.words))
+        else {
+            return false;
+        };
+        let words = kit_args(&command.words[at + 1..]);
+        program.rsplit('/').next() == Some("kit")
+            && words.first().is_some_and(|sub| kit.is_empty() || kit.contains(sub))
+    })
+}
 
 /// The hint classes of `kit sessions gaps`, by their ids there, and their kit forms.
 const HINTS: [(&str, &str, &str); 8] = [
@@ -119,11 +152,11 @@ struct Found {
 pub fn check(ctx: &Ctx, line: &str) -> Result<()> {
     let config = ctx.project.as_ref().map(|project| &project.config.hook);
     for name in config.into_iter().flat_map(|config| config.keys()) {
-        if !CLASSES.iter().any(|(class, _)| class == name) {
+        if !CLASSES.iter().any(|(class, ..)| class == name) {
             eprintln!("kit: warning: [hook] {name}: no such class");
         }
     }
-    let found = with_modes(classify(line), ctx.project.as_ref());
+    let found = with_modes(classify(line, None), ctx.project.as_ref());
     let deny = found.iter().any(|found| found.mode == Mode::Deny);
     if ctx.json {
         let decision = if deny {
@@ -148,7 +181,7 @@ pub fn check(ctx: &Ctx, line: &str) -> Result<()> {
     Ok(())
 }
 
-fn mode_name(mode: Mode) -> &'static str {
+pub(crate) fn mode_name(mode: Mode) -> &'static str {
     match mode {
         Mode::Deny => "deny",
         Mode::Hint => "hint",
@@ -182,7 +215,7 @@ fn answer(input: &str, dir: &Path) -> Option<Value> {
         return None;
     }
     let line = input["tool_input"]["command"].as_str()?;
-    let found = classify(line);
+    let found = classify(line, None);
     if found.is_empty() {
         return None;
     }
@@ -300,8 +333,9 @@ fn prune(dir: &Path) {
     }
 }
 
-/// The classes of a command line, each once, with their default modes.
-fn classify(line: &str) -> Vec<Found> {
+/// The classes of a command line, each once, with their default modes; without `classifier`,
+/// one is built when the line may fall in a class.
+fn classify(line: &str, classifier: Option<&Classifier>) -> Vec<Found> {
     let commands = shell::split(line);
     let programs = commands.iter().filter_map(|c| shell::program(&c.words));
     let mut programs = programs.map(|(p, _)| p.rsplit('/').next().unwrap_or_default().to_owned());
@@ -310,13 +344,20 @@ fn classify(line: &str) -> Vec<Found> {
     {
         return Vec::new();
     }
-    let classifier = Classifier::new();
+    let built;
+    let classifier = match classifier {
+        Some(classifier) => classifier,
+        None => {
+            built = Classifier::new();
+            &built
+        }
+    };
     let mut found: Vec<Found> = Vec::new();
     // The repository the first tea call names.
     let mut tea_repo = None;
     let mut add = |class: &'static str, kit: String| {
         if found.iter().all(|found| found.class != class) {
-            let mode = CLASSES.iter().find(|(name, _)| *name == class).map_or(Mode::Off, |c| c.1);
+            let mode = CLASSES.iter().find(|(name, ..)| *name == class).map_or(Mode::Off, |c| c.1);
             found.push(Found { class, mode, kit, repo: None });
         }
     };
@@ -489,7 +530,13 @@ fn seconds(args: &[String]) -> f64 {
 /// The `kit wait` form for a sleep: by the condition of the loop it polls in (`poll`), or by
 /// what runs after the sleep.
 fn sleep_form(commands: &[Simple], at: usize, poll: Option<usize>) -> String {
-    let lead = "a blind `sleep` costs turns and the harness may block it; wait for the condition:";
+    let blind = "a blind `sleep` costs turns and the harness may block it;";
+    if poll.is_some_and(|start| background(commands, start)) {
+        return format!(
+            "{blind} this loop waits for a background run: start it with `kit run --detach -- PROGRAM ARGS` or `kit test --detach` and wait with `kit wait --run`, which prints the run's result and exits with its code, each wait under 4 minutes."
+        );
+    }
+    let lead = format!("{blind} wait for the condition:");
     let looped = poll.is_some();
     // The check: the loop's condition with its pipe (a `for` loop has none), or the command
     // after the sleep.
@@ -545,6 +592,39 @@ fn sleep_form(commands: &[Simple], at: usize, poll: Option<usize>) -> String {
             "{lead} `kit wait --file F --contains TEXT`, `--url URL`, `--pid N`, `--gone REGEX` or `--until -- PROGRAM ARGS`, with `--timeout S`."
         ),
     }
+}
+
+/// Whether the loop that opens at `start` waits for a background run: it greps for `EXIT` or
+/// names a Claude Code task's output (`…/tasks/ID.output`), or a `tail` or `cat` after its
+/// `done` reads the log of what it waited for: a process it polled (`kill -0`, `pgrep`) or the
+/// file it grepped.
+fn background(commands: &[Simple], start: usize) -> bool {
+    let around = loops(commands);
+    let done = |at: &usize| {
+        around[*at] == Some(start) && opener(&commands[*at]).is_some_and(|(_, w)| w == "done")
+    };
+    let Some(end) = (start + 1..commands.len()).find(done) else { return false };
+    let program = |c: &Simple| shell::program(&c.words).map(|(program, _)| program);
+    let body = &commands[start..end];
+    let words = body.iter().flat_map(|command| &command.words);
+    if words.into_iter().any(|w| w.contains("/tasks/") && w.ends_with(".output")) {
+        return true;
+    }
+    let greps = body.iter().filter(|c| program(c).as_deref() == Some("grep"));
+    let greps = greps.collect::<Vec<_>>();
+    if greps.iter().any(|c| c.words.iter().any(|w| w.contains("EXIT"))) {
+        return true;
+    }
+    let after = commands[end + 1..].iter();
+    let after = after.filter(|c| matches!(program(c).as_deref(), Some("tail" | "cat")));
+    let logs = after.filter_map(|c| c.words.last()).collect::<Vec<_>>();
+    let polled = body.iter().any(|c| match program(c).as_deref() {
+        Some("kill") => c.words.iter().any(|w| w == "-0"),
+        Some("pgrep") => true,
+        _ => false,
+    });
+    let grepped = greps.iter().any(|c| c.words.last().is_some_and(|file| logs.contains(&file)));
+    !logs.is_empty() && (polled || grepped)
 }
 
 /// The `kit wait` that waits for a check to pass (`ends_true`) or to fail.
@@ -856,7 +936,7 @@ mod tests {
     use super::*;
 
     fn mode(line: &str) -> Option<(&'static str, Mode)> {
-        let found = classify(line);
+        let found = classify(line, None);
         found.first().map(|found| (found.class, found.mode))
     }
 

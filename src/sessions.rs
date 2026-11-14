@@ -2058,6 +2058,7 @@ fn role_name(role: Role) -> &'static str {
         Role::Reply => "reply",
         Role::Command => "command",
         Role::Output => "output",
+        Role::Hook => "hook",
     }
 }
 

@@ -53,7 +53,13 @@ Denied by default, where the kit form saves turns or prevents a wrong result:
   condition with `$` gets the list of modes instead: its words have lost their quotes, so kit
   cannot tell the shell's `$` from the text's); a sleep in the loop's own condition
   (`while sleep 1; do ...`) or with no check lists the modes. A word with `$` or a backtick stays in double quotes,
-  so `--pid "$PID"` still expands.
+  so `--pid "$PID"` still expands. A loop that waits for a background run gets
+  `kit run --detach -- PROGRAM ARGS` or `kit test --detach` to start it and `kit wait --run`
+  to wait, which prints the run's result and exits with its code: a loop that greps for `EXIT`
+  or names a Claude Code task's output (`…/tasks/ID.output`), or one followed by a `tail` or
+  `cat` of a log after it polled a process (`kill -0`, `pgrep`) or grepped that same file
+  (`until grep -q 'failed in' "$f"; do sleep 5; done; tail -12 "$f"`,
+  `until ! kill -0 PID; do sleep 5; done; tail -25 LOG`).
 - `tea`: `tea api` on the pulls and issues endpoints kit covers (list, show, open, comment,
   edit, close, merge; the method from `-X` or a body flag) and `tea pulls|pr|issues|issue`
   `ls`, `N`, `create`, `edit`, `close`, `merge`, `tea comment`, on origin's repository: a
@@ -90,3 +96,10 @@ hook error: kit hook: …"}` and whose `toolUseResult` is the same text after `E
 before the result: `{"type": "hook_success", "hookName": "PreToolUse:Bash", "toolUseID": …,
 "stdout": "{…}", "exitCode": 0, "durationMs": …}` and `{"type": "hook_additional_context",
 "content": ["kit hook: …"], "hookName": "PreToolUse:Bash", "toolUseID": …}`.
+
+`kit sessions gaps` counts both ([sessions-counts.md](sessions-counts.md)): the transcript
+reader skips attachment lines unless a reader asks for them (`transcripts::scan_hooks`,
+`each_hooked`, as the `Role::Hook` item that no other view sees, so entry numbers stay), and a
+denial is the tool's error whose text starts with `PreToolUse:Bash hook error: kit hook: `. An
+event counts in each class whose text (`Found.kit`, for the command as the hook classifies it
+now) it holds.
