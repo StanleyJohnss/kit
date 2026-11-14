@@ -59,7 +59,7 @@ struct Sum {
 }
 
 /// Units in JSON as a whole number.
-fn whole<S: serde::Serializer>(units: &f64, serializer: S) -> Result<S::Ok, S::Error> {
+pub(super) fn whole<S: serde::Serializer>(units: &f64, serializer: S) -> Result<S::Ok, S::Error> {
     serializer.serialize_u64(units.round() as u64)
 }
 
@@ -149,19 +149,13 @@ pub(super) fn run(ctx: &Ctx, args: Args, scope: &Scope) -> Result<()> {
     let sources = sources(Some(args.since.start))?;
     let home = home().map(|home| home.to_string_lossy().into_owned()).unwrap_or_default();
     let mut agents =
-        transcripts::parallel(&sources, |source, read| match usage::read(source, &home) {
+        transcripts::parallel(&sources, |source, read| match usage::read(source, &home, false) {
             Ok(agent) => read.push(agent),
             Err(error) => eprintln!("kit: {}: {error}", source.path.display()),
         });
     // A turn copied into several files counts once, in the file that holds the most turns (a
     // resumed session's newest), so the result does not depend on the threads.
-    agents.sort_by(|a, b| {
-        (Reverse(a.turns.len()), &a.session, &a.agent).cmp(&(
-            Reverse(b.turns.len()),
-            &b.session,
-            &b.agent,
-        ))
-    });
+    agents.sort_by(first_copy);
     let mut seen = HashSet::new();
     let mut kept = Vec::new();
     for agent in &agents {
@@ -208,7 +202,17 @@ pub(super) fn run(ctx: &Ctx, args: Args, scope: &Scope) -> Result<()> {
     Ok(())
 }
 
-fn tool(kind: Kind) -> &'static str {
+/// The order in which agents' files keep the turns they share: the file that holds the most
+/// turns first, then by session and agent.
+pub(super) fn first_copy(a: &Agent, b: &Agent) -> std::cmp::Ordering {
+    (Reverse(a.turns.len()), &a.session, &a.agent).cmp(&(
+        Reverse(b.turns.len()),
+        &b.session,
+        &b.agent,
+    ))
+}
+
+pub(super) fn tool(kind: Kind) -> &'static str {
     match kind {
         Kind::Claude => "Claude Code",
         Kind::Codex => "Codex",
@@ -219,7 +223,7 @@ fn tool(kind: Kind) -> &'static str {
 /// A session's or an agent's place as `grep` prints it, `9216e145/agent-a8893bec`. A Codex
 /// id keeps 13 characters, as its first 8 are the time to about a minute, which sessions
 /// started together share.
-fn label(kind: Kind, session: &str, agent: Option<&str>) -> String {
+pub(super) fn label(kind: Kind, session: &str, agent: Option<&str>) -> String {
     let codex = |id: &str| id.get(..13).unwrap_or(id).to_owned();
     match (kind, agent) {
         (Kind::Codex, Some(agent)) => format!("{}/{}", codex(session), codex(agent)),
@@ -476,7 +480,7 @@ fn columns(key: &str, width: usize, sum: &Sum) -> String {
 }
 
 /// A count with thousands separated: `69,965`.
-fn count(n: u64) -> String {
+pub(super) fn count(n: u64) -> String {
     let digits = n.to_string();
     let mut out = String::new();
     for (at, c) in digits.chars().enumerate() {
@@ -489,7 +493,7 @@ fn count(n: u64) -> String {
 }
 
 /// A token count or units, short: `986`, `612K`, `45.6M`, `1,397M`.
-fn short(n: f64) -> String {
+pub(super) fn short(n: f64) -> String {
     match n {
         _ if n < 1_000.0 => format!("{n:.0}"),
         _ if n < 1_000_000.0 => format!("{:.0}K", n / 1_000.0),

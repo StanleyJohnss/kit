@@ -43,11 +43,14 @@ impl Tokens {
 
 /// A tool call a turn issued.
 pub struct Call {
+    /// The key `transcripts` gives its command item, so `show` finds its entry.
     pub id: String,
-    #[expect(dead_code, reason = "the next view attributes units to tools")]
     pub tool: String,
     /// The bytes of its result as the transcript stores it, JSON escapes included; 0 without one.
     pub output: u64,
+    /// A shell call's command line, the commands of a Codex `exec` call one per line: what
+    /// `transcripts` marks `shell`. None for other tools.
+    pub command: Option<String>,
 }
 
 pub struct Turn {
@@ -153,8 +156,9 @@ pub struct Agent {
     pub turns: Vec<Turn>,
 }
 
-/// One transcript's turns; an error when the file cannot be read.
-pub fn read(source: &Source, home: &str) -> io::Result<Agent> {
+/// One transcript's turns, with the shell calls' command lines when `commands` asks for them;
+/// an error when the file cannot be read.
+pub fn read(source: &Source, home: &str, commands: bool) -> io::Result<Agent> {
     let mut agent = Agent {
         kind: source.kind,
         session: session_id(&source.path).to_owned(),
@@ -166,6 +170,10 @@ pub fn read(source: &Source, home: &str) -> io::Result<Agent> {
         Kind::Claude => claude(source, home, &mut agent)?,
         Kind::Codex => codex(source, home, &mut agent)?,
         Kind::OpenCode => opencode(source, &mut agent),
+    }
+    if !commands {
+        let calls = agent.turns.iter_mut().flat_map(|turn| &mut turn.calls);
+        calls.for_each(|call| call.command = None);
     }
     Ok(agent)
 }
@@ -226,6 +234,8 @@ struct Block<'a> {
     #[serde(borrow)]
     content: Option<&'a RawValue>,
     text: Option<String>,
+    #[serde(borrow)]
+    input: Option<&'a RawValue>,
 }
 
 /// A Claude file: an assistant message is several lines, one per content block, each with the
@@ -304,7 +314,9 @@ fn claude(source: &Source, home: &str, agent: &mut Agent) -> io::Result<()> {
                     {
                         calls.insert(id.clone(), (at, turn.calls.len()));
                         let tool = block.name.unwrap_or_default();
-                        turn.calls.push(Call { id, tool, output: 0 });
+                        let input = block.input.filter(|_| tool == "Bash");
+                        let command = value(input)["command"].as_str().map(str::to_owned);
+                        turn.calls.push(Call { id, tool, output: 0, command });
                     }
                 }
             }
@@ -366,6 +378,11 @@ struct CodexPayload<'a> {
     source: Option<&'a RawValue>,
     call_id: Option<String>,
     name: Option<String>,
+    /// A `function_call`'s arguments as a JSON string, a `custom_tool_call`'s input.
+    #[serde(borrow)]
+    arguments: Option<&'a RawValue>,
+    #[serde(borrow)]
+    input: Option<&'a RawValue>,
     #[serde(borrow)]
     role: Option<Cow<'a, str>>,
     #[serde(borrow)]
@@ -441,13 +458,23 @@ fn codex(source: &Source, home: &str, agent: &mut Agent) -> io::Result<()> {
                     cwd = dir;
                 }
             }
-            ("response_item", Some("function_call" | "custom_tool_call")) => {
-                let (id, tool) = (payload.call_id, payload.name);
-                pending.push(Call {
-                    id: id.unwrap_or_default(),
-                    tool: tool.unwrap_or_default(),
-                    output: 0,
-                });
+            ("response_item", Some(call @ ("function_call" | "custom_tool_call"))) => {
+                let tool = payload.name.unwrap_or_default();
+                // The shell calls `transcripts` reads: `exec_command`, an `exec` call's commands.
+                let command = match (call, tool.as_str()) {
+                    ("function_call", "exec_command") => {
+                        let arguments = value(payload.arguments);
+                        let arguments =
+                            serde_json::from_str::<Value>(arguments.as_str().unwrap_or_default());
+                        arguments.ok().and_then(|value| value["cmd"].as_str().map(str::to_owned))
+                    }
+                    ("custom_tool_call", "exec") => transcripts::exec_commands(
+                        value(payload.input).as_str().unwrap_or_default(),
+                    ),
+                    _ => None,
+                };
+                let id = payload.call_id.unwrap_or_default();
+                pending.push(Call { id, tool, output: 0, command });
             }
             ("response_item", Some("function_call_output" | "custom_tool_call_output")) => {
                 let call = payload.call_id.as_deref().and_then(|id| calls.get(id));
@@ -521,11 +548,17 @@ fn opencode(source: &Source, agent: &mut Agent) {
         let count = |value: &Value| value.as_u64().unwrap_or_default();
         let model = data["modelID"].as_str().or(data["model"]["modelID"].as_str());
         let millis = data["time"]["created"].as_i64().or(created);
-        let parts = data["content"].as_array().into_iter().flatten();
-        let calls = parts.filter(|part| part["type"] == "tool").map(|part| Call {
-            id: part["id"].as_str().unwrap_or_default().to_owned(),
-            tool: part["name"].as_str().unwrap_or_default().to_owned(),
-            output: transcripts::output(&part["state"]["content"]).len() as u64,
+        let parts = data["content"].as_array().into_iter().flatten().enumerate();
+        let calls = parts.filter(|(_, part)| part["type"] == "tool").map(|(index, part)| {
+            let tool = part["name"].as_str().unwrap_or_default().to_owned();
+            let command = part["state"]["input"]["command"].as_str().filter(|_| tool == "shell");
+            Call {
+                // The key `transcripts` gives the part.
+                id: format!("{id}:{index}"),
+                tool,
+                output: transcripts::output(&part["state"]["content"]).len() as u64,
+                command: command.map(str::to_owned),
+            }
         });
         agent.turns.push(Turn {
             key: id.to_owned(),

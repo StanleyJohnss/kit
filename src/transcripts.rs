@@ -894,6 +894,11 @@ struct Exec {
     rest: String,
 }
 
+/// The shell commands of a Codex `exec` call, one per line, as `cmds` reads them.
+pub(crate) fn exec_commands(input: &str) -> Option<String> {
+    exec(input).commands
+}
+
 /// Reads an `exec` call's input literal by literal, past `//` and `/* */` comments and regular
 /// expressions, so `cmd` inside a string or a comment is never a key.
 fn exec(input: &str) -> Exec {
