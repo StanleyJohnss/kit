@@ -246,35 +246,18 @@ impl Docs {
 
     /// The paths `files_under` lists, with `all` symlinks and submodules too.
     fn listing(&self, path: &str, all: bool) -> Result<Vec<String>> {
-        let mut files: Vec<String> = match (&self.at, self.git) {
-            (Some((_, sha)), _) => {
-                let out = self.git(&["ls-tree", "-r", "-z", sha, "--", path])?;
-                let entries = out.split(|&byte| byte == 0).filter(|entry| !entry.is_empty());
-                // "MODE TYPE SHA\tPATH"; symlinks (120000) and submodules are left out.
-                entries
-                    .filter_map(|entry| {
-                        let (meta, name) = entry.split_at(entry.iter().position(|&b| b == b'\t')?);
-                        (all || meta.starts_with(b"100")).then(|| lossy(&name[1..]))
-                    })
-                    .collect()
+        let sha = self.at.as_ref().map(|(_, sha)| sha.as_str());
+        match sha.is_some() || self.git {
+            true => {
+                let files = git_files(&self.root, sha, path, all)?;
+                Ok(files.into_iter().map(|(path, _)| path).collect())
             }
-            (None, true) => {
-                let args = ["ls-files", "-z", "--cached", "--others", "--exclude-standard", "--"];
-                let out = self.git(&[&args[..], &[path]].concat())?;
-                let names = out.split(|&byte| byte == 0).filter(|name| !name.is_empty());
-                names
-                    .map(lossy)
-                    .filter(|name| {
-                        let meta = fs::symlink_metadata(self.root.join(name));
-                        all || meta.is_ok_and(|meta| meta.is_file())
-                    })
-                    .collect()
+            false => {
+                let mut files = walk(&self.root, &self.root.join(path));
+                files.sort();
+                Ok(files)
             }
-            (None, false) => walk(&self.root, &self.root.join(path)),
-        };
-        files.sort();
-        files.dedup();
-        Ok(files)
+        }
     }
 
     /// The file or folder `arg` names: from the current directory, then from the project root,
@@ -470,9 +453,21 @@ impl Docs {
     }
 
     /// The contents of the blobs `specs` name, None for a missing one, from one
-    /// `git cat-file --batch` in `root`; the names go in from a thread, so a large answer never
-    /// blocks it. `kit code` reads its revisions with it too.
+    /// `git cat-file --batch` in `root`. `kit code` reads its revisions with it too.
     pub(crate) fn blobs(root: &Path, specs: &[String]) -> Result<Vec<Option<Vec<u8>>>> {
+        let mut blobs = Vec::new();
+        Docs::each_blob(root, specs, |_, blob| blobs.push(blob))?;
+        Ok(blobs)
+    }
+
+    /// Hands `each` the index and contents of every blob `specs` name, in order, None for a
+    /// missing one, as `git cat-file --batch` in `root` gives them, so only what `each` keeps
+    /// stays in memory; the names go in from a thread, so a large answer never blocks it.
+    pub(crate) fn each_blob(
+        root: &Path,
+        specs: &[String],
+        mut each: impl FnMut(usize, Option<Vec<u8>>),
+    ) -> Result<()> {
         let mut child = Process::new("git")
             .arg("-C")
             .arg(root)
@@ -486,8 +481,7 @@ impl Docs {
         let names: String = specs.iter().map(|spec| format!("{spec}\n")).collect();
         let writer = std::thread::spawn(move || input.write_all(names.as_bytes()));
         let mut out = BufReader::new(child.stdout.take().expect("piped stdout"));
-        let mut blobs = Vec::new();
-        for _ in specs {
+        for at in 0..specs.len() {
             let mut header = String::new();
             out.read_line(&mut header)?;
             let size = match header.trim_end().rsplit_once(' ') {
@@ -495,34 +489,81 @@ impl Docs {
                 _ => None,
             };
             let Some(size) = size else {
-                blobs.push(None);
+                each(at, None);
                 continue;
             };
             let mut blob = vec![0; size + 1];
             out.read_exact(&mut blob)?;
             blob.pop();
-            blobs.push(Some(blob));
+            each(at, Some(blob));
         }
         let _ = writer.join();
         let _ = child.wait();
-        Ok(blobs)
+        Ok(())
     }
 
     /// The output of a git command in the project root; an error when it fails.
     fn git(&self, args: &[&str]) -> Result<Vec<u8>> {
-        let output = Process::new("git")
-            .arg("-C")
-            .arg(&self.root)
-            .args(args)
-            .stdin(Stdio::null())
-            .output()
-            .map_err(|_| missing("git is not on PATH"))?;
-        if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            return Err(anyhow!("git {}: {}", args.join(" "), stderr.trim()));
-        }
-        Ok(output.stdout)
+        git_output(&self.root, args)
     }
+}
+
+/// The output of `git ARGS` in `dir`; an error when it fails.
+fn git_output(dir: &Path, args: &[&str]) -> Result<Vec<u8>> {
+    let output = Process::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(args)
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|_| missing("git is not on PATH"))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(anyhow!("git {}: {}", args.join(" "), stderr.trim()));
+    }
+    Ok(output.stdout)
+}
+
+/// The files at or under the pathspec `spec` in `dir`, a folder of a repository, from it: at
+/// the commit `sha` the blobs `git ls-tree -r` lists, else the tracked and untracked ones git
+/// does not ignore; symlinks and submodules only when `all`. Sorted, each once, beside its
+/// object at the commit (empty in the working tree).
+pub(crate) fn git_files(
+    dir: &Path,
+    sha: Option<&str>,
+    spec: &str,
+    all: bool,
+) -> Result<Vec<(String, String)>> {
+    let mut files: Vec<(String, String)> = match sha {
+        Some(sha) => {
+            let out = git_output(dir, &["ls-tree", "-r", "-z", sha, "--", spec])?;
+            let entries = out.split(|&byte| byte == 0).filter(|entry| !entry.is_empty());
+            // "MODE TYPE SHA\tPATH"; symlinks (120000) and submodules are left out.
+            entries
+                .filter_map(|entry| {
+                    let (meta, name) = entry.split_at(entry.iter().position(|&b| b == b'\t')?);
+                    let id = String::from_utf8_lossy(meta.rsplit(|&b| b == b' ').next()?);
+                    (all || meta.starts_with(b"100")).then(|| (lossy(&name[1..]), id.into_owned()))
+                })
+                .collect()
+        }
+        None => {
+            let args = ["ls-files", "-z", "--cached", "--others", "--exclude-standard", "--"];
+            let out = git_output(dir, &[&args[..], &[spec]].concat())?;
+            let names = out.split(|&byte| byte == 0).filter(|name| !name.is_empty());
+            names
+                .map(lossy)
+                .filter(|name| {
+                    let meta = fs::symlink_metadata(dir.join(name));
+                    all || meta.is_ok_and(|meta| meta.is_file())
+                })
+                .map(|name| (name, String::new()))
+                .collect()
+        }
+    };
+    files.sort();
+    files.dedup();
+    Ok(files)
 }
 
 /// An absolute `path` as kit prints it: from `~` when it lies there, else whole.

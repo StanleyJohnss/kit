@@ -1,5 +1,6 @@
 //! `kit code show`: prints the line ranges REFs name, numbered, under one limit.
 
+use std::collections::HashSet;
 use std::sync::LazyLock;
 
 use anyhow::Result;
@@ -39,14 +40,14 @@ static SPAN: LazyLock<Regex> =
 
 /// A range to print: the file's index and its first and last line.
 #[derive(Clone, Copy)]
-struct Range {
-    file: usize,
-    from: usize,
-    to: usize,
+pub(super) struct Range {
+    pub file: usize,
+    pub from: usize,
+    pub to: usize,
 }
 
 #[derive(Serialize)]
-struct Shown {
+pub(super) struct Shown {
     #[serde(rename = "ref")]
     reference: String,
     path: String,
@@ -58,15 +59,15 @@ struct Shown {
     lines: usize,
     text: String,
     /// Whether the limit cut the range.
-    cut: bool,
+    pub cut: bool,
 }
 
 #[derive(Serialize)]
-struct Report {
-    ranges: Vec<Shown>,
+pub(super) struct Report {
+    pub ranges: Vec<Shown>,
     /// The command that prints what the limit left out.
-    rest: Option<String>,
-    left_bytes: usize,
+    pub rest: Option<String>,
+    pub left_bytes: usize,
 }
 
 pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
@@ -104,16 +105,20 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
         ranges.push(Range { file, from, to });
     }
     let ranges = merged(ranges);
-    let report = emit(&sources, &ranges, args.max_bytes as usize, !ctx.json);
+    let limit = args.max_bytes as usize;
+    let report = emit(&sources, &ranges, limit, &HashSet::new(), !ctx.json);
     if ctx.json {
         return print_json(&report);
+    }
+    if let Some(rest) = &report.rest {
+        println!("[cut at the {} limit, {} left: {rest}]", size(limit), size(report.left_bytes));
     }
     Ok(())
 }
 
 /// The ranges by file, in the order the files came, each file's in order, overlapping and
 /// adjacent ones joined.
-fn merged(mut ranges: Vec<Range>) -> Vec<Range> {
+pub(super) fn merged(mut ranges: Vec<Range>) -> Vec<Range> {
     ranges.sort_by_key(|range| (range.file, range.from));
     let mut joined: Vec<Range> = Vec::new();
     for range in ranges {
@@ -127,11 +132,18 @@ fn merged(mut ranges: Vec<Range>) -> Vec<Range> {
     joined
 }
 
-/// Prints the ranges under `limit` bytes, unless not `print`, and returns them as `--json`
-/// gives them. The first range prints at least the head of its first line, cut to the limit,
+/// Prints the ranges under `limit` bytes, unless not `print`, with a `>` before the lines
+/// `marks` holds by file and line, and returns them as `--json` gives them, with the command
+/// for the rest. The first range prints at least the head of its first line, cut to the limit,
 /// and the rest names that line again with a `--max-bytes` it fits in; a range that starts no
 /// line within the limit goes to the rest whole.
-fn emit(sources: &[Source], ranges: &[Range], limit: usize, print: bool) -> Report {
+pub(super) fn emit(
+    sources: &[Source],
+    ranges: &[Range],
+    limit: usize,
+    marks: &HashSet<(usize, usize)>,
+    print: bool,
+) -> Report {
     let mut shown = Vec::new();
     let mut printed = 0;
     let mut rest: Vec<String> = Vec::new();
@@ -167,7 +179,10 @@ fn emit(sources: &[Source], ranges: &[Range], limit: usize, print: bool) -> Repo
         }
         let all = &lines[range.from - 1..range.to];
         let width = range.to.to_string().len();
-        let number = |at: usize, line: &str| format!("  {:>width$}  {line}", range.from + at);
+        let number = |at: usize, line: &str| {
+            let mark = if marks.contains(&(range.file, range.from + at)) { '>' } else { ' ' };
+            format!("{mark} {:>width$}  {line}", range.from + at)
+        };
         // The header is `[REV:]PATH:FROM-TO`, of what follows; its length differs by a few
         // digits from the one the cut gives.
         let header =
@@ -231,8 +246,5 @@ fn emit(sources: &[Source], ranges: &[Range], limit: usize, print: bool) -> Repo
         }
         words.join(" ")
     });
-    if print && let Some(rest) = &rest {
-        println!("[cut at the {} limit, {} left: {rest}]", size(limit), size(left));
-    }
     Report { ranges: shown, rest, left_bytes: left }
 }
