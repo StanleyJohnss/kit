@@ -114,6 +114,18 @@ const TIMEOUT: u64 = 600;
 /// Seconds past which a run outlasts an agent's wait, which stays under 4 minutes.
 const LONG_WAIT: f64 = 240.0;
 
+/// How long stages of these usual durations take when `jobs` run at once: the longest first,
+/// each into the lane that frees first. It ignores needs and locks, which only add to it.
+fn lanes(mut seconds: Vec<f64>, jobs: u64) -> f64 {
+    seconds.sort_by(|a, b| b.total_cmp(a));
+    let mut lanes = vec![0.0_f64; jobs.max(1) as usize];
+    for secs in seconds {
+        let first = lanes.iter_mut().min_by(|a, b| a.total_cmp(b)).expect("one lane at least");
+        *first += secs;
+    }
+    lanes.into_iter().fold(0.0, f64::max)
+}
+
 impl Args {
     /// How the run picks its stages: `--profile` alone runs every stage of the profile.
     fn pick(&self) -> &'static str {
@@ -786,12 +798,14 @@ pub fn run(ctx: &Ctx, mut args: Args) -> Result<()> {
         .filter(|(_, found)| found.is_none())
         .filter_map(|(stage, _)| plan::usual(&runs, &machine, &folder, &stage.name))
         .collect();
-    let usual = (!usual.is_empty()).then(|| usual.iter().sum::<f64>());
+    let usual = (!usual.is_empty()).then(|| lanes(usual, args.jobs.unwrap_or(1)));
     if args.detach {
         return crate::detach::start(ctx, "test", usual.map(plan::duration));
     }
-    if let Some(secs) = usual.filter(|&secs| secs > LONG_WAIT && !ctx.json) {
-        let call: Vec<String> = std::env::args().skip(1).map(|arg| word(&arg)).collect();
+    let shown = usual.filter(|&secs| secs > LONG_WAIT && !ctx.json && !crate::detach::detached());
+    if let Some(secs) = shown {
+        let call: Vec<String> =
+            std::env::args_os().skip(1).map(|arg| word(&arg.to_string_lossy())).collect();
         let (secs, call) = (plan::duration(secs), call.join(" "));
         println!("usually {secs}: kit {call} --detach, then kit wait --run");
     }

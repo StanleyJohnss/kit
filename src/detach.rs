@@ -33,7 +33,7 @@ const PREFIX: &str = "detached-";
 const KEEP: u64 = 7 * 86_400;
 
 /// The exit code of `kit wait --run` when the run still goes on at `--timeout`, as GNU
-/// `timeout`'s: kit's own codes and a run's stay apart from it.
+/// `timeout`'s; a run's own 124 is told from it by the last line, `ID exited 124 after Ss`.
 pub const STILL_RUNS: u8 = 124;
 
 /// How long a run `kit task land` stops gets between SIGTERM and SIGKILL: kit test stops its
@@ -80,6 +80,11 @@ pub fn adopt() {
         unsafe { std::env::remove_var(VAR) };
         let _ = SELF.set((id.to_string_lossy().into_owned(), Instant::now()));
     }
+}
+
+/// Whether this kit is a detached run.
+pub fn detached() -> bool {
+    SELF.get().is_some()
 }
 
 /// Records the exit code of this kit when it runs detached, and removes its pidfile; every way
@@ -135,37 +140,55 @@ pub fn start(ctx: &Ctx, kind: &str, usual: Option<String>) -> Result<()> {
         })
         .expect("the ids do not end")
         .with_context(|| format!("writing in {}", dir.display()))?;
-    let log = default_out(ctx.project.as_ref(), "detached")?.join(format!("{id}.log"));
-    let words: Vec<String> = args.iter().map(|arg| arg.to_string_lossy().into_owned()).collect();
-    let run = Run {
-        id: id.clone(),
-        root: root(ctx),
-        command: words.clone(),
-        log: log.clone(),
-        since: slot::now(),
-        usual,
-    };
-    serde_json::to_writer(record, &run)?;
-    let out = File::create(&log).with_context(|| format!("writing {}", log.display()))?;
-    let cwd = std::env::current_dir().context("reading the current directory")?;
-    let exe = std::env::current_exe().context("finding kit's own binary")?;
-    let child = Command::new(&exe)
-        .args(&args)
-        .env(VAR, &id)
-        .current_dir(&cwd)
-        .stdin(Stdio::null())
-        .stdout(out.try_clone()?)
-        .stderr(out)
-        .process_group(0)
-        .spawn();
-    let child = child.inspect_err(|_| {
+    let mut log = None;
+    // Any failure from here removes the record and the log: no run without a process stays.
+    let started = (|| -> Result<_> {
+        let path = default_out(ctx.project.as_ref(), "detached")?.join(format!("{id}.log"));
+        let out = File::create(&path).with_context(|| format!("writing {}", path.display()))?;
+        let path = &*log.insert(path);
+        let words: Vec<String> =
+            args.iter().map(|arg| arg.to_string_lossy().into_owned()).collect();
+        let run = Run {
+            id: id.clone(),
+            root: root(ctx),
+            command: words.clone(),
+            log: path.to_owned(),
+            since: slot::now(),
+            usual: usual.clone(),
+        };
+        serde_json::to_writer(record, &run)?;
+        let cwd = std::env::current_dir().context("reading the current directory")?;
+        let exe = std::env::current_exe().context("finding kit's own binary")?;
+        let mut child = Command::new(&exe)
+            .args(&args)
+            .env(VAR, &id)
+            .current_dir(&cwd)
+            .stdin(Stdio::null())
+            .stdout(out.try_clone()?)
+            .stderr(out)
+            .process_group(0)
+            .spawn()
+            .context("starting kit in the background")?;
+        let mut command = vec!["kit".to_owned()];
+        command.extend(words);
+        let pid = child.id() as i32;
+        if let Err(error) =
+            process::register(&format!("{PREFIX}{id}"), pid, &command, &cwd, path, None)
+        {
+            // A run without a pidfile could not be stopped or waited for.
+            process::signal_group(pid, libc::SIGKILL);
+            let _ = child.wait();
+            return Err(error);
+        }
+        Ok((child, run))
+    })();
+    let (child, run) = started.inspect_err(|_| {
         let _ = fs::remove_file(dir.join(format!("{id}.json")));
-        let _ = fs::remove_file(&log);
-    });
-    let child = child.context("starting kit in the background")?;
-    let mut command = vec!["kit".to_owned()];
-    command.extend(words);
-    process::register(&format!("{PREFIX}{id}"), child.id() as i32, &command, &cwd, &log, None)?;
+        if let Some(log) = &log {
+            let _ = fs::remove_file(log);
+        }
+    })?;
+    let log = run.log.clone();
     if ctx.json {
         return print_json(&serde_json::json!({ "id": id, "log": log, "pid": child.id(),
             "usual": run.usual }));
@@ -233,6 +256,32 @@ pub fn line(run: &Run, state: &State) -> String {
     format!("{} {at}: kit {} in {}", run.id, shown(&run.command), run.root.display())
 }
 
+/// A run as `kit slots --json` lists it.
+#[derive(Serialize)]
+pub struct Listed {
+    pub id: String,
+    /// running, exited or lost.
+    pub state: &'static str,
+    pub command: Vec<String>,
+    pub root: PathBuf,
+    /// When it started, in seconds since the epoch.
+    pub started: u64,
+    /// Its kit's pid while it runs.
+    pub pid: Option<i32>,
+}
+
+impl Listed {
+    pub fn of(run: &Run, state: &State) -> Listed {
+        let (state, pid) = match state {
+            State::Running(record) => ("running", Some(record.pid)),
+            State::Ended(..) => ("exited", None),
+            State::Lost => ("lost", None),
+        };
+        let (id, command, root) = (run.id.clone(), run.command.clone(), run.root.clone());
+        Listed { id, state, command, root, started: run.since, pid }
+    }
+}
+
 /// The words of a command as a shell reads them back.
 fn shown(words: &[String]) -> String {
     words.iter().map(|word| shell::word(word)).collect::<Vec<_>>().join(" ")
@@ -241,9 +290,10 @@ fn shown(words: &[String]) -> String {
 /// Stops the runs that go on in `path`, a worktree `kit task land` removes, by their process
 /// groups: each run's id and whether it stopped.
 pub fn stop_under(path: &Path) -> Vec<(String, Result<()>)> {
-    let running = runs()
-        .into_iter()
-        .filter(|(run, state)| run.root.starts_with(path) && matches!(state, State::Running(_)));
+    let real = fs::canonicalize(path).unwrap_or_else(|_| path.to_owned());
+    let running = runs().into_iter().filter(|(run, state)| {
+        matches!(state, State::Running(_)) && crate::dev::within(&run.root, path, &real)
+    });
     let stop = |id: &str| process::stop(&format!("{PREFIX}{id}"), GRACE).map(drop);
     running.map(|(run, _)| (run.id.clone(), stop(&run.id))).collect()
 }
@@ -271,14 +321,16 @@ struct Inside {
 }
 
 /// `kit wait --run [ID]`: waits until the run ends or `timeout` passes, then prints its log as
-/// the call prints it in the foreground, and exits with the run's code; at the timeout, what it
-/// is doing and the command to wait again, with exit 124.
+/// the call prints it in the foreground and a last line with its exit, and exits with the run's
+/// code; at the timeout, what it is doing and the command to wait again, with exit 124.
 pub fn wait(ctx: &Ctx, id: Option<String>, timeout: Duration) -> Result<()> {
     let deadline = deadline(timeout)?;
     let dir = dir()?;
     let run = match id {
         Some(id) => {
-            read(&dir).into_iter().map(|(run, _)| run).find(|run| run.id == id).ok_or_else(
+            // An id is a file name: one with a slash names no run.
+            let text = (!id.contains('/')).then(|| fs::read(dir.join(format!("{id}.json"))));
+            text.and_then(|text| serde_json::from_slice::<Run>(&text.ok()?).ok()).ok_or_else(
                 || usage(format!("no detached run {id}; kit slots lists the running ones")),
             )?
         }
@@ -312,6 +364,10 @@ pub fn wait(ctx: &Ctx, id: Option<String>, timeout: Duration) -> Result<()> {
             let last = inside.last.as_deref().map(|last| format!(", last line: {last}"));
             println!("running: {}{ran}{}", inside.name, last.unwrap_or_default());
         }
+        // The last line tells a run's own 124 or 2 from a run that goes on or a bad call.
+        if let (Some(exit), Some(seconds)) = (exit, seconds) {
+            println!("{} exited {exit} after {seconds:.0}s", run.id);
+        }
     }
     match (name, exit) {
         ("running", _) => Err(Fail::Exit(
@@ -331,21 +387,17 @@ pub fn wait(ctx: &Ctx, id: Option<String>, timeout: Duration) -> Result<()> {
     }
 }
 
-/// The one run that goes on in this worktree; several are listed, and none names the last one.
+/// The one run that goes on in this worktree, else the last one that ran there; several that go
+/// on are listed.
 fn mine(ctx: &Ctx, dir: &Path) -> Result<Run> {
     let root = root(ctx);
     let mut here: Vec<(Run, State)> =
         read(dir).into_iter().filter(|(run, _)| run.root == root).collect();
-    let last = here.last().map(|(run, _)| run.id.clone());
+    let last = here.last().map(|(run, _)| run.clone());
     here.retain(|(_, state)| matches!(state, State::Running(_)));
     match here.len() {
         1 => Ok(here.remove(0).0),
-        0 => Err(usage(match last {
-            Some(id) => {
-                format!("no detached run goes on in this worktree; the last: kit wait --run {id}")
-            }
-            None => "no detached run in this worktree".to_owned(),
-        })),
+        0 => last.ok_or_else(|| usage("no detached run in this worktree")),
         _ => {
             for (run, state) in &here {
                 println!("{}", line(run, state));
