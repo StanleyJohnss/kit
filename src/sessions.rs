@@ -25,6 +25,7 @@ use crate::project::{absolute, home};
 use crate::transcripts::{self, Item, Only, Role};
 use crate::{Ctx, output, shell, ssh, tools};
 
+mod cost;
 mod gaps;
 
 #[derive(clap::Subcommand)]
@@ -37,6 +38,9 @@ pub enum Command {
     Scripts(CountArgs),
     /// Show where agents did by hand what kit does, per class, against the window before.
     Gaps(gaps::Args),
+    /// Show where the limits went: tokens and weighted units per tool, with main sessions and
+    /// subagents, context, tool calls, cold cache and the top sessions and agents.
+    Cost(cost::Args),
     /// Print one session's entries in order, the last 50 by default, or its subagents.
     Show(ShowArgs),
 }
@@ -176,6 +180,7 @@ pub fn run(ctx: &Ctx, command: Command, project: Option<&Path>) -> Result<()> {
         Command::Cmds(args) => args.count.all,
         Command::Scripts(args) => args.all,
         Command::Gaps(args) => args.all,
+        Command::Cost(args) => args.all,
         // One session is named by its id, whatever project it is.
         Command::Show(_) => false,
     };
@@ -198,6 +203,7 @@ pub fn run(ctx: &Ctx, command: Command, project: Option<&Path>) -> Result<()> {
         Command::Cmds(args) => &args.count.remote,
         Command::Scripts(args) => &args.remote,
         Command::Gaps(args) => &args.remote,
+        Command::Cost(args) => &args.remote,
         Command::Show(args) => &args.remote,
     };
     if let Some(host) = &at.host {
@@ -209,6 +215,7 @@ pub fn run(ctx: &Ctx, command: Command, project: Option<&Path>) -> Result<()> {
         Command::Cmds(args) => cmds(ctx, args, &scope),
         Command::Scripts(args) => scripts(ctx, args, &scope),
         Command::Gaps(args) => gaps::run(ctx, args, &scope),
+        Command::Cost(args) => cost::run(ctx, args, &scope),
         Command::Show(args) => show(ctx, args),
     }
 }
@@ -318,6 +325,14 @@ fn remote_words(json: bool, command: &Command, project: Option<&str>) -> Vec<Str
         Command::Gaps(args) => {
             words.push("gaps".to_owned());
             words.push(format!("--since={}", args.since.value));
+            words.push(format!("--limit={}", args.limit));
+            scope(&mut words);
+        }
+        Command::Cost(args) => {
+            words.push("cost".to_owned());
+            words.push(format!("--since={}", args.since.value));
+            let by = clap::ValueEnum::to_possible_value(&args.by);
+            words.extend(by.map(|by| format!("--by={}", by.get_name())));
             words.push(format!("--limit={}", args.limit));
             scope(&mut words);
         }
@@ -1859,7 +1874,7 @@ fn session_of(source: &transcripts::Source, session: String) -> String {
 
 /// The subagent whose transcript a source is: a Claude file's `agent-<id>`, or an OpenCode
 /// child session's id; None for a session's own transcript.
-fn agent_name(source: &transcripts::Source) -> Option<String> {
+pub(crate) fn agent_name(source: &transcripts::Source) -> Option<String> {
     let id = session_id(&source.path);
     let child = source.session.as_ref().is_some_and(|session| !session.parents.is_empty());
     (child || id.starts_with("agent-")).then(|| id.to_owned())
@@ -1893,7 +1908,7 @@ fn millis(time: &str) -> Option<u64> {
 
 /// A transcript's id: a Claude file's name without `.jsonl` (the session id, or a subagent's
 /// `agent-<id>`), or the uuid at the end of Codex's `rollout-<time>-<uuid>`.
-fn session_id(path: &Path) -> &str {
+pub(crate) fn session_id(path: &Path) -> &str {
     let name = path.file_name().and_then(|name| name.to_str()).unwrap_or_default();
     let stem = name.strip_suffix(".jsonl.zst").or_else(|| name.strip_suffix(".jsonl"));
     let stem = stem.unwrap_or(name);
@@ -1944,11 +1959,8 @@ fn subagents(source: &transcripts::Source, opencode: Vec<transcripts::Source>) -
         let (kind, description) = match sessions.get(path) {
             Some(session) => (folded(&session.agent, 100), folded(&session.title, 100)),
             None => {
-                let meta = fs::read(path.with_file_name(format!("{id}.meta.json"))).ok();
-                let meta = meta.and_then(|meta| serde_json::from_slice::<Value>(&meta).ok());
-                let meta = meta.unwrap_or_default();
-                let field = |name: &str| folded(meta[name].as_str().unwrap_or_default(), 100);
-                (field("agentType"), field("description"))
+                let (kind, description) = agent_meta(path).unwrap_or_default();
+                (folded(&kind, 100), folded(&description, 100))
             }
         };
         let agent = Subagent {
@@ -1964,6 +1976,15 @@ fn subagents(source: &transcripts::Source, opencode: Vec<transcripts::Source>) -
     let mut list = list.collect::<Vec<_>>();
     list.sort_by(|(a_time, a), (b_time, b)| (a_time, &a.id).cmp(&(b_time, &b.id)));
     list.into_iter().map(|(_, agent)| agent).collect()
+}
+
+/// A Claude subagent's `agentType` and `description`, from the `agent-<id>.meta.json` beside
+/// its file; None without one.
+pub(crate) fn agent_meta(file: &Path) -> Option<(String, String)> {
+    let meta = fs::read(file.with_file_name(format!("{}.meta.json", session_id(file)))).ok()?;
+    let meta = serde_json::from_slice::<Value>(&meta).ok()?;
+    let field = |name: &str| meta[name].as_str().unwrap_or_default().to_owned();
+    Some((field("agentType"), field("description")))
 }
 
 /// The first `chars` characters of a text on one line, whitespace and control characters
