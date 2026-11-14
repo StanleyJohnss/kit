@@ -124,7 +124,7 @@ pub fn check(ctx: &Ctx, line: &str) -> Result<()> {
             eprintln!("kit: warning: [hook] {name}: no such class");
         }
     }
-    let found = with_modes(classify(line), ctx.project.as_ref());
+    let found = with_modes(classify(line, &std::env::current_dir()?), ctx.project.as_ref());
     let deny = found.iter().any(|found| found.mode == Mode::Deny);
     if ctx.json {
         let decision = if deny {
@@ -183,11 +183,12 @@ fn answer(input: &str, dir: &Path) -> Option<Value> {
         return None;
     }
     let line = input["tool_input"]["command"].as_str()?;
-    let found = classify(line);
+    let cwd = input["cwd"].as_str().map(PathBuf::from);
+    let found = classify(line, &cwd.clone().or_else(|| std::env::current_dir().ok())?);
     if found.is_empty() {
         return None;
     }
-    let project = input["cwd"].as_str().and_then(|cwd| Project::find(Path::new(cwd)));
+    let project = cwd.as_deref().and_then(Project::find);
     let found = with_modes(found, project.as_ref());
     if found.is_empty() {
         return None;
@@ -301,8 +302,8 @@ fn prune(dir: &Path) {
     }
 }
 
-/// The classes of a command line, each once, with their default modes.
-fn classify(line: &str) -> Vec<Found> {
+/// The classes of a command line run in `cwd`, each once, with their default modes.
+fn classify(line: &str, cwd: &Path) -> Vec<Found> {
     let commands = shell::split(line);
     let programs = commands.iter().filter_map(|c| shell::program(&c.words));
     let mut programs = programs.map(|(p, _)| p.rsplit('/').next().unwrap_or_default().to_owned());
@@ -397,7 +398,7 @@ fn classify(line: &str) -> Vec<Found> {
         if has(id::REV_RANGE)
             && let Some(lines) = next.and_then(|next| ranges(&next.words))
         {
-            let refs = lines.and_then(|lines| rev_range(args, &lines));
+            let refs = lines.and_then(|lines| rev_range(args, &lines, cwd));
             let refs = refs.unwrap_or_else(|| vec!["REV:FILE:A-B".to_owned()]);
             for found in refs {
                 if !rev_refs.contains(&found) {
@@ -912,8 +913,9 @@ fn ranges(words: &[String]) -> Option<Option<Vec<(usize, usize)>>> {
 }
 
 /// The `kit code show` refs of `git [-C DIR] show REV:FILE` (`args` after `git`) for `lines`:
-/// `REV:DIR/FILE:A-B`; None when the call names no one REV:FILE or a word has a `$`.
-fn rev_range(args: &[String], lines: &[(usize, usize)]) -> Option<Vec<String>> {
+/// `REV:DIR/FILE:A-B`, a relative DIR from `cwd`, where the call runs; None when the call
+/// names no one REV:FILE or a word has a `$`.
+fn rev_range(args: &[String], lines: &[(usize, usize)], cwd: &Path) -> Option<Vec<String>> {
     let mut dir = None;
     let mut words = args.iter();
     while let Some(w) = words.next() {
@@ -947,7 +949,7 @@ fn rev_range(args: &[String], lines: &[(usize, usize)]) -> Option<Vec<String>> {
         Some(dir) => {
             let dir = match (dir.strip_prefix("~/"), crate::project::home()) {
                 (Some(rest), Ok(home)) => home.join(rest),
-                _ => PathBuf::from(dir),
+                _ => cwd.join(dir),
             };
             let top = crate::project::git(&dir, &["rev-parse", "--show-toplevel"])?;
             format!("{}/{file}", crate::docs::from_home(Path::new(&top)))
@@ -972,7 +974,7 @@ mod tests {
     use super::*;
 
     fn mode(line: &str) -> Option<(&'static str, Mode)> {
-        let found = classify(line);
+        let found = classify(line, Path::new("/"));
         found.first().map(|found| (found.class, found.mode))
     }
 

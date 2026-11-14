@@ -27,7 +27,7 @@ transcript study AGENTS.md describes.
 | `kit test --detach`, `kit run --detach`, `kit wait --run`: background runs | [detach.md](commands/detach.md) |
 | `kit sessions`: transcripts | [sessions.md](commands/sessions.md) |
 | `kit sessions cmds`, `scripts`, `gaps`: counts | [sessions-counts.md](commands/sessions-counts.md) |
-| `kit sessions cost`: token usage | [sessions-cost.md](commands/sessions-cost.md) |
+| `kit sessions cost`, `chains`: token usage | [sessions-cost.md](commands/sessions-cost.md) |
 | `kit replace`: text in files | [replace.md](commands/replace.md) |
 | `kit docs`: sections of a project's docs | [docs.md](commands/docs.md) |
 | `kit code show`, `find`: line ranges of source files and the code at matches | [code.md](commands/code.md) |
@@ -42,7 +42,7 @@ transcript study AGENTS.md describes.
 - `--project DIR|NAME` finds the project from DIR instead of the current directory. A value
   that is no directory is a project name, a folder of `~/dev` or else of `~/Documents/Codex`:
   `--project toolkit` works from anywhere. A name found in neither exits 2 with the closest
-  names. `kit sessions` also takes the name of a project with no folder: its `grep`, `cmds`, `scripts`, `gaps` and `cost` read the transcripts of that
+  names. `kit sessions` also takes the name of a project with no folder: its `grep`, `cmds`, `scripts`, `gaps`, `cost` and `chains` read the transcripts of that
   project, else of the project around the current directory, and with `--all` (or outside any
   project) of every project. `--json` prints the results as JSON. Both go before or after the
   command, and for `kit run` before its program.
