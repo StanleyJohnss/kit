@@ -149,13 +149,15 @@ agents wrote, the second half of the adoption check:
 
 ```
 $ kit sessions gaps --all --since 14d --limit 2
- units  calls  share   prev change  class                                  kit command            projects, newest
- 88.0M   4862  69.3%   5980   -19%  scripts reading and writing a file back kit replace            acme-dashboard 2186, arcade 1057, toolkit 734 | 2026-11-14 14:41 dd2bc334/agent-a565337c #124
+ units  calls  share   prev change hook denied to-kit repeat hinted  class                                  kit command            projects, newest
+ 77.4M   4878  69.5%   5978   -18% deny      0      0      0      0  scripts reading and writing a file back kit replace            acme-dashboard 2186, arcade 1057, toolkit 750 | 2026-11-14 15:24 dc62dbf8/agent-a745e79f #47
+  4.9M    516  14.3%   1615   -68% deny      1      1      0      0  sleep                                  kit wait, dev, test    acme-dashboard 174, quoteline 133, box 107 | 2026-11-14 15:30 be22c85b #2
    ...
- units  files   runs   prev change  uncovered scripts: name (main import or command)
-  1.1M      1     33      0    new  metrics (python)                       acme-dashboard 1 | 2026-11-12 23:22 05362751 #40
-  1.0M      1     42      0    new  codex-run (codex)                      acme-dashboard 1 | 2026-11-13 00:50 05362751 #99
-525 scripts in no class, window 2026-10-31..2026-11-14 against 2026-10-17..2026-10-31, 5989 files read, all projects; 435 more names, raise --limit
+     -      -      -      -      - deny      4      0      4      0  builds and tests piped into tail, head kit run, test
+ units  files   runs   prev change                                   uncovered scripts: name (main import or command)
+  1.1M      1     33      0    new                                   metrics (python)                       acme-dashboard 1 | 2026-11-12 23:22 05362751 #40
+  1.0M      1     42      0    new                                   codex-run (codex)                      acme-dashboard 1 | 2026-11-13 00:50 05362751 #99
+533 scripts in no class, window 2026-10-31..2026-11-14 against 2026-10-17..2026-10-31, 6002 files read, all projects; 433 more names, raise --limit
 ```
 
 **`sessions gaps [--since 14d] [--project NAME | --all] [--limit 20] [--host ALIAS]`** shows
@@ -232,17 +234,45 @@ command, and the rows of the adoption check (#234):
   `ruby` or `perl` likewise. `files` counts the scripts, `runs` the commands that ran them as
   `scripts` counts them, the most units first, then the most files and runs. They are the
   candidates for new kit features; `--limit` caps them.
+- `hook` is what `kit hook` does with the class ([hook.md](hook.md)) under the `[hook]` of the
+  project around the current directory: `deny`, `hint`, `off`, or `-` for a class it does not
+  use. `tea api` and `tea pulls|…` share its `tea`, the scripts reading and writing a file
+  back its `rewrite`, and its three pipe classes (`piped-build`, `piped-kit`, `kit-head`),
+  which gaps has no rule to count, come last with `-` in the counting columns; their kit
+  commands are not counted either, so no kit call is a hit of theirs. Once the hook has denied
+  or hinted a call in the window of the scope, four columns follow: `denied` counts its
+  denials, `to-kit` those where the agent's next shell call was not denied and runs the row's
+  kit command as gaps matches it, or another kit form its denial names (`kit wait`, `dev`,
+  `test` or `run` for `sleep`, `kit pr` or `issue`
+  for `tea`, `kit replace` for `rewrite` and `in-place`, `kit run` or `test` for
+  `piped-build`, any kit command for `piped-kit` and `kit-head`; for the three pipe classes
+  one not piped into `tail`, `head` or `grep`), `repeat` those where it is the same command,
+  trimmed, and was not denied again, and `hinted` the hints. The next call is the first one in
+  the same transcript file (so the same agent) after the denial's result that another
+  assistant message issued: a parallel call of the denied one went out before the agent read
+  the denial. A denial or a hint counts in each class its `kit hook [CLASS …]:` names (one of
+  the first format, `kit hook: …` with no ids, in the classes the current classifier finds in
+  the command with the event's default mode), in the `tea` row whose command the call holds; a
+  call copied into several files counts once, by the copy that has a next call, else the
+  newest. Only the files that hold an event are read a second time, in order. These are the
+  numbers for moving a class from `deny` to `hint`: repeats over kit forms mean the denial costs
+  a turn and saves none.
 - `--json` prints `classes` and `uncovered` with the same fields: `class` (an uncovered name
-  is `name (main)`), `kit`, `units` and `kept_units` (whole), `unread` (only when true), `calls`, `kit_calls`, `share`, `previous`, `change` (percent, `null`
+  is `name (main)`), `kit`, `units` and `kept_units` (whole), `unread` (only when true),
+  `calls`, `kit_calls` and `share` (`null` for the pipe classes), `previous`, `change` (percent, `null`
   without a previous count), `runs` (`null` for a class of commands), `projects` (every project
   with `calls`) and `example` (`time`, `project`, `session`, `agent`, `entry`, `command`: the
-  command, the first line of an inline script, or the script's path), and `total`, `rest`,
-  `window`. `kit` and `share` are `null` for uncovered scripts.
+  command, the first line of an inline script, or the script's path), `hook` (`null` where the
+  hook does not use the class), `denials`, `kit_after`, `repeats` and `hints` (always), and
+  `uncounted` (only when true, for the hook's pipe classes), and `total`, `rest`, `window`.
+  `kit` and `share` are `null` for uncovered scripts.
 
-On box, over all 14 and 14 days (5,989 files), `gaps` takes ~4.2 s in a release build (~3.8 s
-without the units, whose second reading covers only the files of the window's calls) and 240 MB of memory,
-and `cmds --since 14d` ~1.2 s (~1.1 s without) and 150 MB, at a load average of 11; a debug
-build takes ~23 s and ~11 s.
+On box, over all 14 and 14 days (6,010 files), `gaps` takes ~3.6 s in a release build and
+240 MB of memory, and `cmds --since 14d` ~1.3 s and 185 MB, at a load average of 6; a debug
+build takes ~16 s and ~7 s. Both read every file once. The second reading, for the units,
+covers only the files with a call of the window that a class or a counted class's kit command
+matches, or a script written in it, and `gaps` reads a third time, in order, only the files
+that hold an event of the hook.
 
 ## Units of a call
 

@@ -96,6 +96,11 @@ pub enum Role {
     Command,
     /// What a tool call returned.
     Output,
+    /// The context a PreToolUse hook added to a tool call, keyed by the call: Claude's
+    /// `hook_additional_context` attachment. Only `scan_hooks` and `each_hooked` read it, so the
+    /// entry numbers of `show` stay as they were.
+    #[value(skip)]
+    Hook,
 }
 
 /// One searchable piece of a transcript line.
@@ -121,6 +126,9 @@ pub struct Item {
     /// Output whose time does not end its call's run: an OpenCode tool part without its own
     /// start or completion time. `cmds` leaves the call untimed.
     pub untimed: bool,
+    /// The id of the assistant message that issued a Claude tool call, which its parallel calls
+    /// share; empty elsewhere.
+    pub turn: String,
 }
 
 /// The transcript files modified at or after `since`: every `*.jsonl` under `projects/` of
@@ -189,7 +197,16 @@ pub fn each(source: &Source, emit: &mut impl FnMut(Item)) -> io::Result<()> {
 /// is not read.
 pub fn until(source: &Source, emit: &mut impl FnMut(Item) -> bool) -> io::Result<()> {
     let home = home().map(|home| home.to_string_lossy().into_owned()).unwrap_or_default();
-    read(source, &[], &home, None, emit)
+    read(source, &[], &home, None, false, emit)
+}
+
+/// Every item of one transcript in file order, the hook items (`Role::Hook`) among them.
+pub fn each_hooked(source: &Source, emit: &mut impl FnMut(Item)) -> io::Result<()> {
+    let home = home().map(|home| home.to_string_lossy().into_owned()).unwrap_or_default();
+    read(source, &[], &home, None, true, &mut |item| {
+        emit(item);
+        true
+    })
 }
 
 fn walk(
@@ -243,6 +260,25 @@ pub fn scan<'a, T: Send>(
     only: Option<&Only>,
     pick: impl Fn(&'a Source, Item) -> Option<T> + Sync,
 ) -> Vec<T> {
+    scan_in(sources, needle, only, false, pick)
+}
+
+/// `scan` without a needle, with the hook items (`Role::Hook`) too.
+pub fn scan_hooks<'a, T: Send>(
+    sources: &'a [Source],
+    only: Option<&Only>,
+    pick: impl Fn(&'a Source, Item) -> Option<T> + Sync,
+) -> Vec<T> {
+    scan_in(sources, None, only, true, pick)
+}
+
+fn scan_in<'a, T: Send>(
+    sources: &'a [Source],
+    needle: Option<&str>,
+    only: Option<&Only>,
+    hooks: bool,
+    pick: impl Fn(&'a Source, Item) -> Option<T> + Sync,
+) -> Vec<T> {
     // A transcript stores `"`, `\` and control characters escaped, once or twice (Codex keeps
     // a call's arguments as a JSON string), and the rest as is: lines are filtered by the
     // longest piece of the needle without them.
@@ -277,7 +313,7 @@ pub fn scan<'a, T: Send>(
             kept.extend(pick(source, item));
             true
         };
-        if let Err(error) = read(source, &finders, &home, only, &mut keep) {
+        if let Err(error) = read(source, &finders, &home, only, hooks, &mut keep) {
             eprintln!("kit: {}: {error}", source.path.display());
         }
     })
@@ -324,6 +360,7 @@ fn read(
     finders: &[Finder],
     home: &str,
     only: Option<&Only>,
+    hooks: bool,
     emit: &mut impl FnMut(Item) -> bool,
 ) -> io::Result<()> {
     if let Some(session) = &source.session {
@@ -363,7 +400,7 @@ fn read(
         let mut go = true;
         let mut keep = |item| go = go && emit(item);
         if !is_codex {
-            claude(&value, home, &mut keep);
+            claude(&value, home, hooks, &mut keep);
             if !go {
                 return Ok(());
             }
@@ -701,10 +738,20 @@ pub(crate) fn skipped(line: &[u8], kept: &[&[u8]]) -> bool {
     !kept.iter().any(|kind| rest.starts_with(kind))
 }
 
-fn claude(line: &Value, home: &str, emit: &mut impl FnMut(Item)) {
+/// A Claude line's items; with `hooks`, also the context a PreToolUse hook added to a call (see
+/// `Role::Hook`).
+fn claude(line: &Value, home: &str, hooks: bool, emit: &mut impl FnMut(Item)) {
+    let attachment = &line["attachment"];
     let user = match line["type"].as_str() {
         Some("user") => true,
         Some("assistant") => false,
+        Some("attachment")
+            if hooks
+                && attachment["type"] == "hook_additional_context"
+                && attachment["hookEvent"] == "PreToolUse" =>
+        {
+            false
+        }
         _ => return,
     };
     if line["isMeta"] == true || line["isCompactSummary"] == true {
@@ -723,6 +770,12 @@ fn claude(line: &Value, home: &str, emit: &mut impl FnMut(Item)) {
     };
     let item =
         |role, key, tool: Option<&str>, text| at.item(role, key, tool.map(str::to_owned), text);
+    if line["type"] == "attachment" {
+        let texts = attachment["content"].as_array().into_iter().flatten();
+        let texts = texts.filter_map(Value::as_str).collect::<Vec<_>>();
+        let key = text(&attachment["toolUseID"]).to_owned();
+        return emit(item(Role::Hook, key, None, texts.join("\n")));
+    }
     let content = &line["message"]["content"];
     if let Some(prompt) = content.as_str() {
         return emit(item(Role::Prompt, uuid.to_owned(), None, prompt.to_owned()));
@@ -740,6 +793,7 @@ fn claude(line: &Value, home: &str, emit: &mut impl FnMut(Item)) {
                     item(Role::Command, text(&block["id"]).to_owned(), Some(name), command);
                 call.shell = name == "Bash";
                 call.path = block["input"]["file_path"].as_str().map(str::to_owned);
+                call.turn = text(&line["message"]["id"]).to_owned();
                 emit(call);
             }
             Some("tool_result") => {
@@ -863,6 +917,7 @@ impl Line<'_> {
             error: false,
             path: None,
             untimed: false,
+            turn: String::new(),
         }
     }
 }
