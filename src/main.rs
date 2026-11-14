@@ -37,6 +37,7 @@ mod img;
 mod init;
 mod issue;
 mod journal;
+mod json;
 mod listen;
 mod markdown;
 mod merge;
@@ -180,6 +181,9 @@ enum Command {
     /// Search and count the transcripts of Claude Code and Codex.
     #[command(subcommand)]
     Sessions(sessions::Command),
+    /// Print values, the shape or the key differences of JSON and TOML: a file, stdin or
+    /// REV:PATH.
+    Json(json::Args),
     /// Find and print sections of the project's Markdown docs, by the anchors Gitea gives them.
     #[command(subcommand)]
     Docs(docs::Command),
@@ -440,6 +444,7 @@ fn kit_main() -> ExitCode {
         Command::Replace(args) => replace::run(&ctx, args),
         Command::Sessions(command) => sessions::run(&ctx, command, cli.project.as_deref()),
         Command::Docs(command) => docs::run(&ctx, command),
+        Command::Json(args) => json::run(&ctx, args),
         Command::Hook(args) => hook::check(&ctx, args.check.as_deref().unwrap_or_default()),
         Command::Steps { .. } | Command::ShotSteps { .. } => unreachable!("answered above"),
     });
@@ -504,6 +509,7 @@ impl Ctx {
                 | Command::Issue(_)
                 | Command::Init(_)
                 | Command::Replace(_)
+                | Command::Json(_)
                 | Command::Img(_)
                 | Command::Gallery(_)
                 | Command::Run(_)
