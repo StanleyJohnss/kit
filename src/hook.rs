@@ -521,12 +521,16 @@ fn sleep_form(commands: &[Simple], at: usize, poll: Option<usize>) -> String {
         if !looped || matches!(program.as_str(), "true" | "false" | ":") {
             return None;
         }
-        let plain = |w: &str| {
-            w.chars().all(|c| c.is_ascii_alphanumeric() || "_./:=@%+,-[]!{}$".contains(c))
-        };
+        let plain =
+            |w: &str| w.chars().all(|c| c.is_ascii_alphanumeric() || "_./:=@%+,-[]!{}".contains(c));
         let mut parts = Vec::new();
         for command in check {
             let start = shell::program_at(&command.words)?;
+            // The words have lost their quotes, so a `$` could be the shell's or the text's;
+            // a form built from them could wait for the wrong thing, so name none.
+            if command.words[start..].iter().any(|w| w.contains('$')) {
+                return None;
+            }
             let words = command.words[start..].iter();
             let words = words.map(|w| if plain(w) { w.clone() } else { arg(w) });
             parts.push(words.collect::<Vec<_>>().join(" "));
@@ -536,10 +540,6 @@ fn sleep_form(commands: &[Simple], at: usize, poll: Option<usize>) -> String {
         Some(format!("kit wait --until --timeout 60 -- sh -c {}", shell::quote(&text)))
     });
     match form {
-        // `sh -c` sees only exported variables.
-        Some(form) if form.contains("-- sh -c") && form.contains('$') => {
-            format!("{lead} `{form}`, with the variables it reads exported.")
-        }
         Some(form) => format!("{lead} `{form}`."),
         None => format!(
             "{lead} `kit wait --file F --contains TEXT`, `--url URL`, `--pid N`, `--gone REGEX` or `--until -- PROGRAM ARGS`, with `--timeout S`."
