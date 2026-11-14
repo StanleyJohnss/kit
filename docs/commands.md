@@ -43,18 +43,23 @@ transcript study AGENTS.md describes.
   command, and for `kit run` before its program.
 - `--field PATH` (repeatable, global like `--json`, which it implies) prints only what PATH
   picks from the command's JSON, as text, in place of a `--json | python3 -c` pass. PATH is
-  dotted keys and array indexes, `[]` for every element: `kit pr show 128 --field body`,
-  `kit pr show --field head.sha`, `kit dev ls --field '[].url'`,
-  `kit probe URL --field '[0].targets[].text'`. A string prints raw, so a body prints as
-  Markdown; a number, bool, null, object or array prints as compact JSON. Each value takes a
-  line, every element of a `[]` too; with more than one `--field` each line is `PATH: value`,
-  in the order of the flags. A path the JSON lacks exits 2 and names where it stopped and what
-  is there (`no key "nme" at "checks[0]"; keys: name, ok`; `no [3] at "checks": 2 items`), and
-  prints none of the fields; the command's work is done by then (`kit pr open --field number`
-  has opened the PR). A command that succeeds without printing JSON exits 2 too. A key with `.`
-  or `[` in it cannot be named. A path starting with `body` or `comments` makes `kit pr show`
-  and `kit issue show` fetch them, as `--body` and `--comments` do, and
-  `kit sessions … --host` narrows the other machine's JSON here.
+  dotted keys, `[N]` (`[-1]` the last element) and `[]` for every element, with an optional
+  leading `.`; `"a.b"` names a key with `.` or `[` in it, and `.` alone is the whole value:
+  `kit pr show 128 --field body`, `kit pr show --field head.sha`, `kit dev ls --field '[].url'`,
+  `kit probe URL --field '[0].targets[].text'`. With one `--field` and no `[]` a string prints
+  raw, so a body prints as Markdown; otherwise a string prints as a JSON string, so a line
+  break cannot split a value. A number, bool, null, object or array prints as compact JSON.
+  Each value takes a line, every element of a `[]` too; with more than one `--field` each line
+  is `PATH: value`, in the order of the flags. A malformed path exits 2 before the command
+  runs. A path that reaches nothing in the JSON, a key the command leaves out when empty
+  included, prints none of the fields, lets the command finish (`kit pr open --field number`
+  still opens the PR, `kit deploy` still records its outcome) and then exits 1, naming where
+  it stopped and what is there (`no key "nme" at checks[0]; keys: name, ok`;
+  `no [3] at checks: 2 items`); a command that failed keeps its own error and exit code, and
+  the field's message follows it. A command that succeeds without printing JSON exits 2. A
+  path starting with `body` or `comments` makes `kit pr show` and `kit issue show` fetch them,
+  as `--body` and `--comments` do, and `kit sessions … --host` narrows the other machine's
+  JSON here, whatever it exited with.
 - The project root is the nearest directory with a `kit.toml` from the current directory up to
   the worktree root (`git rev-parse --show-toplevel`), else the worktree root, so a linked
   worktree is a project of its own and a folder of a monorepo, such as `landings/sundial`, can

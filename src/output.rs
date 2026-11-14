@@ -4,8 +4,8 @@ use std::fmt;
 use std::io::Write;
 use std::path::PathBuf;
 use std::process::ExitCode;
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use serde::Serialize;
@@ -128,6 +128,10 @@ pub fn exit(result: anyhow::Result<()>, sheet: Option<&str>) -> ExitCode {
         }
         Err(error) => {
             eprintln!("kit: {error:#}");
+            // A --field that reached nothing, after the command's own error.
+            if let Some(failure) = take_field_failure() {
+                eprintln!("kit: {failure}");
+            }
             match error.downcast_ref::<Fail>() {
                 Some(Fail::Usage { sheet: own, .. }) => {
                     match own {
@@ -164,11 +168,26 @@ pub fn has_fields() -> bool {
 /// Whether the command printed any JSON, so `--field` had something to pick from.
 static PRINTED: AtomicBool = AtomicBool::new(false);
 
+/// The first `--field` path that reached nothing in the printed JSON. The command goes on and
+/// finishes its work; `check_fields` and `exit` report it at the end.
+static FIELD_FAILURE: Mutex<Option<String>> = Mutex::new(None);
+
+fn take_field_failure() -> Option<String> {
+    FIELD_FAILURE.lock().ok()?.take()
+}
+
 /// A command that succeeded with `--field` but printed no JSON exits 2: the command has no
-/// JSON output, and what it printed is its text.
+/// JSON output, and what it printed is its text. One whose `--field` reached nothing in its
+/// JSON exits 1 with the keys there, since that depends on the data; a failed command keeps
+/// its own error and exit code, and `exit` adds the field's message after it.
 pub fn check_fields(result: anyhow::Result<()>) -> anyhow::Result<()> {
     if result.is_ok() && has_fields() && !PRINTED.load(Ordering::Relaxed) {
         return Err(usage("--field: this command prints no JSON to pick from"));
+    }
+    if result.is_ok()
+        && let Some(failure) = take_field_failure()
+    {
+        return Err(anyhow::anyhow!(failure));
     }
     result
 }
@@ -181,12 +200,21 @@ pub fn field_wanted(key: &str) -> bool {
 }
 
 /// What `--json` prints for `value`: the pretty JSON, or with `--field` the fields it picks,
-/// one value per line. A field the value lacks exits 2 and names the keys there.
+/// one value per line. A field the value lacks prints nothing and is recorded for the exit, so
+/// the command still finishes what it does after printing.
 pub fn json_text(value: &impl Serialize) -> anyhow::Result<String> {
     PRINTED.store(true, Ordering::Relaxed);
-    match FIELDS.get() {
-        None => Ok(serde_json::to_string_pretty(value)? + "\n"),
-        Some(paths) => crate::field::render(&serde_json::to_value(value)?, paths).map_err(usage),
+    let Some(paths) = FIELDS.get() else {
+        return Ok(serde_json::to_string_pretty(value)? + "\n");
+    };
+    match crate::field::render(&serde_json::to_value(value)?, paths) {
+        Ok(text) => Ok(text),
+        Err(failure) => {
+            if let Ok(mut first) = FIELD_FAILURE.lock() {
+                first.get_or_insert(failure);
+            }
+            Ok(String::new())
+        }
     }
 }
 
