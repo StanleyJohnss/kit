@@ -417,7 +417,7 @@ fn sources(since: Option<u64>) -> Result<Vec<transcripts::Source>> {
 /// A shell call's commands, the commands `--match` finds in one, a call that changes files
 /// without the shell, or a call's output.
 enum Piece<'a> {
-    Call { key: String, file: &'a Path, call: Call },
+    Call { key: String, source: &'a transcripts::Source, call: Call },
     Found { key: String, found: Found<'a> },
     Edit { key: String, file: &'a Path, agent: u64, time: Option<u64> },
     Result { key: String, outcome: Outcome },
@@ -610,6 +610,9 @@ struct Stats {
     units: f64,
     #[serde(serialize_with = "cost::whole")]
     kept_units: f64,
+    /// Some of its calls' transcripts could not be read for their units.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    unread: bool,
     errors: u64,
     /// Commands of calls that repeat the agent's previous identical call with no file change
     /// between.
@@ -619,6 +622,9 @@ struct Stats {
     #[serde(flatten)]
     times: Times,
 }
+
+/// The `cmds` row of the calls whose commands name no program, such as a lone assignment.
+const NO_PROGRAM: &str = "(no program)";
 
 /// Claude's, Codex's and OpenCode's tools that change files without the shell.
 const EDIT_TOOLS: [&str; 8] =
@@ -874,7 +880,7 @@ fn lead<'a>(pieces: &[Piece<'a>]) -> HashMap<(u64, &'a Path), (u64, i32)> {
     let mut first: HashMap<(u64, &'a Path), (Option<u64>, i32)> = HashMap::new();
     for piece in pieces {
         let (at, time) = match piece {
-            Piece::Call { file, call, .. } => ((call.agent, *file), call.time),
+            Piece::Call { source, call, .. } => ((call.agent, source.path.as_path()), call.time),
             Piece::Edit { file, agent, time, .. } => ((*agent, *file), *time),
             _ => continue,
         };
@@ -954,7 +960,7 @@ fn cmds(ctx: &Ctx, args: CmdsArgs, scope: &Scope) -> Result<()> {
                     edits: commands.iter().any(edits),
                     kit: kit_bits(&commands),
                 };
-                Some(Piece::Call { key: item.key, file: &source.path, call })
+                Some(Piece::Call { key: item.key, source, call })
             }
             Role::Command
                 if item.tool.as_deref().is_some_and(|tool| EDIT_TOOLS.contains(&tool)) =>
@@ -976,11 +982,14 @@ fn cmds(ctx: &Ctx, args: CmdsArgs, scope: &Scope) -> Result<()> {
     });
     let (mut calls, mut results, mut found) = (HashMap::new(), HashMap::new(), HashMap::new());
     let mut steps = Vec::new();
+    // The transcript each call was kept from, for its units.
+    let mut held: HashMap<String, &transcripts::Source> = HashMap::new();
     let mut clocks = lead(&pieces);
     for piece in pieces {
         match piece {
-            Piece::Call { key, file, call } => {
-                let place = order(&mut clocks, (call.agent, file), call.time);
+            Piece::Call { key, source, call } => {
+                let place = order(&mut clocks, (call.agent, &source.path), call.time);
+                held.insert(key.clone(), source);
                 if call.time.is_some() || call.edits {
                     let (agent, text, edits) =
                         (call.agent, call.time.map(|_| call.text), call.edits);
@@ -1010,7 +1019,14 @@ fn cmds(ctx: &Ctx, args: CmdsArgs, scope: &Scope) -> Result<()> {
     }
     let repeated = repeats(&steps);
     let home = home().map(|home| home.to_string_lossy().into_owned()).unwrap_or_default();
-    let spent = crate::usage::spent(&sources, &home);
+    // Only the transcripts that held a counted call are read again for the units.
+    let mut used = held.values().copied().collect::<Vec<_>>();
+    used.sort_by_key(|source| std::ptr::from_ref(*source) as usize);
+    used.dedup_by(|a, b| std::ptr::eq(*a, *b));
+    let spent = crate::usage::spent(&used, &home);
+    spent.warn();
+    // A call whose commands name no program still counts, in a row of its own.
+    let none = vec![(NO_PROGRAM.to_owned(), None)];
     let mut programs: HashMap<&str, (u64, u64)> = HashMap::new();
     let mut stats: HashMap<(&str, Option<&str>), Stats> = HashMap::new();
     for (key, call) in &calls {
@@ -1019,9 +1035,10 @@ fn cmds(ctx: &Ctx, args: CmdsArgs, scope: &Scope) -> Result<()> {
         let took = done.zip(call.time).map(|(done, time)| done.saturating_sub(time));
         let repeat = repeated.contains(key.as_str());
         // A call's units are split evenly among its commands.
-        let units = spent.get(key).copied().unwrap_or_default();
-        let units = (units, 1.0 / call.programs.len().max(1) as f64);
-        for (program, sub) in &call.programs {
+        let units = spent.of([key.as_str()], held[key]);
+        let commands = if call.programs.is_empty() { &none } else { &call.programs };
+        let units = (units, 1.0 / commands.len() as f64);
+        for (program, sub) in commands {
             let share = programs.entry(program).or_default();
             share.0 += 1;
             share.1 += u64::from(sub.is_some());
@@ -1032,6 +1049,7 @@ fn cmds(ctx: &Ctx, args: CmdsArgs, scope: &Scope) -> Result<()> {
             entry.bytes += bytes as u64;
             entry.units += units.0.total() * units.1;
             entry.kept_units += units.0.kept * units.1;
+            entry.unread |= units.0.unread;
             entry.times.add(took, 1);
         }
     }
@@ -1050,6 +1068,7 @@ fn cmds(ctx: &Ctx, args: CmdsArgs, scope: &Scope) -> Result<()> {
         row.bytes += found.bytes;
         row.units += found.units;
         row.kept_units += found.kept_units;
+        row.unread |= found.unread;
         row.times.merge(found.times);
     }
     let mut rows = rows.into_values().collect::<Vec<_>>();
@@ -1079,7 +1098,7 @@ fn cmds(ctx: &Ctx, args: CmdsArgs, scope: &Scope) -> Result<()> {
         let (errors, repeats) = (share(row.errors), share(row.repeats));
         println!(
             "{:>7} {:>8} {errors:>6.1}% {repeats:>6.1}% {:>10} {}  {}",
-            cost::short(row.units),
+            cost::short(row.units) + if row.unread { "?" } else { "" },
             row.count,
             row.bytes / row.count,
             row.times.columns(),

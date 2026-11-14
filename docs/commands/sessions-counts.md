@@ -73,7 +73,10 @@ and the time the calls took:
   repeats, though its call is not counted. `repeats` is the share of the row's commands in
   repeated calls.
 - `units` are the row's [units](#units-of-a-call), a call's split evenly among its commands,
-  so `cd x && cargo test` gives half to `cargo test`, and the rows add up to the calls' units.
+  so `cd x && cargo test` gives half to `cargo test`, and the rows add up to the calls' units:
+  a call whose commands name no program, such as a lone assignment, counts once in the
+  `(no program)` row. A `?` after the units (`"unread": true` in `--json`) marks a row that
+  misses the units of calls whose transcript could not be read for them.
 - The last line gives the commands, the calls, the files read and the scope; `--json` prints
   `commands` (with `count`, `units` and `kept_units`, whole, `errors`, `repeats`, the total
   output `bytes`, `time_ms`, and `median_ms` and `p90_ms`, `null` without a time), `calls`,
@@ -165,7 +168,8 @@ command, and the rows of the adoption check (#234):
 - There is one row per class, the most units first, then in #234's order. `units` are the
   [units](#units-of-a-call) of the calls the row counts in the window, each call's whole (a
   call in two classes counts in both), and of a script, the units of the call that wrote it
-  and of the calls that ran it. `calls` counts the class's shell commands or its scripts; `kit
+  and of the calls that ran it, each call once (`cat > x.py <<EOF … EOF && python3 x.py` is
+  one call), with a `?` as in `cmds`. `calls` counts the class's shell commands or its scripts; `kit
   command` names the kit command that covers the class; `share` is `calls` against the calls
   of that kit command in the window, `calls / (calls + kit calls)` in percent, so a high share
   is work still done by hand; `prev` and `change` give the window before and the change in
@@ -229,22 +233,24 @@ command, and the rows of the adoption check (#234):
   `scripts` counts them, the most units first, then the most files and runs. They are the
   candidates for new kit features; `--limit` caps them.
 - `--json` prints `classes` and `uncovered` with the same fields: `class` (an uncovered name
-  is `name (main)`), `kit`, `units` and `kept_units` (whole), `calls`, `kit_calls`, `share`, `previous`, `change` (percent, `null`
+  is `name (main)`), `kit`, `units` and `kept_units` (whole), `unread` (only when true), `calls`, `kit_calls`, `share`, `previous`, `change` (percent, `null`
   without a previous count), `runs` (`null` for a class of commands), `projects` (every project
   with `calls`) and `example` (`time`, `project`, `session`, `agent`, `entry`, `command`: the
   command, the first line of an inline script, or the script's path), and `total`, `rest`,
   `window`. `kit` and `share` are `null` for uncovered scripts.
 
 On box, over all 14 and 14 days (5,989 files), `gaps` takes ~4.2 s in a release build (~3.8 s
-without the units, whose second reading covers only the window's files) and 240 MB of memory,
+without the units, whose second reading covers only the files of the window's calls) and 240 MB of memory,
 and `cmds --since 14d` ~1.2 s (~1.1 s without) and 150 MB, at a load average of 11; a debug
 build takes ~23 s and ~11 s.
 
 ## Units of a call
 
 `cmds` and `gaps` price a call in the units of `sessions cost`
-([sessions-cost.md](sessions-cost.md#units)), read from the same turns (kit reads the files a
-second time for them), as the sum of two parts; `--json` gives the second as `kept_units`:
+([sessions-cost.md](sessions-cost.md#units)), read from the same turns, as the sum of two
+parts; `--json` gives the second as `kept_units`. kit reads a second time, for the turns, only
+the files that held a counted call; when one cannot be read then, one warning gives their
+count and the rows that miss their units carry a `?`.
 
 - The turn that issued the call. A turn's units go to the tool calls it issued, split evenly
   among them (91% of box's Claude Code turns of 14 days issue one), so a call costs the
@@ -252,15 +258,20 @@ second time for them), as the sum of two parts; `--json` gives the second as `ke
   kit command that replaces three manual ones saves two turns. A turn without calls, such as
   the last reply, goes to none. The turn that reads a result issues the next call and counts
   there.
-- Its output kept in context: the result's bytes as the transcript stores them, over four, in
-  tokens (for results over 4 KB this was within 3% of the growth of the next turn's context,
-  over 2,660 one-call turns on box), written to the cache by the next turn of the same file at
-  that turn's write price (the 1-hour one when it wrote more for an hour) and read from the
+- Its output kept in context: the bytes of the result's text (JSON escapes undone, as `cmds`
+  measures output; an image counts nothing, since its tokens follow its pixels, which the
+  transcript does not give), over four, in tokens (for results over 4 KB the stored bytes were
+  within 3% of the growth of the next turn's context, over 2,660 one-call turns on box),
+  written to the cache by the next turn of the same file at that turn's write price (the
+  1-hour one when it wrote more for an hour, the input price when it wrote no cache, as
+  Codex's turns and OpenCode's without cache writes do) and read from the
   cache by every turn after it at that turn's read price, up to the end of the file or the
   next compaction: Claude's compact summary, Codex's `compacted` line, an OpenCode
   `compaction` message. A result the model cleared from its context earlier still counts.
 
-A call is linked to its turn by its tool call id. A call copied into several files counts in
+A call is linked to its turn by its tool call id; a Codex patch, which `transcripts` makes a
+command of its own, by its `exec` call's id, and an OpenCode tool part by its message's id and
+its index. A call copied into several files counts in
 the one that holds the most turns, as `cost` counts its turn, since a resumed session's file
 keeps the output in its context longer. The kept part is also inside the units of the later
 turns that read it, so the units of `cmds` add up to more than `cost` gives. Claude Code's,

@@ -3,8 +3,8 @@
 
 use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
-use std::fs;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::ptr;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::Result;
 use regex::{Regex, RegexSet};
@@ -524,6 +524,7 @@ fn inline(command: &shell::Simple, fed: Option<&str>) -> Option<String> {
 struct Seen<'a> {
     hit: Option<Hit<'a>>,
     scratch: Option<Scratch<'a>>,
+    source: &'a Source,
 }
 
 struct Hit<'a> {
@@ -602,6 +603,9 @@ struct Row {
     /// The units of its calls, whole, and the part of them its outputs kept in context.
     units: u64,
     kept_units: u64,
+    /// Some of its calls' transcripts could not be read for their units.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    unread: bool,
     calls: u64,
     kit_calls: Option<u64>,
     share: Option<f64>,
@@ -669,11 +673,19 @@ pub(super) fn run(ctx: &Ctx, args: Args, scope: &Scope) -> Result<()> {
             text: if inline != 0 { folded(&item.text, 160) } else { String::new() },
         });
         let scratch = scratch_of(source, &mut item, &|text, path| patterns.content(text, path));
-        (hit.is_some() || scratch.is_some()).then_some(Seen { hit, scratch })
+        (hit.is_some() || scratch.is_some()).then_some(Seen { hit, scratch, source })
     });
     let mut hits: HashMap<String, Hit> = HashMap::new();
     let mut written = Vec::new();
+    // The transcripts of the window's calls and scripts, read again for their units.
+    let mut used = Vec::new();
     for found in seen {
+        let scratch = found.scratch.as_ref();
+        let wrote =
+            scratch.is_some_and(|scratch| seconds(&scratch.time).is_some_and(|t| t >= start));
+        if wrote || found.hit.as_ref().is_some_and(|hit| hit.now) {
+            used.push(found.source);
+        }
         written.extend(found.scratch);
         if let Some(hit) = found.hit {
             let newer = |kept: &Hit| {
@@ -685,15 +697,11 @@ pub(super) fn run(ctx: &Ctx, args: Args, scope: &Scope) -> Result<()> {
         }
     }
     let scripts = script_files(written);
-    // The units of the calls, from the files the window's calls can be in.
-    let start_time = UNIX_EPOCH + Duration::from_secs(start);
-    let recent = sources.iter().filter(|source| {
-        let modified = fs::metadata(&source.path).and_then(|meta| meta.modified());
-        modified.ok().is_none_or(|modified| modified >= start_time)
-    });
+    used.sort_by_key(|source| ptr::from_ref(*source) as usize);
+    used.dedup_by(|a, b| ptr::eq(*a, *b));
     let home = home().map(|home| home.to_string_lossy().into_owned()).unwrap_or_default();
-    let spent = usage::spent(&recent.cloned().collect::<Vec<_>>(), &home);
-    let units = |key: &str| spent.get(key).copied().unwrap_or_default();
+    let spent = usage::spent(&used, &home);
+    spent.warn();
 
     let mut classes: Vec<Tally> = CLASSES.iter().map(|_| Tally::default()).collect();
     let mut covers = vec![0u64; patterns.set.len()];
@@ -717,11 +725,13 @@ pub(super) fn run(ctx: &Ctx, args: Args, scope: &Scope) -> Result<()> {
             }
             counted[patterns.owner[*found]] = true;
             let tally = &mut classes[patterns.owner[*found]];
-            tally.add(hit.now, (*count, units(key)), &hit.project, at, || make(text));
+            let units = spent.of([key.as_str()], hit.source);
+            tally.add(hit.now, (*count, units), &hit.project, at, || make(text));
         }
         for ((class, tally), counted) in CLASSES.iter().zip(&mut classes).zip(counted) {
             if !counted && class.content.is_some_and(|bit| hit.inline >> bit & 1 == 1) {
-                tally.add(hit.now, (1, units(key)), &hit.project, at, || make(&hit.text));
+                let units = spent.of([key.as_str()], hit.source);
+                tally.add(hit.now, (1, units), &hit.project, at, || make(&hit.text));
                 tally.runs += u64::from(hit.now);
             }
         }
@@ -742,9 +752,9 @@ pub(super) fn run(ctx: &Ctx, args: Args, scope: &Scope) -> Result<()> {
             text: script.path.clone(),
         };
         let at = (script.time.as_str(), script.key.as_str());
-        // A script costs the call that wrote it and the calls that ran it.
-        let mut cost = units(&script.key);
-        script.ran.iter().for_each(|key| cost.add(units(key), 1.0));
+        // A script costs the call that wrote it and the calls that ran it, each call once.
+        let calls = script.ran.iter().map(String::as_str);
+        let cost = spent.of(calls.chain([script.key.as_str()]), source);
         let mut covered = script.content.mask != 0;
         for (class, tally) in CLASSES.iter().zip(&mut classes) {
             let by_name = class.words.iter().any(|word| words.contains(word));
@@ -786,6 +796,7 @@ pub(super) fn run(ctx: &Ctx, args: Args, scope: &Scope) -> Result<()> {
             kit: kit.map(|(kit, _)| kit),
             units: tally.spent.total().round() as u64,
             kept_units: tally.spent.kept.round() as u64,
+            unread: tally.spent.unread,
             calls: tally.calls,
             kit_calls: kit.map(|(_, kit)| kit),
             share,
@@ -851,7 +862,7 @@ pub(super) fn run(ctx: &Ctx, args: Args, scope: &Scope) -> Result<()> {
         let kit = row.kit.unwrap_or_default();
         println!(
             "{:>6} {:>6} {} {:>6} {}  {:<38} {kit:<22} {}",
-            short(row.units as f64),
+            short(row.units as f64) + if row.unread { "?" } else { "" },
             row.calls,
             percent(row.share),
             row.previous,
@@ -867,7 +878,7 @@ pub(super) fn run(ctx: &Ctx, args: Args, scope: &Scope) -> Result<()> {
     for row in &gaps {
         println!(
             "{:>6} {:>6} {:>6} {:>6} {}  {:<38} {}",
-            short(row.units as f64),
+            short(row.units as f64) + if row.unread { "?" } else { "" },
             row.calls,
             row.runs.unwrap_or_default(),
             row.previous,

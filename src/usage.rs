@@ -3,8 +3,9 @@
 //! calls it issued and the size of what they returned. Like `transcripts`, it only reads.
 
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io;
+use std::ptr;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -46,7 +47,8 @@ pub struct Call {
     pub id: String,
     #[expect(dead_code, reason = "the next view attributes units to tools")]
     pub tool: String,
-    /// The bytes of its result as the transcript stores it, JSON escapes included; 0 without one.
+    /// The bytes of its result's text, as `transcripts::output` reads it; 0 without one. An
+    /// image in a result counts 0.
     pub output: u64,
 }
 
@@ -148,11 +150,13 @@ impl Turn {
 }
 
 /// What a tool call cost, in units: its share of the turn that issued it, and its output kept
-/// in the agent's context by the turns after that.
+/// in the agent's context by the turns after that. `unread` marks a sum that misses a call
+/// whose transcript could not be read for its units.
 #[derive(Clone, Copy, Default)]
 pub struct Spent {
     pub turn: f64,
     pub kept: f64,
+    pub unread: bool,
 }
 
 impl Spent {
@@ -163,6 +167,7 @@ impl Spent {
     pub fn add(&mut self, other: Spent, share: f64) {
         self.turn += other.turn * share;
         self.kept += other.kept * share;
+        self.unread |= other.unread;
     }
 }
 
@@ -172,8 +177,8 @@ const BYTES_PER_TOKEN: f64 = 4.0;
 impl Agent {
     /// Each tool call's units, by call id. A turn's units go to the calls it issued, split
     /// evenly. A call's output, its bytes over four in tokens, is a cache write in the next turn
-    /// and a cache read in each one after it, at those turns' prices, up to the end of the file
-    /// or the next compaction.
+    /// (plain input when that turn wrote no cache, as Codex's turns do) and a cache read in each
+    /// one after it, at those turns' prices, up to the end of the file or the next compaction.
     pub fn spent(&self) -> Vec<(&str, Spent)> {
         let turns = &self.turns;
         let same = |at: usize| turns.get(at).is_some_and(|turn| !turn.compacted);
@@ -192,44 +197,103 @@ impl Agent {
             let kept = if same(at + 1) {
                 let next = &turns[at + 1];
                 let weights = next.weights();
-                let hour = next.tokens.write_1h > next.tokens.write_5m;
-                let write = if hour { weights[2] } else { weights[1] };
+                let tokens = &next.tokens;
+                let write = match (tokens.write_5m, tokens.write_1h) {
+                    (0, 0) => weights[0],
+                    (minutes, hour) if hour > minutes => weights[2],
+                    _ => weights[1],
+                };
                 write + if same(at + 2) { reads[at + 2] } else { 0.0 }
             } else {
                 0.0
             };
             for call in &turn.calls {
                 let tokens = call.output as f64 / BYTES_PER_TOKEN;
-                spent.push((call.id.as_str(), Spent { turn: share, kept: tokens * kept }));
+                spent.push((
+                    call.id.as_str(),
+                    Spent { turn: share, kept: tokens * kept, unread: false },
+                ));
             }
         }
         spent
     }
 }
 
-/// The units of every tool call in the sources, by call id. A call copied into several files
-/// counts in the one that holds the most turns, as `sessions cost` counts its turn, since a
-/// resumed session's file keeps the output in its context longer.
-pub fn spent(sources: &[Source], home: &str) -> HashMap<String, Spent> {
-    let mut agents =
-        transcripts::parallel(sources, |source, read| match self::read(source, home) {
-            Ok(agent) => {
-                let spent = agent.spent().into_iter().map(|(id, spent)| (id.to_owned(), spent));
-                let spent = spent.collect::<Vec<_>>();
-                read.push((agent.turns.len(), agent.session, agent.agent, spent));
-            }
-            Err(error) => eprintln!("kit: {}: {error}", source.path.display()),
-        });
-    agents.sort_by(|a, b| {
-        (std::cmp::Reverse(a.0), &a.1, &a.2).cmp(&(std::cmp::Reverse(b.0), &b.1, &b.2))
+/// Every source's turns, read on every core, and the sources that could not be read with the
+/// error. The agents come in one order, the most turns first, then by session and agent, so
+/// that a turn or a call copied into several files counts in the first file that holds it (a
+/// resumed session's newest, which keeps an output in its context longest), whatever the
+/// threads did.
+pub fn read_all<'a>(
+    sources: &[&'a Source],
+    home: &str,
+) -> (Vec<Agent>, Vec<(&'a Source, io::Error)>) {
+    let read = transcripts::parallel(sources, |source, read| {
+        read.push((*source, self::read(source, home)));
     });
-    let mut calls = HashMap::new();
-    for (_, _, _, spent) in agents {
-        for (id, spent) in spent {
-            calls.entry(id).or_insert(spent);
+    let (mut agents, mut failed) = (Vec::new(), Vec::new());
+    for (source, result) in read {
+        match result {
+            Ok(agent) => agents.push(agent),
+            Err(error) => failed.push((source, error)),
         }
     }
-    calls
+    agents.sort_by(|a, b| {
+        let (a_turns, b_turns) =
+            (std::cmp::Reverse(a.turns.len()), std::cmp::Reverse(b.turns.len()));
+        (a_turns, &a.session, &a.agent).cmp(&(b_turns, &b.session, &b.agent))
+    });
+    (agents, failed)
+}
+
+/// The units of the tool calls in some transcripts, by call id, and the transcripts that could
+/// not be read for them.
+pub struct Units<'a> {
+    calls: HashMap<String, Spent>,
+    unread: Vec<&'a Source>,
+}
+
+/// The units of every tool call in the sources, each call counted in the first agent of
+/// `read_all` that holds it.
+pub fn spent<'a>(sources: &[&'a Source], home: &str) -> Units<'a> {
+    let (agents, failed) = read_all(sources, home);
+    let mut calls = HashMap::new();
+    for agent in &agents {
+        for (id, spent) in agent.spent() {
+            calls.entry(id.to_owned()).or_insert(spent);
+        }
+    }
+    Units { calls, unread: failed.into_iter().map(|(source, _)| source).collect() }
+}
+
+impl Units<'_> {
+    /// What the calls of these item keys cost, each call once (a Codex patch is part of its
+    /// `exec` call); a key found in `source` without units is marked unread when that
+    /// transcript could not be read.
+    pub fn of<'k>(&self, keys: impl IntoIterator<Item = &'k str>, source: &Source) -> Spent {
+        let mut calls = HashSet::new();
+        let mut sum = Spent::default();
+        for key in keys {
+            let call = transcripts::call_of(key);
+            if !calls.insert(call) {
+                continue;
+            }
+            match self.calls.get(call) {
+                Some(spent) => sum.add(*spent, 1.0),
+                None => sum.unread |= self.unread.iter().any(|unread| ptr::eq(*unread, source)),
+            }
+        }
+        sum
+    }
+
+    /// Warns once when transcripts could not be read for the units, which `sessions` has read
+    /// before and warned about when it failed then.
+    pub fn warn(&self) {
+        if !self.unread.is_empty() {
+            let count = self.unread.len();
+            eprintln!("kit: {count} transcripts could not be read for units; their rows show `?`");
+        }
+    }
 }
 
 /// One agent's transcript: a session's own file, a Claude subagent's, a Codex session or an
@@ -419,7 +483,7 @@ fn claude(source: &Source, home: &str, agent: &mut Agent) -> io::Result<()> {
                     }
                     let id = block.tool_use_id.filter(|_| block.kind == "tool_result");
                     if let Some(&(turn, call)) = id.and_then(|id| calls.get(&id)) {
-                        let bytes = block.content.map_or(0, |content| content.get().len());
+                        let bytes = transcripts::output(&value(block.content)).len();
                         agent.turns[turn].calls[call].output = bytes as u64;
                     }
                 }
@@ -624,10 +688,10 @@ fn opencode(source: &Source, agent: &mut Agent) {
         let count = |value: &Value| value.as_u64().unwrap_or_default();
         let model = data["modelID"].as_str().or(data["model"]["modelID"].as_str());
         let millis = data["time"]["created"].as_i64().or(created);
-        // A call's id is the one `transcripts` gives its command: the message's and its index.
+        // A call's id is the one `transcripts` gives its command.
         let parts = data["content"].as_array().into_iter().flatten().enumerate();
         let calls = parts.filter(|(_, part)| part["type"] == "tool").map(|(at, part)| Call {
-            id: format!("{id}:{at}"),
+            id: transcripts::part_key(id, at),
             tool: part["name"].as_str().unwrap_or_default().to_owned(),
             output: transcripts::output(&part["state"]["content"]).len() as u64,
         });
