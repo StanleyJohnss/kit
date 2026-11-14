@@ -77,8 +77,10 @@ Denied by default, where the kit form saves turns or prevents a wrong result:
 Hinted by default, one line, the command runs: `docs-range` (`sed -n A,Bp FILE.md`, with
 `kit docs show FILE.md:A-B`), `rev-range` (`git [-C DIR] show REV:FILE` piped into
 `sed -n 'A,Bp;Cp'` or `head -N`, with `kit code show REV:FILE:A-B` built from every such read
-on the line, `DIR/` before FILE; a script kit cannot read or a word with `$` gets
-`REV:FILE:A-B`; a `git show` that is not piped passes), `in-place` (`sed -i`, `perl -i`), `worktree`
+on the line; under `-C DIR` FILE is read from DIR's toplevel, which the hint names, and
+`./FILE` from DIR; GNU sed's `A,+N` is A to A+N and `A,B` with B before A is A; a script kit
+cannot read, a DIR git finds no repository in or a word with `$` gets `REV:FILE:A-B`; a
+`git show` that is not piped passes), `in-place` (`sed -i`, `perl -i`), `worktree`
 (`git worktree add|remove`), `worktree-status` (`git -C …worktrees/… status`), `image`
 (`convert`, `magick`, `sips`), `ffmpeg` (`ffmpeg`, `ffprobe`), `ssh`, `transcripts` (reads of
 `.claude/projects`, `.codex/sessions`, `opencode.db`) and `kit-head` (other kit commands piped

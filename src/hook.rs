@@ -876,11 +876,22 @@ fn ranges(words: &[String]) -> Option<Option<Vec<(usize, usize)>>> {
         "sed" if args.iter().any(|w| w == "-n") => {
             let scripts = args.iter().filter(|w| *w != "-n").collect::<Vec<_>>();
             let [script] = scripts[..] else { return Some(None) };
+            // GNU sed: `A,+N` prints A to A+N, and `A,B` with B before A prints A alone.
             let one = |part: &str| {
                 let part = part.trim().strip_suffix('p')?;
+                fn digits(w: &str) -> Option<&str> {
+                    w.bytes().all(|b| b.is_ascii_digit()).then_some(w)
+                }
                 match part.split_once(',') {
-                    Some((from, to)) => Some((number(from)?, number(to)?)),
-                    None => number(part).map(|line| (line, line)),
+                    Some((from, to)) => {
+                        let from = number(digits(from)?)?;
+                        let to = match to.strip_prefix('+') {
+                            Some(count) => from.checked_add(digits(count)?.parse().ok()?)?,
+                            None => number(digits(to)?)?.max(from),
+                        };
+                        Some((from, to))
+                    }
+                    None => number(digits(part)?).map(|line| (line, line)),
                 }
             };
             Some(script.split(';').filter(|p| !p.trim().is_empty()).map(one).collect())
@@ -922,9 +933,25 @@ fn rev_range(args: &[String], lines: &[(usize, usize)]) -> Option<Vec<String>> {
     if [rev, file, dir.unwrap_or_default()].iter().any(|w| w.contains(['$', '`'])) {
         return None;
     }
-    let file = file.strip_prefix("./").unwrap_or(file);
+    // git reads REV:FILE from the toplevel and REV:./FILE from the directory it runs in, as
+    // kit code show does; under `-C DIR` those are DIR's toplevel and DIR.
+    let relative = |path: &str| [".", ".."].contains(&path) || path.starts_with("./");
+    let relative = |path: &str| relative(path) || path.starts_with("../");
     let file = match dir {
-        Some(dir) => format!("{}/{file}", dir.trim_end_matches('/')),
+        Some(dir) if relative(file) => {
+            let dir = dir.trim_end_matches('/');
+            let anchored = relative(dir) || dir.starts_with('/') || dir.starts_with("~/");
+            let dir = if anchored { dir.to_owned() } else { format!("./{dir}") };
+            format!("{dir}/{}", file.strip_prefix("./").unwrap_or(file))
+        }
+        Some(dir) => {
+            let dir = match (dir.strip_prefix("~/"), crate::project::home()) {
+                (Some(rest), Ok(home)) => home.join(rest),
+                _ => PathBuf::from(dir),
+            };
+            let top = crate::project::git(&dir, &["rev-parse", "--show-toplevel"])?;
+            format!("{}/{file}", crate::docs::from_home(Path::new(&top)))
+        }
         None => file.to_owned(),
     };
     Some(lines.iter().map(|(from, to)| word(&format!("{rev}:{file}:{from}-{to}"))).collect())
