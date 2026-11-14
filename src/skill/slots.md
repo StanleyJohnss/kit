@@ -2,7 +2,7 @@
 
 - `kit slots`: load, memory and the holders of kit's slots and the project's locks, to tell a wait from a hang.
 - The first line is load, cores, available memory and swap; then `browser`, `test` and `video` slots held of their capacity; then one line per holder (`browser-0 pid 1234 2m kit shot … in /path`), `kit port` leases and the locks of `[slots] locks`. A holder shown as `gone` has died; its lock frees when the processes it started end.
-- `kit slots` only reads and exits 0; `--json` prints `load`, `cores`, `memory`, `kinds` and `locks`.
+- `kit slots` only reads and exits 0; `--json` prints `load`, `cores`, `memory`, `kinds` and `locks`; `--field 'locks[].command'` picks one as text.
 
 kit.toml:
 

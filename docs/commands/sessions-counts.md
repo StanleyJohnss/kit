@@ -34,9 +34,15 @@ share of repeats, the average output in bytes and the time the calls took:
   have one, so `head -50` and `grep foo` stay `head` and `grep`.
 - A call is an error when Claude marks its result `is_error`, or Codex reports "Process exited
   with code N", an `exec` "Script failed" or "Script error", or an `"exit_code"` that is not 0,
-  or OpenCode gives the call the status `error` or an `exit` that is not 0.
-  A call's error and output size count for every command in it, so `head` after a failing
-  command shares its error.
+  or OpenCode gives the call the status `error` or an `exit` that is not 0. A call that runs
+  kit is an error also when its output ends with the pointer kit prints at column 0 after a
+  usage error (exit 2), since a pipe such as `kit pr list | head` hides the exit code: among the
+  pointer lines after the output's last other line, `kit: see kit skill CMD` for a kit command
+  of the call whose sheet is CMD, or, as the very last line, the bare pointer or
+  `kit: see kit skill steps` for any kit command. So `kit sessions show` that reprints another
+  call's pointer indented, and `kit issue show` of a body that quotes one, are no error. A
+  call's error and output size count for
+  every command in it, so `head` after a failing command shares its error.
 - A call's time runs from the call's timestamp to its result's, to the millisecond, and counts
   for every command in it, as its error does. `time` is the total, `median` and `p90` the
   median and the 90th percentile by nearest rank, in seconds, minutes or hours; a call without
@@ -85,8 +91,13 @@ day          count  errors    time  median     p90  project
 `regex` syntax, case-sensitive; an invalid one exits 2), per UTC day and project:
 
 - It runs on the commands counted above, each one's words joined by single spaces with the
-  quotes gone, the wrappers and the program's folder kept: `'^tea api'` misses `env X=1 tea
-  api`, and `(^|/)kit shot` finds `target/debug/kit shot`.
+  quotes gone, and when that text has no match, on the words from the program's word on, as
+  `gaps` reads them (wrappers, assignments and the program's folder gone): `'^tea api'` finds
+  `env X=1 tea api` and `target/debug/tea api`, and `'^X=1'` still finds `X=1 tea api`. So
+  `--match '^uv run'` counts the commands of the `uv run` row. An example shows the text that
+  matched.
+- The last line gives the commands found and the calls that hold them, as `cmds` gives its
+  commands and calls: a call `uv run a && uv run b` is one call of two commands.
 - Rows go newest day first, then by count. A call's error and time count for every command it
   found; the time columns are the ones above.
 - After the rows come three examples: the newest three different commands, ~160 characters
@@ -156,8 +167,8 @@ command, and the rows of the adoption check (#234):
   opens. A call in several files counts once, and a call counts in a class by its commands or
   by an inline script's contents, not both.
 - A command is matched from its program's word on, the one `cmds` counts: `do sleep 1`,
-  `timeout 30 ssh HOST`, `VAR=1 ssh HOST` and `then sed -i …` fall in their rows, which
-  `cmds --match '^sleep'` (the raw words from the first) misses. A path to the program is cut
+  `timeout 30 ssh HOST`, `VAR=1 ssh HOST` and `then sed -i …` fall in their rows, as
+  `cmds --match '^sleep'` finds them. A path to the program is cut
   to its name (`/usr/bin/ssh`), and kit's own `--json` and `--project DIR` before the
   subcommand are skipped, so `kit --json pr show 1` counts as a call of `kit pr`.
 - The first twelve classes keep #234's rows, with the regular expression of each applied to the

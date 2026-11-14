@@ -27,6 +27,7 @@ mod deploy;
 mod dev;
 mod docs;
 mod doctor;
+mod field;
 mod film;
 mod gallery;
 mod gitea;
@@ -94,6 +95,10 @@ struct Cli {
     /// Print the results as JSON.
     #[arg(long, global = true)]
     json: bool,
+    /// Print only this field of the JSON as text, a string raw: `body`, `checks[0].name`,
+    /// `items[].id` (`[]` for every element); repeat it for `PATH: value` lines. Implies --json.
+    #[arg(long, global = true, value_name = "PATH")]
+    field: Vec<String>,
     #[command(subcommand)]
     command: Command,
 }
@@ -254,10 +259,17 @@ fn kit_main() -> ExitCode {
     // A usage error about the arguments, clap's or a command's, ends with a pointer to the
     // command's sheet; one about the project or kit.toml does not.
     let sheet = skill::command_of(std::env::args_os());
-    let cli = match Cli::try_parse() {
+    let mut cli = match Cli::try_parse() {
         Ok(cli) => cli,
         Err(error) => return output::clap_exit(error, sheet),
     };
+    // --field picks from the JSON, so the command prints JSON and print_json narrows it.
+    if !cli.field.is_empty() {
+        if let Err(error) = output::set_fields(&cli.field) {
+            return output::exit(Err(error), sheet);
+        }
+        cli.json = true;
+    }
     // The steps hint and the steps sheet need no project, and a broken kit.toml around the
     // directory must not stop them; they leave no journal entry either.
     if let Some(result) = steps_help(&cli) {
@@ -303,7 +315,7 @@ fn kit_main() -> ExitCode {
         Command::Docs(command) => docs::run(&ctx, command),
         Command::Steps { .. } | Command::ShotSteps { .. } => unreachable!("answered above"),
     });
-    output::exit(result, sheet)
+    output::exit(output::check_fields(result), sheet)
 }
 
 /// The answer to `kit steps`, `kit shot-steps` and `--help-steps` on `shot` and `site`, if the

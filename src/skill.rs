@@ -64,6 +64,14 @@ pub fn sheet(name: &str) -> Option<&'static str> {
     entry(name).map(|(_, text)| text)
 }
 
+/// How many sheets there are.
+pub const COUNT: usize = SHEETS.len();
+
+/// The place of the sheet called `name` among `names`.
+pub fn index(name: &str) -> Option<usize> {
+    SHEETS.iter().position(|(sheet, _)| *sheet == name)
+}
+
 /// The names of the sheets.
 pub fn names() -> Vec<&'static str> {
     SHEETS.iter().map(|(name, _)| *name).collect()
@@ -114,7 +122,7 @@ mod tests {
     use super::{CORE, SHEETS};
 
     /// Flags the text names once for every command.
-    const SHARED: [&str; 6] = ["help", "version", "json", "project", "out", "timeout"];
+    const SHARED: [&str; 7] = ["help", "version", "json", "field", "project", "out", "timeout"];
 
     // Every session that loads the skill reads all of the core, and the sheets of the commands
     // it uses. The caps sit a little above the sizes, so that growth is a choice made here.
