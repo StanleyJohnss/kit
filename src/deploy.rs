@@ -522,7 +522,7 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
 
 /// The JSON of `value` on stdout; a stdout that is gone after SIGHUP is no error.
 fn print(value: &impl Serialize) -> Result<()> {
-    let _ = writeln!(io::stdout(), "{}", serde_json::to_string_pretty(value)?);
+    let _ = write!(io::stdout(), "{}", crate::output::json_text(value)?);
     Ok(())
 }
 

@@ -5,7 +5,7 @@ and the sessions in OpenCode's database, each of which counts as a file read.
 About 4,000 commands in ~500 sessions read transcripts, ~1,300 of them inline Python that wrote
 a parser again.
 
-`grep`, `cmds`, `scripts` and `gaps` read the entries of one project: `--project`'s, else the project
+`grep`, `cmds`, `scripts`, `gaps` and `cost` read the entries of one project: `--project`'s, else the project
 around the current directory. Outside any project (`~/dev`, a Claude job folder) and with
 `--all` they read every project; `--all` with `--project` exits 2. A Codex file of another
 project is left at its `session_meta` line. The last line names the scope and counts the files
@@ -181,8 +181,9 @@ it also holds the project's name, which its `cwd` does when it is the project's:
 `cwd` is read until an entry of the project is found, and its other fields only when the
 pattern is there too. A Codex file is read to its `session_meta` line, and further only when
 that names the project, and an OpenCode session of another project is not parsed. The Mac holds
-9.6 GB of Claude transcripts and 1 GB of Codex, box 7.5 GB and 153 MB. Token usage is left out:
-box has it (`claude-usage`, usage in `box-info`), design rule 14.
+9.6 GB of Claude transcripts and 1 GB of Codex, box 7.5 GB and 153 MB. Token usage is `cost`'s,
+in [sessions-cost.md](sessions-cost.md): box's `claude-usage` (and `box-info`) keeps dollars
+per project for the launcher, while `cost` splits each tool's turns by what agents did.
 
 The formats, as of October 2026:
 
