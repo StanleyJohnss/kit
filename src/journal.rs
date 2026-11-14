@@ -129,8 +129,9 @@ pub fn start(project: Option<&Project>) {
 }
 
 /// Writes the call `start` began when it failed, once; without `start` or with exit 0 it does
-/// nothing.
+/// nothing. A detached run records its exit code here first.
 pub fn finish(code: i32) {
+    crate::detach::finish(code);
     let Some(mut entry) = CALL.lock().ok().and_then(|mut call| call.take()) else { return };
     if code == 0 {
         return;

@@ -24,6 +24,7 @@ mod checks;
 mod css;
 mod db;
 mod deploy;
+mod detach;
 mod dev;
 mod docs;
 mod doctor;
@@ -204,6 +205,7 @@ pub struct Ctx {
 }
 
 fn main() -> ExitCode {
+    detach::adopt();
     quiet_broken_pipe();
     match std::panic::catch_unwind(kit_main) {
         Ok(code) => code,

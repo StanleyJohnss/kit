@@ -1241,7 +1241,8 @@ fn remove_worktree(
 /// locked worktree or one with changes or untracked files, which `git worktree remove` refuses,
 /// stays with its servers running. A server that may still run, or whose pidfile kit cannot
 /// read, gets a `kept` step and keeps the worktree, and the error says so. No server starts
-/// there until the worktree has gone. Once the servers stopped, the worktree's scratch dbs go
+/// there until the worktree has gone. Once the servers stopped, the detached runs there stop, and
+/// one that does not gets a `kept` step and keeps the worktree too; then the scratch dbs go
 /// (`kit db scratch`), a step each; one land cannot remove gets a `stays` step and does not keep
 /// the worktree.
 fn remove_stopped(
@@ -1268,8 +1269,20 @@ fn remove_stopped(
         steps.push(match stopped {
             Ok(_) => step("stopped", what, None),
             Err(error) => {
-                running.push(server.as_str());
+                running.push(what.clone());
                 step("kept", what, Some(error.clone()))
+            }
+        });
+    }
+    // A detached kit test or kit run there would go on writing into a removed folder.
+    let stops = if running.is_empty() { crate::detach::stop_under(path) } else { Vec::new() };
+    for (id, stopped) in stops {
+        let what = format!("detached run {id}");
+        steps.push(match stopped {
+            Ok(()) => step("stopped", what, None),
+            Err(error) => {
+                running.push(what.clone());
+                step("kept", what, Some(format!("{error:#}")))
             }
         });
     }
@@ -1293,9 +1306,7 @@ fn remove_stopped(
         git(root, &remove).map(drop).map_err(|error| error.to_string())
     } else {
         let running = running.join(", ");
-        Err(format!(
-            "its dev server {running} did not stop: stop it as its line says, then run this again"
-        ))
+        Err(format!("its {running} did not stop: stop it as its line says, then run this again"))
     };
     stopping.finish();
     removed

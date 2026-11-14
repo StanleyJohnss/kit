@@ -99,6 +99,10 @@ pub struct Args {
     /// own `timeout` [default: 600].
     #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
     timeout: Option<u64>,
+    /// Run in the background and print the run's id, log and usual duration at once;
+    /// `kit wait --run` waits for it.
+    #[arg(long, conflicts_with_all = ["plan", "unaffected"])]
+    detach: bool,
     /// Run the stages on this host (an ~/.ssh/config alias or USER@HOST), in a temporary
     /// shallow git repository at HEAD with its base, removed after the run.
     #[arg(long, value_name = "ALIAS")]
@@ -107,6 +111,22 @@ pub struct Args {
 
 /// What a stage runs without `--timeout` and its own `timeout`.
 const TIMEOUT: u64 = 600;
+
+/// Seconds past which a run outlasts an agent's wait, which stays under 4 minutes.
+const LONG_WAIT: f64 = 240.0;
+
+/// How long stages of these usual durations take when `jobs` run at once: the longest first,
+/// each into the lane that frees first. It ignores needs and locks, which only add to it.
+fn lanes(mut seconds: Vec<f64>, jobs: u64) -> f64 {
+    seconds.sort_by(|a, b| b.total_cmp(a));
+    // More lanes than stages stay empty, and a huge `--jobs` must not size the vector.
+    let mut lanes = vec![0.0_f64; jobs.clamp(1, seconds.len().max(1) as u64) as usize];
+    for secs in seconds {
+        let first = lanes.iter_mut().min_by(|a, b| a.total_cmp(b)).expect("one lane at least");
+        *first += secs;
+    }
+    lanes.into_iter().fold(0.0, f64::max)
+}
 
 impl Args {
     /// How the run picks its stages: `--profile` alone runs every stage of the profile.
@@ -809,6 +829,23 @@ pub fn run(ctx: &Ctx, mut args: Args) -> Result<()> {
             args: &args,
         };
         return plan.show();
+    }
+    // How long the stages that will run usually take in all: `--detach` prints it, and a
+    // foreground run that usually outlasts an agent's 4-minute wait names the `--detach` form.
+    let usual: Vec<f64> = (stages.iter().zip(&earlier))
+        .filter(|(_, found)| found.is_none())
+        .filter_map(|(stage, _)| plan::usual(&runs, &machine, &folder, &stage.name))
+        .collect();
+    let usual = (!usual.is_empty()).then(|| lanes(usual, args.jobs.unwrap_or(1)));
+    if args.detach {
+        return crate::detach::start(ctx, "test", usual.map(plan::duration));
+    }
+    let shown = usual.filter(|&secs| secs > LONG_WAIT && !ctx.json && !crate::detach::detached());
+    if let Some(secs) = shown {
+        let call: Vec<String> =
+            std::env::args_os().skip(1).map(|arg| word(&arg.to_string_lossy())).collect();
+        let (secs, call) = (plan::duration(secs), call.join(" "));
+        println!("usually {secs}: kit {call} --detach, then kit wait --run");
     }
     // What a stage prints once it starts, without --json: how long it usually takes, when that
     // is worth waiting for (a line per short stage is noise), and a note when it takes targets

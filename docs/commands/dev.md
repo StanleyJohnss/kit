@@ -213,8 +213,10 @@ a ready line or an error.
 
 **`kit wait`** waits for one thing, checking again every 200 ms (every 25 ms in the first second
 for `--url`, `--port`, `--file` and `--pid`), and gives up after `--timeout S` seconds (30 by
-default):
+default, 230 with `--run`):
 
+- `--run [ID]`: a run of `kit test --detach` or `kit run --detach` ends; kit prints what the call
+  prints and exits with its code, or 124 when it still runs (see [detach.md](detach.md));
 - `--url U [--status N]`: the URL answers with status N (200 by default), after redirects; a
   3xx status is checked on the first answer, without following the redirect. The request goes
   through the proxy variables like curl, and `NO_PROXY` keeps localhost direct;
@@ -443,7 +445,9 @@ from a hang. It only reads and exits with 0:
 - a line per lease of `kit port` that has not ended, whose lock nobody holds once its kit has
   ended: `port-41234 leased for 9m more, kit port in /path`;
 - a line per lock of `[slots] locks` in kit.toml, by its path from the project root: its
-  holder as above, `held`, or `free`.
+  holder as above, `held`, or `free`;
+- a line per detached run that goes on ([detach.md](detach.md)):
+  `detached test-152840 running 75s: kit test --changed in /path`.
 
 On Linux kit tells a held lock from `/proc/locks` (flock, POSIX and open file description
 locks), matched by the file's device and inode, without touching the lock; a file with no entry
