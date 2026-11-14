@@ -200,7 +200,7 @@ command, and the rows of the adoption check (#234):
   `--json` lists every project of a row.
 - The added classes are `curl` of `/api/v1/` and scripts that call the Gitea API (kit pr and
   issue); `git -C` on a `worktrees/` path for `status` (kit task ls); `sed -n A,Bp` on a
-  Markdown file (kit docs show); commands and scripts that read the transcripts of Claude
+  Markdown file (kit docs show); `git show REV:FILE`, piped or not (kit code show); commands and scripts that read the transcripts of Claude
   Code, Codex or OpenCode (kit sessions); and four classes of scripts told by their content,
   not their name: a browser driven (`playwright`, `puppeteer`, `chromium.launch`,
   `addCookies`, `selenium`; kit shot, probe, site), an image edited (PIL, cv2, sharp; kit

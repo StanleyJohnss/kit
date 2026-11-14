@@ -169,6 +169,7 @@ pub(crate) mod id {
     pub(crate) const PIPED_BUILD: &str = "piped-build";
     pub(crate) const PIPED_KIT: &str = "piped-kit";
     pub(crate) const KIT_HEAD: &str = "kit-head";
+    pub(crate) const REV_RANGE: &str = "rev-range";
 }
 
 /// Whether a class of `CLASSES` has the id.
@@ -189,7 +190,7 @@ const ANY_KIT: &str = r"(^|/)kit( |$)";
 /// The #234 rows first, in its order, then the added classes, and last the classes only
 /// `kit hook` finds, which gaps does not count. Commands are counted, scripts as files (and the
 /// inline scripts of a call).
-const CLASSES: [Class; 23] = [
+const CLASSES: [Class; 24] = [
     class("tea api", "kit pr, issue", PR_ISSUE, Some("^tea api"), &[], None).id(id::TEA_API),
     class(
         "tea pulls|pr|issues|issue|comment",
@@ -252,6 +253,15 @@ const CLASSES: [Class; 23] = [
         None,
     )
     .id(id::DOCS_RANGE),
+    class(
+        "git show REV:FILE",
+        "kit code show",
+        r"(^|/)kit code( |$)",
+        Some(r"^git (-[Cc] \S+ )*show( \S+)* [^\s:-][^\s:]*:[^\s:]"),
+        &[],
+        None,
+    )
+    .id(id::REV_RANGE),
     class(
         "transcript readers",
         "kit sessions",

@@ -24,6 +24,7 @@ mod refs;
 pub(crate) use refs::{anchor_at, heading_ref, titled};
 mod rules;
 mod show;
+pub(crate) use show::quote;
 
 #[derive(clap::Subcommand)]
 pub enum Command {
@@ -422,10 +423,7 @@ impl Docs {
     fn shown(&self, loc: &Loc) -> String {
         match loc {
             Loc::Rel(rel) => rel.clone(),
-            Loc::Abs(path) => match home().ok().and_then(|home| path.strip_prefix(home).ok()) {
-                Some(rest) => format!("~/{}", rest.display()),
-                None => path.display().to_string(),
-            },
+            Loc::Abs(path) => from_home(path),
         }
     }
 
@@ -451,7 +449,7 @@ impl Docs {
                     };
                     specs.push(format!("{sha}:./{rel}"));
                 }
-                self.blobs(&specs)?
+                Docs::blobs(&self.root, &specs)?
                     .into_iter()
                     .zip(locs)
                     .map(|(blob, loc)| {
@@ -472,11 +470,12 @@ impl Docs {
     }
 
     /// The contents of the blobs `specs` name, None for a missing one, from one
-    /// `git cat-file --batch`; the names go in from a thread, so a large answer never blocks it.
-    fn blobs(&self, specs: &[String]) -> Result<Vec<Option<Vec<u8>>>> {
+    /// `git cat-file --batch` in `root`; the names go in from a thread, so a large answer never
+    /// blocks it. `kit code` reads its revisions with it too.
+    pub(crate) fn blobs(root: &Path, specs: &[String]) -> Result<Vec<Option<Vec<u8>>>> {
         let mut child = Process::new("git")
             .arg("-C")
-            .arg(&self.root)
+            .arg(root)
             .args(["cat-file", "--batch"])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -523,6 +522,14 @@ impl Docs {
             return Err(anyhow!("git {}: {}", args.join(" "), stderr.trim()));
         }
         Ok(output.stdout)
+    }
+}
+
+/// An absolute `path` as kit prints it: from `~` when it lies there, else whole.
+pub(crate) fn from_home(path: &Path) -> String {
+    match home().ok().and_then(|home| path.strip_prefix(home).ok().map(Path::to_owned)) {
+        Some(rest) => format!("~/{}", rest.display()),
+        None => path.display().to_string(),
     }
 }
 
