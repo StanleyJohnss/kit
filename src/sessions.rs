@@ -1677,12 +1677,25 @@ fn find(session: &str) -> Result<(transcripts::Source, Vec<transcripts::Source>)
         let found = found.ok_or_else(|| usage(format!("{session}: no such OpenCode session")))?;
         return Ok((found, opencode));
     }
-    if session.contains('/') || session.ends_with(".jsonl") || session.ends_with(".jsonl.zst") {
+    // A subagent as `grep` places it, `9216e145/agent-a8893bec`, unless a file has that path.
+    let placed = session.split_once('/').filter(|(parent, agent)| {
+        !parent.is_empty() && agent.starts_with("agent-") && !agent.contains('/') && !path.exists()
+    });
+    if placed.is_none()
+        && (session.contains('/') || session.ends_with(".jsonl") || session.ends_with(".jsonl.zst"))
+    {
         let source = transcripts::source(Path::new(session));
         return Ok((source.map_err(|error| usage(format!("{session}: {error}")))?, Vec::new()));
     }
+    let (parent, session) = placed.unwrap_or(("", session));
     let sources = transcripts::sources(None)?;
+    // A subagent's file lies under its session's folder, `<session>/subagents/…`.
+    let under = |source: &&transcripts::Source| {
+        let mut parts = source.path.components().map(|part| part.as_os_str().to_string_lossy());
+        parent.is_empty() || parts.any(|part| part.starts_with(parent))
+    };
     let found = sources.iter().filter(|source| session_id(&source.path).starts_with(session));
+    let found = found.filter(under);
     let mut found = found.cloned().collect::<Vec<_>>();
     // A whole id wins over the longer ids it starts.
     if found.iter().any(|source| session_id(&source.path) == session) {

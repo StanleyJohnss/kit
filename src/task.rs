@@ -97,7 +97,7 @@ pub struct TaskConfig {
     /// stands for NAME, else the worktree is DIR/NAME. Default `.claude/worktrees`.
     worktrees: Option<String>,
     /// The base branch in a repository without an origin; default `main`, else `master`.
-    base: Option<String>,
+    pub base: Option<String>,
 }
 
 /// The project's folder `dir` in a new worktree, where a sub-project's bootstrap runs and its

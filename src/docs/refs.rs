@@ -192,14 +192,25 @@ fn by_anchor(
         }
     };
     // The anchor as written, then in any case, then without Gitea's `user-content-` prefix;
-    // a heading without an anchor has none to match.
+    // a heading without an anchor has none to match. A section number last, `#7` or `#2.1`:
+    // the heading whose title starts with it (`## 7. Bonus`, `### 2.1 Colors`), then for
+    // digits alone the one whose anchor starts with them and a dash (`#22`, `22-typography`).
     let bare = anchor.strip_prefix("user-content-");
     let named = |heading: &Heading| !heading.slug.is_empty();
+    let number = anchor.starts_with(|c: char| c.is_ascii_digit())
+        && anchor.bytes().all(|byte| byte.is_ascii_digit() || byte == b'.');
+    let titled = |h: &Heading| number && numbered(&h.title, anchor.trim_end_matches('.'));
+    let digits = number && !anchor.contains('.');
+    let dashed = |h: &Heading| {
+        digits && h.slug.strip_prefix(anchor).is_some_and(|rest| rest.starts_with('-'))
+    };
     let found = [
         matches(library, &files, |h| named(h) && h.slug == anchor),
         matches(library, &files, |h| named(h) && same(&h.slug, anchor)),
         matches(library, &files, |h| named(h) && bare.is_some_and(|bare| h.slug == bare)),
         matches(library, &files, |h| named(h) && bare.is_some_and(|bare| same(&h.slug, bare))),
+        matches(library, &files, titled),
+        matches(library, &files, dashed),
     ];
     let found = found.into_iter().find(|found| !found.is_empty()).unwrap_or_default();
     pick(library, &files, found, raw, anchor, |heading| heading.slug.clone())
@@ -227,6 +238,15 @@ pub(crate) fn anchor_at(headings: &[Heading], anchor: &str) -> Option<usize> {
         .or_else(|| named(anchor, false))
         .or_else(|| bare.and_then(|bare| named(bare, true)))
         .or_else(|| bare.and_then(|bare| named(bare, false)))
+}
+
+/// Whether a heading's title starts with the section number `number`, then a dot or a
+/// parenthesis or nothing, then a space or its end: `7. Bonus` and `7 Bonus` for 7, never
+/// `7.1 Colors` or `17. Wheel`.
+fn numbered(title: &str, number: &str) -> bool {
+    let Some(rest) = title.strip_prefix(number) else { return false };
+    let rest = rest.strip_prefix(['.', ')']).unwrap_or(rest);
+    rest.is_empty() || rest.starts_with(char::is_whitespace)
 }
 
 /// Whether two anchors are the same in any case.

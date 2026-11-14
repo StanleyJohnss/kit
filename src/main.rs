@@ -249,13 +249,63 @@ fn quiet_broken_pipe() {
     }));
 }
 
+/// A call clap refused that is in a form agents type for another, parsed again in that form:
+/// `kit docs REF…` as `kit docs show REF…`, and `kit replace FILE OLD NEW` or `OLD NEW PATH…`
+/// with --old and --new (see `replace::positional`); or the usage error that gives the command
+/// to type. None when the call is in neither form, so clap's own error stands.
+fn reform(sheet: Option<&str>, error: &clap::Error) -> Option<anyhow::Result<Cli>> {
+    use clap::error::ErrorKind;
+    let args = std::env::args_os().map(|arg| arg.into_string().ok());
+    let mut args = args.collect::<Option<Vec<String>>>()?;
+    // The command's word: the first one that is no flag and no value of --project.
+    let at = (1..args.len())
+        .find(|&at| !args[at].starts_with('-') && (args[at - 1] != "--project" || at == 1))?;
+    match (sheet?, error.kind()) {
+        ("docs", ErrorKind::InvalidSubcommand) => {
+            let word = args.get(at + 1)?;
+            let reference = word.contains(['#', '/', ':']) || word.ends_with(".md");
+            if !reference {
+                return None;
+            }
+            args.insert(at + 1, "show".to_owned());
+        }
+        ("replace", ErrorKind::MissingRequiredArgument) => {
+            let tail = match replace::positional(&args[at + 1..])? {
+                Ok(tail) => tail,
+                Err(problem) => return Some(Err(problem)),
+            };
+            args.truncate(at + 1);
+            args.extend(tail);
+        }
+        ("test", ErrorKind::MissingRequiredArgument | ErrorKind::UnknownArgument) => {
+            use clap::error::{ContextKind, ContextValue};
+            let invalid = match error.get(ContextKind::InvalidArg) {
+                Some(ContextValue::String(invalid)) => Some(invalid.as_str()),
+                _ => None,
+            };
+            let unknown = error.kind() == ErrorKind::UnknownArgument;
+            if unknown && invalid.is_none_or(|invalid| invalid.starts_with('-')) {
+                return None;
+            }
+            let invalid = invalid.filter(|_| unknown);
+            return Some(Err(test::mistake(args.get(at + 1..)?, invalid)?));
+        }
+        _ => return None,
+    }
+    Cli::try_parse_from(args).ok().map(Ok)
+}
+
 fn kit_main() -> ExitCode {
     // A usage error about the arguments, clap's or a command's, ends with a pointer to the
     // command's sheet; one about the project or kit.toml does not.
     let sheet = skill::command_of(std::env::args_os());
     let cli = match Cli::try_parse() {
         Ok(cli) => cli,
-        Err(error) => return output::clap_exit(error, sheet),
+        Err(error) => match reform(sheet, &error) {
+            Some(Ok(cli)) => cli,
+            Some(Err(problem)) => return output::exit(Err(problem), sheet),
+            None => return output::clap_exit(error, sheet),
+        },
     };
     // The steps hint and the steps sheet need no project, and a broken kit.toml around the
     // directory must not stop them; they leave no journal entry either.

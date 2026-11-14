@@ -296,6 +296,57 @@ fn unchanged(change: &Change, content: bool) -> bool {
     same && (!content || read(&change.path).is_ok_and(|(data, _)| hash(&data) == change.hash))
 }
 
+/// The words after `kit replace` of a call with its texts as positional words, which clap
+/// refused, rewritten with --old and --new: `FILE OLD NEW` when only the first word names an
+/// existing file or folder, `OLD NEW PATH...` when only the words after the first two do. A usage error
+/// that gives the command to type when neither or both fit; None when the call uses a text
+/// flag, `--`, or has fewer than three positional words, so clap's error stands.
+pub fn positional(tail: &[String]) -> Option<Result<Vec<String>>> {
+    const TEXT: [&str; 7] =
+        ["--old", "--old-file", "--new", "--new-file", "--from", "--pairs", "--section"];
+    const VALUED: [&str; 5] = ["--count", "--timeout", "--project", "--until", "--through"];
+    let mut flags = Vec::new();
+    let mut words = Vec::new();
+    let mut tail = tail.iter();
+    while let Some(word) = tail.next() {
+        let name = word.split('=').next().unwrap_or(word);
+        if word == "--" || TEXT.contains(&name) {
+            return None;
+        }
+        if !word.starts_with('-') {
+            words.push(word.as_str());
+            continue;
+        }
+        flags.push(word.clone());
+        if VALUED.contains(&word.as_str()) {
+            flags.extend(tail.next().cloned());
+        }
+    }
+    if words.len() < 3 {
+        return None;
+    }
+    let exists = |word: &&str| fs::metadata(word).is_ok();
+    let first = exists(&words[0]) && words.len() == 3 && !exists(&words[2]);
+    let last = !exists(&words[0]) && !exists(&words[1]) && words[2..].iter().all(exists);
+    let (paths, old, new) = match (first, last) {
+        (true, false) => (&words[..1], words[1], words[2]),
+        (false, true) => (&words[2..], words[0], words[1]),
+        // Neither or both: the last two words as the texts, as `FILE OLD NEW` has them.
+        _ => (&words[..words.len() - 2], words[words.len() - 2], words[words.len() - 1]),
+    };
+    let mut fixed = paths.iter().map(|path| path.to_string()).collect::<Vec<_>>();
+    fixed.extend(["--old".to_owned(), old.to_owned(), "--new".to_owned(), new.to_owned()]);
+    fixed.extend(flags);
+    if first == last {
+        let fixed = fixed.iter().map(|word| crate::shell::word(word)).collect::<Vec<_>>();
+        return Some(Err(usage(format!(
+            "kit replace takes the texts as --old and --new, after the paths: kit replace {}",
+            fixed.join(" ")
+        ))));
+    }
+    Some(Ok(fixed))
+}
+
 #[derive(Serialize)]
 struct Report<'a> {
     files: Vec<&'a Change>,

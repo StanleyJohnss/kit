@@ -46,12 +46,19 @@ the same session.
     `<target>`, a percent-encoded or `user-content-` anchor and a Gitea file URL work too;
   - a shorter form that names one place: `setup.md#verification`, or `#verification` alone,
     looked up in all the docs;
+  - a section number as the anchor, when no anchor matches it: `copy.md#7` or `design.md#2.1`
+    names the heading whose title starts with it (`## 7. Bonus`, `### 2.1. Colors`, not
+    `## 17. Wheel` or `### 7.1 Tone`), and digits alone then the heading whose anchor starts
+    with them and a dash (`#22` for `22-typography`);
   - a heading's text, `'## Verification'` (that level) or `Verification` (any), in any case;
     `Verify.py` also matches the heading whose anchor it makes;
   - `PATH:LINE`, as `rg -n` prints it (its `:text` after the number may stay): the innermost
     section that holds the line, or the text before the first heading;
   - `PATH:FROM-TO`: those lines, under the chain of headings they sit in;
   - `PATH` alone: the whole file.
+
+  `kit docs REF...` without a subcommand, when its first REF holds `#`, `/` or `:` or ends
+  with `.md`, is `kit docs show REF...`.
 
   A REF that names nothing, or several sections, exits 2 and lists the closest sections, or
   the ones it matched, as refs:

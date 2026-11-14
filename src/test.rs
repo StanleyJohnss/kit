@@ -525,6 +525,34 @@ fn record(
     fs::rename(&temp, state)
 }
 
+/// The usage error for a call of `kit test` clap refused in a form agents type: no choice of
+/// stages at all, or stage names and test files as plain words (`kit test backend
+/// tests/a.py`), which it answers with the command to type, each word after --stage, or after
+/// --target when it looks like a path or test id. `tail` is the words after `test`, `invalid`
+/// the word clap found unexpected; None for other mistakes, so clap's error stands.
+pub fn mistake(tail: &[String], invalid: Option<&str>) -> Option<anyhow::Error> {
+    const SELECT: [&str; 7] =
+        ["--changed", "--all", "--rerun-failed", "--profile", "--plan", "--stage", "--unaffected"];
+    let Some(invalid) = invalid else {
+        let chosen = tail.iter().any(|arg| SELECT.contains(&arg.split('=').next().unwrap_or(arg)));
+        return (!chosen).then(|| {
+            usage(
+                "kit test needs the stages to run: `kit test --changed` for those the change \
+                 touches (`kit test --plan` shows them), `kit test --all` or `kit test --stage NAME`",
+            )
+        });
+    };
+    let at = tail.iter().position(|arg| arg == invalid && !arg.starts_with('-'))?;
+    let mut fixed = tail[..at].iter().map(|arg| word(arg)).collect::<Vec<_>>();
+    for arg in tail[at..].iter().take_while(|arg| !arg.starts_with('-')) {
+        let target = arg.contains(['/', '.', ':']);
+        fixed.push(format!("{} {}", if target { "--target" } else { "--stage" }, word(arg)));
+    }
+    let flags = tail[at..].iter().skip_while(|arg| !arg.starts_with('-'));
+    fixed.extend(flags.map(|arg| word(arg)));
+    Some(usage(format!("kit test takes stages after --stage: kit test {}", fixed.join(" "))))
+}
+
 pub fn run(ctx: &Ctx, mut args: Args) -> Result<()> {
     let project = ctx.project.as_ref().ok_or_else(|| {
         usage_project("kit test needs a project: a git checkout or a directory with kit.toml")
@@ -545,8 +573,12 @@ pub fn run(ctx: &Ctx, mut args: Args) -> Result<()> {
     if args.changed && !project.git {
         return Err(usage("--changed needs a git checkout"));
     }
-    let host = args.on.as_deref().map(|alias| remote::host(alias, project.git)).transpose()?;
     let root = &project.root;
+    // Without an origin, `[task] base` is the branch to compare with, as for `kit task`.
+    if args.changed && args.base.is_none() && git(root, &["remote", "get-url", "origin"]).is_err() {
+        args.base = project.config.task.base.clone();
+    }
+    let host = args.on.as_deref().map(|alias| remote::host(alias, project.git)).transpose()?;
     let all = &project.config.test.stages;
     if all.is_empty() {
         let kit_toml = root.join("kit.toml");
@@ -1802,17 +1834,20 @@ pub fn changed(
     Ok((base, merge_base, files))
 }
 
-/// origin's default branch: `origin/HEAD`, which a clone sets, else origin/main or master.
+/// origin's default branch: `origin/HEAD`, which a clone sets, else origin/main or master;
+/// without them, the local main or master.
 fn default_branch(root: &Path) -> Result<String> {
     if let Ok(head) = git(root, &["symbolic-ref", "--short", "refs/remotes/origin/HEAD"]) {
         return Ok(head.trim().to_owned());
     }
-    for name in ["origin/main", "origin/master"] {
+    for name in ["origin/main", "origin/master", "main", "master"] {
         if git(root, &["rev-parse", "--verify", "--quiet", &format!("{name}^{{commit}}")]).is_ok() {
             return Ok(name.to_owned());
         }
     }
-    Err(usage("no default branch of origin to compare with: pass --base REF or use --all"))
+    Err(usage(
+        "no default branch to compare with, of origin or local: pass --base REF or use --all",
+    ))
 }
 
 fn git(root: &Path, args: &[&str]) -> Result<String> {
