@@ -48,7 +48,7 @@ When a command falls a little short, use its hatch instead of a scratch script (
 - `kit run -- PROGRAM ARGS...`: a long build or test, its output in a log, head and tail printed.
 - `kit replace PATH... --old TEXT --new TEXT`: all-or-nothing replacement instead of `sed -i`; also `--old-file`/`--new-file`, `--from`/`--until`/`--through` for a span, `--regex`, `--pairs F.toml`, `--section`.
 - `kit docs show|find|toc|for|check`: Markdown doc sections by ref, heading or search.
-- `kit code show|find`: lines by ref or match, at a REV.
+- `kit code show|find`: lines by ref or match, any REV.
 - `kit json SRC [PATH...]`: JSON and TOML values, `--shape`, `--keys-diff A B`.
 - `kit db query --sql SQL`: read-only SQL, locally, in a container or on a host.
 - `kit db scratch start|sql|ls|stop`: a throwaway PostgreSQL per worktree, instead of `docker run postgres`.

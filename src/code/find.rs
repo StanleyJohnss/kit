@@ -309,7 +309,7 @@ fn list(
             if mode == "120000" || !seen.insert((top.join(path), sha.clone())) {
                 continue;
             }
-            let shown = match places.top.as_ref() == Some(&top) {
+            let shown = match places.top_here && places.top.as_ref() == Some(&top) {
                 true => path.to_owned(),
                 false => from_home(&top.join(path)),
             };

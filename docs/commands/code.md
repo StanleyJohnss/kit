@@ -69,7 +69,7 @@ grep needs no second call.
   the working tree a folder gives what `git ls-files -co --exclude-standard` lists in it: the
   files git tracks and the untracked ones it does not ignore; a file named itself is searched
   even when ignored. A folder outside git exits 2. With `--at REV` each PATH is resolved as
-  `kit code show` resolves one at a REV (a relative PATH from the toplevel, `./PATH` from the
+  `kit code show` resolves one at a REV (a relative PATH from the project's toplevel, `./PATH` from the
   current directory, an absolute or `~/` PATH in its own repository), and its files are the
   blobs `git ls-tree -r` lists at that commit, read in one `git cat-file --batch` per
   repository. A PATH that names nothing exits 2. Binary files (a NUL byte) and symbolic links
