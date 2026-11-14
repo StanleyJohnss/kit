@@ -3,6 +3,7 @@
 
 use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
+use std::ptr;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::Result;
@@ -10,12 +11,15 @@ use regex::{Regex, RegexSet};
 use serde::Serialize;
 use serde_json::json;
 
+use super::cost::short;
 use super::{
     Example, Origin, Remote, Scope, Scratch, Since, agent_name, folded, limit, newer_copy, numbers,
     place, scratch_of, script_files, seconds, session_of, since, sources, wanted,
 };
 use crate::output::{cut, print_json};
+use crate::project::home;
 use crate::transcripts::{self, Role, Source};
+use crate::usage::{self, Spent};
 use crate::{Ctx, shell};
 
 #[derive(clap::Args)]
@@ -46,6 +50,8 @@ pub struct Content {
 /// counts, and the kit command that covers it.
 struct Class {
     name: &'static str,
+    /// The id `kit hook` keys the class on (see `id`), empty for a class it does not use.
+    id: &'static str,
     /// The covering kit command, as printed, and the regex of its calls (see `cmds --match`).
     kit: &'static str,
     cover: &'static str,
@@ -117,7 +123,36 @@ const fn class(
     words: &'static [&'static str],
     content: Option<usize>,
 ) -> Class {
-    Class { name, kit, cover, command, words, content, check: None }
+    Class { name, id: "", kit, cover, command, words, content, check: None }
+}
+
+impl Class {
+    const fn id(mut self, id: &'static str) -> Class {
+        self.id = id;
+        self
+    }
+}
+
+/// The ids of the classes `kit hook` uses, so renaming a class's printed name keeps the hook's.
+pub(crate) mod id {
+    pub(crate) const TEA_API: &str = "tea-api";
+    pub(crate) const TEA: &str = "tea";
+    pub(crate) const WORKTREE: &str = "worktree";
+    pub(crate) const IN_PLACE: &str = "in-place";
+    pub(crate) const SLEEP: &str = "sleep";
+    pub(crate) const PKILL: &str = "pkill";
+    pub(crate) const SSH: &str = "ssh";
+    pub(crate) const FFMPEG: &str = "ffmpeg";
+    pub(crate) const IMAGE: &str = "image";
+    pub(crate) const WORKTREE_STATUS: &str = "worktree-status";
+    pub(crate) const DOCS_RANGE: &str = "docs-range";
+    pub(crate) const TRANSCRIPTS: &str = "transcripts";
+}
+
+/// Whether a class of `CLASSES` has the id.
+#[cfg(test)]
+pub(crate) fn has_id(id: &str) -> bool {
+    CLASSES.iter().any(|class| class.id == id)
 }
 
 const PR_ISSUE: &str = r"(^|/)kit (pr|issue)( |$)";
@@ -130,7 +165,7 @@ const IMG: &str = r"(^|/)kit (img|gallery)( |$)";
 /// The #234 rows first, in its order, then the added classes. Commands are counted, scripts as
 /// files (and the inline scripts of a call).
 const CLASSES: [Class; 20] = [
-    class("tea api", "kit pr, issue", PR_ISSUE, Some("^tea api"), &[], None),
+    class("tea api", "kit pr, issue", PR_ISSUE, Some("^tea api"), &[], None).id(id::TEA_API),
     class(
         "tea pulls|pr|issues|issue|comment",
         "kit pr, issue",
@@ -138,7 +173,8 @@ const CLASSES: [Class; 20] = [
         Some("^tea (pulls|pr|issues|issue|comment)"),
         &[],
         None,
-    ),
+    )
+    .id(id::TEA),
     class(
         "git worktree add|remove",
         "kit task",
@@ -146,16 +182,21 @@ const CLASSES: [Class; 20] = [
         Some("^git worktree (add|remove)"),
         &[],
         None,
-    ),
+    )
+    .id(id::WORKTREE),
     Class {
         check: Some(super::in_place),
         ..class("sed -i, perl -i", "kit replace", REPLACE, Some("^(sed|perl) "), &[], None)
-    },
-    class("sleep", "kit wait, dev, test", WAIT, Some("^sleep"), &[], None),
-    class("pkill", "kit dev", WAIT, Some("^pkill"), &[], None),
-    class("ssh", "kit ssh, deploy", r"(^|/)kit (ssh|deploy)( |$)", Some("^ssh "), &[], None),
-    class("ffmpeg, ffprobe", "kit film, render", FILM, Some("^(ffmpeg|ffprobe) "), &[], None),
-    class("convert, magick, sips", "kit img", IMG, Some("^(convert|magick|sips) "), &[], None),
+    }
+    .id(id::IN_PLACE),
+    class("sleep", "kit wait, dev, test", WAIT, Some("^sleep"), &[], None).id(id::SLEEP),
+    class("pkill", "kit dev", WAIT, Some("^pkill"), &[], None).id(id::PKILL),
+    class("ssh", "kit ssh, deploy", r"(^|/)kit (ssh|deploy)( |$)", Some("^ssh "), &[], None)
+        .id(id::SSH),
+    class("ffmpeg, ffprobe", "kit film, render", FILM, Some("^(ffmpeg|ffprobe) "), &[], None)
+        .id(id::FFMPEG),
+    class("convert, magick, sips", "kit img", IMG, Some("^(convert|magick|sips) "), &[], None)
+        .id(id::IMAGE),
     class("scripts named like screenshots", "kit shot, probe, img", SHOT, None, VISUAL, None),
     class("scripts named like Gitea calls", "kit pr, issue", PR_ISSUE, None, GITEA, None),
     class("scripts named like edits", "kit replace", REPLACE, None, EDIT, None),
@@ -174,7 +215,8 @@ const CLASSES: [Class; 20] = [
         Some(r"^git -C \S*worktrees/\S* status"),
         &[],
         None,
-    ),
+    )
+    .id(id::WORKTREE_STATUS),
     class(
         "sed -n A,Bp on Markdown",
         "kit docs show",
@@ -182,7 +224,8 @@ const CLASSES: [Class; 20] = [
         Some(r"^sed -n [0-9]+(,[0-9$]+)?p \S+\.md( |$)"),
         &[],
         None,
-    ),
+    )
+    .id(id::DOCS_RANGE),
     class(
         "transcript readers",
         "kit sessions",
@@ -192,7 +235,8 @@ const CLASSES: [Class; 20] = [
         ),
         &[],
         Some(TRANSCRIPTS),
-    ),
+    )
+    .id(id::TRANSCRIPTS),
     class("scripts driving a browser", "kit shot, probe, site", SHOT, None, &[], Some(BROWSER)),
     class("scripts editing images", "kit img", IMG, None, &[], Some(IMAGE)),
     class(
@@ -405,6 +449,18 @@ impl Patterns {
         found.unwrap_or_else(|| language.to_owned())
     }
 
+    /// A command's text from its program on (see `from_program`) and the patterns of the set it
+    /// matches, each class's check passed; None for a command without a program.
+    fn matched(&self, command: &shell::Simple) -> Option<(String, Vec<usize>)> {
+        let (program, text) = from_program(command)?;
+        let found = self.set.matches(&text).into_iter().filter(|at| {
+            let check = self.owner.get(*at).and_then(|class| CLASSES[*class].check);
+            check.is_none_or(|check| check(&program, &command.words))
+        });
+        let found = found.collect();
+        Some((text, found))
+    }
+
     /// Whether a script reads a file, replaces text in it and writes it to a file.
     fn rewrites(&self, text: &str) -> bool {
         let text = &*self.stdio.replace_all(text, "");
@@ -416,6 +472,28 @@ impl Patterns {
                 .match_indices(".read()")
                 .any(|(at, _)| !stdin.iter().any(|s| text[..at].ends_with(s)));
         reads && has(&REPLACES) && self.writes.is_match(text)
+    }
+}
+
+/// The classifier `kit hook` shares with `gaps`, so both name the same manual work alike.
+pub(crate) struct Classifier(Patterns);
+
+impl Classifier {
+    pub(crate) fn new() -> Classifier {
+        Classifier(Patterns::new())
+    }
+
+    /// The ids (see `id`) of the classes in `CLASSES` a simple command falls in by its text.
+    pub(crate) fn classes(&self, command: &shell::Simple) -> Vec<&'static str> {
+        let found = self.0.matched(command).map(|(_, found)| found).unwrap_or_default();
+        let owners = found.iter().filter_map(|at| self.0.owner.get(*at));
+        owners.map(|class| CLASSES[*class].id).filter(|id| !id.is_empty()).collect()
+    }
+
+    /// Whether the command's inline script (see `inline`; `fed` is the heredoc that feeds it)
+    /// reads a file, replaces text in it and writes it back.
+    pub(crate) fn rewrites(&self, command: &shell::Simple, fed: Option<&str>) -> bool {
+        inline(command, fed).is_some_and(|script| self.0.rewrites(&script))
     }
 }
 
@@ -520,6 +598,7 @@ fn inline(command: &shell::Simple, fed: Option<&str>) -> Option<String> {
 struct Seen<'a> {
     hit: Option<Hit<'a>>,
     scratch: Option<Scratch<'a>>,
+    source: &'a Source,
 }
 
 struct Hit<'a> {
@@ -551,6 +630,8 @@ struct Newest<'a> {
 #[derive(Default)]
 struct Tally<'a> {
     calls: u64,
+    /// The units of the calls in the window, the writing and running calls of scripts.
+    spent: Spent,
     previous: u64,
     runs: u64,
     projects: HashMap<String, u64>,
@@ -558,18 +639,19 @@ struct Tally<'a> {
 }
 
 impl<'a> Tally<'a> {
-    /// Counts `calls` of a project in the window or the one before; `newest` builds the example
-    /// when this call is the newest so far.
+    /// Counts `calls` of a project in the window or the one before, and their units in the
+    /// window; `newest` builds the example when this call is the newest so far.
     fn add(
         &mut self,
         now: bool,
-        calls: u64,
+        (calls, spent): (u64, Spent),
         project: &str,
         at: (&str, &str),
         newest: impl FnOnce() -> Newest<'a>,
     ) {
         if now {
             self.calls += calls;
+            self.spent.add(spent, 1.0);
             *self.projects.entry(project.to_owned()).or_default() += calls;
         } else {
             self.previous += calls;
@@ -592,6 +674,12 @@ struct Row {
     /// The covering kit command, its calls in the window, and the share of the class in the
     /// calls of both, in percent.
     kit: Option<&'static str>,
+    /// The units of its calls, whole, and the part of them its outputs kept in context.
+    units: u64,
+    kept_units: u64,
+    /// Some of its calls' transcripts could not be read for their units.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    unread: bool,
     calls: u64,
     kit_calls: Option<u64>,
     share: Option<f64>,
@@ -629,12 +717,8 @@ pub(super) fn run(ctx: &Ctx, args: Args, scope: &Scope) -> Result<()> {
                 if let Some(script) = inline(command, fed) {
                     inline_mask |= patterns.content(&script, "").mask;
                 }
-                let Some((program, text)) = from_program(command) else { continue };
-                for at in patterns.set.matches(&text).iter() {
-                    let check = patterns.owner.get(at).and_then(|class| CLASSES[*class].check);
-                    if check.is_some_and(|check| !check(&program, &command.words)) {
-                        continue;
-                    }
+                let Some((text, found)) = patterns.matched(command) else { continue };
+                for at in found {
                     match counts.iter_mut().find(|found| found.0 == at) {
                         Some(found) => found.1 += 1,
                         None => counts.push((
@@ -659,11 +743,19 @@ pub(super) fn run(ctx: &Ctx, args: Args, scope: &Scope) -> Result<()> {
             text: if inline != 0 { folded(&item.text, 160) } else { String::new() },
         });
         let scratch = scratch_of(source, &mut item, &|text, path| patterns.content(text, path));
-        (hit.is_some() || scratch.is_some()).then_some(Seen { hit, scratch })
+        (hit.is_some() || scratch.is_some()).then_some(Seen { hit, scratch, source })
     });
     let mut hits: HashMap<String, Hit> = HashMap::new();
     let mut written = Vec::new();
+    // The transcripts of the window's calls and scripts, read again for their units.
+    let mut used = Vec::new();
     for found in seen {
+        let scratch = found.scratch.as_ref();
+        let wrote =
+            scratch.is_some_and(|scratch| seconds(&scratch.time).is_some_and(|t| t >= start));
+        if wrote || found.hit.as_ref().is_some_and(|hit| hit.now) {
+            used.push(found.source);
+        }
         written.extend(found.scratch);
         if let Some(hit) = found.hit {
             let newer = |kept: &Hit| {
@@ -675,6 +767,11 @@ pub(super) fn run(ctx: &Ctx, args: Args, scope: &Scope) -> Result<()> {
         }
     }
     let scripts = script_files(written);
+    used.sort_by_key(|source| ptr::from_ref(*source) as usize);
+    used.dedup_by(|a, b| ptr::eq(*a, *b));
+    let home = home().map(|home| home.to_string_lossy().into_owned()).unwrap_or_default();
+    let spent = usage::spent(&used, &home);
+    spent.warn();
 
     let mut classes: Vec<Tally> = CLASSES.iter().map(|_| Tally::default()).collect();
     let mut covers = vec![0u64; patterns.set.len()];
@@ -698,11 +795,13 @@ pub(super) fn run(ctx: &Ctx, args: Args, scope: &Scope) -> Result<()> {
             }
             counted[patterns.owner[*found]] = true;
             let tally = &mut classes[patterns.owner[*found]];
-            tally.add(hit.now, *count, &hit.project, at, || make(text));
+            let units = spent.of([key.as_str()], hit.source);
+            tally.add(hit.now, (*count, units), &hit.project, at, || make(text));
         }
         for ((class, tally), counted) in CLASSES.iter().zip(&mut classes).zip(counted) {
             if !counted && class.content.is_some_and(|bit| hit.inline >> bit & 1 == 1) {
-                tally.add(hit.now, 1, &hit.project, at, || make(&hit.text));
+                let units = spent.of([key.as_str()], hit.source);
+                tally.add(hit.now, (1, units), &hit.project, at, || make(&hit.text));
                 tally.runs += u64::from(hit.now);
             }
         }
@@ -723,20 +822,23 @@ pub(super) fn run(ctx: &Ctx, args: Args, scope: &Scope) -> Result<()> {
             text: script.path.clone(),
         };
         let at = (script.time.as_str(), script.key.as_str());
+        // A script costs the call that wrote it and the calls that ran it, each call once.
+        let calls = script.ran.iter().map(String::as_str);
+        let cost = spent.of(calls.chain([script.key.as_str()]), source);
         let mut covered = script.content.mask != 0;
         for (class, tally) in CLASSES.iter().zip(&mut classes) {
             let by_name = class.words.iter().any(|word| words.contains(word));
             let by_content = class.content.is_some_and(|bit| script.content.mask >> bit & 1 == 1);
             if by_name || by_content {
                 covered = true;
-                tally.add(now, 1, project, at, make);
+                tally.add(now, (1, cost), project, at, make);
                 tally.runs += if now { script.runs } else { 0 };
             }
         }
         if !covered {
             let id = (script.name.clone(), script.content.main.clone());
             let tally = uncovered.entry(id).or_default();
-            tally.add(now, 1, project, at, make);
+            tally.add(now, (1, cost), project, at, make);
             tally.runs += if now { script.runs } else { 0 };
         }
     }
@@ -762,6 +864,9 @@ pub(super) fn run(ctx: &Ctx, args: Args, scope: &Scope) -> Result<()> {
         Row {
             class: name,
             kit: kit.map(|(kit, _)| kit),
+            units: tally.spent.total().round() as u64,
+            kept_units: tally.spent.kept.round() as u64,
+            unread: tally.spent.unread,
             calls: tally.calls,
             kit_calls: kit.map(|(_, kit)| kit),
             share,
@@ -781,13 +886,16 @@ pub(super) fn run(ctx: &Ctx, args: Args, scope: &Scope) -> Result<()> {
         let scripted = !class.words.is_empty() || class.content.is_some();
         rows.push(build(class.name.to_owned(), Some(kit), scripted, tally));
     }
+    // The most units first, then #234's order.
+    rows.sort_by_key(|row| Reverse(row.units));
     let mut gaps = uncovered
         .into_iter()
         .filter(|(_, tally)| tally.calls > 0)
         .map(|((name, main), tally)| build(format!("{name} ({main})"), None, true, tally))
         .collect::<Vec<_>>();
     gaps.sort_by(|a, b| {
-        (b.calls, b.runs).cmp(&(a.calls, a.runs)).then_with(|| a.class.cmp(&b.class))
+        let rank = |row: &Row| (row.units, row.calls, row.runs);
+        rank(b).cmp(&rank(a)).then_with(|| a.class.cmp(&b.class))
     });
     let total = gaps.iter().map(|row| row.calls).sum::<u64>();
     let (mut gaps, rest) = limit(gaps, args.limit);
@@ -817,13 +925,14 @@ pub(super) fn run(ctx: &Ctx, args: Args, scope: &Scope) -> Result<()> {
         return Ok(());
     }
     println!(
-        "{:>6} {:>6} {:>6} {:>6}  {:<38} {:<22} projects, newest",
-        "calls", "share", "prev", "change", "class", "kit command"
+        "{:>6} {:>6} {:>6} {:>6} {:>6}  {:<38} {:<22} projects, newest",
+        "units", "calls", "share", "prev", "change", "class", "kit command"
     );
     for row in &rows {
         let kit = row.kit.unwrap_or_default();
         println!(
-            "{:>6} {} {:>6} {}  {:<38} {kit:<22} {}",
+            "{:>6} {:>6} {} {:>6} {}  {:<38} {kit:<22} {}",
+            short(row.units as f64) + if row.unread { "?" } else { "" },
             row.calls,
             percent(row.share),
             row.previous,
@@ -833,12 +942,13 @@ pub(super) fn run(ctx: &Ctx, args: Args, scope: &Scope) -> Result<()> {
         );
     }
     println!(
-        "{:>6} {:>6} {:>6} {:>6}  uncovered scripts: name (main import or command)",
-        "files", "runs", "prev", "change"
+        "{:>6} {:>6} {:>6} {:>6} {:>6}  uncovered scripts: name (main import or command)",
+        "units", "files", "runs", "prev", "change"
     );
     for row in &gaps {
         println!(
-            "{:>6} {:>6} {:>6} {}  {:<38} {}",
+            "{:>6} {:>6} {:>6} {:>6} {}  {:<38} {}",
+            short(row.units as f64) + if row.unread { "?" } else { "" },
             row.calls,
             row.runs.unwrap_or_default(),
             row.previous,

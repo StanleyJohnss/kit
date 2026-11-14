@@ -22,6 +22,7 @@ const SHEETS: &[(&str, &str)] = &[
     ("doctor", include_str!("skill/doctor.md")),
     ("film", include_str!("skill/film.md")),
     ("gallery", include_str!("skill/gallery.md")),
+    ("hook", include_str!("skill/hook.md")),
     ("img", include_str!("skill/img.md")),
     ("init", include_str!("skill/init.md")),
     ("issue", include_str!("skill/issue.md")),
