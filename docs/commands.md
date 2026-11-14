@@ -30,7 +30,7 @@ transcript study AGENTS.md describes.
 | `kit sessions cost`: token usage | [sessions-cost.md](commands/sessions-cost.md) |
 | `kit replace`: text in files | [replace.md](commands/replace.md) |
 | `kit docs`: sections of a project's docs | [docs.md](commands/docs.md) |
-| `kit code show`: numbered line ranges of source files | [code.md](commands/code.md) |
+| `kit code show`, `find`: line ranges of source files and the code at matches | [code.md](commands/code.md) |
 | `kit json`: values of JSON and TOML | [json.md](commands/json.md) |
 | `kit ssh run`, `read`, `put`, `diff`, `get`: servers | [ssh.md](commands/ssh.md) |
 | `kit deploy`: releases on a host | [deploy.md](commands/deploy.md) |

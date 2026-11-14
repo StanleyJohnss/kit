@@ -1,5 +1,6 @@
-//! `kit code`: reads source files by line ranges, from the working tree or a commit, in this
-//! checkout or in another one by absolute path. It only reads.
+//! `kit code`: reads source files by line ranges and finds the definitions around a
+//! pattern's matches, from the working tree or a commit, in this checkout or in another one by
+//! absolute path. It only reads.
 
 use std::collections::HashMap;
 use std::fs;
@@ -12,6 +13,8 @@ use crate::docs::{Docs, from_home};
 use crate::output::usage;
 use crate::project::{absolute, git, home};
 
+mod defs;
+mod find;
 mod show;
 
 #[derive(clap::Subcommand)]
@@ -19,11 +22,15 @@ pub enum Command {
     /// Print numbered line ranges of files, several per call, from the working tree or a
     /// commit, in this checkout or another.
     Show(show::Args),
+    /// Print the lines that match a pattern, each with the definition that holds it, from the
+    /// working tree or a commit, in this checkout or another.
+    Find(find::Args),
 }
 
 pub fn run(ctx: &Ctx, command: Command) -> Result<()> {
     match command {
         Command::Show(args) => show::run(ctx, args),
+        Command::Find(args) => find::run(ctx, args),
     }
 }
 

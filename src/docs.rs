@@ -470,9 +470,21 @@ impl Docs {
     }
 
     /// The contents of the blobs `specs` name, None for a missing one, from one
-    /// `git cat-file --batch` in `root`; the names go in from a thread, so a large answer never
-    /// blocks it. `kit code` reads its revisions with it too.
+    /// `git cat-file --batch` in `root`. `kit code` reads its revisions with it too.
     pub(crate) fn blobs(root: &Path, specs: &[String]) -> Result<Vec<Option<Vec<u8>>>> {
+        let mut blobs = Vec::new();
+        Docs::each_blob(root, specs, |_, blob| blobs.push(blob))?;
+        Ok(blobs)
+    }
+
+    /// Hands `each` the index and contents of every blob `specs` name, in order, None for a
+    /// missing one, as `git cat-file --batch` in `root` gives them, so only what `each` keeps
+    /// stays in memory; the names go in from a thread, so a large answer never blocks it.
+    pub(crate) fn each_blob(
+        root: &Path,
+        specs: &[String],
+        mut each: impl FnMut(usize, Option<Vec<u8>>),
+    ) -> Result<()> {
         let mut child = Process::new("git")
             .arg("-C")
             .arg(root)
@@ -486,8 +498,7 @@ impl Docs {
         let names: String = specs.iter().map(|spec| format!("{spec}\n")).collect();
         let writer = std::thread::spawn(move || input.write_all(names.as_bytes()));
         let mut out = BufReader::new(child.stdout.take().expect("piped stdout"));
-        let mut blobs = Vec::new();
-        for _ in specs {
+        for at in 0..specs.len() {
             let mut header = String::new();
             out.read_line(&mut header)?;
             let size = match header.trim_end().rsplit_once(' ') {
@@ -495,17 +506,17 @@ impl Docs {
                 _ => None,
             };
             let Some(size) = size else {
-                blobs.push(None);
+                each(at, None);
                 continue;
             };
             let mut blob = vec![0; size + 1];
             out.read_exact(&mut blob)?;
             blob.pop();
-            blobs.push(Some(blob));
+            each(at, Some(blob));
         }
         let _ = writer.join();
         let _ = child.wait();
-        Ok(blobs)
+        Ok(())
     }
 
     /// The output of a git command in the project root; an error when it fails.
