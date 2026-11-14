@@ -4,6 +4,7 @@
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::env;
+use std::ffi::OsString;
 use std::fs;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io::{self, Write};
@@ -390,7 +391,60 @@ enum Piece<'a> {
     Call { key: String, file: &'a Path, call: Call },
     Found { key: String, found: Found<'a> },
     Edit { key: String, file: &'a Path, agent: u64, time: Option<u64> },
-    Result { key: String, error: bool, bytes: usize, time: Option<u64> },
+    Result { key: String, error: bool, hints: u64, bytes: usize, time: Option<u64> },
+}
+
+/// What `cmds` keeps of a call's output: whether it failed, the sheets kit's usage hints in it
+/// name (see `hints`), its size in bytes and its time.
+type Outcome = (bool, u64, usize, Option<u64>);
+
+/// The line kit prints after a usage error (exit 2), `output::usage`'s pointer.
+const USAGE_HINT: &str = "kit: see kit skill";
+
+/// The bit of any kit command: the bare pointer, and `steps`', which an error about a steps
+/// file prints whatever command read it.
+const ANY_KIT: u64 = 1 << 63;
+
+/// The bit of a sheet, by its place among `skill::names`.
+fn sheet_bit(sheet: &str) -> u64 {
+    let at = crate::skill::names().iter().position(|name| *name == sheet);
+    at.map_or(0, |at| 1 << at.min(62))
+}
+
+/// The sheets named by the lines of a call's output that are kit's usage pointer, as bits: a
+/// kit command that exited 2, even when a pipe (`kit pr list | head`) hid its exit code. A line
+/// counts only whole, as kit prints it, so a transcript or a doc quoting it inside a line does not.
+fn hints(output: &str) -> u64 {
+    let names = crate::skill::names();
+    output.lines().fold(0, |bits, line| {
+        let Some(rest) = line.trim().strip_prefix(USAGE_HINT) else { return bits };
+        let bit = match rest.strip_prefix(' ') {
+            None if rest.is_empty() => ANY_KIT,
+            Some(rest) if rest.starts_with("NAME, one of: ") => sheet_bit("skill"),
+            Some("steps") => ANY_KIT,
+            Some(sheet) if names.contains(&sheet) => sheet_bit(sheet),
+            _ => 0,
+        };
+        bits | bit
+    })
+}
+
+/// The bits a call's kit commands answer to (see `hints`): each one's sheet, and `ANY_KIT`.
+fn kit_bits<'a>(commands: impl IntoIterator<Item = &'a shell::Simple>) -> u64 {
+    commands.into_iter().fold(0, |bits, command| {
+        let Some(at) = shell::program_at(&command.words) else { return bits };
+        if shell::program(&command.words).is_none_or(|(program, _)| program != "kit") {
+            return bits;
+        }
+        let args = command.words[at..].iter().map(OsString::from);
+        bits | ANY_KIT | crate::skill::command_of(args).map_or(0, sheet_bit)
+    })
+}
+
+/// Whether a call failed: its result says so, or kit printed the usage pointer of one of the
+/// call's kit commands.
+fn failed(outcome: Outcome, kit: u64) -> bool {
+    outcome.0 || outcome.1 & kit != 0
 }
 
 /// A shell call, for `cmds` without `--match`.
@@ -403,6 +457,8 @@ struct Call {
     text: u64,
     /// Whether one of its commands changes files.
     edits: bool,
+    /// The usage pointers its kit commands answer to (see `kit_bits`).
+    kit: u64,
 }
 
 /// The commands of a shell call that `--match` finds.
@@ -413,8 +469,11 @@ struct Found<'a> {
     /// The item's session; `session_of` gives the one printed.
     session: String,
     source: &'a transcripts::Source,
-    /// Each command's words joined by spaces, and the match in them.
+    /// Each command's text the regex found and the match in it: its words joined by spaces, or
+    /// its words from the program's word on.
     commands: Vec<(String, Range<usize>)>,
+    /// The usage pointers the call's kit commands answer to (see `kit_bits`).
+    kit: u64,
 }
 
 /// The time calls took from a call to its result, in milliseconds: the total and, over the
@@ -780,8 +839,9 @@ fn lead<'a>(pieces: &[Piece<'a>]) -> HashMap<(u64, &'a Path), (u64, i32)> {
 }
 
 /// A call's error, output size and time count for every command of the call, and so does a
-/// repeat. A program is split by subcommand when at least two in three of its commands have
-/// one. With `--match` it counts the commands the regex finds instead, per day and project.
+/// repeat. A call that runs kit fails also when kit printed the usage pointer of one of its
+/// kit commands. A program is split by subcommand when at least two in three of its commands
+/// have one. With `--match` it counts the commands the regex finds instead, per day and project.
 fn cmds(ctx: &Ctx, args: CmdsArgs, scope: &Scope) -> Result<()> {
     let CmdsArgs { count: args, matching } = args;
     let since = args.since.as_ref().map(|since| since.start);
@@ -806,12 +866,18 @@ fn cmds(ctx: &Ctx, args: CmdsArgs, scope: &Scope) -> Result<()> {
             Role::Command if item.shell => {
                 let commands = shell::split(&item.text);
                 if let Some(regex) = &matching {
-                    let counted =
-                        commands.iter().filter(|command| shell::program(&command.words).is_some());
-                    let commands = counted.filter_map(|command| {
+                    let kit = kit_bits(&commands);
+                    // The raw words first, so `^VAR=` still finds them, then the words from the
+                    // program's word on, the command `cmds` counts, so `^uv run` finds
+                    // `timeout 60 uv run` and `.venv/bin/uv run` as the `uv run` row does.
+                    let commands = commands.iter().filter_map(|command| {
+                        let (_, from) = gaps::from_program(command)?;
                         let text = command.words.join(" ");
-                        let at = regex.find(&text)?.range();
-                        Some((text, at))
+                        if let Some(at) = regex.find(&text).map(|found| found.range()) {
+                            return Some((text, at));
+                        }
+                        let at = regex.find(&from)?.range();
+                        Some((from, at))
                     });
                     let commands = commands.collect::<Vec<_>>();
                     return (!commands.is_empty()).then(|| Piece::Found {
@@ -823,6 +889,7 @@ fn cmds(ctx: &Ctx, args: CmdsArgs, scope: &Scope) -> Result<()> {
                             session: item.session,
                             source,
                             commands,
+                            kit,
                         },
                     });
                 }
@@ -833,6 +900,7 @@ fn cmds(ctx: &Ctx, args: CmdsArgs, scope: &Scope) -> Result<()> {
                     time: millis(&item.time),
                     text: hashed(item.text.trim()),
                     edits: commands.iter().any(edits),
+                    kit: kit_bits(&commands),
                 };
                 Some(Piece::Call { key: item.key, file: &source.path, call })
             }
@@ -845,6 +913,7 @@ fn cmds(ctx: &Ctx, args: CmdsArgs, scope: &Scope) -> Result<()> {
             Role::Output => Some(Piece::Result {
                 key: item.key,
                 error: item.error,
+                hints: hints(&item.text),
                 bytes: item.text.len(),
                 time: if item.untimed { None } else { millis(&item.time) },
             }),
@@ -877,8 +946,8 @@ fn cmds(ctx: &Ctx, args: CmdsArgs, scope: &Scope) -> Result<()> {
                 let place = order(&mut clocks, (agent, file), time);
                 steps.push(Step { agent, place, key, text: None, edits: true });
             }
-            Piece::Result { key, error, bytes, time } => {
-                results.insert(key, (error, bytes, time));
+            Piece::Result { key, error, hints, bytes, time } => {
+                results.insert(key, (error, hints, bytes, time));
             }
         }
     }
@@ -889,7 +958,9 @@ fn cmds(ctx: &Ctx, args: CmdsArgs, scope: &Scope) -> Result<()> {
     let mut programs: HashMap<&str, (u64, u64)> = HashMap::new();
     let mut stats: HashMap<(&str, Option<&str>), Stats> = HashMap::new();
     for (key, call) in &calls {
-        let (error, bytes, done) = results.get(key).copied().unwrap_or_default();
+        let outcome = results.get(key).copied().unwrap_or_default();
+        let (_, _, bytes, done) = outcome;
+        let error = failed(outcome, call.kit);
         let took = done.zip(call.time).map(|(done, time)| done.saturating_sub(time));
         let repeat = repeated.contains(key.as_str());
         for (program, sub) in &call.programs {
@@ -961,14 +1032,15 @@ fn matched(
     ctx: &Ctx,
     sources: &[transcripts::Source],
     found: &HashMap<String, Found<'_>>,
-    results: &HashMap<String, (bool, usize, Option<u64>)>,
+    results: &HashMap<String, Outcome>,
     rows: u64,
     scope: &Scope,
 ) -> Result<()> {
     let files = sources.len();
     let mut days: HashMap<(&str, &str), Day> = HashMap::new();
     for (key, call) in found {
-        let (error, _, done) = results.get(key).copied().unwrap_or_default();
+        let outcome = results.get(key).copied().unwrap_or_default();
+        let (error, done) = (failed(outcome, call.kit), outcome.3);
         let day = call.time.get(..10).unwrap_or(&call.time);
         let row = days.entry((day, &call.project)).or_insert_with(|| Day {
             day: day.to_owned(),
