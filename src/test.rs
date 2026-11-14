@@ -118,7 +118,8 @@ const LONG_WAIT: f64 = 240.0;
 /// each into the lane that frees first. It ignores needs and locks, which only add to it.
 fn lanes(mut seconds: Vec<f64>, jobs: u64) -> f64 {
     seconds.sort_by(|a, b| b.total_cmp(a));
-    let mut lanes = vec![0.0_f64; jobs.max(1) as usize];
+    // More lanes than stages stay empty, and a huge `--jobs` must not size the vector.
+    let mut lanes = vec![0.0_f64; jobs.clamp(1, seconds.len().max(1) as u64) as usize];
     for secs in seconds {
         let first = lanes.iter_mut().min_by(|a, b| a.total_cmp(b)).expect("one lane at least");
         *first += secs;
