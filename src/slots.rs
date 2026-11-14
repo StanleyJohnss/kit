@@ -32,6 +32,8 @@ struct Report {
     memory: Memory,
     kinds: Vec<Kind>,
     locks: Vec<Lock>,
+    /// The runs of `kit test --detach` and `kit run --detach` that go on, one line each.
+    detached: Vec<String>,
 }
 
 /// Bytes; None where the system did not tell.
@@ -179,7 +181,13 @@ pub fn run(ctx: &Ctx) -> Result<()> {
             locks.push(Lock { name, kind: "project".into(), ..lock });
         }
     }
-    let report = Report { load: load(), cores: slot::cores(), memory: memory(), kinds, locks };
+    let detached = crate::detach::runs()
+        .into_iter()
+        .filter(|(_, state)| matches!(state, crate::detach::State::Running(_)))
+        .map(|(run, state)| crate::detach::line(&run, &state))
+        .collect();
+    let (load, cores, memory) = (load(), slot::cores(), memory());
+    let report = Report { load, cores, memory, kinds, locks, detached };
     if ctx.json {
         return print_json(&report);
     }
@@ -192,6 +200,9 @@ pub fn run(ctx: &Ctx) -> Result<()> {
     println!("{}", kinds.join(", "));
     for lock in &report.locks {
         println!("{}", line(lock, now));
+    }
+    for run in &report.detached {
+        println!("detached {run}");
     }
     Ok(())
 }

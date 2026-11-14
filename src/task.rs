@@ -1273,6 +1273,15 @@ fn remove_stopped(
             }
         });
     }
+    // A detached kit test or kit run there would go on writing into a removed folder.
+    let stops = if running.is_empty() { crate::detach::stop_under(path) } else { Vec::new() };
+    for (id, stopped) in stops {
+        let what = format!("detached run {id}");
+        steps.push(match stopped {
+            Ok(()) => step("stopped", what, None),
+            Err(error) => step("stays", what, Some(format!("{error:#}"))),
+        });
+    }
     // A scratch db that docker could not remove leaves the worktree; its time ends it later.
     if running.is_empty() {
         for removal in crate::db::scratch::remove_under(path) {

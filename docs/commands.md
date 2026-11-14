@@ -24,6 +24,7 @@ transcript study AGENTS.md describes.
 | `kit site check`, `kit site status`: site checks | [site.md](commands/site.md) |
 | `kit run`: builds and tests with their whole output | [run.md](commands/run.md) |
 | `kit test`: test selection | [test.md](commands/test.md) |
+| `kit test --detach`, `kit run --detach`, `kit wait --run`: background runs | [detach.md](commands/detach.md) |
 | `kit sessions`: transcripts | [sessions.md](commands/sessions.md) |
 | `kit sessions cmds`, `scripts`, `gaps`: counts | [sessions-counts.md](commands/sessions-counts.md) |
 | `kit replace`: text in files | [replace.md](commands/replace.md) |

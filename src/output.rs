@@ -18,6 +18,9 @@ pub enum Fail {
     Usage { message: String, sheet: Sheet },
     /// Exit 3: a program kit needs is missing.
     Missing(String),
+    /// Exit with this code: a detached run's, which `kit wait --run` passes on, or its 124 for
+    /// a run that still goes on. An empty message prints nothing.
+    Exit(u8, String),
 }
 
 /// The sheet a usage error points to.
@@ -34,7 +37,9 @@ pub enum Sheet {
 impl fmt::Display for Fail {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Fail::Usage { message, .. } | Fail::Missing(message) => f.write_str(message),
+            Fail::Usage { message, .. } | Fail::Missing(message) | Fail::Exit(_, message) => {
+                f.write_str(message)
+            }
         }
     }
 }
@@ -71,6 +76,7 @@ pub fn reworded(error: &anyhow::Error, message: String) -> anyhow::Error {
     match error.downcast_ref() {
         Some(Fail::Usage { sheet, .. }) => Fail::Usage { message, sheet: *sheet }.into(),
         Some(Fail::Missing(_)) => missing(message),
+        Some(Fail::Exit(code, _)) => Fail::Exit(*code, message).into(),
         None => anyhow::anyhow!(message),
     }
 }
@@ -125,7 +131,11 @@ pub fn exit(result: anyhow::Result<()>, sheet: Option<&str>) -> ExitCode {
             128 + process::interrupted() as u8
         }
         Err(error) => {
-            eprintln!("kit: {error:#}");
+            let quiet =
+                matches!(error.downcast_ref(), Some(Fail::Exit(_, message)) if message.is_empty());
+            if !quiet {
+                eprintln!("kit: {error:#}");
+            }
             match error.downcast_ref::<Fail>() {
                 Some(Fail::Usage { sheet: own, .. }) => {
                     match own {
@@ -136,6 +146,7 @@ pub fn exit(result: anyhow::Result<()>, sheet: Option<&str>) -> ExitCode {
                     2
                 }
                 Some(Fail::Missing(_)) => 3,
+                Some(Fail::Exit(code, _)) => *code,
                 None => 1,
             }
         }
