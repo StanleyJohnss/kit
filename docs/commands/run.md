@@ -3,7 +3,8 @@
 **`run [--out F] [--timeout 540] [--lines 80] -- PROGRAM [ARGS...]`** runs a program, such as
 a build, a linter or a test suite, saves its whole output and prints its first and last lines.
 It replaces `cargo build 2>&1 | tail -40`, whose cut drops the errors in the middle and sends
-the agent to run the build again.
+the agent to run the build again. `--detach` runs it in the background and `kit wait --run`
+prints its result ([detach.md](detach.md)).
 
 - PROGRAM runs directly, without a shell, with kit's environment unchanged and stdin from
   `/dev/null`. A name without `/` is looked up on PATH, a path is taken from the directory the

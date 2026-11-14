@@ -2,6 +2,7 @@
 
 - `kit run [--timeout S] [--lines N] -- PROGRAM ARGS...`: a long build or test with its whole output in a log and the first and last lines printed, instead of `| tail` or `| head` (no shell).
 - The whole output goes to `--out FILE`, else `run/PROGRAM-TIME.log` in kit's output directory; its path is printed, so read the log with `grep -n` instead of rerunning. The exit code is the program's.
+- `kit run --detach -- PROGRAM ARGS` starts the run in the background and prints at once its id and log: `run-152847 started, log …; wait with: kit wait --run run-152847`. `kit wait --run` prints the result and exits with the run's code.
 - `--lines N` prints N lines, the first half and the last half (80 by default).
 - `--timeout S` (540 by default) stops the program with SIGINT, SIGTERM 3 s later and SIGKILL at 5 s; raise it for a long build.
 - `--project DIR` and `--json` go before the `--`; every word after it belongs to the program. No shell runs the words: for a pipe or `&&` write `kit run -- sh -c 'A && B'`.

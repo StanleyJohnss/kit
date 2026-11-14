@@ -24,6 +24,7 @@ mod checks;
 mod css;
 mod db;
 mod deploy;
+mod detach;
 mod dev;
 mod docs;
 mod doctor;
@@ -68,12 +69,13 @@ mod views;
 mod wait;
 mod webkit;
 
+use std::ffi::OsString;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use anyhow::Context;
-use clap::{Parser, Subcommand};
+use clap::{CommandFactory, Parser, Subcommand};
 
 use crate::project::{Project, absolute};
 
@@ -207,6 +209,7 @@ pub struct Ctx {
 }
 
 fn main() -> ExitCode {
+    detach::adopt();
     quiet_broken_pipe();
     match std::panic::catch_unwind(kit_main) {
         Ok(code) => code,
@@ -259,13 +262,123 @@ fn quiet_broken_pipe() {
     }));
 }
 
+/// A call clap refused that is in a form agents type for another, parsed again in that form:
+/// `kit docs REF…` as `kit docs show REF…`, and `kit replace FILE OLD NEW` or `OLD NEW PATH…`
+/// with --old and --new (see `replace::positional`); or the usage error that gives the command
+/// to type. Clap's error stands when the call is in neither form, and the rewritten call's
+/// error when clap refuses that too.
+fn reform(error: clap::Error) -> Result<Cli, Refused> {
+    match rewrite(&error) {
+        None => Err(Refused::Clap(error)),
+        Some(Err(problem)) => Err(Refused::Usage(problem)),
+        Some(Ok(args)) => Cli::try_parse_from(args).map_err(Refused::Clap),
+    }
+}
+
+/// Why `reform` leaves a call refused: clap's error, or kit's usage error.
+enum Refused {
+    Clap(clap::Error),
+    Usage(anyhow::Error),
+}
+
+/// kit's arguments rewritten into the form `reform` parses, or the usage error that gives the
+/// command to type; None when the call is in no form it knows.
+fn rewrite(error: &clap::Error) -> Option<anyhow::Result<Vec<String>>> {
+    use clap::error::ErrorKind;
+    let args = std::env::args_os().map(|arg| arg.into_string().ok());
+    let mut args = args.collect::<Option<Vec<String>>>()?;
+    let (at, sheet) = skill::command_at(args.iter().map(OsString::from))?;
+    match (sheet, error.kind()) {
+        ("docs", ErrorKind::InvalidSubcommand) => {
+            let word = args.get(at + 1)?;
+            let reference = word.contains(['#', '/', ':']) || word.ends_with(".md");
+            if !reference {
+                return None;
+            }
+            args.insert(at + 1, "show".to_owned());
+        }
+        ("replace", ErrorKind::MissingRequiredArgument) => {
+            let tail = match replace::positional(&subcommand(sheet)?, &args[at + 1..])? {
+                Ok(tail) => tail,
+                Err(problem) => return Some(Err(problem)),
+            };
+            args.truncate(at + 1);
+            args.extend(tail);
+        }
+        ("test", ErrorKind::MissingRequiredArgument | ErrorKind::UnknownArgument) => {
+            use clap::error::{ContextKind, ContextValue};
+            let invalid = match error.get(ContextKind::InvalidArg) {
+                Some(ContextValue::String(invalid)) => Some(invalid.as_str()),
+                _ => None,
+            };
+            let unknown = error.kind() == ErrorKind::UnknownArgument;
+            if unknown && invalid.is_none_or(|invalid| invalid.starts_with('-')) {
+                return None;
+            }
+            let tail = match test::mistake(&subcommand(sheet)?, args.get(at + 1..)?, unknown)? {
+                Ok(tail) => tail,
+                Err(problem) => return Some(Err(problem)),
+            };
+            // Only a command that parses is worth suggesting; else clap's error stands.
+            let mut call = args[..=at].to_vec();
+            call.extend(tail.iter().cloned());
+            Cli::try_parse_from(call).ok()?;
+            let tail = tail.iter().map(|arg| shell::word(arg)).collect::<Vec<_>>();
+            let tail = tail.join(" ");
+            return Some(Err(output::usage(format!(
+                "kit test takes stages after --stage: kit test {tail}"
+            ))));
+        }
+        _ => return None,
+    }
+    Some(Ok(args))
+}
+
+/// The subcommand `name` of kit's CLI, with the global flags it takes.
+fn subcommand(name: &str) -> Option<clap::Command> {
+    let mut cli = Cli::command();
+    cli.build();
+    cli.find_subcommand(name).cloned()
+}
+
+/// The places in `tail`, the words after a command's name, of the plain words: neither a flag
+/// nor a flag's value by `command`'s arguments, up to a `--`.
+fn plain_words(command: &clap::Command, tail: &[String]) -> Vec<usize> {
+    let valued = |flag: &str| {
+        let short = flag.chars().nth(1).filter(|_| flag.len() == 2 && !flag.starts_with("--"));
+        let long = flag.strip_prefix("--").filter(|long| !long.contains('='));
+        command.get_arguments().any(|arg| {
+            let named = long.is_some_and(|long| arg.get_long() == Some(long))
+                || short.is_some_and(|short| arg.get_short() == Some(short));
+            named && arg.get_action().takes_values()
+        })
+    };
+    let mut plain = Vec::new();
+    let mut words = tail.iter().enumerate();
+    while let Some((at, word)) = words.next() {
+        if word == "--" {
+            break;
+        }
+        if !word.starts_with('-') {
+            plain.push(at);
+        } else if valued(word) {
+            words.next();
+        }
+    }
+    plain
+}
+
 fn kit_main() -> ExitCode {
     // A usage error about the arguments, clap's or a command's, ends with a pointer to the
     // command's sheet; one about the project or kit.toml does not.
     let sheet = skill::command_of(std::env::args_os());
     let mut cli = match Cli::try_parse() {
         Ok(cli) => cli,
-        Err(error) => return output::clap_exit(error, sheet),
+        Err(error) => match reform(error) {
+            Ok(cli) => cli,
+            Err(Refused::Usage(problem)) => return output::exit(Err(problem), sheet),
+            Err(Refused::Clap(error)) => return output::clap_exit(error, sheet),
+        },
     };
     // --field picks from the JSON, so the command prints JSON and print_json narrows it.
     if !cli.field.is_empty() {

@@ -110,7 +110,7 @@ const PREFIX: &str = "wait-";
 #[command(group(
     ArgGroup::new("target")
         .required(true)
-        .args(["url", "port", "file", "pid", "changed", "git_ref", "gone", "until"])
+        .args(["url", "port", "file", "pid", "changed", "git_ref", "gone", "until", "run"])
 ))]
 pub struct Args {
     /// Wait until a URL answers with --status, following redirects unless it is a 3xx.
@@ -166,9 +166,14 @@ pub struct Args {
     /// program there every second.
     #[arg(long, value_name = "ALIAS")]
     host: Option<String>,
-    /// Seconds to wait before giving up.
-    #[arg(long, default_value_t = 30, value_parser = clap::value_parser!(u64).range(1..))]
-    timeout: u64,
+    /// Wait until a run of `kit test --detach` or `kit run --detach` ends, and print what the
+    /// call prints, with its exit code; without ID, the one that goes on in this worktree.
+    #[arg(long, value_name = "ID", num_args = 0..=1, default_missing_value = "",
+        conflicts_with_all = ["host", "status", "contains", "matches", "quiet", "nonempty", "tail"])]
+    run: Option<String>,
+    /// Seconds to wait before giving up [default: 30; 230 with --run].
+    #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
+    timeout: Option<u64>,
 }
 
 /// What kit waits for; a `Url` whose `status` is None takes any 2xx status.
@@ -317,7 +322,11 @@ struct Outcome {
 }
 
 pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
-    let timeout = Duration::from_secs(args.timeout);
+    if let Some(id) = args.run {
+        let timeout = Duration::from_secs(args.timeout.unwrap_or(230));
+        return crate::detach::wait(ctx, Some(id).filter(|id| !id.is_empty()), timeout);
+    }
+    let timeout = Duration::from_secs(args.timeout.unwrap_or(30));
     let tail = args.tail.map(|lines| lines as usize);
     let target = Target::new(ctx, args)?;
     // The program of --until and the git of --ref run in a group of their own, so kit catches
@@ -752,7 +761,7 @@ fn filled(path: &Path) -> Result<String, String> {
 
 /// The last `count` lines of `path`, from at most its last LINE bytes per line, each as one line
 /// of output; none for a file kit cannot read or a directory.
-fn last_lines(path: &Path, count: usize) -> Vec<String> {
+pub(crate) fn last_lines(path: &Path, count: usize) -> Vec<String> {
     let read = || -> io::Result<(Vec<u8>, bool)> {
         let mut file = File::open(path)?;
         let cap = (LINE * count) as u64;

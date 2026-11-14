@@ -42,7 +42,7 @@ When a command falls a little short, use its hatch instead of a scratch script (
 ## Local runs
 
 - `kit dev start|stop|ls|serve`: the project's dev server on a free port per worktree.
-- `kit wait --url|--port|--file|--pid|--gone|--changed|--ref|--until`: a bounded wait instead of `sleep` and retry loops.
+- `kit wait --url|--port|--file|--pid|--gone|--changed|--ref|--until|--run`: a bounded wait instead of `sleep` and retry loops; `--run` waits for a `--detach` run of `kit test` or `kit run`.
 - `kit port`: a leased free port; `kit slots`: load and the holders of kit's slots.
 - `kit test --changed|--all|--rerun-failed`: the `[test.NAME]` stages a change touches, one line per stage.
 - `kit run -- PROGRAM ARGS...`: a long build or test, its output in a log, head and tail printed.

@@ -835,6 +835,13 @@ impl Stopping {
     }
 }
 
+/// Whether `dir` is `path` or below it, as spelled or with symbolic links resolved; `real` is
+/// `path` resolved.
+pub fn within(dir: &Path, path: &Path, real: &Path) -> bool {
+    let canonical = fs::canonicalize(dir).unwrap_or_else(|_| dir.to_owned());
+    dir.starts_with(path) || canonical.starts_with(real)
+}
+
 /// Stops the servers that run in the folder at `path` or below, a worktree about to go whose
 /// project is in its folder `dir`, each under its start lock, which it keeps. First it takes the
 /// start locks whose files name a project root there, so a start that has no pidfile yet
@@ -854,10 +861,7 @@ pub fn stop_under(path: &Path, dir: &Path) -> Stopping {
         hash.is_some_and(|hash| hashes.iter().any(|ours| ours == hash))
     };
     let name_of = |key: &str| key.get(PREFIX.len() + 17..).unwrap_or(key).to_owned();
-    let inside = |dir: &Path| {
-        let canonical = fs::canonicalize(dir).unwrap_or_else(|_| dir.to_owned());
-        dir.starts_with(path) || canonical.starts_with(&real)
-    };
+    let inside = |dir: &Path| within(dir, path, &real);
     // A lock file names the project root of the start that took it; one a kit older than this
     // wrote is empty and counts by its hash.
     for (key, root) in lock_keys() {
