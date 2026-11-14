@@ -266,8 +266,10 @@ pub fn run(ctx: &Ctx, command: Command) -> Result<()> {
                 .print(ctx.json)
         }
         Command::Show { number, comments: with_comments, body: with_body, select } => {
-            // Sections are of the description.
-            let with_body = with_body || !select.section.is_empty();
+            // Sections are of the description; `--field body` needs the body too.
+            let with_body =
+                with_body || !select.section.is_empty() || crate::output::field_wanted("body");
+            let with_comments = with_comments || crate::output::field_wanted("comments");
             let pr = match number {
                 Some(number) => read(&repo, number)?,
                 None => {

@@ -31,6 +31,7 @@ use crate::output::{print_json, usage, usage_project};
 use crate::process::End;
 use crate::project::{OutBase, Project, default_out, out_base, root_hash, stamp, state_dir, words};
 use crate::shell::word;
+use crate::task::TaskConfig;
 use crate::{checks, process, slot};
 
 #[derive(clap::Args)]
@@ -98,6 +99,10 @@ pub struct Args {
     /// own `timeout` [default: 600].
     #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
     timeout: Option<u64>,
+    /// Run in the background and print the run's id, log and usual duration at once;
+    /// `kit wait --run` waits for it.
+    #[arg(long, conflicts_with_all = ["plan", "unaffected"])]
+    detach: bool,
     /// Run the stages on this host (an ~/.ssh/config alias or USER@HOST), in a temporary
     /// shallow git repository at HEAD with its base, removed after the run.
     #[arg(long, value_name = "ALIAS")]
@@ -106,6 +111,22 @@ pub struct Args {
 
 /// What a stage runs without `--timeout` and its own `timeout`.
 const TIMEOUT: u64 = 600;
+
+/// Seconds past which a run outlasts an agent's wait, which stays under 4 minutes.
+const LONG_WAIT: f64 = 240.0;
+
+/// How long stages of these usual durations take when `jobs` run at once: the longest first,
+/// each into the lane that frees first. It ignores needs and locks, which only add to it.
+fn lanes(mut seconds: Vec<f64>, jobs: u64) -> f64 {
+    seconds.sort_by(|a, b| b.total_cmp(a));
+    // More lanes than stages stay empty, and a huge `--jobs` must not size the vector.
+    let mut lanes = vec![0.0_f64; jobs.clamp(1, seconds.len().max(1) as u64) as usize];
+    for secs in seconds {
+        let first = lanes.iter_mut().min_by(|a, b| a.total_cmp(b)).expect("one lane at least");
+        *first += secs;
+    }
+    lanes.into_iter().fold(0.0, f64::max)
+}
 
 impl Args {
     /// How the run picks its stages: `--profile` alone runs every stage of the profile.
@@ -525,6 +546,41 @@ fn record(
     fs::rename(&temp, state)
 }
 
+/// A call of `kit test` clap refused in a form agents type: with no choice of stages at all,
+/// the usage error that names the choices; with stage names and test files as plain words,
+/// which clap found `unknown` (`kit test backend tests/a.py`), the words after `test` with
+/// each plain word after --stage, or after --target when it looks like a path or test id,
+/// which the caller suggests once it parses. `tail` is the words after `test`, `command` the
+/// subcommand that tells a flag's value from a plain word; None for other mistakes, so clap's
+/// error stands.
+pub fn mistake(
+    command: &clap::Command,
+    tail: &[String],
+    unknown: bool,
+) -> Option<Result<Vec<String>>> {
+    const SELECT: [&str; 7] =
+        ["--changed", "--all", "--rerun-failed", "--profile", "--plan", "--stage", "--unaffected"];
+    if !unknown {
+        let chosen = tail.iter().any(|arg| SELECT.contains(&arg.split('=').next().unwrap_or(arg)));
+        return (!chosen).then(|| {
+            Err(usage(
+                "kit test needs the stages to run: `kit test --changed` for those the change \
+                 touches (`kit test --plan` shows them), `kit test --all` or `kit test --stage NAME`",
+            ))
+        });
+    }
+    let plain = crate::plain_words(command, tail);
+    let mut fixed = Vec::new();
+    for (at, arg) in tail.iter().enumerate() {
+        if plain.contains(&at) {
+            let target = arg.contains(['/', '.', ':']);
+            fixed.push(if target { "--target" } else { "--stage" }.to_owned());
+        }
+        fixed.push(arg.clone());
+    }
+    Some(Ok(fixed))
+}
+
 pub fn run(ctx: &Ctx, mut args: Args) -> Result<()> {
     let project = ctx.project.as_ref().ok_or_else(|| {
         usage_project("kit test needs a project: a git checkout or a directory with kit.toml")
@@ -547,6 +603,7 @@ pub fn run(ctx: &Ctx, mut args: Args) -> Result<()> {
     }
     let host = args.on.as_deref().map(|alias| remote::host(alias, project.git)).transpose()?;
     let root = &project.root;
+    let task = &project.config.task;
     let all = &project.config.test.stages;
     if all.is_empty() {
         let kit_toml = root.join("kit.toml");
@@ -644,7 +701,7 @@ pub fn run(ctx: &Ctx, mut args: Args) -> Result<()> {
     // since origin's default branch where git tells them.
     let mut changes = None;
     if args.changed {
-        let (base, merge_base, files) = changed(root, args.base.as_deref(), commit)?;
+        let (base, merge_base, files) = changed(root, task, args.base.as_deref(), commit)?;
         diffed = Some(remote::Base { name: base.clone(), merge_base: merge_base.clone() });
         stages.retain(|stage| touches(stage.paths.0.as_ref().map(|(_, set)| set), &files));
         if args.plan {
@@ -691,7 +748,7 @@ pub fn run(ctx: &Ctx, mut args: Args) -> Result<()> {
         ("KIT_TEST_BASE", diffed.as_ref().map(|base| (&base.merge_base).into())),
     ];
     if args.plan && changes.is_none() && project.git {
-        changes = changed(root, None, commit).ok();
+        changes = changed(root, task, None, commit).ok();
     }
     let chosen = stages.clone();
     // The stages --stage or --rerun-failed name run on their targets, except a stage another
@@ -773,6 +830,23 @@ pub fn run(ctx: &Ctx, mut args: Args) -> Result<()> {
         };
         return plan.show();
     }
+    // How long the stages that will run usually take in all: `--detach` prints it, and a
+    // foreground run that usually outlasts an agent's 4-minute wait names the `--detach` form.
+    let usual: Vec<f64> = (stages.iter().zip(&earlier))
+        .filter(|(_, found)| found.is_none())
+        .filter_map(|(stage, _)| plan::usual(&runs, &machine, &folder, &stage.name))
+        .collect();
+    let usual = (!usual.is_empty()).then(|| lanes(usual, args.jobs.unwrap_or(1)));
+    if args.detach {
+        return crate::detach::start(ctx, "test", usual.map(plan::duration));
+    }
+    let shown = usual.filter(|&secs| secs > LONG_WAIT && !ctx.json && !crate::detach::detached());
+    if let Some(secs) = shown {
+        let call: Vec<String> =
+            std::env::args_os().skip(1).map(|arg| word(&arg.to_string_lossy())).collect();
+        let (secs, call) = (plan::duration(secs), call.join(" "));
+        println!("usually {secs}: kit {call} --detach, then kit wait --run");
+    }
     // What a stage prints once it starts, without --json: how long it usually takes, when that
     // is worth waiting for (a line per short stage is noise), and a note when it takes targets
     // and already ran fully on this branch.
@@ -783,7 +857,7 @@ pub fn run(ctx: &Ctx, mut args: Args) -> Result<()> {
         };
         let merge_base = diffed.as_ref().map(|base| base.merge_base.as_str());
         let branch = stages.iter().zip(&earlier).any(targeted);
-        let branch = branch.then(|| plan::branch(root, merge_base, commit)).flatten();
+        let branch = branch.then(|| plan::branch(root, task, merge_base, commit)).flatten();
         for ((stage, found), lines) in stages.iter().zip(&earlier).zip(&mut starts) {
             if found.is_some() {
                 continue;
@@ -825,7 +899,7 @@ pub fn run(ctx: &Ctx, mut args: Args) -> Result<()> {
             let mut bases: Vec<remote::Base> = diffed.iter().cloned().collect();
             if args.base.is_some() || diffed.is_none() {
                 let name =
-                    default_branch(root).ok().filter(|name| Some(name) != args.base.as_ref());
+                    default_branch(root, task).ok().filter(|name| Some(name) != args.base.as_ref());
                 if let Some(name) = name
                     && let Ok(merge_base) = git(root, &["merge-base", &head.sha, &name])
                 {
@@ -1770,14 +1844,16 @@ fn dirs(base: &Path) -> io::Result<Vec<RunDir>> {
 /// The base, its merge base with HEAD and the files changed against that: commits, staged and
 /// unstaged changes (both names of a rename) and untracked files, relative to the root. With
 /// `commit`, the commit `--on` uploads, only the files that commit changed since the merge base.
+/// Without `base`, the default branch, `task`'s base without an origin.
 pub fn changed(
     root: &Path,
+    task: &TaskConfig,
     base: Option<&str>,
     commit: Option<&str>,
 ) -> Result<(String, String, Vec<String>)> {
     let base = match base {
         Some(base) => base.to_owned(),
-        None => default_branch(root)?,
+        None => default_branch(root, task)?,
     };
     let merge_base = git(root, &["merge-base", commit.unwrap_or("HEAD"), &base])
         .map_err(|error| usage(format!("no merge base with {base}: {error:#}")))?
@@ -1802,8 +1878,18 @@ pub fn changed(
     Ok((base, merge_base, files))
 }
 
-/// origin's default branch: `origin/HEAD`, which a clone sets, else origin/main or master.
-fn default_branch(root: &Path) -> Result<String> {
+/// origin's default branch: `origin/HEAD`, which a clone sets, else origin/main or master;
+/// in a repository without an origin, the local base branch as `kit task` finds it from
+/// `task`, `[task] base` (exit 2 when it does not exist), else main, else master.
+fn default_branch(root: &Path, task: &TaskConfig) -> Result<String> {
+    if git(root, &["remote", "get-url", "origin"]).is_err() {
+        return crate::task::local_base(root, task)?.ok_or_else(|| {
+            usage(
+                "no origin and no main or master branch: pass --base REF, use --all or set \
+                 [task] base in kit.toml",
+            )
+        });
+    }
     if let Ok(head) = git(root, &["symbolic-ref", "--short", "refs/remotes/origin/HEAD"]) {
         return Ok(head.trim().to_owned());
     }

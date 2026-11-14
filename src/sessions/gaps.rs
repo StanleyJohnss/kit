@@ -925,7 +925,7 @@ pub(super) fn run(ctx: &Ctx, args: Args, scope: &Scope) -> Result<()> {
 /// A shell command's program and its text from the program's word on: any `VAR=1`, `sudo`,
 /// `timeout 30` or `do` before it left out, its path cut to the file name, and kit's global
 /// flags (`--json`, `--project DIR`) left out after `kit`. None for a command without a program.
-fn from_program(command: &shell::Simple) -> Option<(String, String)> {
+pub(super) fn from_program(command: &shell::Simple) -> Option<(String, String)> {
     let at = shell::program_at(&command.words)?;
     let (program, _) = shell::program(&command.words)?;
     let mut rest = command.words[at + 1..].iter().peekable();

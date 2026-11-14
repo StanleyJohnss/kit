@@ -32,6 +32,9 @@ pub struct Args {
     /// Seconds before kit stops the program: SIGINT, SIGTERM 3 s later, SIGKILL at 5 s.
     #[arg(long, default_value_t = 540, value_parser = clap::value_parser!(u64).range(1..))]
     timeout: u64,
+    /// Run in the background and print the run's id and log at once; `kit wait --run` waits.
+    #[arg(long)]
+    detach: bool,
     /// Lines of output to print: the first half and the last half.
     #[arg(long, default_value_t = 80, value_parser = clap::value_parser!(u64).range(2..))]
     lines: u64,
@@ -79,6 +82,9 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
         .ok_or_else(|| missing(format!("{}: no such program", program.display())))?;
     if !cwd.is_dir() {
         return Err(gone(&cwd));
+    }
+    if args.detach {
+        return crate::detach::start(ctx, "run", None);
     }
     // Without --out, a new log named by the program and the local time.
     let stem = match words(&name) {

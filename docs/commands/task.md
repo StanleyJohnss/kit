@@ -279,6 +279,10 @@ recently updated one in any state, and
   pidfile it cannot read (named by its pidfile, `dev-HASH-NAME`, when HASH is that of the
   worktree's project root), gets a `kept` line saying how to stop it, and keeps the worktree;
   a worktree that stays for any reason keeps its servers;
+- stops, once its servers stopped, the detached runs of `kit test --detach` and `kit run
+  --detach` that go on in the worktree by their process groups, SIGTERM and SIGKILL 10 seconds later, with a line
+  `stopped detached run ID` each, or `kept detached run ID: MESSAGE` for a group that outlives
+  SIGKILL, which keeps the worktree as a server kit could not stop does ([detach.md](detach.md));
 - removes, once those servers stopped, the worktree's scratch dbs (`kit db scratch`), found by
   the labels kit marked them with, under their locks (waiting up to 60 s in all for the starts
   and stops of them), with a line `stopped scratch db NAME` each; one land cannot remove gets a
