@@ -26,7 +26,7 @@ use crate::transcripts::{self, Item, Only, Role};
 use crate::{Ctx, output, shell, ssh, tools};
 
 mod cost;
-mod gaps;
+pub(crate) mod gaps;
 
 #[derive(clap::Subcommand)]
 pub enum Command {

@@ -50,6 +50,8 @@ pub struct Content {
 /// counts, and the kit command that covers it.
 struct Class {
     name: &'static str,
+    /// The id `kit hook` keys the class on (see `id`), empty for a class it does not use.
+    id: &'static str,
     /// The covering kit command, as printed, and the regex of its calls (see `cmds --match`).
     kit: &'static str,
     cover: &'static str,
@@ -121,7 +123,36 @@ const fn class(
     words: &'static [&'static str],
     content: Option<usize>,
 ) -> Class {
-    Class { name, kit, cover, command, words, content, check: None }
+    Class { name, id: "", kit, cover, command, words, content, check: None }
+}
+
+impl Class {
+    const fn id(mut self, id: &'static str) -> Class {
+        self.id = id;
+        self
+    }
+}
+
+/// The ids of the classes `kit hook` uses, so renaming a class's printed name keeps the hook's.
+pub(crate) mod id {
+    pub(crate) const TEA_API: &str = "tea-api";
+    pub(crate) const TEA: &str = "tea";
+    pub(crate) const WORKTREE: &str = "worktree";
+    pub(crate) const IN_PLACE: &str = "in-place";
+    pub(crate) const SLEEP: &str = "sleep";
+    pub(crate) const PKILL: &str = "pkill";
+    pub(crate) const SSH: &str = "ssh";
+    pub(crate) const FFMPEG: &str = "ffmpeg";
+    pub(crate) const IMAGE: &str = "image";
+    pub(crate) const WORKTREE_STATUS: &str = "worktree-status";
+    pub(crate) const DOCS_RANGE: &str = "docs-range";
+    pub(crate) const TRANSCRIPTS: &str = "transcripts";
+}
+
+/// Whether a class of `CLASSES` has the id.
+#[cfg(test)]
+pub(crate) fn has_id(id: &str) -> bool {
+    CLASSES.iter().any(|class| class.id == id)
 }
 
 const PR_ISSUE: &str = r"(^|/)kit (pr|issue)( |$)";
@@ -134,7 +165,7 @@ const IMG: &str = r"(^|/)kit (img|gallery)( |$)";
 /// The #234 rows first, in its order, then the added classes. Commands are counted, scripts as
 /// files (and the inline scripts of a call).
 const CLASSES: [Class; 20] = [
-    class("tea api", "kit pr, issue", PR_ISSUE, Some("^tea api"), &[], None),
+    class("tea api", "kit pr, issue", PR_ISSUE, Some("^tea api"), &[], None).id(id::TEA_API),
     class(
         "tea pulls|pr|issues|issue|comment",
         "kit pr, issue",
@@ -142,7 +173,8 @@ const CLASSES: [Class; 20] = [
         Some("^tea (pulls|pr|issues|issue|comment)"),
         &[],
         None,
-    ),
+    )
+    .id(id::TEA),
     class(
         "git worktree add|remove",
         "kit task",
@@ -150,16 +182,21 @@ const CLASSES: [Class; 20] = [
         Some("^git worktree (add|remove)"),
         &[],
         None,
-    ),
+    )
+    .id(id::WORKTREE),
     Class {
         check: Some(super::in_place),
         ..class("sed -i, perl -i", "kit replace", REPLACE, Some("^(sed|perl) "), &[], None)
-    },
-    class("sleep", "kit wait, dev, test", WAIT, Some("^sleep"), &[], None),
-    class("pkill", "kit dev", WAIT, Some("^pkill"), &[], None),
-    class("ssh", "kit ssh, deploy", r"(^|/)kit (ssh|deploy)( |$)", Some("^ssh "), &[], None),
-    class("ffmpeg, ffprobe", "kit film, render", FILM, Some("^(ffmpeg|ffprobe) "), &[], None),
-    class("convert, magick, sips", "kit img", IMG, Some("^(convert|magick|sips) "), &[], None),
+    }
+    .id(id::IN_PLACE),
+    class("sleep", "kit wait, dev, test", WAIT, Some("^sleep"), &[], None).id(id::SLEEP),
+    class("pkill", "kit dev", WAIT, Some("^pkill"), &[], None).id(id::PKILL),
+    class("ssh", "kit ssh, deploy", r"(^|/)kit (ssh|deploy)( |$)", Some("^ssh "), &[], None)
+        .id(id::SSH),
+    class("ffmpeg, ffprobe", "kit film, render", FILM, Some("^(ffmpeg|ffprobe) "), &[], None)
+        .id(id::FFMPEG),
+    class("convert, magick, sips", "kit img", IMG, Some("^(convert|magick|sips) "), &[], None)
+        .id(id::IMAGE),
     class("scripts named like screenshots", "kit shot, probe, img", SHOT, None, VISUAL, None),
     class("scripts named like Gitea calls", "kit pr, issue", PR_ISSUE, None, GITEA, None),
     class("scripts named like edits", "kit replace", REPLACE, None, EDIT, None),
@@ -178,7 +215,8 @@ const CLASSES: [Class; 20] = [
         Some(r"^git -C \S*worktrees/\S* status"),
         &[],
         None,
-    ),
+    )
+    .id(id::WORKTREE_STATUS),
     class(
         "sed -n A,Bp on Markdown",
         "kit docs show",
@@ -186,7 +224,8 @@ const CLASSES: [Class; 20] = [
         Some(r"^sed -n [0-9]+(,[0-9$]+)?p \S+\.md( |$)"),
         &[],
         None,
-    ),
+    )
+    .id(id::DOCS_RANGE),
     class(
         "transcript readers",
         "kit sessions",
@@ -196,7 +235,8 @@ const CLASSES: [Class; 20] = [
         ),
         &[],
         Some(TRANSCRIPTS),
-    ),
+    )
+    .id(id::TRANSCRIPTS),
     class("scripts driving a browser", "kit shot, probe, site", SHOT, None, &[], Some(BROWSER)),
     class("scripts editing images", "kit img", IMG, None, &[], Some(IMAGE)),
     class(
@@ -409,6 +449,18 @@ impl Patterns {
         found.unwrap_or_else(|| language.to_owned())
     }
 
+    /// A command's text from its program on (see `from_program`) and the patterns of the set it
+    /// matches, each class's check passed; None for a command without a program.
+    fn matched(&self, command: &shell::Simple) -> Option<(String, Vec<usize>)> {
+        let (program, text) = from_program(command)?;
+        let found = self.set.matches(&text).into_iter().filter(|at| {
+            let check = self.owner.get(*at).and_then(|class| CLASSES[*class].check);
+            check.is_none_or(|check| check(&program, &command.words))
+        });
+        let found = found.collect();
+        Some((text, found))
+    }
+
     /// Whether a script reads a file, replaces text in it and writes it to a file.
     fn rewrites(&self, text: &str) -> bool {
         let text = &*self.stdio.replace_all(text, "");
@@ -420,6 +472,28 @@ impl Patterns {
                 .match_indices(".read()")
                 .any(|(at, _)| !stdin.iter().any(|s| text[..at].ends_with(s)));
         reads && has(&REPLACES) && self.writes.is_match(text)
+    }
+}
+
+/// The classifier `kit hook` shares with `gaps`, so both name the same manual work alike.
+pub(crate) struct Classifier(Patterns);
+
+impl Classifier {
+    pub(crate) fn new() -> Classifier {
+        Classifier(Patterns::new())
+    }
+
+    /// The ids (see `id`) of the classes in `CLASSES` a simple command falls in by its text.
+    pub(crate) fn classes(&self, command: &shell::Simple) -> Vec<&'static str> {
+        let found = self.0.matched(command).map(|(_, found)| found).unwrap_or_default();
+        let owners = found.iter().filter_map(|at| self.0.owner.get(*at));
+        owners.map(|class| CLASSES[*class].id).filter(|id| !id.is_empty()).collect()
+    }
+
+    /// Whether the command's inline script (see `inline`; `fed` is the heredoc that feeds it)
+    /// reads a file, replaces text in it and writes it back.
+    pub(crate) fn rewrites(&self, command: &shell::Simple, fed: Option<&str>) -> bool {
+        inline(command, fed).is_some_and(|script| self.0.rewrites(&script))
     }
 }
 
@@ -643,12 +717,8 @@ pub(super) fn run(ctx: &Ctx, args: Args, scope: &Scope) -> Result<()> {
                 if let Some(script) = inline(command, fed) {
                     inline_mask |= patterns.content(&script, "").mask;
                 }
-                let Some((program, text)) = from_program(command) else { continue };
-                for at in patterns.set.matches(&text).iter() {
-                    let check = patterns.owner.get(at).and_then(|class| CLASSES[*class].check);
-                    if check.is_some_and(|check| !check(&program, &command.words)) {
-                        continue;
-                    }
+                let Some((text, found)) = patterns.matched(command) else { continue };
+                for at in found {
                     match counts.iter_mut().find(|found| found.0 == at) {
                         Some(found) => found.1 += 1,
                         None => counts.push((
