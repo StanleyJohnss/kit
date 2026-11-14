@@ -18,11 +18,13 @@ registers it; kit changes no settings file.
 - It prints at most one JSON object and never `"allow"`, so the decisions of other hooks on
   the same event, such as `bash-guard.py` on the Mac, stand:
   - a denial: `{"hookSpecificOutput": {"hookEventName": "PreToolUse",
-    "permissionDecision": "deny", "permissionDecisionReason": "kit hook: … Repeat the command
-    unchanged to run it anyway."}}`; the agent reads the reason as the tool's error;
+    "permissionDecision": "deny", "permissionDecisionReason": "kit hook [sleep]: … Repeat the
+    command unchanged to run it anyway."}}`; the agent reads the reason as the tool's error;
   - a hint: `{"hookSpecificOutput": {"hookEventName": "PreToolUse", "additionalContext":
-    "kit hook: …"}}`, with no decision: the call goes through the normal permission flow and
-    runs, and the agent reads the line next to the tool's result.
+    "kit hook [docs-range]: …"}}`, with no decision: the call goes through the normal
+    permission flow and runs, and the agent reads the line next to the tool's result.
+  - The brackets name the classes the text answers, separated by spaces, for
+    `kit sessions gaps`, so a change of the wording keeps the old events countable.
 - **Repeats.** The same command (its text, trimmed) repeated after a denial runs, so a
   computed edit or a wrong class costs one turn and no magic word. A hint comes once per class.
   Both are kept per agent: a file in `hook/` of kit's state directory named by `session_id`,
@@ -53,7 +55,15 @@ Denied by default, where the kit form saves turns or prevents a wrong result:
   condition with `$` gets the list of modes instead: its words have lost their quotes, so kit
   cannot tell the shell's `$` from the text's); a sleep in the loop's own condition
   (`while sleep 1; do ...`) or with no check lists the modes. A word with `$` or a backtick stays in double quotes,
-  so `--pid "$PID"` still expands.
+  so `--pid "$PID"` still expands. A loop that waits for a background run gets
+  `kit run --detach -- PROGRAM ARGS` or `kit test --detach` to start it and `kit wait --run`
+  to wait, which prints the run's result and exits with its code: a loop that greps for `EXIT`
+  or names a Claude Code task's output (`…/tasks/ID.output`), or one followed by a `tail` or
+  `cat` of a file (its last word that is no option) after it grepped that same file
+  (`until grep -q 'failed in' "$f"; do sleep 5; done; tail -12 "$f"`) or polled (`kill -0`,
+  `pgrep`) a process the line started with `&` before the loop
+  (`cargo test > LOG 2>&1 & until ! kill -0 $!; do sleep 5; done; tail -25 LOG`). A loop that
+  polls a process the line did not start gets `kit wait --pid` or `--gone`.
 - `tea`: `tea api` on the pulls and issues endpoints kit covers (list, show, open, comment,
   edit, close, merge; the method from `-X` or a body flag) and `tea pulls|pr|issues|issue`
   `ls`, `N`, `create`, `edit`, `close`, `merge`, `tea comment`, on origin's repository: a
@@ -90,8 +100,16 @@ into `head` or `tail`).
 
 Claude Code 2.1.325 writes a denial only as the tool's result: a `user` line whose
 `message.content[0]` is `{"type": "tool_result", "is_error": true, "content": "PreToolUse:Bash
-hook error: kit hook: …"}` and whose `toolUseResult` is the same text after `Error: `, with
-`isSidechain` and `agentId` set in a subagent's file. A hint leaves two `attachment` lines
+hook error: kit hook [CLASS …]: …"}` and whose `toolUseResult` is the same text after
+`Error: `, with `isSidechain` and `agentId` set in a subagent's file. A hint leaves two `attachment` lines
 before the result: `{"type": "hook_success", "hookName": "PreToolUse:Bash", "toolUseID": …,
 "stdout": "{…}", "exitCode": 0, "durationMs": …}` and `{"type": "hook_additional_context",
-"content": ["kit hook: …"], "hookName": "PreToolUse:Bash", "toolUseID": …}`.
+"content": ["kit hook [CLASS …]: …"], "hookName": "PreToolUse:Bash", "toolUseID": …}`.
+
+`kit sessions gaps` counts both ([sessions-counts.md](sessions-counts.md)): the transcript
+reader skips attachment lines unless a reader asks for them (`transcripts::scan_hooks`,
+`each_hooked`, as the `Role::Hook` item that no other view sees, so entry numbers stay), and a
+denial is the tool's error whose text starts with `PreToolUse:Bash hook error: kit hook`. An
+event counts in each class its brackets name. The first format, `kit hook: …` with no
+brackets, counts in the classes the current classifier finds in the command with the event's
+default mode (`deny` for a denial, `hint` for a hint).
