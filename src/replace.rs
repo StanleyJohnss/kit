@@ -318,9 +318,13 @@ pub fn positional(command: &clap::Command, tail: &[String]) -> Option<Result<Vec
     if n < 3 {
         return None;
     }
-    // A glob counts only as a PATH: the first word of OLD NEW PATH may hold one as its text.
-    let exists = |word: &&str| fs::metadata(word).is_ok();
-    let path = |word: &&str| word.contains(['*', '?', '[']) || exists(word);
+    // A reading runs only when it is the one possible: its paths are files that exist as
+    // written (no glob, which could match files meant as text), and its texts name no path.
+    // Any other call is refused with both forms, so a guess never writes a file.
+    let file = |word: &&str| {
+        !word.contains(['*', '?', '[']) && fs::metadata(word).is_ok_and(|meta| meta.is_file())
+    };
+    let text = |word: &&str| fs::metadata(word).is_err();
     let call = |paths: &[&str], old: &str, new: &str| {
         let mut call = paths.iter().map(|path| path.to_string()).collect::<Vec<_>>();
         call.extend(["--old".to_owned(), old.to_owned(), "--new".to_owned(), new.to_owned()]);
@@ -329,10 +333,10 @@ pub fn positional(command: &clap::Command, tail: &[String]) -> Option<Result<Vec
     };
     let texts_last = call(&words[..n - 2], words[n - 2], words[n - 1]);
     let texts_first = call(&words[2..], words[0], words[1]);
-    if n == 3 && exists(&words[0]) && !path(&words[2]) {
+    if n == 3 && file(&words[0]) && text(&words[1]) && text(&words[2]) {
         return Some(Ok(texts_last));
     }
-    if !exists(&words[0]) && !exists(&words[1]) && words[2..].iter().all(path) {
+    if text(&words[0]) && text(&words[1]) && words[2..].iter().all(file) {
         return Some(Ok(texts_first));
     }
     // No reading is clear: both, for the agent to pick.
@@ -1078,6 +1082,11 @@ mod tests {
         fs::write(&notes, "").unwrap();
         let call = positional(&command, &tail).unwrap().unwrap();
         assert_eq!(call[..3], [tail[2].clone(), "--old".to_owned(), tail[0].clone()]);
+        // A glob is never taken as a path: it could match the file meant as text.
+        fs::write(dir.join("a1"), "x\n").unwrap();
+        let glob = |name: &str| dir.join(name).display().to_string();
+        let tail = [glob("src*.rs"), "x".to_owned(), glob("a[0-9]")];
+        assert!(positional(&command, &tail).unwrap().is_err());
         fs::remove_dir_all(&dir).unwrap();
     }
 
