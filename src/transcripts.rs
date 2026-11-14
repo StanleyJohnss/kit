@@ -575,7 +575,7 @@ fn message(
         _ => return true,
     }
     for (index, part) in data["content"].as_array().into_iter().flatten().enumerate() {
-        let key = format!("{id}:{index}");
+        let key = part_key(id, index);
         match part["type"].as_str() {
             Some("text") => {
                 let reply = text(&part["text"]).to_owned();
@@ -817,11 +817,29 @@ fn codex(line: &Value, meta: &mut Meta, home: &str, emit: &mut impl FnMut(Item))
     // written.
     for (n, patch) in patches.into_iter().enumerate() {
         let tool = Some("apply_patch".to_owned());
-        emit(at.item(Role::Command, format!("{key}:patch{n}"), tool, patch));
+        emit(at.item(Role::Command, format!("{key}{PATCH}{n}"), tool, patch));
     }
     let error = role == Role::Output && failed(&text);
     let tool = tool.map(|name| self::text(name).to_owned());
     emit(Item { shell, error, ..at.item(role, key, tool, text) });
+}
+
+/// An OpenCode part's key: its message's id and its index among the message's parts. `usage`
+/// keys a tool part's call the same way, so that its command finds its units.
+pub fn part_key(message: &str, index: usize) -> String {
+    format!("{message}:{index}")
+}
+
+/// What joins a Codex `exec` call's id and a patch's number in the patch's key.
+const PATCH: &str = ":patch";
+
+/// The tool call an item's key belongs to: a Codex patch's `{call}:patch{n}` is part of its
+/// `exec` call, any other key is its own.
+pub fn call_of(key: &str) -> &str {
+    match key.rsplit_once(PATCH) {
+        Some((call, n)) if !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()) => call,
+        _ => key,
+    }
 }
 
 /// What the items of one transcript line share.

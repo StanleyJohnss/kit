@@ -5,16 +5,17 @@ These views of `kit sessions` count what agents ran instead of showing entries; 
 
 ```
 $ kit sessions cmds --since 7d --all --limit 3
-   count  errors repeats  avg bytes    time  median     p90  command
-   18791    0.6%    0.0%       2703    7.9h    0.8s    1.8s  head
-   17189    0.8%    0.0%       2260   10.9h    0.8s    2.3s  grep
-   10805    0.4%    0.0%       4916    3.5h    0.7s    1.6s  sed
-97031 commands in 26407 calls, 1302 files read, all projects; 281 more rows, raise --limit
+  units    count  errors repeats  avg bytes    time  median     p90  command
+   108M    30274    1.1%    0.1%       2421   29.8h    0.3s    2.1s  grep
+ 100.0M    29018    1.4%    0.0%       2812   17.2h    0.4s    2.0s  head
+  93.2M    19057    1.1%    0.0%       5151    6.9h    0.4s    1.6s  sed
+179641 commands in 46399 calls, 1867 files read, all projects; 641 more rows, raise --limit
 ```
 
 **`sessions cmds [--since 14d] [--project NAME | --all] [--limit 50] [--host ALIAS]`** counts
-shell commands by program and subcommand, most frequent first, with the share of errors, the
-share of repeats, the average output in bytes and the time the calls took:
+shell commands by program and subcommand, the most [units](#units-of-a-call) first (then the
+most commands), with the share of errors, the share of repeats, the average output in bytes
+and the time the calls took:
 
 - Shell calls are Claude's Bash, Codex's `exec_command` and the commands of an `exec` call
   (an `exec` whose `cmd` is not a string literal is left out), and OpenCode's `shell`.
@@ -71,9 +72,15 @@ share of repeats, the average output in bytes and the time the calls took:
   before the file's first call with one. Under `--since` such a change still ends the agent's
   repeats, though its call is not counted. `repeats` is the share of the row's commands in
   repeated calls.
+- `units` are the row's [units](#units-of-a-call), a call's split evenly among its commands,
+  so `cd x && cargo test` gives half to `cargo test`, and the rows add up to the calls' units:
+  a call whose commands name no program, such as a lone assignment, counts once in the
+  `(no program)` row. A `?` after the units (`"unread": true` in `--json`) marks a row that
+  misses the units of calls whose transcript could not be read for them.
 - The last line gives the commands, the calls, the files read and the scope; `--json` prints
-  `commands` (with `count`, `errors`, `repeats`, the total output `bytes`, `time_ms`, and
-  `median_ms` and `p90_ms`, `null` without a time), `calls`, `total` and `rest`.
+  `commands` (with `count`, `units` and `kept_units`, whole, `errors`, `repeats`, the total
+  output `bytes`, `time_ms`, and `median_ms` and `p90_ms`, `null` without a time), `calls`,
+  `total` and `rest`.
 
 ```
 $ kit sessions cmds --match '^tea api' --since 10d --limit 3 --all
@@ -142,13 +149,13 @@ agents wrote, the second half of the adoption check:
 
 ```
 $ kit sessions gaps --all --since 14d --limit 2
- calls  share   prev change  class                kit command      projects, newest
-  1310  29.1%   2503   -48%  tea api              kit pr, issue    acme-dashboard 690, toolkit 549 | 2026-11-07 14:26 0cd6afc7/agent-a26c0b5a #49
+ units  calls  share   prev change  class                                  kit command            projects, newest
+ 88.0M   4862  69.3%   5980   -19%  scripts reading and writing a file back kit replace            acme-dashboard 2186, arcade 1057, toolkit 734 | 2026-11-14 14:41 dd2bc334/agent-a565337c #124
    ...
- files   runs   prev change  uncovered scripts: name (main import or command)
-    11     33     19   -42%  gen (python)         vaultly 6, acme-dashboard 5 | 2026-10-28 11:26 c3c129ce/agent-a5f2ea20 #27
-     7     12      1  +600%  keys (python)        acme-dashboard 7 | 2026-11-01 02:27 fc27a39e/agent-a37adc14 #169
-1090 scripts in no class, window 2026-10-24..2026-11-07 against 2026-10-10..2026-10-24, 4653 files read, all projects; 1088 more names, raise --limit
+ units  files   runs   prev change  uncovered scripts: name (main import or command)
+  1.1M      1     33      0    new  metrics (python)                       acme-dashboard 1 | 2026-11-12 23:22 05362751 #40
+  1.0M      1     42      0    new  codex-run (codex)                      acme-dashboard 1 | 2026-11-13 00:50 05362751 #99
+525 scripts in no class, window 2026-10-31..2026-11-14 against 2026-10-17..2026-10-31, 5989 files read, all projects; 435 more names, raise --limit
 ```
 
 **`sessions gaps [--since 14d] [--project NAME | --all] [--limit 20] [--host ALIAS]`** shows
@@ -158,7 +165,11 @@ command, and the rows of the adoption check (#234):
 - `--since` (14d by default) is the window; it is compared with the window of the same length
   just before it, so kit reads twice the days of files. A call counts in the window by its own
   time.
-- There is one row per class. `calls` counts the class's shell commands or its scripts; `kit
+- There is one row per class, the most units first, then in #234's order. `units` are the
+  [units](#units-of-a-call) of the calls the row counts in the window, each call's whole (a
+  call in two classes counts in both), and of a script, the units of the call that wrote it
+  and of the calls that ran it, each call once (`cat > x.py <<EOF … EOF && python3 x.py` is
+  one call), with a `?` as in `cmds`. `calls` counts the class's shell commands or its scripts; `kit
   command` names the kit command that covers the class; `share` is `calls` against the calls
   of that kit command in the window, `calls / (calls + kit calls)` in percent, so a high share
   is work still done by hand; `prev` and `change` give the window before and the change in
@@ -219,14 +230,51 @@ command, and the rows of the adoption check (#234):
   command such as `ln` or `cp`, or a function the script defines (the first of a tie; else
   `sh`), and
   `ruby` or `perl` likewise. `files` counts the scripts, `runs` the commands that ran them as
-  `scripts` counts them, most files first. They are the candidates for new kit features;
-  `--limit` caps them.
+  `scripts` counts them, the most units first, then the most files and runs. They are the
+  candidates for new kit features; `--limit` caps them.
 - `--json` prints `classes` and `uncovered` with the same fields: `class` (an uncovered name
-  is `name (main)`), `kit`, `calls`, `kit_calls`, `share`, `previous`, `change` (percent, `null`
+  is `name (main)`), `kit`, `units` and `kept_units` (whole), `unread` (only when true), `calls`, `kit_calls`, `share`, `previous`, `change` (percent, `null`
   without a previous count), `runs` (`null` for a class of commands), `projects` (every project
   with `calls`) and `example` (`time`, `project`, `session`, `agent`, `entry`, `command`: the
   command, the first line of an inline script, or the script's path), and `total`, `rest`,
   `window`. `kit` and `share` are `null` for uncovered scripts.
 
-On box, over all 14 and 14 days (4,653 files), it takes ~2.6 s in a release build (8 s when the files are not in the page cache) and 280 MB of memory, with other builds running; a debug build takes ~16 s.
+On box, over all 14 and 14 days (5,989 files), `gaps` takes ~4.2 s in a release build (~3.8 s
+without the units, whose second reading covers only the files of the window's calls) and 240 MB of memory,
+and `cmds --since 14d` ~1.2 s (~1.1 s without) and 150 MB, at a load average of 11; a debug
+build takes ~23 s and ~11 s.
+
+## Units of a call
+
+`cmds` and `gaps` price a call in the units of `sessions cost`
+([sessions-cost.md](sessions-cost.md#units)), read from the same turns, as the sum of two
+parts; `--json` gives the second as `kept_units`. kit reads a second time, for the turns, only
+the files that held a counted call; when one cannot be read then, one warning gives their
+count and the rows that miss their units carry a `?`.
+
+- The turn that issued the call. A turn's units go to the tool calls it issued, split evenly
+  among them (91% of box's Claude Code turns of 14 days issue one), so a call costs the
+  decision to make it: a turn pays for its whole context whatever the command printed, and one
+  kit command that replaces three manual ones saves two turns. A turn without calls, such as
+  the last reply, goes to none. The turn that reads a result issues the next call and counts
+  there.
+- Its output kept in context: the bytes of the result's text (JSON escapes undone, as `cmds`
+  measures output; an image counts nothing, since its tokens follow its pixels, which the
+  transcript does not give), over four, in tokens (for results over 4 KB the stored bytes were
+  within 3% of the growth of the next turn's context, over 2,660 one-call turns on box),
+  written to the cache by the next turn of the same file at that turn's write price (the
+  1-hour one when it wrote more for an hour, the input price when it wrote no cache, as
+  Codex's turns and OpenCode's without cache writes do) and read from the
+  cache by every turn after it at that turn's read price, up to the end of the file or the
+  next compaction: Claude's compact summary, Codex's `compacted` line, an OpenCode
+  `compaction` message. A result the model cleared from its context earlier still counts.
+
+A call is linked to its turn by its tool call id; a Codex patch, which `transcripts` makes a
+command of its own, by its `exec` call's id, and an OpenCode tool part by its message's id and
+its index. A call copied into several files counts in
+the one that holds the most turns, as `cost` counts its turn, since a resumed session's file
+keeps the output in its context longer. The kept part is also inside the units of the later
+turns that read it, so the units of `cmds` add up to more than `cost` gives. Claude Code's,
+Codex's and OpenCode's calls add up in one column, though their limits differ.
+
 

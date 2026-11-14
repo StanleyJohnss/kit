@@ -31,6 +31,7 @@ transcript study AGENTS.md describes.
 | `kit replace`: text in files | [replace.md](commands/replace.md) |
 | `kit docs`: sections of a project's docs | [docs.md](commands/docs.md) |
 | `kit code show`: numbered line ranges of source files | [code.md](commands/code.md) |
+| `kit json`: values of JSON and TOML | [json.md](commands/json.md) |
 | `kit ssh run`, `read`, `put`, `diff`, `get`: servers | [ssh.md](commands/ssh.md) |
 | `kit deploy`: releases on a host | [deploy.md](commands/deploy.md) |
 | `kit db query`, `kit db scratch`: read-only SQL, throwaway PostgreSQL | [db.md](commands/db.md) |
@@ -54,9 +55,11 @@ transcript study AGENTS.md describes.
   raw, so a body prints as Markdown; otherwise a string prints as a JSON string, so a line
   break cannot split a value. A number, bool, null, object or array prints as compact JSON.
   Each value takes a line, every element of a `[]` too; with more than one `--field` each line
-  is `PATH: value`, in the order of the flags. A malformed path exits 2 before the command
-  runs. A path that reaches nothing in the JSON, a key the command leaves out when empty
-  included, prints none of the fields, lets the command finish (`kit pr open --field number`
+  is `PATH: value`, in the order of the flags, and PATH is the concrete path
+  (`stages[2].targets`) when any of them has `[]`, so a line names its element. After a `[]` an element the rest of the path
+  does not fit, such as an object without the key, is skipped: `--field '[].detail'` prints
+  the elements that have one. A malformed path exits 2 before the command runs. A path that
+  reaches nothing in the JSON, a key the command leaves out when empty included, prints none of the fields, lets the command finish (`kit pr open --field number`
   still opens the PR, `kit deploy` still records its outcome) and then exits 1, naming where
   it stopped and what is there (`no key "nme" at checks[0]; keys: name, ok`;
   `no [3] at checks: 2 items`); a command that failed keeps its own error and exit code, and
