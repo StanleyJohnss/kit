@@ -31,6 +31,7 @@ transcript study AGENTS.md describes.
 | `kit ssh run`, `read`, `put`, `diff`, `get`: servers | [ssh.md](commands/ssh.md) |
 | `kit deploy`: releases on a host | [deploy.md](commands/deploy.md) |
 | `kit db query`, `kit db scratch`: read-only SQL, throwaway PostgreSQL | [db.md](commands/db.md) |
+| `kit hook`: the PreToolUse hook on Bash | [hook.md](commands/hook.md) |
 
 ## Common flags and files
 
@@ -193,6 +194,7 @@ transcript study AGENTS.md describes.
   - `[docs]`: `paths`, the files and folders that hold the project's docs, `exclude`, the
     globs `kit docs` leaves out, `max_file` and `max_section`, the limits `kit docs check`
     holds them to, and `[[docs.rule]]`, the sections `kit docs for` ties to path globs;
+  - `[hook]`: the mode of each class of `kit hook`, `deny`, `hint` or `off`;
   - `[slots]`: `locks`, the lock files of the project's own scripts that `kit slots` lists,
     relative to the project root; a glob such as `runtime/locks/*.lock` matches files, and
     skips `.git`, `node_modules` and `target` directories its wildcards would enter.

@@ -405,6 +405,18 @@ impl Patterns {
         found.unwrap_or_else(|| language.to_owned())
     }
 
+    /// A command's text from its program on (see `from_program`) and the patterns of the set it
+    /// matches, each class's check passed; None for a command without a program.
+    fn matched(&self, command: &shell::Simple) -> Option<(String, Vec<usize>)> {
+        let (program, text) = from_program(command)?;
+        let found = self.set.matches(&text).into_iter().filter(|at| {
+            let check = self.owner.get(*at).and_then(|class| CLASSES[*class].check);
+            check.is_none_or(|check| check(&program, &command.words))
+        });
+        let found = found.collect();
+        Some((text, found))
+    }
+
     /// Whether a script reads a file, replaces text in it and writes it to a file.
     fn rewrites(&self, text: &str) -> bool {
         let text = &*self.stdio.replace_all(text, "");
@@ -416,6 +428,28 @@ impl Patterns {
                 .match_indices(".read()")
                 .any(|(at, _)| !stdin.iter().any(|s| text[..at].ends_with(s)));
         reads && has(&REPLACES) && self.writes.is_match(text)
+    }
+}
+
+/// The classifier `kit hook` shares with `gaps`, so both name the same manual work alike.
+pub(crate) struct Classifier(Patterns);
+
+impl Classifier {
+    pub(crate) fn new() -> Classifier {
+        Classifier(Patterns::new())
+    }
+
+    /// The names of the classes in `CLASSES` a simple command falls in by its text.
+    pub(crate) fn classes(&self, command: &shell::Simple) -> Vec<&'static str> {
+        let found = self.0.matched(command).map(|(_, found)| found).unwrap_or_default();
+        let owners = found.iter().filter_map(|at| self.0.owner.get(*at));
+        owners.map(|class| CLASSES[*class].name).collect()
+    }
+
+    /// Whether the command's inline script (see `inline`; `fed` is the heredoc that feeds it)
+    /// reads a file, replaces text in it and writes it back.
+    pub(crate) fn rewrites(&self, command: &shell::Simple, fed: Option<&str>) -> bool {
+        inline(command, fed).is_some_and(|script| self.0.rewrites(&script))
     }
 }
 
@@ -629,12 +663,8 @@ pub(super) fn run(ctx: &Ctx, args: Args, scope: &Scope) -> Result<()> {
                 if let Some(script) = inline(command, fed) {
                     inline_mask |= patterns.content(&script, "").mask;
                 }
-                let Some((program, text)) = from_program(command) else { continue };
-                for at in patterns.set.matches(&text).iter() {
-                    let check = patterns.owner.get(at).and_then(|class| CLASSES[*class].check);
-                    if check.is_some_and(|check| !check(&program, &command.words)) {
-                        continue;
-                    }
+                let Some((text, found)) = patterns.matched(command) else { continue };
+                for at in found {
                     match counts.iter_mut().find(|found| found.0 == at) {
                         Some(found) => found.1 += 1,
                         None => counts.push((

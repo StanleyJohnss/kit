@@ -30,6 +30,7 @@ mod doctor;
 mod film;
 mod gallery;
 mod gitea;
+mod hook;
 mod img;
 mod init;
 mod issue;
@@ -174,6 +175,8 @@ enum Command {
     /// Find and print sections of the project's Markdown docs, by the anchors Gitea gives them.
     #[command(subcommand)]
     Docs(docs::Command),
+    /// Claude Code's PreToolUse hook on Bash: denies or hints manual work kit covers.
+    Hook(hook::Args),
     /// Not a command: steps files run through `kit shot URL --steps FILE`.
     #[command(hide = true, disable_help_flag = true)]
     Steps {
@@ -255,8 +258,18 @@ fn kit_main() -> ExitCode {
     let sheet = skill::command_of(std::env::args_os());
     let cli = match Cli::try_parse() {
         Ok(cli) => cli,
+        // Exit 2 from a PreToolUse hook blocks the call, so the hook's bad arguments exit 1,
+        // which lets the call run.
+        Err(error) if sheet == Some("hook") && error.use_stderr() => {
+            let _ = output::clap_exit(error, sheet);
+            return std::process::ExitCode::FAILURE;
+        }
         Err(error) => return output::clap_exit(error, sheet),
     };
+    // The hook answers before kit looks for a project, and stays out of the journal.
+    if let Command::Hook(hook::Args { check: None }) = &cli.command {
+        return hook::serve();
+    }
     // The steps hint and the steps sheet need no project, and a broken kit.toml around the
     // directory must not stop them; they leave no journal entry either.
     if let Some(result) = steps_help(&cli) {
@@ -268,6 +281,7 @@ fn kit_main() -> ExitCode {
     if !matches!(
         cli.command,
         Command::Issue(issue::Command::File(_))
+            | Command::Hook(_)
             | Command::BrowserKeeper(_)
             | Command::Dev(dev::Command::Keep(_))
     ) {
@@ -300,6 +314,7 @@ fn kit_main() -> ExitCode {
         Command::Replace(args) => replace::run(&ctx, args),
         Command::Sessions(command) => sessions::run(&ctx, command, cli.project.as_deref()),
         Command::Docs(command) => docs::run(&ctx, command),
+        Command::Hook(args) => hook::check(&ctx, args.check.as_deref().unwrap_or_default()),
         Command::Steps { .. } | Command::ShotSteps { .. } => unreachable!("answered above"),
     });
     output::exit(result, sheet)
