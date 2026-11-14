@@ -231,8 +231,9 @@ only in review.
   ```
 
 - `--changed` takes the files `kit test --changed` takes: changed since the merge base with
-  origin's default branch, or `--base REF`, uncommitted and untracked ones included. PATHs name
-  files instead, existing or not, from the current directory.
+  origin's default branch (without an origin, the base `kit task` uses), or `--base REF`,
+  uncommitted and untracked ones included. PATHs name files instead, existing or not, from the
+  current directory.
 - Each section that applies prints once, with its ref, its size and its note, then a line per
   glob that matched, with the files it matched; the last line counts the sections and files:
 

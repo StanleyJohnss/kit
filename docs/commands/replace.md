@@ -15,9 +15,10 @@ name, and box's worktree isolation refused `sed` with a computed value 76 times.
 - **Texts as plain words.** `kit replace FILE OLD NEW`, with no text flag, runs as
   `kit replace FILE --old OLD --new NEW` when FILE exists and NEW names no file or folder, and
   `kit replace OLD NEW PATH...` as `kit replace PATH... --old OLD --new NEW` when only the
-  PATHs exist. Any other call with three or more plain words exits 2 with the command to type,
-  the last two words as the texts: `kit: kit replace takes the texts as --old and --new, after
-  the paths: kit replace missing.txt --old x --new y`.
+  PATHs exist or are globs (they hold `*`, `?` or `[`). Any other call with three or more plain
+  words exits 2 with the two commands it may mean, the last two words as the texts and the
+  first two: `kit: kit replace takes the texts as --old and --new, after the paths: kit replace
+  missing.txt --old x --new y, or kit replace y --old missing.txt --new x`.
 - **Several pairs.** Repeat the pair: `--old A --new B --old C --new D`. The n-th old text goes
   with the n-th new text, and unequal numbers of them exit 2. `--old` and `--old-file` mix, as
   do `--new` and `--new-file`: each side counts its texts in the order they stand on the

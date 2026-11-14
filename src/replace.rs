@@ -298,53 +298,51 @@ fn unchanged(change: &Change, content: bool) -> bool {
 
 /// The words after `kit replace` of a call with its texts as positional words, which clap
 /// refused, rewritten with --old and --new: `FILE OLD NEW` when only the first word names an
-/// existing file or folder, `OLD NEW PATH...` when only the words after the first two do. A usage error
-/// that gives the command to type when neither or both fit; None when the call uses a text
-/// flag, `--`, or has fewer than three positional words, so clap's error stands.
-pub fn positional(tail: &[String]) -> Option<Result<Vec<String>>> {
+/// existing file or folder, `OLD NEW PATH...` when only the words after the first two do or
+/// are globs. A usage error that gives the two commands it may mean when neither fits; None
+/// when the call uses a text flag, `--`, or has fewer than three positional words, so clap's
+/// error stands. `command` is replace's, which tells a flag's value from a positional word.
+pub fn positional(command: &clap::Command, tail: &[String]) -> Option<Result<Vec<String>>> {
     const TEXT: [&str; 7] =
         ["--old", "--old-file", "--new", "--new-file", "--from", "--pairs", "--section"];
-    const VALUED: [&str; 5] = ["--count", "--timeout", "--project", "--until", "--through"];
-    let mut flags = Vec::new();
-    let mut words = Vec::new();
-    let mut tail = tail.iter();
-    while let Some(word) = tail.next() {
-        let name = word.split('=').next().unwrap_or(word);
-        if word == "--" || TEXT.contains(&name) {
-            return None;
-        }
-        if !word.starts_with('-') {
-            words.push(word.as_str());
-            continue;
-        }
-        flags.push(word.clone());
-        if VALUED.contains(&word.as_str()) {
-            flags.extend(tail.next().cloned());
-        }
-    }
-    if words.len() < 3 {
+    let text =
+        |word: &String| word == "--" || TEXT.contains(&word.split('=').next().unwrap_or(word));
+    if tail.iter().any(text) {
         return None;
     }
-    let exists = |word: &&str| fs::metadata(word).is_ok();
-    let first = exists(&words[0]) && words.len() == 3 && !exists(&words[2]);
-    let last = !exists(&words[0]) && !exists(&words[1]) && words[2..].iter().all(exists);
-    let (paths, old, new) = match (first, last) {
-        (true, false) => (&words[..1], words[1], words[2]),
-        (false, true) => (&words[2..], words[0], words[1]),
-        // Neither or both: the last two words as the texts, as `FILE OLD NEW` has them.
-        _ => (&words[..words.len() - 2], words[words.len() - 2], words[words.len() - 1]),
-    };
-    let mut fixed = paths.iter().map(|path| path.to_string()).collect::<Vec<_>>();
-    fixed.extend(["--old".to_owned(), old.to_owned(), "--new".to_owned(), new.to_owned()]);
-    fixed.extend(flags);
-    if first == last {
-        let fixed = fixed.iter().map(|word| crate::shell::word(word)).collect::<Vec<_>>();
-        return Some(Err(usage(format!(
-            "kit replace takes the texts as --old and --new, after the paths: kit replace {}",
-            fixed.join(" ")
-        ))));
+    let plain = crate::plain_words(command, tail);
+    let words = plain.iter().map(|&at| tail[at].as_str()).collect::<Vec<_>>();
+    let flags = tail.iter().enumerate().filter(|(at, _)| !plain.contains(at));
+    let flags = flags.map(|(_, flag)| flag.clone()).collect::<Vec<_>>();
+    let n = words.len();
+    if n < 3 {
+        return None;
     }
-    Some(Ok(fixed))
+    let path = |word: &&str| word.contains(['*', '?', '[']) || fs::metadata(word).is_ok();
+    let call = |paths: &[&str], old: &str, new: &str| {
+        let mut call = paths.iter().map(|path| path.to_string()).collect::<Vec<_>>();
+        call.extend(["--old".to_owned(), old.to_owned(), "--new".to_owned(), new.to_owned()]);
+        call.extend(flags.iter().cloned());
+        call
+    };
+    let texts_last = call(&words[..n - 2], words[n - 2], words[n - 1]);
+    let texts_first = call(&words[2..], words[0], words[1]);
+    if n == 3 && path(&words[0]) && !path(&words[2]) {
+        return Some(Ok(texts_last));
+    }
+    if !path(&words[0]) && !path(&words[1]) && words[2..].iter().all(path) {
+        return Some(Ok(texts_first));
+    }
+    // No reading is clear: both, for the agent to pick.
+    let shown = |call: &[String]| {
+        let call = call.iter().map(|word| crate::shell::word(word)).collect::<Vec<_>>();
+        format!("kit replace {}", call.join(" "))
+    };
+    Some(Err(usage(format!(
+        "kit replace takes the texts as --old and --new, after the paths: {}, or {}",
+        shown(&texts_last),
+        shown(&texts_first)
+    ))))
 }
 
 #[derive(Serialize)]

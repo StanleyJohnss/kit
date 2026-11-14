@@ -1687,19 +1687,21 @@ fn find(session: &str) -> Result<(transcripts::Source, Vec<transcripts::Source>)
         let source = transcripts::source(Path::new(session));
         return Ok((source.map_err(|error| usage(format!("{session}: {error}")))?, Vec::new()));
     }
-    let (parent, session) = placed.unwrap_or(("", session));
+    let (parent, id) = placed.unwrap_or(("", session));
     let sources = transcripts::sources(None)?;
     // A subagent's file lies under its session's folder, `<session>/subagents/…`.
     let under = |source: &&transcripts::Source| {
-        let mut parts = source.path.components().map(|part| part.as_os_str().to_string_lossy());
-        parent.is_empty() || parts.any(|part| part.starts_with(parent))
+        let mut dirs = source.path.ancestors();
+        let subagents = dirs.find(|dir| dir.file_name().is_some_and(|name| name == "subagents"));
+        let folder = subagents.and_then(Path::parent).and_then(Path::file_name);
+        parent.is_empty() || folder.is_some_and(|name| name.to_string_lossy().starts_with(parent))
     };
-    let found = sources.iter().filter(|source| session_id(&source.path).starts_with(session));
+    let found = sources.iter().filter(|source| session_id(&source.path).starts_with(id));
     let found = found.filter(under);
     let mut found = found.cloned().collect::<Vec<_>>();
     // A whole id wins over the longer ids it starts.
-    if found.iter().any(|source| session_id(&source.path) == session) {
-        found.retain(|source| session_id(&source.path) == session);
+    if found.iter().any(|source| session_id(&source.path) == id) {
+        found.retain(|source| session_id(&source.path) == id);
     }
     if found.len() > 1 {
         let mut paths =

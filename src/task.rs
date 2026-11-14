@@ -97,7 +97,7 @@ pub struct TaskConfig {
     /// stands for NAME, else the worktree is DIR/NAME. Default `.claude/worktrees`.
     worktrees: Option<String>,
     /// The base branch in a repository without an origin; default `main`, else `master`.
-    pub base: Option<String>,
+    base: Option<String>,
 }
 
 /// The project's folder `dir` in a new worktree, where a sub-project's bootstrap runs and its
@@ -1120,7 +1120,7 @@ impl Base {
 /// The base branch without an origin: `[task] base` of `config` (exit 2 when it does not exist
 /// here), else `main`, else `master`, else none. It never follows what the main checkout has
 /// checked out.
-fn local_base(dir: &Path, config: &TaskConfig) -> Result<Option<String>> {
+pub(crate) fn local_base(dir: &Path, config: &TaskConfig) -> Result<Option<String>> {
     git(dir, &["rev-parse", "--git-dir"]).map_err(|_| usage("not in a git repository"))?;
     let exists = |branch: &str| {
         git(dir, &["rev-parse", "--verify", "-q", &format!("refs/heads/{branch}")]).is_ok()

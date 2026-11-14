@@ -68,8 +68,10 @@ pub fn run(ctx: &Ctx, args: ForArgs) -> Result<()> {
         println!("no [[docs.rule]] in kit.toml: this project ties no docs to paths");
         return Ok(());
     }
+    let fallback = crate::task::TaskConfig::default();
+    let task = ctx.project.as_ref().map_or(&fallback, |project| &project.config.task);
     let files: Vec<String> = match args.changed {
-        true => crate::test::changed(&docs.root, args.base.as_deref(), None)?.2,
+        true => crate::test::changed(&docs.root, task, args.base.as_deref(), None)?.2,
         false => args.paths.iter().map(|path| docs.relative(path)).collect(),
     };
     let mut library = Library::default();

@@ -191,53 +191,46 @@ fn by_anchor(
             return Err(usage(format!("{raw}: no such file{near}")));
         }
     };
-    // The anchor as written, then in any case, then without Gitea's `user-content-` prefix;
-    // a heading without an anchor has none to match. A section number last, `#7` or `#2.1`:
-    // the heading whose title starts with it (`## 7. Bonus`, `### 2.1 Colors`), then for
-    // digits alone the one whose anchor starts with them and a dash (`#22`, `22-typography`).
-    let bare = anchor.strip_prefix("user-content-");
-    let named = |heading: &Heading| !heading.slug.is_empty();
-    let number = anchor.starts_with(|c: char| c.is_ascii_digit())
-        && anchor.bytes().all(|byte| byte.is_ascii_digit() || byte == b'.');
-    let titled = |h: &Heading| number && numbered(&h.title, anchor.trim_end_matches('.'));
-    let digits = number && !anchor.contains('.');
-    let dashed = |h: &Heading| {
-        digits && h.slug.strip_prefix(anchor).is_some_and(|rest| rest.starts_with('-'))
-    };
-    let found = [
-        matches(library, &files, |h| named(h) && h.slug == anchor),
-        matches(library, &files, |h| named(h) && same(&h.slug, anchor)),
-        matches(library, &files, |h| named(h) && bare.is_some_and(|bare| h.slug == bare)),
-        matches(library, &files, |h| named(h) && bare.is_some_and(|bare| same(&h.slug, bare))),
-        matches(library, &files, titled),
-        matches(library, &files, dashed),
-    ];
-    let found = found.into_iter().find(|found| !found.is_empty()).unwrap_or_default();
+    let mut found = anchor_tests(anchor).into_iter().map(|test| matches(library, &files, test));
+    let found = found.find(|found| !found.is_empty()).unwrap_or_default();
     pick(library, &files, found, raw, anchor, |heading| heading.slug.clone())
 }
 
-/// The heading of `doc` that `anchor` names, in the order `show` looks: as written, then in
-/// any case, then without Gitea's `user-content-` in either; headings without an anchor never.
+/// Whether a heading is the one an anchor names, by one of `anchor_tests`.
+type AnchorTest<'a> = Box<dyn Fn(&Heading) -> bool + 'a>;
+
+/// The tests of a heading `anchor` names, in the order kit tries them: the anchor as written,
+/// then in any case, then without Gitea's `user-content-` prefix in either, where a heading
+/// without an anchor has none to match; a section number last, `#7` or `#2.1`: the heading
+/// whose title starts with it (`## 7. Bonus`, `### 2.1 Colors`), then for digits alone the
+/// one whose anchor starts with them and a dash (`#22`, `22-typography`).
+fn anchor_tests(anchor: &str) -> [AnchorTest<'_>; 6] {
+    let bare = anchor.strip_prefix("user-content-");
+    let number = anchor.starts_with(|c: char| c.is_ascii_digit())
+        && anchor.bytes().all(|byte| byte.is_ascii_digit() || byte == b'.');
+    let digits = number && !anchor.contains('.');
+    [
+        Box::new(move |h| !h.slug.is_empty() && h.slug == anchor),
+        Box::new(move |h| !h.slug.is_empty() && same(&h.slug, anchor)),
+        Box::new(move |h| !h.slug.is_empty() && bare.is_some_and(|bare| h.slug == bare)),
+        Box::new(move |h| !h.slug.is_empty() && bare.is_some_and(|bare| same(&h.slug, bare))),
+        Box::new(move |h| number && numbered(&h.title, anchor.trim_end_matches('.'))),
+        Box::new(move |h| {
+            digits && h.slug.strip_prefix(anchor).is_some_and(|rest| rest.starts_with('-'))
+        }),
+    ]
+}
+
+/// The heading of `doc` that `anchor` names, in the order `show` looks (`anchor_tests`): as
+/// written, then in any case, then without Gitea's `user-content-` in either, then by section
+/// number; headings without an anchor match only by number.
 pub fn anchored<'a>(doc: &'a Doc, anchor: &str) -> Option<&'a Heading> {
     anchor_at(&doc.headings, anchor).map(|at| &doc.headings[at])
 }
 
 /// The index of the heading `anchor` names among `headings`, looked up as `anchored` does.
 pub(crate) fn anchor_at(headings: &[Heading], anchor: &str) -> Option<usize> {
-    let bare = anchor.strip_prefix("user-content-");
-    let named = |name: &str, exact: bool| {
-        headings.iter().position(|heading| {
-            !heading.slug.is_empty()
-                && match exact {
-                    true => heading.slug == name,
-                    false => same(&heading.slug, name),
-                }
-        })
-    };
-    named(anchor, true)
-        .or_else(|| named(anchor, false))
-        .or_else(|| bare.and_then(|bare| named(bare, true)))
-        .or_else(|| bare.and_then(|bare| named(bare, false)))
+    anchor_tests(anchor).iter().find_map(|test| headings.iter().position(test))
 }
 
 /// Whether a heading's title starts with the section number `number`, then a dot or a

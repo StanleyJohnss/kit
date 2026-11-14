@@ -10,7 +10,7 @@ stages' `plan` commands, and says what a run would do (below). `kit test --unaff
 without a choice of stages, or with stage names and test files as plain words (`kit test
 backend tests/a.py`), exits 2 with the command to type: `kit test --changed`, or here
 `kit test --stage backend --target tests/a.py` (a word with `/`, `.` or `:` goes after
-`--target`). The
+`--target`), when that command parses; else clap's error stands. The
 models are `~/dev/acme-dashboard/scripts/verify.py` (2,225 lines, 38 stages) and box's
 `suite.sh` wrappers (flock, a log, an exit marker).
 
@@ -113,8 +113,9 @@ e2e ok 95.4s runtime/kit/test/20261029-200418/e2e.log
   definition.
 - `--changed` takes the files changed since the merge base with origin's default branch
   (`origin/HEAD`, else `origin/main` or `origin/master`, or `--base REF`); in a repository
-  without an origin, with `[task] base`, else the local `main` or `master`: commits, staged and
-  unstaged changes, both names of a rename, and untracked files that git does not ignore. In a
+  without an origin, with the base `kit task` uses: `[task] base` (a branch it names that does
+  not exist exits 2), else the local `main` or `master`: commits, staged and unstaged changes,
+  both names of a rename, and untracked files that git does not ignore. In a
   sub-project only the changes in its own folder count, relative to it as stage paths are, so
   a change to a shared file at the root selects none of its stages. It runs the stages whose
   paths match one of them; without changes or matches it says so and exits 0, and without
