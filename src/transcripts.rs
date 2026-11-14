@@ -126,6 +126,9 @@ pub struct Item {
     /// Output whose time does not end its call's run: an OpenCode tool part without its own
     /// start or completion time. `cmds` leaves the call untimed.
     pub untimed: bool,
+    /// The id of the assistant message that issued a Claude tool call, which its parallel calls
+    /// share; empty elsewhere.
+    pub turn: String,
 }
 
 /// The transcript files modified at or after `since`: every `*.jsonl` under `projects/` of
@@ -790,6 +793,7 @@ fn claude(line: &Value, home: &str, hooks: bool, emit: &mut impl FnMut(Item)) {
                     item(Role::Command, text(&block["id"]).to_owned(), Some(name), command);
                 call.shell = name == "Bash";
                 call.path = block["input"]["file_path"].as_str().map(str::to_owned);
+                call.turn = text(&line["message"]["id"]).to_owned();
                 emit(call);
             }
             Some("tool_result") => {
@@ -913,6 +917,7 @@ impl Line<'_> {
             error: false,
             path: None,
             untimed: false,
+            turn: String::new(),
         }
     }
 }

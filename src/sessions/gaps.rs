@@ -376,8 +376,9 @@ struct Patterns {
     set: RegexSet,
     /// The class of each command pattern; the patterns after them are the kit commands'.
     owner: Vec<usize>,
-    /// The index in `set` of each class's kit command.
-    cover: Vec<usize>,
+    /// The index in `set` of each class's kit command; None for a class gaps does not count,
+    /// so its kit command makes no call a hit.
+    cover: Vec<Option<usize>>,
     content: Vec<Regex>,
     writes: Regex,
     stdio: Regex,
@@ -396,14 +397,18 @@ impl Patterns {
                 owner.push(at);
             }
         }
-        let cover = CLASSES.iter().map(|class| match list.iter().position(|p| *p == class.cover) {
-            Some(at) if at >= owner.len() => at,
-            _ => {
-                list.push(class.cover);
-                list.len() - 1
-            }
-        });
-        let cover = cover.collect();
+        let mut cover = Vec::new();
+        for class in &CLASSES {
+            let at = match list.iter().position(|p| *p == class.cover) {
+                _ if !class.counted() => None,
+                Some(at) if at >= owner.len() => Some(at),
+                _ => {
+                    list.push(class.cover);
+                    Some(list.len() - 1)
+                }
+            };
+            cover.push(at);
+        }
         let compile = |pattern: &str| Regex::new(pattern).expect("a fixed pattern");
         let import = |pattern: &str| compile(&format!("(?m){pattern}"));
         Patterns {
@@ -735,8 +740,11 @@ struct Row {
 }
 
 /// A denial or a hint of `kit hook` in the window, and the agent's next shell call after it.
-struct Event {
+struct Event<'a> {
     key: String,
+    /// The event's time and file, which pick one of the copies of a call.
+    time: String,
+    source: &'a Source,
     denied: bool,
     command: String,
     /// The denial's reason or the hint, as the transcript holds it.
@@ -745,68 +753,105 @@ struct Event {
     next: Option<(String, bool)>,
 }
 
+/// A shell call of a transcript: its place among the file's items, key, turn and command line.
+struct Call {
+    at: usize,
+    key: String,
+    turn: String,
+    text: String,
+}
+
 /// The events of `kit hook` in the window of the scope, read in order from the files that hold
-/// any; a call copied into several files counts once.
-fn events(sources: &[&Source], scope: &Scope, start: u64) -> Vec<Event> {
-    let found = transcripts::parallel(sources, |source, found| {
-        let mut calls: Vec<(String, String)> = Vec::new();
-        let mut told: HashMap<String, (bool, String)> = HashMap::new();
-        let read = transcripts::each_hooked(source, &mut |item| match item.role {
-            Role::Command if item.shell => calls.push((item.key, item.text)),
-            Role::Output | Role::Hook if hook_event(&item, scope, start) => {
-                told.insert(item.key, (item.role == Role::Output, item.text));
+/// any. The next call is the first one after the event's item that another assistant message
+/// issued: a parallel call of the denied one was issued before the agent read the denial. Of
+/// the copies of a call in several files, the one with a next call counts, else the newest.
+fn events<'a>(sources: &[&'a Source], scope: &Scope, start: u64) -> Vec<Event<'a>> {
+    let found = transcripts::parallel(sources, |source: &&'a Source, found| {
+        let mut calls: Vec<Call> = Vec::new();
+        let mut told: HashMap<String, (bool, String, usize, String)> = HashMap::new();
+        let mut at = 0;
+        let read = transcripts::each_hooked(source, &mut |item| {
+            at += 1;
+            match item.role {
+                Role::Command if item.shell => {
+                    calls.push(Call { at, key: item.key, turn: item.turn, text: item.text });
+                }
+                Role::Output | Role::Hook if hook_event(&item, scope, start) => {
+                    let denied = item.role == Role::Output;
+                    told.insert(item.key, (denied, item.text, at, item.time));
+                }
+                _ => {}
             }
-            _ => {}
         });
         if let Err(error) = read {
             eprintln!("kit: {}: {error}", source.path.display());
         }
-        for (at, (key, command)) in calls.iter().enumerate() {
-            let Some((denied, text)) = told.get(key) else { continue };
-            let next = calls.get(at + 1).map(|(next, line)| {
-                let again = told.get(next).is_some_and(|(denied, _)| *denied);
-                (line.clone(), again)
+        for (index, call) in calls.iter().enumerate() {
+            let Some((denied, text, seen, time)) = told.get(&call.key) else { continue };
+            let next = calls[index + 1..]
+                .iter()
+                .find(|next| next.at > *seen && (next.turn.is_empty() || next.turn != call.turn));
+            let next = next.map(|next| {
+                let again = told.get(&next.key).is_some_and(|(denied, ..)| *denied);
+                (next.text.clone(), again)
             });
             found.push(Event {
-                key: key.clone(),
+                key: call.key.clone(),
+                time: time.clone(),
+                source,
                 denied: *denied,
-                command: command.clone(),
+                command: call.text.clone(),
                 told: text.clone(),
                 next,
             });
         }
     });
-    let mut seen = HashSet::new();
-    found.into_iter().filter(|event| seen.insert(event.key.clone())).collect()
+    let mut kept: HashMap<String, Event> = HashMap::new();
+    for event in found {
+        let better = |old: &Event| match (event.next.is_some(), old.next.is_some()) {
+            (true, false) => true,
+            (false, true) => false,
+            _ => newer_copy((&event.time, &event.source.path), (&old.time, &old.source.path)),
+        };
+        if kept.get(&event.key).is_none_or(better) {
+            kept.insert(event.key.clone(), event);
+        }
+    }
+    kept.into_values().collect()
 }
 
 /// The hook's events by class of `CLASSES`: denials, kit forms after one, repeats after one, and
-/// hints. An event counts in each class whose text it holds, and of two rows of one class
-/// (`tea api`, `tea`) in the one whose commands the call holds.
-fn by_class(events: &[Event]) -> Vec<[u64; 4]> {
+/// hints. An event counts in each class it names, and of two rows of one class (`tea api`,
+/// `tea`) in the one whose commands the call holds. A kit form is a next call the hook did not
+/// deny that the row's kit command pattern matches, for a pipe class one not piped into
+/// `tail`, `head` or `grep`.
+fn by_class(events: &[Event], classifier: &Classifier) -> Vec<[u64; 4]> {
     let mut counts = vec![[0; 4]; CLASSES.len()];
     if events.is_empty() {
         return counts;
     }
-    let classifier = Classifier::new();
+    let covers = CLASSES.iter().map(|class| Regex::new(class.cover).expect("a fixed pattern"));
+    let covers = covers.collect::<Vec<_>>();
     for event in events {
         let commands = shell::split(&event.command);
         let ids = commands.iter().flat_map(|command| classifier.classes(command));
         let ids = ids.collect::<Vec<_>>();
-        for class in hook::told(&classifier, &event.command, &event.told) {
+        let told = hook::told(classifier, &event.command, &event.told, event.denied);
+        for class in told.into_iter().flatten() {
             let rows = CLASSES.iter().enumerate().filter(|(_, row)| row.hook() == Some(class));
             let rows = rows.map(|(at, row)| (at, row.id)).collect::<Vec<_>>();
             let row = rows.iter().find(|(_, id)| ids.contains(id)).or(rows.first());
-            let Some(&(at, _)) = row else { continue };
+            let Some(&(at, id)) = row else { continue };
             let count = &mut counts[at];
             if !event.denied {
                 count[3] += 1;
                 continue;
             }
             count[0] += 1;
+            let pipe = matches!(id, id::PIPED_BUILD | id::PIPED_KIT | id::KIT_HEAD);
             match &event.next {
                 Some((next, false)) if next.trim() == event.command.trim() => count[2] += 1,
-                Some((next, _)) if hook::follows(class, next) => count[1] += 1,
+                Some((next, false)) if follows(&covers[at], pipe, next) => count[1] += 1,
                 _ => {}
             }
         }
@@ -814,11 +859,23 @@ fn by_class(events: &[Event]) -> Vec<[u64; 4]> {
     counts
 }
 
+/// Whether a command line runs a command `cover` matches (see `from_program`); with `pipe`,
+/// one not piped into `tail`, `head` or `grep`.
+fn follows(cover: &Regex, pipe: bool, line: &str) -> bool {
+    let commands = shell::split(line);
+    commands.iter().enumerate().any(|(at, command)| {
+        let piped = commands[at + 1..].iter().take_while(|next| next.piped);
+        let mut piped = piped.filter_map(|next| shell::program(&next.words));
+        from_program(command).is_some_and(|(_, text)| cover.is_match(&text))
+            && !(pipe && piped.any(|(p, _)| matches!(p.as_str(), "tail" | "head" | "grep")))
+    })
+}
+
 /// Whether an item is a denial (the tool's error) or a hint of `kit hook` in the window.
 fn hook_event(item: &transcripts::Item, scope: &Scope, start: u64) -> bool {
     let event = match item.role {
-        Role::Output => item.error && item.text.starts_with(hook::DENIED),
-        Role::Hook => item.text.starts_with("kit hook: "),
+        Role::Output => item.error && hook::own(&item.text, true).is_some(),
+        Role::Hook => hook::own(&item.text, false).is_some(),
         _ => false,
     };
     event && wanted(item, scope, Some(start))
@@ -829,7 +886,8 @@ pub(super) fn run(ctx: &Ctx, args: Args, scope: &Scope) -> Result<()> {
     let start = args.since.start;
     let floor = start.saturating_sub(now.saturating_sub(start));
     let sources = sources(Some(floor))?;
-    let patterns = Patterns::new();
+    let classifier = Classifier::new();
+    let patterns = &classifier.0;
     let own = patterns.owner.len();
     let seen = transcripts::scan_hooks(&sources, scope.only(), |source, mut item| {
         if hook_event(&item, scope, start) {
@@ -914,7 +972,7 @@ pub(super) fn run(ctx: &Ctx, args: Args, scope: &Scope) -> Result<()> {
     hooked.sort_by_key(|source| ptr::from_ref(*source) as usize);
     hooked.dedup_by(|a, b| ptr::eq(*a, *b));
     let events = events(&hooked, scope, start);
-    let told = by_class(&events);
+    let told = by_class(&events, &classifier);
     let home = home().map(|home| home.to_string_lossy().into_owned()).unwrap_or_default();
     let spent = usage::spent(&used, &home);
     spent.warn();
@@ -1034,9 +1092,11 @@ pub(super) fn run(ctx: &Ctx, args: Args, scope: &Scope) -> Result<()> {
     };
     let mut rows = Vec::new();
     for (at, (class, tally)) in CLASSES.iter().zip(classes).enumerate() {
-        let kit = (class.kit, covers[patterns.cover[at]]);
+        // A class gaps does not count has no calls of its kit command and no share.
+        let kit = patterns.cover[at].map(|cover| (class.kit, covers[cover]));
         let scripted = !class.words.is_empty() || class.content.is_some();
-        let mut row = build(class.name.to_owned(), Some(kit), scripted, tally);
+        let mut row = build(class.name.to_owned(), kit, scripted, tally);
+        row.kit = Some(class.kit);
         row.hook = class.hook().and_then(|name| hook::mode(name, ctx.project.as_ref()));
         [row.denials, row.kit_after, row.repeats, row.hints] = told[at];
         row.uncounted = !class.counted();

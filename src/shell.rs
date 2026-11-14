@@ -45,6 +45,8 @@ pub struct Simple {
     pub body: String,
     /// Whether a pipe (`|`, `|&`) feeds it the output of the command before it.
     pub piped: bool,
+    /// Whether a lone `&` ends it, so it runs in the background.
+    pub background: bool,
 }
 
 /// What the next word is.
@@ -196,6 +198,13 @@ impl Parser {
                 self.parens();
                 self.word.clear();
                 self.started = false;
+            }
+            // A lone `&`, not one of `&&`, starts the command in the background.
+            '&' if self.peek() != Some('&')
+                && self.chars.get(self.at.wrapping_sub(2)) != Some(&'&') =>
+            {
+                self.current.background = true;
+                self.end_command();
             }
             '&' | ';' | '(' | ')' => self.end_command(),
             c => self.push(c),
