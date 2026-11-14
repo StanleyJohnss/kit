@@ -26,6 +26,7 @@ transcript study AGENTS.md describes.
 | `kit test`: test selection | [test.md](commands/test.md) |
 | `kit sessions`: transcripts | [sessions.md](commands/sessions.md) |
 | `kit sessions cmds`, `scripts`, `gaps`: counts | [sessions-counts.md](commands/sessions-counts.md) |
+| `kit sessions cost`: token usage | [sessions-cost.md](commands/sessions-cost.md) |
 | `kit replace`: text in files | [replace.md](commands/replace.md) |
 | `kit docs`: sections of a project's docs | [docs.md](commands/docs.md) |
 | `kit json`: values of JSON and TOML | [json.md](commands/json.md) |
@@ -38,10 +39,29 @@ transcript study AGENTS.md describes.
 - `--project DIR|NAME` finds the project from DIR instead of the current directory. A value
   that is no directory is a project name, a folder of `~/dev` or else of `~/Documents/Codex`:
   `--project toolkit` works from anywhere. A name found in neither exits 2 with the closest
-  names. `kit sessions` also takes the name of a project with no folder: its `grep`, `cmds`, `scripts` and `gaps` read the transcripts of that
+  names. `kit sessions` also takes the name of a project with no folder: its `grep`, `cmds`, `scripts`, `gaps` and `cost` read the transcripts of that
   project, else of the project around the current directory, and with `--all` (or outside any
   project) of every project. `--json` prints the results as JSON. Both go before or after the
   command, and for `kit run` before its program.
+- `--field PATH` (repeatable, global like `--json`, which it implies) prints only what PATH
+  picks from the command's JSON, as text, in place of a `--json | python3 -c` pass. PATH is
+  dotted keys, `[N]` (`[-1]` the last element) and `[]` for every element, with an optional
+  leading `.`; `"a.b"` names a key with `.` or `[` in it, and `.` alone is the whole value:
+  `kit pr show 128 --field body`, `kit pr show --field head.sha`, `kit dev ls --field '[].url'`,
+  `kit probe URL --field '[0].targets[].text'`. With one `--field` and no `[]` a string prints
+  raw, so a body prints as Markdown; otherwise a string prints as a JSON string, so a line
+  break cannot split a value. A number, bool, null, object or array prints as compact JSON.
+  Each value takes a line, every element of a `[]` too; with more than one `--field` each line
+  is `PATH: value`, in the order of the flags. A malformed path exits 2 before the command
+  runs. A path that reaches nothing in the JSON, a key the command leaves out when empty
+  included, prints none of the fields, lets the command finish (`kit pr open --field number`
+  still opens the PR, `kit deploy` still records its outcome) and then exits 1, naming where
+  it stopped and what is there (`no key "nme" at checks[0]; keys: name, ok`;
+  `no [3] at checks: 2 items`); a command that failed keeps its own error and exit code, and
+  the field's message follows it. A command that succeeds without printing JSON exits 2. A
+  path starting with `body` or `comments` makes `kit pr show` and `kit issue show` fetch them,
+  as `--body` and `--comments` do, and `kit sessions … --host` narrows the other machine's
+  JSON here, whatever it exited with.
 - The project root is the nearest directory with a `kit.toml` from the current directory up to
   the worktree root (`git rev-parse --show-toplevel`), else the worktree root, so a linked
   worktree is a project of its own and a folder of a monorepo, such as `landings/sundial`, can
