@@ -44,6 +44,7 @@ rule = [
   { section = "docs/commands/run.md", paths = ["src/run.rs", "src/capture.rs"] },
   { section = "docs/commands/test.md", paths = ["src/test.rs", "src/test/**"] },
   { section = "docs/commands/sessions.md", paths = ["src/sessions.rs", "src/transcripts.rs", "src/shell.rs"] },
+  { section = "docs/commands/sessions-counts.md", paths = ["src/sessions.rs", "src/sessions/**", "src/transcripts.rs", "src/shell.rs"] },
   { section = "docs/commands/replace.md", paths = ["src/replace.rs"] },
   { section = "docs/commands/docs.md", paths = ["src/docs.rs", "src/docs/**", "src/markdown.rs"] },
   { section = "docs/commands/ssh.md", paths = ["src/ssh.rs", "src/ssh/**"] },
