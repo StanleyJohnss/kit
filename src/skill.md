@@ -15,10 +15,10 @@ errors with `2>/dev/null`.
 ## Conventions
 
 - One operation is one command with flags and paths, no shell. It waits inside itself, bounded by `--timeout`, so you need no `sleep`.
-- Output is one line per result (path, width×height, bytes, warnings); `--json` prints the same as JSON. `--field PATH` (repeatable, on every command) prints only those fields as text, a string raw: `kit pr show 128 --field body`, `--field '[].url'`; several fields print `PATH: value` lines, strings JSON-quoted as after `[]`. A path that reaches nothing exits 1 with the keys there, after the command has done its work; a malformed one exits 2. Use it instead of `--json | python3 -c`.
+- Output is one line per result (path, width×height, bytes, warnings); `--json` prints it as JSON. `--field PATH` (repeatable, any command) prints only those fields as text: `kit pr show 128 --field body`, `--field 'checks[].name'`. One without `[]` prints a string raw; else as JSON, on `PATH: value` lines for several, PATH concrete (`checks[2].name`) when one has `[]`. A path that reaches nothing exits 1 with the keys there, after the command runs; a malformed one exits 2. Use it instead of `--json | python3 -c`.
 - Exit codes: 0 done, 1 a check found problems, 2 bad arguments (an error about the flags ends with `see kit skill CMD`), 3 a missing tool (`kit doctor` says which).
-- Results go to `--out`, else `$CLAUDE_JOB_DIR/tmp/kit/`, else the project's `runtime/kit/` when git ignores `runtime/`, else the system temporary directory. An existing `--out F` is refused with exit 2 and the message names the next free file (`home-2.log`): rerun with that. Only `kit replace`, `kit init` and `kit task sync` write tracked files.
-- The project is found from the current directory, or from `--project DIR|NAME`: a value that is no directory is a project name, a folder of `~/dev` or `~/Documents/Codex`, so `kit --project toolkit task ls` works from anywhere (an unknown name exits 2 with the closest names). Its settings live in `kit.toml` at its root.
+- Results go to `--out`, else `$CLAUDE_JOB_DIR/tmp/kit/`, else the project's `runtime/kit/` when git ignores `runtime/`, else the temp directory. An existing `--out F` exits 2 naming the next free file (`home-2.log`): rerun with that. Only `kit replace`, `kit init` and `kit task sync` write tracked files.
+- The project is found from the current directory, or from `--project DIR|NAME`: a non-directory value names a folder of `~/dev` or `~/Documents/Codex` (`kit --project toolkit task ls` from anywhere). Its settings live in `kit.toml` at its root.
 - `kit COMMAND --help` explains every flag, `kit --version` names the build.
 
 When a command falls a little short, use its hatch instead of a scratch script (a `js` step or
@@ -48,6 +48,7 @@ When a command falls a little short, use its hatch instead of a scratch script (
 - `kit run -- PROGRAM ARGS...`: a long build or test, its output in a log, head and tail printed.
 - `kit replace PATH... --old TEXT --new TEXT`: all-or-nothing replacement instead of `sed -i`; also `--old-file`/`--new-file`, `--from`/`--until`/`--through` for a span, `--regex`, `--pairs F.toml`, `--section`.
 - `kit docs show|find|toc|for|check`: Markdown doc sections by ref, heading or search.
+- `kit json SRC [PATH...]`: JSON and TOML values, `--shape`, `--keys-diff A B`.
 - `kit db query --sql SQL`: read-only SQL through psql, locally, in a container or on a host.
 - `kit db scratch start|sql|ls|stop`: a throwaway PostgreSQL in docker per worktree, instead of `docker run postgres` and `pg_isready` loops.
 - `kit init NAME`: a new project with a Gitea origin.
