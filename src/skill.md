@@ -64,7 +64,7 @@ When a command falls a little short, use its hatch instead of a scratch script (
 
 - `kit ssh run|read|put|diff ALIAS`: scripts, reads and copies on a host over ssh.
 - `kit deploy [rollback|unlock|list]`: releases on the `[deploy]` host; only the owner deploys.
-- `kit sessions grep|show|cmds|scripts|gaps`: search Claude Code and Codex transcripts.
+- `kit sessions grep|show|cmds|scripts|gaps|cost`: search Claude Code and Codex transcripts and their token usage.
 
 Names agents guess that do not exist: `pr list` and `pr view` (`kit pr ls`, `kit pr show`),
 `issue view` (`kit issue show`), `docs search` (`kit docs find`), `dev list` (`kit dev ls`),

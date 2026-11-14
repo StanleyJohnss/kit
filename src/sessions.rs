@@ -24,6 +24,7 @@ use crate::project::{absolute, home};
 use crate::transcripts::{self, Item, Only, Role};
 use crate::{Ctx, output, shell, ssh, tools};
 
+mod cost;
 mod gaps;
 
 #[derive(clap::Subcommand)]
@@ -36,6 +37,9 @@ pub enum Command {
     Scripts(CountArgs),
     /// Show where agents did by hand what kit does, per class, against the window before.
     Gaps(gaps::Args),
+    /// Show where the limits went: tokens and weighted units per tool, with main sessions and
+    /// subagents, context, tool calls, cold cache and the top sessions and agents.
+    Cost(cost::Args),
     /// Print one session's entries in order, the last 50 by default, or its subagents.
     Show(ShowArgs),
 }
@@ -175,6 +179,7 @@ pub fn run(ctx: &Ctx, command: Command, project: Option<&Path>) -> Result<()> {
         Command::Cmds(args) => args.count.all,
         Command::Scripts(args) => args.all,
         Command::Gaps(args) => args.all,
+        Command::Cost(args) => args.all,
         // One session is named by its id, whatever project it is.
         Command::Show(_) => false,
     };
@@ -197,6 +202,7 @@ pub fn run(ctx: &Ctx, command: Command, project: Option<&Path>) -> Result<()> {
         Command::Cmds(args) => &args.count.remote,
         Command::Scripts(args) => &args.remote,
         Command::Gaps(args) => &args.remote,
+        Command::Cost(args) => &args.remote,
         Command::Show(args) => &args.remote,
     };
     if let Some(host) = &at.host {
@@ -208,6 +214,7 @@ pub fn run(ctx: &Ctx, command: Command, project: Option<&Path>) -> Result<()> {
         Command::Cmds(args) => cmds(ctx, args, &scope),
         Command::Scripts(args) => scripts(ctx, args, &scope),
         Command::Gaps(args) => gaps::run(ctx, args, &scope),
+        Command::Cost(args) => cost::run(ctx, args, &scope),
         Command::Show(args) => show(ctx, args),
     }
 }
@@ -303,6 +310,14 @@ fn remote_words(json: bool, command: &Command, project: Option<&str>) -> Vec<Str
         Command::Gaps(args) => {
             words.push("gaps".to_owned());
             words.push(format!("--since={}", args.since.value));
+            words.push(format!("--limit={}", args.limit));
+            scope(&mut words);
+        }
+        Command::Cost(args) => {
+            words.push("cost".to_owned());
+            words.push(format!("--since={}", args.since.value));
+            let by = clap::ValueEnum::to_possible_value(&args.by);
+            words.extend(by.map(|by| format!("--by={}", by.get_name())));
             words.push(format!("--limit={}", args.limit));
             scope(&mut words);
         }

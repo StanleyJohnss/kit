@@ -70,6 +70,16 @@ impl Session {
     pub fn root(&self) -> &str {
         self.parents.last().unwrap_or(&self.id)
     }
+
+    pub fn project(&self) -> &str {
+        &self.project
+    }
+
+    /// Its messages in order: id, type, creation time in milliseconds and `data`.
+    pub fn messages(&self) -> impl Iterator<Item = (&str, &str, Option<i64>, &[u8])> {
+        let rows = self.messages.iter();
+        rows.map(|row| (row.id.as_str(), row.kind.as_str(), row.created, row.data.as_slice()))
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, clap::ValueEnum)]
@@ -320,13 +330,7 @@ fn read(
         opened(session, finders, only, emit);
         return Ok(());
     }
-    let file = File::open(&source.path)?;
-    let mut reader: Box<dyn BufRead> = if source.path.extension().is_some_and(|ext| ext == "zst") {
-        let zstd = Zstd { source: BufReader::new(file), decoder: FrameDecoder::new() };
-        Box::new(BufReader::with_capacity(1 << 20, zstd))
-    } else {
-        Box::new(BufReader::with_capacity(1 << 20, file))
-    };
+    let mut reader = lines(&source.path)?;
     let is_codex = source.kind == Kind::Codex;
     // A Claude line of the project holds its name in its `cwd`; other lines are left unparsed.
     let named = only.filter(|_| !is_codex).map(|only| Finder::new(only.project.as_bytes()));
@@ -377,6 +381,17 @@ fn read(
         }
     }
     Ok(())
+}
+
+/// A transcript file's lines, a `.zst` one decoded.
+pub(crate) fn lines(path: &Path) -> io::Result<Box<dyn BufRead>> {
+    let file = File::open(path)?;
+    Ok(if path.extension().is_some_and(|ext| ext == "zst") {
+        let zstd = Zstd { source: BufReader::new(file), decoder: FrameDecoder::new() };
+        Box::new(BufReader::with_capacity(1 << 20, zstd))
+    } else {
+        Box::new(BufReader::with_capacity(1 << 20, file))
+    })
 }
 
 /// OpenCode's database: `$XDG_DATA_HOME/opencode/opencode.db`, else under `~/.local/share`.
@@ -735,6 +750,10 @@ fn claude(line: &Value, home: &str, emit: &mut impl FnMut(Item)) {
     }
 }
 
+/// How the user messages start that Codex hands the model AGENTS.md and the environment in.
+pub(crate) const INJECTED: [&str; 3] =
+    ["# AGENTS.md instructions", "<environment_context>", "<user_instructions>"];
+
 fn codex(line: &Value, meta: &mut Meta, home: &str, emit: &mut impl FnMut(Item)) {
     let payload = &line["payload"];
     match line["type"].as_str() {
@@ -759,11 +778,7 @@ fn codex(line: &Value, meta: &mut Meta, home: &str, emit: &mut impl FnMut(Item))
                 _ => return,
             };
             let message = output(&payload["content"]);
-            // Codex hands the model AGENTS.md and the environment as user messages.
-            if ["# AGENTS.md instructions", "<environment_context>", "<user_instructions>"]
-                .iter()
-                .any(|injected| message.starts_with(injected))
-            {
+            if INJECTED.iter().any(|injected| message.starts_with(injected)) {
                 return;
             }
             let key = match payload["id"].as_str() {
@@ -1121,7 +1136,7 @@ fn hex(chars: &mut Peekable<Chars>, digits: usize) -> Option<u32> {
 }
 
 /// A tool's output or a message: a string, or the text of its blocks.
-fn output(content: &Value) -> String {
+pub(crate) fn output(content: &Value) -> String {
     match content {
         Value::String(text) => text.clone(),
         Value::Array(blocks) => {
