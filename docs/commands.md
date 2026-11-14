@@ -27,9 +27,10 @@ transcript study AGENTS.md describes.
 | `kit test --detach`, `kit run --detach`, `kit wait --run`: background runs | [detach.md](commands/detach.md) |
 | `kit sessions`: transcripts | [sessions.md](commands/sessions.md) |
 | `kit sessions cmds`, `scripts`, `gaps`: counts | [sessions-counts.md](commands/sessions-counts.md) |
-| `kit sessions cost`: token usage | [sessions-cost.md](commands/sessions-cost.md) |
+| `kit sessions cost`, `chains`: token usage | [sessions-cost.md](commands/sessions-cost.md) |
 | `kit replace`: text in files | [replace.md](commands/replace.md) |
 | `kit docs`: sections of a project's docs | [docs.md](commands/docs.md) |
+| `kit json`: values of JSON and TOML | [json.md](commands/json.md) |
 | `kit ssh run`, `read`, `put`, `diff`, `get`: servers | [ssh.md](commands/ssh.md) |
 | `kit deploy`: releases on a host | [deploy.md](commands/deploy.md) |
 | `kit db query`, `kit db scratch`: read-only SQL, throwaway PostgreSQL | [db.md](commands/db.md) |
@@ -40,7 +41,7 @@ transcript study AGENTS.md describes.
 - `--project DIR|NAME` finds the project from DIR instead of the current directory. A value
   that is no directory is a project name, a folder of `~/dev` or else of `~/Documents/Codex`:
   `--project toolkit` works from anywhere. A name found in neither exits 2 with the closest
-  names. `kit sessions` also takes the name of a project with no folder: its `grep`, `cmds`, `scripts`, `gaps` and `cost` read the transcripts of that
+  names. `kit sessions` also takes the name of a project with no folder: its `grep`, `cmds`, `scripts`, `gaps`, `cost` and `chains` read the transcripts of that
   project, else of the project around the current directory, and with `--all` (or outside any
   project) of every project. `--json` prints the results as JSON. Both go before or after the
   command, and for `kit run` before its program.
@@ -53,9 +54,11 @@ transcript study AGENTS.md describes.
   raw, so a body prints as Markdown; otherwise a string prints as a JSON string, so a line
   break cannot split a value. A number, bool, null, object or array prints as compact JSON.
   Each value takes a line, every element of a `[]` too; with more than one `--field` each line
-  is `PATH: value`, in the order of the flags. A malformed path exits 2 before the command
-  runs. A path that reaches nothing in the JSON, a key the command leaves out when empty
-  included, prints none of the fields, lets the command finish (`kit pr open --field number`
+  is `PATH: value`, in the order of the flags, and PATH is the concrete path
+  (`stages[2].targets`) when any of them has `[]`, so a line names its element. After a `[]` an element the rest of the path
+  does not fit, such as an object without the key, is skipped: `--field '[].detail'` prints
+  the elements that have one. A malformed path exits 2 before the command runs. A path that
+  reaches nothing in the JSON, a key the command leaves out when empty included, prints none of the fields, lets the command finish (`kit pr open --field number`
   still opens the PR, `kit deploy` still records its outcome) and then exits 1, naming where
   it stopped and what is there (`no key "nme" at checks[0]; keys: name, ok`;
   `no [3] at checks: 2 items`); a command that failed keeps its own error and exit code, and

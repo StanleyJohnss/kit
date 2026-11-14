@@ -5,6 +5,7 @@
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::io;
+use std::path::PathBuf;
 use std::ptr;
 
 use serde::{Deserialize, Serialize};
@@ -44,12 +45,15 @@ impl Tokens {
 
 /// A tool call a turn issued.
 pub struct Call {
+    /// The key `transcripts` gives its command item, so `show` finds its entry.
     pub id: String,
-    #[expect(dead_code, reason = "the next view attributes units to tools")]
     pub tool: String,
     /// The bytes of its result's text, as `transcripts::output` reads it; 0 without one. An
     /// image in a result counts 0.
     pub output: u64,
+    /// A shell call's command line, the commands of a Codex `exec` call one per line: what
+    /// `transcripts` marks `shell`. None for other tools.
+    pub command: Option<String>,
 }
 
 pub struct Turn {
@@ -223,13 +227,14 @@ impl Agent {
 /// error. The agents come in one order, the most turns first, then by session and agent, so
 /// that a turn or a call copied into several files counts in the first file that holds it (a
 /// resumed session's newest, which keeps an output in its context longest), whatever the
-/// threads did.
+/// threads did. The shell calls' command lines come with them when `commands` asks.
 pub fn read_all<'a>(
     sources: &[&'a Source],
     home: &str,
+    commands: bool,
 ) -> (Vec<Agent>, Vec<(&'a Source, io::Error)>) {
     let read = transcripts::parallel(sources, |source, read| {
-        read.push((*source, self::read(source, home)));
+        read.push((*source, self::read(source, home, commands)));
     });
     let (mut agents, mut failed) = (Vec::new(), Vec::new());
     for (source, result) in read {
@@ -241,7 +246,7 @@ pub fn read_all<'a>(
     agents.sort_by(|a, b| {
         let (a_turns, b_turns) =
             (std::cmp::Reverse(a.turns.len()), std::cmp::Reverse(b.turns.len()));
-        (a_turns, &a.session, &a.agent).cmp(&(b_turns, &b.session, &b.agent))
+        (a_turns, &a.session, &a.agent, &a.path).cmp(&(b_turns, &b.session, &b.agent, &b.path))
     });
     (agents, failed)
 }
@@ -256,7 +261,7 @@ pub struct Units<'a> {
 /// The units of every tool call in the sources, each call counted in the first agent of
 /// `read_all` that holds it.
 pub fn spent<'a>(sources: &[&'a Source], home: &str) -> Units<'a> {
-    let (agents, failed) = read_all(sources, home);
+    let (agents, failed) = read_all(sources, home, false);
     let mut calls = HashMap::new();
     for agent in &agents {
         for (id, spent) in agent.spent() {
@@ -308,21 +313,26 @@ pub struct Agent {
     pub title: String,
     /// Its turns in file order.
     pub turns: Vec<Turn>,
+    /// Its source's path: an OpenCode session's is the database's joined with the session id,
+    /// so each agent has its own.
+    pub path: PathBuf,
 }
 
-/// One transcript's turns; an error when the file cannot be read.
-pub fn read(source: &Source, home: &str) -> io::Result<Agent> {
+/// One transcript's turns, with the shell calls' command lines when `commands` asks for them;
+/// an error when the file cannot be read.
+pub fn read(source: &Source, home: &str, commands: bool) -> io::Result<Agent> {
     let mut agent = Agent {
         kind: source.kind,
         session: session_id(&source.path).to_owned(),
         agent: agent_name(source),
         title: String::new(),
         turns: Vec::new(),
+        path: source.path.clone(),
     };
     match source.kind {
-        Kind::Claude => claude(source, home, &mut agent)?,
-        Kind::Codex => codex(source, home, &mut agent)?,
-        Kind::OpenCode => opencode(source, &mut agent),
+        Kind::Claude => claude(source, home, commands, &mut agent)?,
+        Kind::Codex => codex(source, home, commands, &mut agent)?,
+        Kind::OpenCode => opencode(source, commands, &mut agent),
     }
     Ok(agent)
 }
@@ -383,12 +393,14 @@ struct Block<'a> {
     #[serde(borrow)]
     content: Option<&'a RawValue>,
     text: Option<String>,
+    #[serde(borrow)]
+    input: Option<&'a RawValue>,
 }
 
 /// A Claude file: an assistant message is several lines, one per content block, each with the
 /// usage so far, so a turn takes the largest of each count. Titles come from `ai-title` and
 /// `custom-title` lines, the latest of each, a custom one first.
-fn claude(source: &Source, home: &str, agent: &mut Agent) -> io::Result<()> {
+fn claude(source: &Source, home: &str, commands: bool, agent: &mut Agent) -> io::Result<()> {
     let mut reader = transcripts::lines(&source.path)?;
     let mut turns: HashMap<String, usize> = HashMap::new();
     let mut calls: HashMap<String, (usize, usize)> = HashMap::new();
@@ -463,7 +475,9 @@ fn claude(source: &Source, home: &str, agent: &mut Agent) -> io::Result<()> {
                     {
                         calls.insert(id.clone(), (at, turn.calls.len()));
                         let tool = block.name.unwrap_or_default();
-                        turn.calls.push(Call { id, tool, output: 0 });
+                        let input = block.input.filter(|_| commands && tool == "Bash");
+                        let command = value(input)["command"].as_str().map(str::to_owned);
+                        turn.calls.push(Call { id, tool, output: 0, command });
                     }
                 }
             }
@@ -526,6 +540,11 @@ struct CodexPayload<'a> {
     source: Option<&'a RawValue>,
     call_id: Option<String>,
     name: Option<String>,
+    /// A `function_call`'s arguments as a JSON string, a `custom_tool_call`'s input.
+    #[serde(borrow)]
+    arguments: Option<&'a RawValue>,
+    #[serde(borrow)]
+    input: Option<&'a RawValue>,
     #[serde(borrow)]
     role: Option<Cow<'a, str>>,
     #[serde(borrow)]
@@ -555,11 +574,16 @@ fn value(raw: Option<&RawValue>) -> Value {
     raw.and_then(|raw| serde_json::from_str(raw.get()).ok()).unwrap_or_default()
 }
 
+/// A raw JSON string's text; empty for anything else.
+fn string(raw: Option<&RawValue>) -> String {
+    raw.and_then(|raw| serde_json::from_str(raw.get()).ok()).unwrap_or_default()
+}
+
 /// A Codex file: each `token_count` event whose running total grew is a turn, with the calls
 /// made since the one before. The model comes from `turn_context`. A session whose
 /// `thread_source` is other than `user` is a subagent, of the session its
 /// `source.subagent.thread_spawn.parent_thread_id` names.
-fn codex(source: &Source, home: &str, agent: &mut Agent) -> io::Result<()> {
+fn codex(source: &Source, home: &str, commands: bool, agent: &mut Agent) -> io::Result<()> {
     let mut reader = transcripts::lines(&source.path)?;
     let (mut model, mut cwd, mut total) = (String::new(), String::new(), None);
     let mut pending: Vec<Call> = Vec::new();
@@ -605,13 +629,21 @@ fn codex(source: &Source, home: &str, agent: &mut Agent) -> io::Result<()> {
                     cwd = dir;
                 }
             }
-            ("response_item", Some("function_call" | "custom_tool_call")) => {
-                let (id, tool) = (payload.call_id, payload.name);
-                pending.push(Call {
-                    id: id.unwrap_or_default(),
-                    tool: tool.unwrap_or_default(),
-                    output: 0,
-                });
+            ("response_item", Some(call @ ("function_call" | "custom_tool_call"))) => {
+                let tool = payload.name.unwrap_or_default();
+                // The shell calls `transcripts` marks, read as it reads them: `exec_command`, an
+                // `exec` call's commands.
+                let command = match (commands, call, tool.as_str()) {
+                    (true, "function_call", "exec_command") => {
+                        Some(transcripts::function_call(&string(payload.arguments)))
+                    }
+                    (true, "custom_tool_call", "exec") => {
+                        transcripts::exec_commands(&string(payload.input))
+                    }
+                    _ => None,
+                };
+                let id = payload.call_id.unwrap_or_default();
+                pending.push(Call { id, tool, output: 0, command });
             }
             ("response_item", Some("function_call_output" | "custom_tool_call_output")) => {
                 let call = payload.call_id.as_deref().and_then(|id| calls.get(id));
@@ -669,7 +701,7 @@ fn codex(source: &Source, home: &str, agent: &mut Agent) -> io::Result<()> {
 
 /// An OpenCode session: each assistant message with `tokens` is a turn, its `tool` parts its
 /// calls. A child session is a subagent.
-fn opencode(source: &Source, agent: &mut Agent) {
+fn opencode(source: &Source, commands: bool, agent: &mut Agent) {
     let Some(session) = &source.session else { return };
     agent.session = session.root().to_owned();
     agent.agent = (!session.parents.is_empty()).then(|| session.id.clone());
@@ -690,10 +722,16 @@ fn opencode(source: &Source, agent: &mut Agent) {
         let millis = data["time"]["created"].as_i64().or(created);
         // A call's id is the one `transcripts` gives its command.
         let parts = data["content"].as_array().into_iter().flatten().enumerate();
-        let calls = parts.filter(|(_, part)| part["type"] == "tool").map(|(at, part)| Call {
-            id: transcripts::part_key(id, at),
-            tool: part["name"].as_str().unwrap_or_default().to_owned(),
-            output: transcripts::output(&part["state"]["content"]).len() as u64,
+        let calls = parts.filter(|(_, part)| part["type"] == "tool").map(|(at, part)| {
+            let tool = part["name"].as_str().unwrap_or_default().to_owned();
+            let command = part["state"]["input"]["command"].as_str();
+            let command = command.filter(|_| commands && tool == "shell").map(str::to_owned);
+            Call {
+                id: transcripts::part_key(id, at),
+                tool,
+                output: transcripts::output(&part["state"]["content"]).len() as u64,
+                command,
+            }
         });
         agent.turns.push(Turn {
             key: id.to_owned(),
