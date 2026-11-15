@@ -23,6 +23,7 @@ use ruzstd::decoding::{BlockDecodingStrategy, FrameDecoder};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::hook;
 use crate::project::home;
 
 #[derive(Clone, Copy, PartialEq)]
@@ -96,7 +97,7 @@ pub enum Role {
     Command,
     /// What a tool call returned.
     Output,
-    /// The context a PreToolUse hook added to a tool call, keyed by the call: Claude's
+    /// The context `kit hook` added to a tool call as a PreToolUse hook, keyed by the call: Claude's
     /// `hook_additional_context` attachment. Only the readers asked for it (`scan_hooks`,
     /// `scan_hooked`, `each_hooked`, `each` with `hooks`) see it, and `show` numbers it as its
     /// call, so the entry numbers stay as they were. As a part of `--in`, also a denial of
@@ -749,7 +750,7 @@ pub(crate) fn skipped(line: &[u8], kept: &[&[u8]]) -> bool {
     !kept.iter().any(|kind| rest.starts_with(kind))
 }
 
-/// A Claude line's items; with `hooks`, also the context a PreToolUse hook added to a call (see
+/// A Claude line's items; with `hooks`, also the context `kit hook` added to a call (see
 /// `Role::Hook`).
 fn claude(line: &Value, home: &str, hooks: bool, emit: &mut impl FnMut(Item)) {
     let attachment = &line["attachment"];
@@ -783,7 +784,12 @@ fn claude(line: &Value, home: &str, hooks: bool, emit: &mut impl FnMut(Item)) {
         |role, key, tool: Option<&str>, text| at.item(role, key, tool.map(str::to_owned), text);
     if line["type"] == "attachment" {
         let texts = attachment["content"].as_array().into_iter().flatten();
-        let texts = texts.filter_map(Value::as_str).collect::<Vec<_>>();
+        // Only `kit hook`'s own hints: other PreToolUse hooks add context too.
+        let texts = texts.filter_map(Value::as_str).filter(|text| hook::own(text, false).is_some());
+        let texts = texts.collect::<Vec<_>>();
+        if texts.is_empty() {
+            return;
+        }
         let key = text(&attachment["toolUseID"]).to_owned();
         return emit(item(Role::Hook, key, None, texts.join("\n")));
     }

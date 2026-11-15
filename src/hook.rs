@@ -121,6 +121,35 @@ pub(crate) fn falls_in(classifier: &Classifier, line: &str, class: &str) -> bool
     classify(line, Path::new("/"), Some(classifier)).iter().any(|found| found.class == class)
 }
 
+/// The kit commands of a command line by the words the `piped-kit` form names (`pr show`,
+/// `test --changed`), each with whether `tail`, `head` or `grep` reads its output: after a
+/// hint of a pipe class, `kit sessions gaps` looks for the same kit command run without one.
+pub(crate) fn kit_commands(line: &str) -> Vec<(String, bool)> {
+    let commands = shell::split(line);
+    let mut found = Vec::new();
+    for (at, command) in commands.iter().enumerate() {
+        let (Some(start), Some((program, _))) =
+            (shell::program_at(&command.words), shell::program(&command.words))
+        else {
+            continue;
+        };
+        if program.rsplit('/').next() != Some("kit") {
+            continue;
+        }
+        let piped = commands[at + 1..].iter().take_while(|next| next.piped);
+        let mut piped = piped.filter_map(|next| shell::program(&next.words));
+        let piped = piped.any(|(p, _)| matches!(p.as_str(), "tail" | "head" | "grep"));
+        found.push((kit_name(&kit_args(&command.words[start + 1..])), piped));
+    }
+    found
+}
+
+/// The words that name a kit command in the `piped-kit` form: two at most, before `--`.
+fn kit_name(args: &[&str]) -> String {
+    let words = args.iter().take(2).take_while(|w| **w != "--");
+    words.copied().collect::<Vec<_>>().join(" ")
+}
+
 /// The hint classes of `kit sessions gaps`, by their ids there, and their kit forms.
 const HINTS: [(&str, &str, &str); 8] = [
     (id::DOCS_RANGE, "docs-range", ""),
@@ -477,12 +506,7 @@ fn classify(line: &str, cwd: &Path, classifier: Option<&Classifier>) -> Vec<Foun
                     "piped-kit",
                     format!(
                         "the output of `kit {}` is already short, and the pipe hides its exit code: run it without the pipe.",
-                        args.iter()
-                            .take(2)
-                            .take_while(|w| **w != "--")
-                            .copied()
-                            .collect::<Vec<_>>()
-                            .join(" ")
+                        kit_name(&args)
                     ),
                 );
             } else if !help && !exit_coded(&args) && into(&["tail", "head"]) {

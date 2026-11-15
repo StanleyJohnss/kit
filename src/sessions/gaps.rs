@@ -1044,8 +1044,9 @@ struct Event<'a> {
     told: String,
     /// The next shell call of the same agent, and whether the hook denied it too.
     next: Option<(String, bool)>,
-    /// For a hint, the agent's later shell calls in the file, the next one first.
-    later: Vec<String>,
+    /// For a hint, the agent's later shell calls in the file, the next one first, and whether
+    /// the hook denied each.
+    later: Vec<(String, bool)>,
 }
 
 /// A shell call of a transcript: its place among the file's items, key, turn and command line.
@@ -1087,14 +1088,15 @@ fn events<'a>(sources: &[&'a Source], scope: &Scope, start: u64) -> Vec<Event<'a
                 .iter()
                 .filter(|next| next.at > *seen && (next.turn.is_empty() || next.turn != call.turn));
             let next = after.next();
+            let again = |next: &Call| {
+                let denied = told.get(&next.key).is_some_and(|(denied, ..)| *denied);
+                (next.text.clone(), denied)
+            };
             let later = match denied {
                 true => Vec::new(),
-                false => next.into_iter().chain(after).map(|call| call.text.clone()).collect(),
+                false => next.into_iter().chain(after).map(again).collect(),
             };
-            let next = next.map(|next| {
-                let again = told.get(&next.key).is_some_and(|(denied, ..)| *denied);
-                (next.text.clone(), again)
-            });
+            let next = next.map(again);
             found.push(Event {
                 key: call.key.clone(),
                 time: time.clone(),
@@ -1128,7 +1130,9 @@ fn events<'a>(sources: &[&'a Source], scope: &Scope, start: u64) -> Vec<Event<'a
 /// in each class it names, and of two rows of one class (`tea api`, `tea`) in the one whose
 /// commands the call holds. A kit form is a next call the hook did not
 /// deny that the row's kit command pattern or its `also` matches, for a pipe class one not
-/// piped into `tail`, `head` or `grep`.
+/// piped into `tail`, `head` or `grep`. After a hint of `piped-kit` or `kit-head`, whose
+/// pattern is any kit command, it is the hinted kit command (`hook::kit_commands`) without the
+/// pipe; a hint whose kit command the line does not show counts in neither column.
 fn by_class(events: &[Event], classifier: &Classifier) -> Vec<[u64; 6]> {
     let mut counts = vec![[0; 6]; CLASSES.len()];
     if events.is_empty() {
@@ -1153,10 +1157,26 @@ fn by_class(events: &[Event], classifier: &Classifier) -> Vec<[u64; 6]> {
             let pipe = matches!(id, id::PIPED_BUILD | id::PIPED_KIT | id::KIT_HEAD);
             if !event.denied {
                 count[3] += 1;
+                let hinted = matches!(id, id::PIPED_KIT | id::KIT_HEAD).then(|| {
+                    let found = hook::kit_commands(&event.command).into_iter();
+                    found
+                        .filter(|(name, piped)| *piped && !name.is_empty())
+                        .map(|(name, _)| name)
+                        .next()
+                });
+                if hinted == Some(None) {
+                    continue;
+                }
+                let heeds = |line: &str| match &hinted {
+                    Some(Some(name)) => {
+                        hook::kit_commands(line).iter().any(|(kit, piped)| kit == name && !piped)
+                    }
+                    _ => follows(&covers[at], pipe, line),
+                };
                 let mut later = event.later.iter();
-                if later.clone().any(|line| hook::falls_in(classifier, line, class)) {
+                if later.clone().any(|(line, _)| hook::falls_in(classifier, line, class)) {
                     count[5] += 1;
-                } else if later.any(|line| follows(&covers[at], pipe, line)) {
+                } else if later.any(|(line, denied)| !denied && heeds(line)) {
                     count[4] += 1;
                 }
                 continue;

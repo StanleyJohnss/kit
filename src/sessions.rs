@@ -1824,6 +1824,16 @@ fn show(ctx: &Ctx, args: ShowArgs) -> Result<()> {
             (start, start.saturating_add(tail).min(picked.len()))
         }
     };
+    // A hook item carries its call's entry number, so a page keeps a call and its hints
+    // together: `--from N` starts at the call, and the page must end past them all to advance.
+    let same = |at: usize| at > 0 && at < picked.len() && picked[at].n == picked[at - 1].n;
+    let (mut start, mut end) = (start, end);
+    while same(start) {
+        start -= 1;
+    }
+    while end > start && same(end) {
+        end += 1;
+    }
     let shown = &picked[start..end];
     let (earlier, later) = (start, picked.len() - end);
     if ctx.json {
@@ -1837,7 +1847,20 @@ fn show(ctx: &Ctx, args: ShowArgs) -> Result<()> {
         print_entry(entry, false);
     }
     if earlier > 0 {
-        println!("{earlier} earlier entries: --from {}", picked[start.saturating_sub(tail)].n);
+        // `--from` opens a page at a call's first item. Step past a call that `start - tail`
+        // cuts, so the earlier page reaches this one; when that lands on this page, step back
+        // to the call instead, whose page then ends here.
+        let mut back = start.saturating_sub(tail);
+        while same(back) {
+            back += 1;
+        }
+        if back == start {
+            back = start.saturating_sub(tail);
+            while same(back) {
+                back -= 1;
+            }
+        }
+        println!("{earlier} earlier entries: --from {}", picked[back].n);
     }
     if later > 0 {
         println!("{later} later entries: --from {}", picked[end].n);
