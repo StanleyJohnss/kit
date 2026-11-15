@@ -97,6 +97,11 @@ const WRITES: &str = r#"write_text\(|write_bytes\(|writeFileSync|fs\.(promises\.
 const STDIO: &str =
     r#"readFileSync\(\s*(0\b|['"]/dev/stdin)|writeFileSync\(\s*(1\b|['"]/dev/stdout)"#;
 
+/// What makes a script's edit more than one literal replacement: a search for where to cut, a
+/// slice, a loop (over replacements or files), a glob.
+const SPANS: &str = r"\.(index|rindex|find|rfind|indexOf|lastIndexOf|slice|substring|splice)\(|\[[^\[\]\n]*:[^\[\]\n]*\]|\b(for|while)\b|\.forEach\(|\.each\b|glob|os\.walk|readdirSync";
+const LITERALS: &str = r#"\b([A-Za-z_]\w*)\s*=\s*(?:(?:pathlib\.)?Path\(\s*)?(['"])([^'"\n]*)['"]"#;
+
 const VISUAL: &[&str] = &[
     "shot",
     "shots",
@@ -166,6 +171,7 @@ pub(crate) mod id {
     pub(crate) const DOCS_RANGE: &str = "docs-range";
     pub(crate) const TRANSCRIPTS: &str = "transcripts";
     pub(crate) const REWRITE: &str = "rewrite";
+    pub(crate) const REWRITE_MANY: &str = "rewrite-many";
     pub(crate) const PIPED_BUILD: &str = "piped-build";
     pub(crate) const PIPED_KIT: &str = "piped-kit";
     pub(crate) const KIT_HEAD: &str = "kit-head";
@@ -190,7 +196,7 @@ const ANY_KIT: &str = r"(^|/)kit( |$)";
 /// The #234 rows first, in its order, then the added classes, and last the classes only
 /// `kit hook` finds, which gaps does not count. Commands are counted, scripts as files (and the
 /// inline scripts of a call).
-const CLASSES: [Class; 24] = [
+const CLASSES: [Class; 25] = [
     class("tea api", "kit pr, issue", PR_ISSUE, Some("^tea api"), &[], None).id(id::TEA_API),
     class(
         "tea pulls|pr|issues|issue|comment",
@@ -289,6 +295,8 @@ const CLASSES: [Class; 24] = [
         .id(id::PIPED_BUILD),
     class("kit piped into tail, head, grep", "kit, no pipe", ANY_KIT, None, &[], None)
         .id(id::PIPED_KIT),
+    class("scripts making several edits", "kit replace --pairs", REPLACE, None, &[], None)
+        .id(id::REWRITE_MANY),
     class("other kit piped into head, tail", "kit, no pipe", ANY_KIT, None, &[], None)
         .id(id::KIT_HEAD),
 ];
@@ -396,6 +404,10 @@ struct Patterns {
     content: Vec<Regex>,
     writes: Regex,
     stdio: Regex,
+    /// What edits a file other than by one literal replacement: a search, a slice, a loop.
+    spans: Regex,
+    /// A name set to quoted text, or to a `Path` of it: `p = 'a.md'`.
+    literals: Regex,
     imports: [Regex; 4],
     /// The functions a shell script defines: `name() {`, `function name`.
     functions: Regex,
@@ -432,6 +444,8 @@ impl Patterns {
             content: CONTENT.iter().map(|pattern| compile(pattern)).collect(),
             writes: compile(WRITES),
             stdio: compile(STDIO),
+            spans: compile(SPANS),
+            literals: compile(LITERALS),
             imports: [
                 import(r"^\+?\s*(?:from|import)\s+([A-Za-z_][A-Za-z0-9_]*)"),
                 import(r#"(?:require\(\s*|\bfrom\s+|^\+?\s*import\s+)['"]([^'"]+)['"]"#),
@@ -509,8 +523,14 @@ impl Patterns {
         Some((text, found))
     }
 
-    /// Whether a script reads a file, replaces text in it and writes it to a file.
+    /// Whether a script reads a file, replaces text in it and writes it back.
     fn rewrites(&self, text: &str) -> bool {
+        self.rewrite(text).is_some()
+    }
+
+    /// How a script reads a file, replaces text in it and writes back a path it read; None for
+    /// any other script, one that writes only files it did not read among them.
+    fn rewrite(&self, text: &str) -> Option<Rewrite> {
         let text = &*self.stdio.replace_all(text, "");
         let has = |list: &[&str]| list.iter().any(|part| text.contains(part));
         // `sys.stdin.read()`, `sys.stdin.buffer.read()` and `open(0).read()` read no file.
@@ -519,8 +539,148 @@ impl Patterns {
             || text
                 .match_indices(".read()")
                 .any(|(at, _)| !stdin.iter().any(|s| text[..at].ends_with(s)));
-        reads && has(&REPLACES) && self.writes.is_match(text)
+        if !reads || !has(&REPLACES) || !self.writes.is_match(text) {
+            return None;
+        }
+        let (read, written) = self.paths(text);
+        // A write whose path the script names in a way kit cannot read counts as a write back.
+        let back = written.iter().any(|path| path.as_ref().is_none_or(|path| read.contains(path)));
+        if !back {
+            return None;
+        }
+        let calls = REPLACES.iter().map(|call| text.matches(call).count()).sum::<usize>();
+        let literal = text
+            .match_indices(".replace(")
+            .all(|(at, call)| !text[at + call.len()..].trim_start().starts_with('/'));
+        let files = written.iter().collect::<HashSet<_>>().len();
+        let regex = has(&["re.sub(", "re.subn(", ".gsub("]);
+        let one = calls == 1 && !regex && literal && files == 1 && !self.spans.is_match(text);
+        Some(if one { Rewrite::One } else { Rewrite::Many })
     }
+
+    /// The paths a script reads and the ones it writes, each as its quoted text, the text a
+    /// variable was set to, or the expression; None for a write whose path kit cannot find.
+    fn paths(&self, text: &str) -> (Vec<String>, Vec<Option<String>>) {
+        let mut names = HashMap::new();
+        for found in self.literals.captures_iter(text) {
+            names.entry(found[1].to_owned()).or_insert_with(|| found[3].to_owned());
+        }
+        let path = |arg: Option<&str>| {
+            let arg = arg?.trim();
+            let arg = arg.strip_prefix("pathlib.").unwrap_or(arg);
+            let arg = match arg.strip_prefix("Path(") {
+                Some(rest) => first_arg(rest)?.trim(),
+                None => arg,
+            };
+            let quoted = arg.len() >= 2
+                && (arg.starts_with('\'') || arg.starts_with('"'))
+                && arg.ends_with(&arg[..1]);
+            let path = match names.get(arg) {
+                _ if quoted => &arg[1..arg.len() - 1],
+                Some(value) => value.as_str(),
+                None => arg,
+            };
+            (!path.is_empty()).then(|| path.to_owned())
+        };
+        let mut written = Vec::new();
+        // Where each write by `open(` starts, so the reads skip it.
+        let mut opens = Vec::new();
+        for found in self.writes.find_iter(text) {
+            let call = found.as_str();
+            let (start, end) = (found.start(), found.end());
+            let target = if call.starts_with("write_") {
+                path(receiver(&text[..start]))
+            } else if call.starts_with(".open(") {
+                opens.push(start);
+                path(receiver(&text[..start + 1]))
+            } else if call.starts_with("open(") {
+                opens.push(start);
+                // Perl's `open(FH, '>', PATH)` names the handle first.
+                if call.ends_with('>') { None } else { path(first_arg(&text[start + 5..])) }
+            } else {
+                let rest = &text[end..];
+                let rest = rest.trim_start().strip_prefix('(').unwrap_or(rest);
+                path(first_arg(rest))
+            };
+            // `open(P, 'r+')` reads the file it writes.
+            if call.contains("r+") {
+                opens.retain(|at| *at != start);
+            }
+            written.push(target);
+        }
+        let mut read = Vec::new();
+        for (at, call) in text.match_indices("open(") {
+            let plain =
+                !text[..at].ends_with(|c: char| c.is_alphanumeric() || c == '_' || c == '.');
+            if plain && !opens.contains(&at) {
+                read.extend(path(first_arg(&text[at + call.len()..])));
+            }
+        }
+        for (at, _) in text.match_indices(".open(") {
+            if !opens.contains(&at) {
+                read.extend(path(receiver(&text[..at + 1])));
+            }
+        }
+        for call in ["readFileSync(", "File.read(", "fs.readFile("] {
+            for (at, _) in text.match_indices(call) {
+                read.extend(path(first_arg(&text[at + call.len()..])));
+            }
+        }
+        for (at, _) in text.match_indices(".read_text(") {
+            read.extend(path(receiver(&text[..at + 1])));
+        }
+        (read, written)
+    }
+}
+
+/// What kind of edit a script that writes back a file makes: one literal replacement in one
+/// file, which `kit replace --old --new` does as it is, or more.
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum Rewrite {
+    One,
+    Many,
+}
+
+/// The first argument of a call whose text after the opening parenthesis is `rest`: up to the
+/// first comma or closing parenthesis outside brackets and quotes.
+fn first_arg(rest: &str) -> Option<&str> {
+    let (mut depth, mut quote) = (0usize, None);
+    for (at, c) in rest.char_indices() {
+        match (quote, c) {
+            (Some(q), c) if c == q => quote = None,
+            (Some(_), _) => {}
+            (None, '\'' | '"' | '`') => quote = Some(c),
+            (None, '(' | '[' | '{') => depth += 1,
+            (None, ',' | ')') if depth == 0 => return Some(&rest[..at]),
+            (None, ')' | ']' | '}') => depth = depth.checked_sub(1)?,
+            _ => {}
+        }
+    }
+    None
+}
+
+/// The object a method is called on, from the text before the method's `.`: a name
+/// (`p`, `self.path`) or a call (`Path('a')`).
+fn receiver(before: &str) -> Option<&str> {
+    let before = before.strip_suffix('.')?;
+    let mut start = before.len();
+    if before.ends_with(')') {
+        let mut depth = 0;
+        for (at, c) in before.char_indices().rev() {
+            match c {
+                ')' => depth += 1,
+                '(' => depth -= 1,
+                _ => {}
+            }
+            if depth == 0 {
+                start = at;
+                break;
+            }
+        }
+    }
+    let name = before[..start].trim_end_matches(|c: char| c.is_alphanumeric() || "_.".contains(c));
+    let found = &before[name.len()..];
+    (!found.is_empty()).then_some(found)
 }
 
 /// The classifier `kit hook` shares with `gaps`, so both name the same manual work alike.
@@ -538,10 +698,10 @@ impl Classifier {
         owners.map(|class| CLASSES[*class].id).filter(|id| !id.is_empty()).collect()
     }
 
-    /// Whether the command's inline script (see `inline`; `fed` is the heredoc that feeds it)
-    /// reads a file, replaces text in it and writes it back.
-    pub(crate) fn rewrites(&self, command: &shell::Simple, fed: Option<&str>) -> bool {
-        inline(command, fed).is_some_and(|script| self.0.rewrites(&script))
+    /// How the command's inline script (see `inline`; `fed` is the heredoc that feeds it)
+    /// reads a file, replaces text in it and writes it back; None when it does not.
+    pub(crate) fn rewrite(&self, command: &shell::Simple, fed: Option<&str>) -> Option<Rewrite> {
+        inline(command, fed).and_then(|script| self.0.rewrite(&script))
     }
 }
 
@@ -742,8 +902,8 @@ struct Row {
     /// What `kit hook` does with the class under the current project's `[hook]`; None for a
     /// class it does not use.
     hook: Option<Mode>,
-    /// The hook's events in the window: its denials, the calls of the kit form and the repeats
-    /// of the denied command right after one, and the hints it gave.
+    /// The hook's events in the window: its denials, the calls of the kit form and the calls of
+    /// the denied class right after one, and the hints it gave.
     denials: u64,
     kit_after: u64,
     repeats: u64,
@@ -834,9 +994,10 @@ fn events<'a>(sources: &[&'a Source], scope: &Scope, start: u64) -> Vec<Event<'a
     kept.into_values().collect()
 }
 
-/// The hook's events by class of `CLASSES`: denials, kit forms after one, repeats after one, and
-/// hints. An event counts in each class it names, and of two rows of one class (`tea api`,
-/// `tea`) in the one whose commands the call holds. A kit form is a next call the hook did not
+/// The hook's events by class of `CLASSES`: denials, kit forms after one, repeats after one (a
+/// next call the hook did not deny that falls in the denied class), and hints. An event counts
+/// in each class it names, and of two rows of one class (`tea api`, `tea`) in the one whose
+/// commands the call holds. A kit form is a next call the hook did not
 /// deny that the row's kit command pattern or its `also` matches, for a pipe class one not
 /// piped into `tail`, `head` or `grep`.
 fn by_class(events: &[Event], classifier: &Classifier) -> Vec<[u64; 4]> {
@@ -867,7 +1028,7 @@ fn by_class(events: &[Event], classifier: &Classifier) -> Vec<[u64; 4]> {
             count[0] += 1;
             let pipe = matches!(id, id::PIPED_BUILD | id::PIPED_KIT | id::KIT_HEAD);
             match &event.next {
-                Some((next, false)) if next.trim() == event.command.trim() => count[2] += 1,
+                Some((next, false)) if hook::falls_in(classifier, next, class) => count[2] += 1,
                 Some((next, false)) if follows(&covers[at], pipe, next) => count[1] += 1,
                 _ => {}
             }
