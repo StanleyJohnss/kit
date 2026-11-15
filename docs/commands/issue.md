@@ -188,8 +188,8 @@ kit: similar open issues in owner/toolkit: 1; comment on one with --to N, or fil
   the hook's denial that named the class's kit form`, `a command of the class [docs-range]
   came again after the hook's hint that named the class's kit form`, `kit hook failed on a
   command and let it run (KIND)`), the sentence `The command is shown by its skeleton: …`,
-  with a sentence that it is cut at `…` when it was, and a `text` block with `$ ` and the skeleton of
-  the agent's command line. The kit form is not in the entry, so the issue does not hold it.
+  which names what it holds, with a sentence that it is cut at `…` when it was, and a `text`
+  block with `$ ` and the skeleton of the agent's command line. The kit form is not in the entry, so the issue does not hold it.
   kit prints `appended: the hook event EVENT at TIME on SKELETON`, one line, since the skeleton
   has none, and `appended.last` adds `hook`, the event (`ran`, `again` or `error`), with
   `exit` 0 and the failure's kind, if any, as `stderr`.
@@ -215,15 +215,14 @@ kit: similar open issues in owner/toolkit: 1; comment on one with --to N, or fil
   root and slug, the event, the class ids, the `skeleton` of the command line and, for the
   hook's own failure, its kind (`panic`, `state cannot be opened`, `state cannot be written`)
   and a panic's `at`, its `FILE:LINE` in kit's source. It never holds the command's text, the
-  kit form the hook named or a panic's message. The skeleton is an allowlist of the first
-  line, defined in [hook.md](hook.md): the operators between commands, redirection operators
-  without their targets, the loop and `if` keywords, assignment names as `NAME=…`, a
-  program's basename when it is a lowercase name, the subcommand of `git`, `cargo`, `kit` and
-  the other programs listed there, option names (`--name`, `--name=…`, `-x`, `-x…`), `-` and
-  `--`; every other word becomes `…`, one per run, a first line with an open quote or
-  substitution is `…`, later lines are ` … (+N lines)`, and the whole is cut to 300
-  characters. What it can still show: program names, subcommands, option names, variable
-  names, a word's first character after `-`, and with the entry the project's name and path.
+  kit form the hook named or a panic's message. The skeleton, defined in [hook.md](hook.md), is
+  made only of the words of a closed vocabulary compiled into kit and of kit's own command
+  names: of the first line, the operators between commands, redirection operators without a
+  file descriptor or target, the loop and `if` keywords, a program's name when it is one of
+  the listed public tools, the subcommand of `git`, `cargo`, `kit` and the other programs
+  listed there, `…` for each run of anything else (assignments, options, arguments, quoted
+  text), ` … (+N lines)` for later lines, within 300 characters. No character of the command
+  reaches it, so what the issue needs of the command goes into `--body`.
   An entry of an older format, which has no `skeleton`, does not parse and `--last` never
   shows it. It keeps the newest 50 events within 64 KiB, dropping the oldest as the journal
   does, under the same lock, which the hook waits for at most 200 ms; a hook journal kit

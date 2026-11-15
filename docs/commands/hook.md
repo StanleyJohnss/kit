@@ -38,37 +38,36 @@ registers it; kit changes no settings file.
   [issue.md](issue.md)) and adds one line of `additionalContext` with no decision, the call
   running, that ends in `kit [--project ROOT] issue file --repo toolkit --last ID --title "…"
   --body "…"`, built as after a failed kit call (`--project` when `cwd` is not in the entry's
-  project). A command outside any project gets neither. The entry holds the project's name and
-  root, the time, the event, the class ids, and of the command only its skeleton, an
-  allowlist built from its first line:
-  - the line is split into simple commands with the parser of `kit sessions` (`src/shell.rs`);
-    a first line that leaves a quote, a backtick or a `$(`/`<(` parenthesis open is `…`;
-  - kept as they are: the operators `|`, `|&`, `||`, `&&`, `;` and `&`, the keywords `until`,
-    `while`, `for`, `do`, `done`, `if`, `then`, `else`, `fi` and `!` where a command starts,
-    and a redirection's operator (`>`, `>>`, `<`, `2>&1`, `<<`, `<<<`), never its file,
-    heredoc delimiter or here-string; parentheses and comments are left out;
-  - of each simple command: its leading assignments as `NAME=…`, the name only, when it is
-    `[A-Za-z_][A-Za-z0-9_]*`; its program's basename when that is `[a-z][a-z0-9._+-]{0,30}`,
-    else `…`; for `git`, `cargo`, `npm`, `pnpm`, `yarn`, `uv`, `kit`, `docker`, `kubectl`,
-    `tea`, `gh`, `brew`, `make` and `systemctl` the next word when it is `[a-z][a-z-]{0,20}`,
-    the subcommand, and for `kit` the word after that by the same rule (`kit pr show`); any
-    lowercase word in that place counts, so `cargo fakemark` is kept as it is, while
-    `cargo FAKE1` is `cargo …`; after `for`, nothing more;
-  - option names: `--name` and `--name=VALUE` as `--name` and `--name=…` when the name is
-    `[a-z][a-z0-9-]{0,30}`; a word with one leading `-` as `-` and its first character when
-    that is a letter or digit, with `…` for the rest (`-la` is `-l…`, `-pSECRET` is `-p…`,
-    `-5` stays); a lone `-` and `--`;
-  - every other word (arguments, option values, paths, URLs, substitutions, quoted text) is
-    dropped, each run of dropped words as one `…`; later lines add ` … (+N lines)`; the whole
-    is cut to 300 characters, the count of lines kept.
+  project). A command outside any project gets neither. The entry holds the project's name,
+  root and slug, the time, the event, the class ids, for the hook's own failure its kind and a
+  panic's place in kit's source, and of the command only its skeleton, made of the words of a
+  closed vocabulary compiled into kit (`src/journal/vocabulary.rs`) and of kit's own command
+  names, so no character of the command reaches the entry. Of its first line the skeleton
+  shows:
+  - the operators `|`, `|&`, `||`, `&&`, `;` and `&`; `;;`, `;&` and `;;&` show as `;`;
+  - a redirection as its bare operator, `>`, `>>`, `<`, `<<`, `<<<`, `>&`, `<&` or `&>`, with no
+    file descriptor and its target as `…` (`2>&1` is `>& …`, `&>>` is `&>`, `<<-` is `<<`);
+  - where a command starts, the keywords `until`, `while`, `for`, `do`, `done`, `if`, `then`,
+    `else`, `fi` and `!`;
+  - a program, when the basename of the word in its place is one of about 220 public tool
+    names: shells and their builtins, coreutils, text tools, git, build and package tools,
+    language runtimes and test runners, docker and kubectl, network tools, databases, media
+    tools, `kit`, `tea`, `gh`, `claude` and `codex`; after `sudo`, `env`, `time`, `timeout`,
+    `nohup`, `nice`, `exec`, `command` and `xargs`, past their options and values, the program
+    they run;
+  - for `git`, `cargo`, `npm`, `pnpm`, `yarn`, `uv`, `docker`, `kubectl`, `tea`, `gh`, `brew`,
+    `make` and `systemctl`, the next word when it is one of that program's listed subcommands;
+    for `kit`, its command and subcommand names from its own command tree (`kit pr show`);
+  - `…` for each run of anything else: assignments, options, arguments, unknown programs,
+    quoted text, substitutions, a `case … esac` or `[[ … ]]` whole, everything after `for` up
+    to the next operator. Parentheses, braces and comments are left out.
 
-  `sleep 30; curl -u user:PASS https://h/ | tail -1` is kept as `sleep …; curl -u … | tail -1`,
-  and `FOO_TOKEN=X kit run -- pnpm test | tail -3` as `FOO_TOKEN=… kit run -- … | tail -3`.
-  The skeleton still shows program names, subcommands, option names, variable names, a
-  word's first letter after `-`, and the entry the project's name and path: a secret written
-  as one of those (a lowercase word after `cargo`, a variable named like a token) is kept. The
-  kit form the hook named is not stored; `--last` gives the class ids with a fixed sentence
-  for the event. The line printed to the agent is not stored and holds the kit form the hint
+  Later lines add ` … (+N lines)`, and the whole stays within 300 characters, cut between
+  words. `sleep 30; curl -s URL | jq .x` is kept as `sleep … ; curl … | jq …`, and
+  `cargo test 2>&1 | tail -5` as `cargo test >& … | tail …`. A misread of the line can at worst
+  put a vocabulary word in the wrong place. The agent says in `--body` what the command did and
+  why the kit form did not fit. The kit form the hook named is not stored; `--last` gives the
+  class ids with a fixed sentence for the event. The line printed to the agent is not stored and holds the kit form the hint
   gave and the command that files the entry. When the entry cannot be written (the journal's
   lock stays taken for 200 ms, or the file cannot be written) nothing is printed and no mark
   is kept, so a later command of the class tries again. The lines:
