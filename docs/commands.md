@@ -83,9 +83,10 @@ transcript study AGENTS.md describes.
   the command typed (`kit steps` points to `kit skill steps`), or `kit: see kit skill` when
   kit knows no such command. An error that says there is no project here, or about
   `--project` or a `kit.toml` that cannot be read or does not parse, has no pointer; an error
-  about a setting or about stages keeps it. An unknown subcommand or argument, a panic and an
-  error that exits 1 and is no check's findings end with one more line, the command that files
-  the call with `kit issue file --repo toolkit --last ID` ([issue.md](commands/issue.md)).
+  about a setting or about stages keeps it. An unknown subcommand or argument clap suggests no
+  similar name for, a panic and an error that can only be kit's own end with one more line, the
+  command that files the call with `kit issue file --repo toolkit --last ID`
+  ([issue.md](commands/issue.md)).
   When the reader of stdout goes away (`kit … | head`), kit ends quietly by SIGPIPE, as `grep`
   does: status 141 in the shell.
 - `kit.toml` is TOML. A file that does not parse or has an unknown key stops every command with

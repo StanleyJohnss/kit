@@ -184,15 +184,17 @@ kit: similar open issues in owner/toolkit: 1; comment on one with --to N, or fil
   filing it, with the ID of its journal entry, so the agent files it in one call at the
   failure; kit sends nothing by itself. After an unknown subcommand or argument it follows the
   `kit: see kit skill CMD` pointer: `kit: if kit lacks what you needed, file it: kit issue file
-  --repo toolkit --last ID --title "…" --body "…"`. After a panic: `kit: this is a bug in kit;
-  file it: …`. After an error that exits 1: `kit: if this is kit's own fault, not the
-  network, a conflict, a missing file or a timeout, file it: …`. A check's findings
-  (`output::found`: `kit test`'s failed stages, `site check`, `probe`, `docs check`, `img diff`,
-  `json --keys-diff`, `render --max-kb`, `task sync --check`, failed `check` steps), exits 0,
-  2 from kit's own code and 3, an exit code a run passes on (`kit wait --run`, `code find`
-  with no match), an interrupted call and a call the journal leaves out or fails to write get
-  no line. The line goes straight to stderr, so the entry and its ID do not hold it, and it
-  changes neither stdout nor the exit code.
+  --repo toolkit --last ID --title "…" --body "…"`. After a panic, and after an error that can
+  only be kit's own, such as a `kit test` stage's thread that panicked or a PR Gitea accepted
+  to merge but did not merge: `kit: this is a bug in kit; file it: …`. When the current
+  directory is in another project than the call's, or in none, the command starts with
+  `kit --project ROOT`, the call's project root. No line follows an unknown name clap
+  suggests a similar one for (`tip: a similar argument exists`), which is likelier a typo;
+  any other error, which is likelier the agent's or the environment's (a program `kit run`
+  ran, a page that did not answer, a remote exit code, a text `replace` did not find); a
+  check's findings; exits 0, 2 from kit's own code and 3; an interrupted call; and a call the
+  journal leaves out or fails to write. The line goes to the call's stderr, so the entry and
+  its ID do not hold it, and it changes neither stdout nor the exit code.
 - The calls come from kit's journal, `<state>/journal.jsonl` (mode 0600), which keeps only
   failed calls: a call that exits 0 neither reads nor writes it, and the failures of one
   project survive the successes of every other on the machine. One JSON line per failure
@@ -222,7 +224,8 @@ kit: similar open issues in owner/toolkit: 1; comment on one with --to N, or fil
   kit drops the oldest down to three quarters of that, under the flock `<state>/journal.lock`;
   a kit that cannot take it in 2 s, or cannot lock the file at all, leaves its entry out. A journal that is not valid UTF-8,
   such as one a kit killed mid-write left, is read with the bad bytes replaced, so it stays
-  bounded. `kit issue file` itself, the hidden browser keeper, a call kit cannot place in a
+  bounded. `kit issue file` itself, `kit hook`, the hidden browser keeper, `kit dev keep`, a
+  call kit cannot place in a
   project (outside any, or with a kit.toml it cannot read), which `--last` could never show,
   and calls that clap refuses (`--help`, `--version`, a missing or bad value) stay out. A call
   clap refuses for an unknown subcommand or argument (the agent guessed a name kit does not
