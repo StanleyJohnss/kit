@@ -38,27 +38,54 @@ registers it; kit changes no settings file.
   [issue.md](issue.md)) and adds one line of `additionalContext` with no decision, the call
   running, that ends in `kit [--project ROOT] issue file --repo toolkit --last ID --title "…"
   --body "…"`, built as after a failed kit call (`--project` when `cwd` is not in the entry's
-  project). A command outside any project gets neither. The entry never holds the command's
-  text, only its shape: the first line, its quoted strings as `'…'`, secrets masked, cut to
-  300 characters ([issue.md](issue.md) lists what it masks). The kit forms of `sleep`, `tea`,
-  `piped-build` and `piped-kit`, which copy the command's words, are kept by the same shape;
-  the others, fixed text or paths and line numbers (`docs-range`, `rev-range`), as the hook
-  built them. The line holds no command text either, only the kit form the hint gave, the
-  error's shape and the command that files it. When the entry cannot be written (the
-  journal's lock stays taken for 200 ms, or the file cannot be written) nothing is printed and
-  no mark is kept, so a later command of the class tries again. The lines:
+  project). A command outside any project gets neither. The entry holds the project's name and
+  root, the time, the event, the class ids, and of the command only its skeleton, an
+  allowlist built from its first line:
+  - the line is split into simple commands with the parser of `kit sessions` (`src/shell.rs`);
+    a first line that leaves a quote, a backtick or a `$(`/`<(` parenthesis open is `…`;
+  - kept as they are: the operators `|`, `|&`, `||`, `&&`, `;` and `&`, the keywords `until`,
+    `while`, `for`, `do`, `done`, `if`, `then`, `else`, `fi` and `!` where a command starts,
+    and a redirection's operator (`>`, `>>`, `<`, `2>&1`, `<<`, `<<<`), never its file,
+    heredoc delimiter or here-string; parentheses and comments are left out;
+  - of each simple command: its leading assignments as `NAME=…`, the name only, when it is
+    `[A-Za-z_][A-Za-z0-9_]*`; its program's basename when that is `[a-z][a-z0-9._+-]{0,30}`,
+    else `…`; for `git`, `cargo`, `npm`, `pnpm`, `yarn`, `uv`, `kit`, `docker`, `kubectl`,
+    `tea`, `gh`, `brew`, `make` and `systemctl` the next word when it is `[a-z][a-z-]{0,20}`,
+    the subcommand, and for `kit` the word after that by the same rule (`kit pr show`); any
+    lowercase word in that place counts, so `cargo fakemark` is kept as it is, while
+    `cargo FAKE1` is `cargo …`; after `for`, nothing more;
+  - option names: `--name` and `--name=VALUE` as `--name` and `--name=…` when the name is
+    `[a-z][a-z0-9-]{0,30}`; a word with one leading `-` as `-` and its first character when
+    that is a letter or digit, with `…` for the rest (`-la` is `-l…`, `-pSECRET` is `-p…`,
+    `-5` stays); a lone `-` and `--`;
+  - every other word (arguments, option values, paths, URLs, substitutions, quoted text) is
+    dropped, each run of dropped words as one `…`; later lines add ` … (+N lines)`; the whole
+    is cut to 300 characters, the count of lines kept.
+
+  `sleep 30; curl -u user:PASS https://h/ | tail -1` is kept as `sleep …; curl -u … | tail -1`,
+  and `FOO_TOKEN=X kit run -- pnpm test | tail -3` as `FOO_TOKEN=… kit run -- … | tail -3`.
+  The skeleton still shows program names, subcommands, option names, variable names, a
+  word's first letter after `-`, and the entry the project's name and path: a secret written
+  as one of those (a lowercase word after `cargo`, a variable named like a token) is kept. The
+  kit form the hook named is not stored; `--last` gives the class ids with a fixed sentence
+  for the event. The line printed to the agent is not stored and holds the kit form the hint
+  gave and the command that files the entry. When the entry cannot be written (the journal's
+  lock stays taken for 200 ms, or the file cannot be written) nothing is printed and no mark
+  is kept, so a later command of the class tries again. The lines:
   - the first command of a denied class inside its window, once per denial: `kit hook [sleep
     ran]: this command ran as it is. If the kit form could not do it, file what it lacked: …`;
   - the next command of a hinted class, once per class and agent, and never again: `kit hook
     [docs-range again]: KIT FORM If it does not fit here, file why: …`, the form as the hint
     gave it for this command;
-  - the hook's own failure after it read a Bash command (a panic, as in a classifier that
-    failed, a state directory it cannot create, or a denial it cannot record), once per agent,
-    when its state can record that it said so: `kit hook [error]: kit hook failed on this
-    command and let it run (ERROR). File it: …`, ERROR the shape of the error's first line, cut
-    to 200 characters, since a panic's message may quote the command; without that state the
-    entry is written and nothing printed. When the hook journal's newest entry is the same
-    failure in the same project, no entry is added and the line names that entry's ID.
+  - the hook's own failure after it read a Bash command, once per agent, when its state can
+    record that it said so: `kit hook [error]: kit hook failed on this command and let it run
+    (KIND). File it: …`. KIND comes from a closed set: `panic at FILE:LINE` (as in a
+    classifier that failed; the panic's place in kit's source, a dependency's path from its
+    crate's folder on), `state cannot be opened` (a state directory it cannot create) and
+    `state cannot be written` (a denial it cannot record). The entry stores the same kind and
+    place, never a panic's message, which may quote the command. Without that state the entry
+    is written and nothing printed. When the hook journal's newest entry is the same failure
+    in the same project, no entry is added and the line names that entry's ID.
   A command in no class reads no state and no journal; an event appends one line to each.
 - **Repeats.** For 120 seconds after a denial for a class, the agent's commands that fall in
   that class run, whatever their text (the denied command, or one with another part changed),
@@ -189,7 +216,7 @@ before the result: `{"type": "hook_success", "hookName": "PreToolUse:Bash", "too
 `kit sessions gaps` counts both ([sessions-counts.md](sessions-counts.md)), with what the
 agent did next: after a denial its next call (`to-kit`, `repeat`), after a hint its later calls
 (`heeded`, `ignored`). `kit sessions grep` and `show` print them with `--in hooks`
-([sessions.md](sessions.md)). The transcript
+([sessions.md](sessions.md)), and the `ran`, `again` and `error` lines below with them. The transcript
 reader skips attachment lines unless a reader asks for them (`transcripts::scan_hooks`,
 `each_hooked`, `--in hooks`, as the `Role::Hook` item that `show` numbers as its call, so entry
 numbers stay), and a
@@ -199,7 +226,8 @@ run it anyway.` or `The next command of the same class runs as it is.` still cou
 event counts in each class its brackets name. A line whose brackets hold one of the words
 `ran`, `again` or `error`, reserved for the lines that hand over `kit issue file`, is no event:
 it counts in no column, and the call it came with still counts as the call after a denial (a
-`ran` line's call is a repeat). The first
+`ran` line's call is a repeat) or after a hint (an `again` line is no second hint, and its call
+is the one `ignored` counts, once). The first
 format, `kit hook: …` with no
 brackets, counts in the classes the current classifier finds in the command with the event's
 default mode (`deny` for a denial, `hint` for a hint).

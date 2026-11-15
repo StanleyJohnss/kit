@@ -60,8 +60,10 @@ prints the transcript entries that hold PATTERN, newest first:
 - `--in` limits the search to `prompts` (what the user or the launching agent typed),
   `replies` (the agent's text), `commands` (a shell call's command, or the text arguments of
   another tool, such as Write's path and content), `output` (what a call returned) and `hooks`
-  (what `kit hook` told the agent: a hint, numbered as the call it answered, and a denial, the
-  call's output, which then prints as `hook` rather than `output`; only when named, so the
+  (what `kit hook` told the agent: a hint, numbered as the call it answered, a line that
+  hands over `kit issue file` (`kit hook [sleep ran]: …`, `[CLASS again]`, `[error]`) the
+  same way, and a denial, the call's output, which then prints as `hook` rather than
+  `output`; only when named, so the
   default parts are the other four; [hook.md](hook.md#in-the-transcript)). A Codex
   `exec` call, JavaScript that runs shell commands, is searched as its commands, unescaped and
   one per line, when each `cmd` is a lone string literal. A `cmd` built another way
@@ -122,7 +124,8 @@ its own:
   50 entries print, `--tail N` sets how many. `--from` starts at an entry's number or at a UTC
   time as `grep` prints it (`2026-10-29 11:37`, with a space or `T`, to the hour, minute or
   second) and prints `--tail` entries from there. `--in` keeps only some parts, numbered as
-  before; `hooks` adds each hint after its call under the call's number, and prints a denial,
+  before; `hooks` adds each hint and each `ran`, `again` or `error` line after its call under
+  the call's number, and prints a denial,
   its output entry, as `hook`, so `--in hooks,commands` shows what each agent ran after the
   hook told it something; a page that would end between a call and its hints takes them too.
   The last lines count the entries left out before and after, with the `--from` that

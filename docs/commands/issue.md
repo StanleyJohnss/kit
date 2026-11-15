@@ -183,14 +183,16 @@ kit: similar open issues in owner/toolkit: 1; comment on one with --to N, or fil
   lines)`, and `--json` adds `appended.last` (`id`, `command`, `exit`, `time`, `root`,
   `stderr`). Outside a project, or with no failed call or hook event recorded, `--last` exits
   2.
-- A hook event's text is a line with the project, the local time and the event (`a command of
-  the denied class [sleep] ran as it was`, `a command of the hinted class [docs-range] came
-  again`, `kit hook failed (ERROR)`) and the sentence `The command is shown by its shape: …`,
-  a `text` block with `$ ` and the shape of the agent's command line, and `The kit form the
-  hook named: …`; a form cut at 2000 characters is said to be shortened at `…`. kit prints
-  `appended: the hook event EVENT at TIME on SHAPE`, one line, since the shape has none, and
-  `appended.last` adds `hook`, the event (`ran`, `again` or `error`), with `exit` 0 and the
-  error's shape, if any, as `stderr`.
+- A hook event's text is a line with the project, the local time, the class ids and one fixed
+  sentence for the event (`a command of the class [sleep] ran as it was within 2 minutes of
+  the hook's denial that named the class's kit form`, `a command of the class [docs-range]
+  came again after the hook's hint that named the class's kit form`, `kit hook failed on a
+  command and let it run (KIND)`), the sentence `The command is shown by its skeleton: …`,
+  with a sentence that it is cut at `…` when it was, and a `text` block with `$ ` and the skeleton of
+  the agent's command line. The kit form is not in the entry, so the issue does not hold it.
+  kit prints `appended: the hook event EVENT at TIME on SKELETON`, one line, since the skeleton
+  has none, and `appended.last` adds `hook`, the event (`ran`, `again` or `error`), with
+  `exit` 0 and the failure's kind, if any, as `stderr`.
 - A failed call that may be kit's own gap or bug ends with a line that gives the command
   filing it, with the ID of its journal entry, so the agent files it in one call at the
   failure; kit sends nothing by itself. After an unknown subcommand or argument it follows the
@@ -209,37 +211,24 @@ kit: similar open issues in owner/toolkit: 1; comment on one with --to N, or fil
   same command, with `--project ROOT` when the agent's `cwd` is not in the entry's project,
   for its own events ([hook.md](hook.md)).
 - The hook's events go to `<state>/hook-journal.jsonl` (mode 0600), a file of their own, so
-  they never push failed calls out: one JSON line per event with the time, the project, the
-  event, the classes, the kit form (cut to 2000 characters; [hook.md](hook.md) says which
-  forms are kept by their shape) and the shape of the command line, never its text. The shape
-  is built in this order:
-  1. the first line only, and ` … (+N lines)` when there are more, so heredoc bodies and
-     everything after the first line break never reach the file;
-  2. every quoted string, single or double, as `'…'`, whatever its length, so one-line
-     `-c` and `-e` scripts, JSON bodies and header values go; a backslash escapes a quote
-     outside quotes, in double quotes and in `$'…'`, and an unclosed quote runs to the end;
-  3. what the list below masks, and in the line also: the next word after an option, and the
-     value of `NAME=value`, `NAME: value` or `NAME = value`, whose name holds `token`,
-     `secret`, `pass`, `pwd`, `api_key`, `access_key`, `auth`, `credential`, `private_key`
-     or `private-key`, or `pw` as a whole word between separators (`--pass X`, `--pw X`,
-     `DB_PW=X`, `PASS=X`); the word after a name that joins one of those to another word with
-     `_`, `.` or `-` (`aws configure set aws_secret_access_key X`); a `-H` or `--header`
-     value, also glued (`-HAuthorization:X`); curl's `-u` and `--user` value, glued or
-     spaced; the `-p` value of `mysql`, `mysqldump`, `mysqladmin`, `mariadb`, `mariadb-dump`,
-     `psql`, `pg_dump` and `sshpass`, glued or spaced; what `echo` or `printf` pipes into a
-     `--password-stdin`; a here-string's word (`<<< X`); and tokens by their shape wherever
-     they stand: a JWT (three base64url parts starting `eyJ`), `ghp_`, `gho_`, `ghs_`,
-     `ghu_`, `ghr_` and `github_pat_` tokens, `sk-` keys of 20 characters or more, `xoxa-`,
-     `xoxb-`, `xoxp-`, `xoxr-` and `xoxs-` tokens, `AKIA` and 16 capitals or digits, and any
-     word of 32 or more hex or base64url characters (a commit SHA or a long test name too);
-  4. cut to 300 characters, the count of lines included.
-
-  Over-masking is the price of a shape that leaks nothing. An error, such as a panic's
-  message, is kept by steps 2 to 4 on its first line, cut to 200 characters. `--last` shapes
-  the line and the error again and masks the form again as it renders them. It keeps the
-  newest 50 events within 64 KiB, dropping the oldest as the journal does, under the same
-  lock, which the hook waits for at most 200 ms; a hook journal kit cannot read (a directory
-  in its place, no permission) leaves `--last` the failed calls alone.
+  they never push failed calls out: one JSON line per event with the time, the project's name,
+  root and slug, the event, the class ids, the `skeleton` of the command line and, for the
+  hook's own failure, its kind (`panic`, `state cannot be opened`, `state cannot be written`)
+  and a panic's `at`, its `FILE:LINE` in kit's source. It never holds the command's text, the
+  kit form the hook named or a panic's message. The skeleton is an allowlist of the first
+  line, defined in [hook.md](hook.md): the operators between commands, redirection operators
+  without their targets, the loop and `if` keywords, assignment names as `NAME=…`, a
+  program's basename when it is a lowercase name, the subcommand of `git`, `cargo`, `kit` and
+  the other programs listed there, option names (`--name`, `--name=…`, `-x`, `-x…`), `-` and
+  `--`; every other word becomes `…`, one per run, a first line with an open quote or
+  substitution is `…`, later lines are ` … (+N lines)`, and the whole is cut to 300
+  characters. What it can still show: program names, subcommands, option names, variable
+  names, a word's first character after `-`, and with the entry the project's name and path.
+  An entry of an older format, which has no `skeleton`, does not parse and `--last` never
+  shows it. It keeps the newest 50 events within 64 KiB, dropping the oldest as the journal
+  does, under the same lock, which the hook waits for at most 200 ms; a hook journal kit
+  cannot read (a directory in its place, no permission) leaves `--last` the failed calls
+  alone.
 - The calls come from kit's journal, `<state>/journal.jsonl` (mode 0600), which keeps only
   failed calls: a call that exits 0 neither reads nor writes it, and the failures of one
   project survive the successes of every other on the machine. One JSON line per failure
