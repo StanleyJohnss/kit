@@ -1181,16 +1181,23 @@ mod tests {
     }
 
     #[test]
-    fn a_write_to_a_path_kit_cannot_resolve_is_a_write_back() {
+    fn a_write_back_is_denied_only_where_proven() {
+        // The written path resolves to a read one or is written as the same expression.
         for script in [
             "import io; s = io.open('a.md', encoding='utf-8').read(); io.open('a.md', 'w').write(s.replace('x', 'y'))",
             "import codecs; s = codecs.open('a.md','r','utf-8').read(); codecs.open('a.md','w','utf-8').write(s.replace('x','y'))",
             "import sys; from pathlib import Path; src = Path(sys.argv[1]); s = src.read_text(); Path(sys.argv[1]).write_text(s.replace('x','y'))",
             "p = 'a.md'; s = open(p).read(); q = p; open(q,'w').write(s.replace('x','y'))",
+        ] {
+            assert_eq!(mode(&python(script)), Some(("rewrite", Mode::Deny)), "{script}");
+        }
+        // A write through a path kit cannot resolve that matches no read may be a write back.
+        for script in [
+            "import sys; t = open('tpl.html').read(); open(sys.argv[2],'w').write(t.replace('{{title}}', 'Home'))",
+            "import os; t = open('tpl.html').read(); open(os.path.join('out','index.html'),'w').write(t.replace('{{title}}', 'Home'))",
             "import os; p = 'a.md'; s = open(p).read(); open(p + '.tmp','w').write(s.replace('x','y')); os.replace(p + '.tmp', p)",
         ] {
-            let found = mode(&python(script)).map(|found| found.0);
-            assert!(matches!(found, Some("rewrite" | "rewrite-many")), "{script}: {found:?}");
+            assert_eq!(mode(&python(script)), Some(("rewrite-many", Mode::Hint)), "{script}");
         }
     }
 
@@ -1199,9 +1206,15 @@ mod tests {
         for script in [
             "p='a.md';s=open(p).read();open(p,'w').write(s.replace('while','until'))",
             "p='a.md';s=open(p).read();open(p,'w').write(s.replace('a','b'));print('done for x')",
+            "p='a.md'; d=open(p,'rb').read(); open(p,'wb').write(d.replace(b'abc', b'xyz'))",
+            "p='a.md'; s=open(p).read(); open(p,'wb').write(s.replace('abc','xyz').encode())",
+            "import os; os.environ['LC_ALL'] = 'C'; p='a.md'; s=open(p).read(); open(p,'w').write(s.replace('a','b'))",
         ] {
             assert_eq!(mode(&python(script)), Some(("rewrite", Mode::Deny)), "{script}");
         }
+        let node = "const fs=require('fs');const p='a.md';const s=fs.readFileSync(p,'utf8');fs.writeFileSync(p,s.replace('it\\'s','it is'))";
+        let node = format!("node -e {}", shell::quote(node));
+        assert_eq!(mode(&node), Some(("rewrite", Mode::Deny)), "{node}");
     }
 
     #[test]
