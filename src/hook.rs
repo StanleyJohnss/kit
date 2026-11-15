@@ -1176,6 +1176,55 @@ mod tests {
         }
     }
 
+    fn python(script: &str) -> String {
+        format!("python3 -c {}", shell::quote(script))
+    }
+
+    #[test]
+    fn a_write_to_a_path_kit_cannot_resolve_is_a_write_back() {
+        for script in [
+            "import io; s = io.open('a.md', encoding='utf-8').read(); io.open('a.md', 'w').write(s.replace('x', 'y'))",
+            "import codecs; s = codecs.open('a.md','r','utf-8').read(); codecs.open('a.md','w','utf-8').write(s.replace('x','y'))",
+            "import sys; from pathlib import Path; src = Path(sys.argv[1]); s = src.read_text(); Path(sys.argv[1]).write_text(s.replace('x','y'))",
+            "p = 'a.md'; s = open(p).read(); q = p; open(q,'w').write(s.replace('x','y'))",
+            "import os; p = 'a.md'; s = open(p).read(); open(p + '.tmp','w').write(s.replace('x','y')); os.replace(p + '.tmp', p)",
+        ] {
+            let found = mode(&python(script)).map(|found| found.0);
+            assert!(matches!(found, Some("rewrite" | "rewrite-many")), "{script}: {found:?}");
+        }
+    }
+
+    #[test]
+    fn the_replaced_text_holds_no_signal_of_several_edits() {
+        for script in [
+            "p='a.md';s=open(p).read();open(p,'w').write(s.replace('while','until'))",
+            "p='a.md';s=open(p).read();open(p,'w').write(s.replace('a','b'));print('done for x')",
+        ] {
+            assert_eq!(mode(&python(script)), Some(("rewrite", Mode::Deny)), "{script}");
+        }
+    }
+
+    #[test]
+    fn an_edit_with_no_old_new_form_is_hinted() {
+        let node = "const fs=require('fs');const p='a.md';const re=/a/g;const s=fs.readFileSync(p,'utf8');fs.writeFileSync(p,s.replace(re,'b'))";
+        let lines = [
+            python(
+                "import re; rx = re.compile('a+'); p='a.md'; s=open(p).read(); s = rx.sub('b', s); open(p,'w').write(s.replace('c','d'))",
+            ),
+            python(
+                "p='a.md'; lines=open(p).readlines(); lines[3] = lines[3].replace('a','b'); open(p,'w').writelines(lines)",
+            ),
+            python(
+                "p='a.md'; s=open(p).read(); open(p,'w').write(s.replace('a','b').rstrip() + '\\nnew line\\n')",
+            ),
+            python("p='a.md'; s=open(p).read(); open(p,'a').write(s.replace('a','b'))"),
+            format!("node -e {}", shell::quote(node)),
+        ];
+        for line in lines {
+            assert_eq!(mode(&line), Some(("rewrite-many", Mode::Hint)), "{line}");
+        }
+    }
+
     #[test]
     fn a_denied_class_runs_within_the_window() {
         let dir = std::env::temp_dir().join(format!("kit-hook-{}", std::process::id()));

@@ -98,8 +98,8 @@ const STDIO: &str =
     r#"readFileSync\(\s*(0\b|['"]/dev/stdin)|writeFileSync\(\s*(1\b|['"]/dev/stdout)"#;
 
 /// What makes a script's edit more than one literal replacement: a search for where to cut, a
-/// slice, a loop (over replacements or files), a glob.
-const SPANS: &str = r"\.(index|rindex|find|rfind|indexOf|lastIndexOf|slice|substring|splice)\(|\[[^\[\]\n]*:[^\[\]\n]*\]|\b(for|while)\b|\.forEach\(|\.each\b|glob|os\.walk|readdirSync";
+/// slice, an index assignment (`lines[3] = …`), a loop (over replacements or files), a glob.
+const SPANS: &str = r"\.(index|rindex|find|rfind|indexOf|lastIndexOf|slice|substring|splice)\(|\[[^\[\]\n]*:[^\[\]\n]*\]|\][ \t]*=[^=]|\b(for|while)\b|\.forEach\(|\.each\b|glob|os\.walk|readdirSync";
 const LITERALS: &str = r#"\b([A-Za-z_]\w*)\s*=\s*(?:(?:pathlib\.)?Path\(\s*)?(['"])([^'"\n]*)['"]"#;
 
 const VISUAL: &[&str] = &[
@@ -543,24 +543,40 @@ impl Patterns {
             return None;
         }
         let (read, written) = self.paths(text);
-        // A write whose path the script names in a way kit cannot read counts as a write back.
-        let back = written.iter().any(|path| path.as_ref().is_none_or(|path| read.contains(path)));
+        // A write whose path kit cannot find or resolve to quoted text counts as a write back.
+        let back = written
+            .iter()
+            .any(|path| path.as_ref().is_none_or(|(path, known)| !known || read.contains(path)));
         if !back {
             return None;
         }
         let calls = REPLACES.iter().map(|call| text.matches(call).count()).sum::<usize>();
-        let literal = text
-            .match_indices(".replace(")
-            .all(|(at, call)| !text[at + call.len()..].trim_start().starts_with('/'));
-        let files = written.iter().collect::<HashSet<_>>().len();
-        let regex = has(&["re.sub(", "re.subn(", ".gsub("]);
-        let one = calls == 1 && !regex && literal && files == 1 && !self.spans.is_match(text);
+        // `kit replace --old --new` takes a quoted first argument as it is, and the replaced
+        // text written as it is: no `.rstrip()` or `+ "more"` after the call.
+        let literal = text.match_indices(".replace(").all(|(at, call)| {
+            let rest = &text[at + call.len()..];
+            let after = call_end(rest).map(|end| rest[end + 1..].trim_start());
+            rest.trim_start().starts_with(['\'', '"', '`'])
+                && after.is_some_and(|after| !after.starts_with(['.', '+']))
+        });
+        let files = written.iter().map(|path| path.as_ref().map(|(path, _)| path));
+        let files = files.collect::<HashSet<_>>().len();
+        // A compiled regex's `rx.sub(` too.
+        let regex = has(&[".sub(", ".subn(", ".gsub("]);
+        let append = self.writes.find_iter(text).any(|call| {
+            call.as_str().rsplit(['\'', '"']).nth(1).is_some_and(|mode| mode.starts_with('a'))
+        });
+        // The loops, globs and slices of the code, not of the text it replaces or inserts.
+        let spans = self.spans.is_match(&unquoted(text));
+        let one = calls == 1 && !regex && literal && files == 1 && !append && !spans;
         Some(if one { Rewrite::One } else { Rewrite::Many })
     }
 
-    /// The paths a script reads and the ones it writes, each as its quoted text, the text a
-    /// variable was set to, or the expression; None for a write whose path kit cannot find.
-    fn paths(&self, text: &str) -> (Vec<String>, Vec<Option<String>>) {
+    /// The paths a script reads, as quoted text or the text a variable was set to, and the ones
+    /// it writes, each that text or the expression with whether it resolved to text; None for
+    /// a write whose path kit cannot find.
+    #[allow(clippy::type_complexity)]
+    fn paths(&self, text: &str) -> (Vec<String>, Vec<Option<(String, bool)>>) {
         let mut names = HashMap::new();
         for found in self.literals.captures_iter(text) {
             names.entry(found[1].to_owned()).or_insert_with(|| found[3].to_owned());
@@ -575,12 +591,22 @@ impl Patterns {
             let quoted = arg.len() >= 2
                 && (arg.starts_with('\'') || arg.starts_with('"'))
                 && arg.ends_with(&arg[..1]);
-            let path = match names.get(arg) {
-                _ if quoted => &arg[1..arg.len() - 1],
-                Some(value) => value.as_str(),
-                None => arg,
+            let (path, known) = match names.get(arg) {
+                _ if quoted => (&arg[1..arg.len() - 1], true),
+                Some(value) => (value.as_str(), true),
+                None => (arg, false),
             };
-            (!path.is_empty()).then(|| path.to_owned())
+            (!path.is_empty()).then(|| (path.to_owned(), known))
+        };
+        // A read counts only by the text it resolved to.
+        let known = |path: Option<(String, bool)>| path.filter(|(_, known)| *known).map(|p| p.0);
+        // `io.open(` and `codecs.open(` take the path first, as `open(` does.
+        let module = |before: &str| {
+            ["io.", "codecs."].iter().any(|module| {
+                before.strip_suffix(module).is_some_and(|before| {
+                    !before.ends_with(|c: char| c.is_alphanumeric() || c == '_' || c == '.')
+                })
+            })
         };
         let mut written = Vec::new();
         // Where each write by `open(` starts, so the reads skip it.
@@ -610,24 +636,24 @@ impl Patterns {
         }
         let mut read = Vec::new();
         for (at, call) in text.match_indices("open(") {
-            let plain =
-                !text[..at].ends_with(|c: char| c.is_alphanumeric() || c == '_' || c == '.');
+            let plain = module(&text[..at])
+                || !text[..at].ends_with(|c: char| c.is_alphanumeric() || c == '_' || c == '.');
             if plain && !opens.contains(&at) {
-                read.extend(path(first_arg(&text[at + call.len()..])));
+                read.extend(known(path(first_arg(&text[at + call.len()..]))));
             }
         }
         for (at, _) in text.match_indices(".open(") {
-            if !opens.contains(&at) {
-                read.extend(path(receiver(&text[..at + 1])));
+            if !opens.contains(&at) && !module(&text[..at + 1]) {
+                read.extend(known(path(receiver(&text[..at + 1]))));
             }
         }
         for call in ["readFileSync(", "File.read(", "fs.readFile("] {
             for (at, _) in text.match_indices(call) {
-                read.extend(path(first_arg(&text[at + call.len()..])));
+                read.extend(known(path(first_arg(&text[at + call.len()..]))));
             }
         }
         for (at, _) in text.match_indices(".read_text(") {
-            read.extend(path(receiver(&text[..at + 1])));
+            read.extend(known(path(receiver(&text[..at + 1]))));
         }
         (read, written)
     }
@@ -657,6 +683,61 @@ fn first_arg(rest: &str) -> Option<&str> {
         }
     }
     None
+}
+
+/// Where the call whose text after the opening parenthesis is `rest` closes: the index of its
+/// `)` outside brackets and quotes.
+fn call_end(rest: &str) -> Option<usize> {
+    let (mut depth, mut quote) = (0usize, None);
+    for (at, c) in rest.char_indices() {
+        match (quote, c) {
+            (Some(q), c) if c == q => quote = None,
+            (Some(_), _) => {}
+            (None, '\'' | '"' | '`') => quote = Some(c),
+            (None, '(' | '[' | '{') => depth += 1,
+            (None, ')') if depth == 0 => return Some(at),
+            (None, ')' | ']' | '}') => depth = depth.checked_sub(1)?,
+            _ => {}
+        }
+    }
+    None
+}
+
+/// The text with the contents of its string literals left out, so a pattern sees only the
+/// code: quotes closed on the same line, Python's triple quotes and JavaScript's backticks
+/// across lines, a backslash escaping the next character. A quote that is not closed (an
+/// apostrophe in a comment) stays as it is.
+fn unquoted(text: &str) -> String {
+    // The length of a literal's body up to its closing quote.
+    fn body(text: &str, close: &str, lines: bool) -> Option<usize> {
+        let mut chars = text.char_indices();
+        while let Some((at, c)) = chars.next() {
+            if c == '\\' {
+                chars.next();
+            } else if text[at..].starts_with(close) {
+                return Some(at);
+            } else if c == '\n' && !lines {
+                return None;
+            }
+        }
+        None
+    }
+    let mut kept = String::with_capacity(text.len());
+    let mut at = 0;
+    while let Some(start) = text[at..].find(['\'', '"', '`']).map(|found| at + found) {
+        let quote = &text[start..start + 1];
+        let triple = quote != "`" && text[start..].starts_with(&quote.repeat(3));
+        let open = if triple { quote.repeat(3) } else { quote.to_owned() };
+        let from = start + open.len();
+        kept.push_str(&text[at..from]);
+        at = from;
+        if let Some(len) = body(&text[from..], &open, triple || quote == "`") {
+            kept.push_str(&open);
+            at = from + len + open.len();
+        }
+    }
+    kept.push_str(&text[at..]);
+    kept
 }
 
 /// The object a method is called on, from the text before the method's `.`: a name

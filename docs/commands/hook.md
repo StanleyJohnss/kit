@@ -95,20 +95,26 @@ Denied by default, where the kit form saves turns or prevents a wrong result:
   `--help` or `-h` before any `--`, `kit help` or `kit skill`, piped into anything, falls in no
   class.
 - `rewrite`: an inline python, perl, node or ruby script that reads a file, replaces text and
-  writes back a path it read, where the edit is one literal replacement call on one file:
+  writes back a path it read, where the edit is one literal replacement call on one file, its
+  first argument quoted text and its result written as it is (no `.rstrip()` or `+ "…"`
+  after the call), with no other write mode than `w`:
   `kit replace FILE --old TEXT --new TEXT`, with `--old-file`, `--new-file` or `--pairs` for
-  multi-line text. The paths come from the calls' first arguments (`open(P)`,
-  `open(P, 'w')`, `Path(P).read_text()`, `P.write_text(…)`, `readFileSync(P)`,
-  `writeFileSync(P, …)`, `File.read(P)`, `File.write(P, …)`), a name set to quoted text
-  (`p = 'x.rs'`, `p = Path('x.rs')`) read as that text; a write whose path kit cannot
-  find counts as a write back. A script that writes only files it did not read (it generates
-  `picker.html` from `index.html`) falls in no class. The test is gaps' `rewrites`, shared with
-  its "scripts reading and writing a file back" row.
+  multi-line text. The paths come from the calls' first arguments (`open(P)`, `io.open(P)`,
+  `codecs.open(P)`, `open(P, 'w')`, `Path(P).read_text()`, `P.write_text(…)`,
+  `readFileSync(P)`, `writeFileSync(P, …)`, `File.read(P)`, `File.write(P, …)`), a name set
+  to quoted text (`p = 'x.rs'`, `p = Path('x.rs')`) read as that text; a write whose path kit
+  cannot find or resolve to quoted text (`Path(sys.argv[1])`, `q = p`, `p + '.tmp'`) counts
+  as a write back. A script whose written paths all resolve to text it did not read (it
+  generates `picker.html` from `index.html`) falls in no class. The test is gaps' `rewrites`,
+  shared with its "scripts reading and writing a file back" row.
 
 Hinted by default, one line, the command runs: `rewrite-many` (a `rewrite` script whose edit
-is more than one literal replacement: two or more replacement calls, `re.sub`, `.gsub` or a
-JavaScript regex, writes to more than one path, a search or a slice such as `.index(`,
-`.find(` or `s[:i]`, a loop or a glob; with `kit replace FILE... --pairs F.toml` for several
+is more than one literal replacement: two or more replacement calls, `re.sub`, a compiled
+regex's `rx.sub`, `.gsub`, a `.replace` whose first argument is not quoted text (a
+JavaScript regex, a variable) or whose result is changed before the write, writes to more
+than one path, a write in append mode, a search, a slice or an index assignment such as
+`.index(`, `.find(`, `s[:i]` or `lines[3] = …`, a loop or a glob, these signals searched in
+the code outside its string literals; with `kit replace FILE... --pairs F.toml` for several
 replacements, all or nothing, and `--from TEXT --until TEXT|--through TEXT --new TEXT` for a
 span), `docs-range` (`sed -n A,Bp FILE.md`, with
 `kit docs show FILE.md:A-B`), `rev-range` (`git [-C DIR] show REV:FILE` piped into
