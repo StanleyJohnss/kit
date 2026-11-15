@@ -8,10 +8,12 @@ registers it; kit changes no settings file.
 
 - **`kit hook`** reads one PreToolUse input (`session_id`, `agent_id` in a subagent, `cwd`,
   `tool_name`, `tool_input.command`). Any other event or tool, a command in no class, input it
-  cannot read and a terminal on stdin print nothing and exit 0, so the call runs. Its own
-  failure on a Bash command it read (a panic, state it cannot open or write) also lets the call
-  run with no decision, and is reported as below. A bad argument exits 1, not 2: exit 2 from a PreToolUse hook blocks the
-  call. It reads no transcript and uses no network. A line that runs none of the programs the
+  cannot read, input without `session_id` and a terminal on stdin print nothing, write no
+  entry and exit 0, so the call runs. Its own failure on a Bash command it read also lets the
+  call run with no decision: a panic, a state directory it cannot create and a denial it
+  cannot record are reported as below; a hint, `ran`, `again` or `error` mark it cannot record
+  only leaves the call without its line. A bad argument exits 1, not 2: exit 2 from a
+  PreToolUse hook blocks the call. It reads no transcript and uses no network. A line that runs none of the programs the
   classes need (`sleep`, `tea`, `pkill`, the builds, the interpreters, `kit`, `sed`, `git`,
   `ssh`, the image and video tools) and names no transcript folder gets no answer before the
   classifier is built; the classifier compiles in a few milliseconds, and a call that falls in
@@ -36,16 +38,27 @@ registers it; kit changes no settings file.
   [issue.md](issue.md)) and adds one line of `additionalContext` with no decision, the call
   running, that ends in `kit [--project ROOT] issue file --repo toolkit --last ID --title "…"
   --body "…"`, built as after a failed kit call (`--project` when `cwd` is not in the entry's
-  project). A command outside any project gets neither. The lines:
+  project). A command outside any project gets neither. The entry never holds the command's
+  text, only its shape: the first line, its quoted strings as `'…'`, secrets masked, cut to
+  300 characters ([issue.md](issue.md) lists what it masks). The kit forms of `sleep`, `tea`,
+  `piped-build` and `piped-kit`, which copy the command's words, are kept by the same shape;
+  the others, fixed text or paths and line numbers (`docs-range`, `rev-range`), as the hook
+  built them. The line holds no command text either, only the kit form the hint gave, the
+  error's shape and the command that files it. When the entry cannot be written (the
+  journal's lock stays taken for 200 ms, or the file cannot be written) nothing is printed and
+  no mark is kept, so a later command of the class tries again. The lines:
   - the first command of a denied class inside its window, once per denial: `kit hook [sleep
     ran]: this command ran as it is. If the kit form could not do it, file what it lacked: …`;
   - the next command of a hinted class, once per class and agent, and never again: `kit hook
     [docs-range again]: KIT FORM If it does not fit here, file why: …`, the form as the hint
     gave it for this command;
   - the hook's own failure after it read a Bash command (a panic, as in a classifier that
-    failed, or state it cannot open or write), once per agent, when its state can record that
-    it said so: `kit hook [error]: kit hook failed on this command and let it run (ERROR).
-    File it: …`; without that state the entry is written and nothing printed.
+    failed, a state directory it cannot create, or a denial it cannot record), once per agent,
+    when its state can record that it said so: `kit hook [error]: kit hook failed on this
+    command and let it run (ERROR). File it: …`, ERROR the shape of the error's first line, cut
+    to 200 characters, since a panic's message may quote the command; without that state the
+    entry is written and nothing printed. When the hook journal's newest entry is the same
+    failure in the same project, no entry is added and the line names that entry's ID.
   A command in no class reads no state and no journal; an event appends one line to each.
 - **Repeats.** For 120 seconds after a denial for a class, the agent's commands that fall in
   that class run, whatever their text (the denied command, or one with another part changed),
@@ -62,7 +75,10 @@ registers it; kit changes no settings file.
   `agent_id`), with a line `denied CLASS UNIXSECS` per denial of a class, `ran CLASS UNIXSECS`
   once the `ran` line answered the denial of that time, `hint CLASS` per hinted class,
   `again CLASS` once its `again` line came, and `error` once a failure was reported; a
-  class's newest `denied` line decides, and a time in the future is not live.
+  class's newest `denied` line decides, and a time in the future is not live. A `ran` or
+  `again` mark goes in after its entry was written. The test of a mark and its append happen
+  under an exclusive lock on the agent's file, so parallel commands print a line once; a hook
+  that cannot take the lock within 200 ms prints nothing and writes no entry.
   The lines of older formats (`deny HASH`, `denied CLASS` with no time, `ran CLASS` with no
   time) are ignored. Files untouched for three days go when a new one is made.
 - **`kit hook --check COMMAND`** prints a line per class the command line falls in,
