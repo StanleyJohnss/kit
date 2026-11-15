@@ -15,7 +15,7 @@ use crate::gitea::{
     git_raw, minute, read_body_file, replaced,
 };
 use crate::issue::State;
-use crate::output::{deadline, print_json, usage};
+use crate::output::{bug, deadline, print_json, usage};
 use crate::{Ctx, checks, markdown, merge};
 
 #[derive(clap::Subcommand)]
@@ -1069,7 +1069,11 @@ fn merge(ctx: &Ctx, repo: &Repo, args: MergeArgs) -> Result<()> {
     let pr = read(repo, number)?;
     let sha = match pr.merge_commit_sha {
         Some(sha) if pr.merged => sha,
-        _ => bail!("#{number}: Gitea accepted the merge, but the PR is not merged"),
+        _ => {
+            return Err(bug(format!(
+                "#{number}: Gitea accepted the merge, but the PR is not merged"
+            )));
+        }
     };
     let base = pr.base.name;
     let remote = fetch(&repo.root, &base)?;
