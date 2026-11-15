@@ -49,11 +49,8 @@ const HOOK: Log = Log {
     bytes: 64 * 1024,
     wait: Duration::from_millis(200),
 };
-/// The characters a hook event keeps of the kit form.
-const HOOK_CHARS: usize = 2000;
-/// The characters a hook event keeps of the command line's shape, and of an error's.
-const SHAPE_CHARS: usize = 300;
-const ERROR_CHARS: usize = 200;
+/// The characters a hook event keeps of the command line's skeleton.
+const SKELETON_CHARS: usize = 300;
 
 /// The last lines kit wrote to stderr.
 static TAIL: Mutex<VecDeque<String>> = Mutex::new(VecDeque::new());
@@ -81,20 +78,48 @@ pub struct Entry {
     pub hook: Option<Hook>,
 }
 
-/// An event of `kit hook`: its kit form was not used, or the hook failed.
+/// An event of `kit hook`: its kit form was not used, or the hook failed. It holds no text of
+/// the command but its skeleton, and no kit form: the class ids stand for it.
 #[derive(Serialize, Deserialize)]
 pub struct Hook {
     /// `ran` (a command of a denied class ran), `again` (a hinted class came again) or `error`.
     pub event: String,
     pub classes: Vec<String>,
-    /// The kit form the hook named, cut to `HOOK_CHARS`; `kit hook` gives the forms that copy
-    /// text from the command line other than paths and numbers by their shape (`shape_text`).
-    pub kit: String,
-    /// The shape of the agent's command line (`shape`), never its text.
-    pub line: String,
-    /// The shape of the hook's error (`shape_error`).
+    /// The command line's `skeleton`. An entry of an older format, which has none, does not
+    /// parse and is never read.
+    pub skeleton: String,
+    /// The kind of the hook's own failure.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub error: Option<String>,
+    pub error: Option<Failure>,
+    /// For a panic, where in kit's source it happened, `src/hook.rs:120`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub at: Option<String>,
+}
+
+/// The kinds of `kit hook`'s own failure, a closed set: an entry with another fails to parse.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub enum Failure {
+    #[serde(rename = "panic")]
+    Panic,
+    #[serde(rename = "state cannot be opened")]
+    StateOpen,
+    #[serde(rename = "state cannot be written")]
+    StateWrite,
+}
+
+impl Failure {
+    /// The kind, and after a panic's its place: `panic at src/hook.rs:120`.
+    pub fn described(self, at: Option<&str>) -> String {
+        let kind = match self {
+            Failure::Panic => "panic",
+            Failure::StateOpen => "state cannot be opened",
+            Failure::StateWrite => "state cannot be written",
+        };
+        match at {
+            Some(at) => format!("{kind} at {at}"),
+            None => kind.to_owned(),
+        }
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -194,14 +219,12 @@ pub fn finish(code: i32) -> Option<Written> {
     Some(Written { id: crate::issue::last_id(&place.name, entry), place })
 }
 
-/// Writes a `kit hook` event in `project` to the hook's file: the shape of its command line and
-/// of its error, and its kit form cut. An `error` event the newest entry already holds for the
+/// Writes a `kit hook` event in `project` to the hook's file, `hook.skeleton` set to the
+/// skeleton of the command `line`. An `error` event the newest entry already holds for the
 /// project is not written again. Returns the entry when it wrote or found one.
-pub fn hook_event(project: &Project, mut hook: Hook) -> Option<Written> {
-    hook.line = shape(&hook.line);
-    let cut_off = hook.kit.chars().count() > HOOK_CHARS;
-    hook.kit = cut(&hook.kit, HOOK_CHARS);
-    hook.error = hook.error.map(|error| shape_error(&error));
+pub fn hook_event(project: &Project, mut hook: Hook, line: &str) -> Option<Written> {
+    let cut_off;
+    (hook.skeleton, cut_off) = skeleton(line);
     let place = Place {
         name: project.name.clone(),
         root: project.root.clone(),
@@ -211,10 +234,9 @@ pub fn hook_event(project: &Project, mut hook: Hook) -> Option<Written> {
     if hook.event == "error"
         && let Some(newest) = newest_hook()
         && newest.project.as_ref().is_some_and(|place| place.is(project))
-        && newest
-            .hook
-            .as_ref()
-            .is_some_and(|old| old.event == hook.event && old.error == hook.error)
+        && newest.hook.as_ref().is_some_and(|old| {
+            (&old.event, old.error, &old.at) == (&hook.event, hook.error, &hook.at)
+        })
     {
         return Some(Written { id: crate::issue::last_id(&place.name, newest), place });
     }
@@ -351,11 +373,6 @@ impl Entry {
         for line in &mut self.stderr {
             *line = mask(line);
         }
-        if let Some(hook) = &mut self.hook {
-            hook.line = shape(&hook.line);
-            hook.kit = mask_line(&hook.kit);
-            hook.error = hook.error.as_deref().map(shape_error);
-        }
         self
     }
 }
@@ -417,107 +434,170 @@ fn mask_args(mut args: Vec<String>) -> Vec<String> {
     args
 }
 
-/// The words in a shell line's names that make their value a secret, wider than `SECRET`; `pw`
-/// counts only as a whole word between separators.
-const LINE_SECRET: &str = r"(?:[a-z0-9_.-]*(?:token|secret|pass|pwd|api[_-]?key|access[_-]?key|auth|credential|private[_-]?key)[a-z0-9_.-]*|(?:[a-z0-9_.-]*[_.-]|\b)pw(?:[_.-][a-z0-9_.-]*)?)";
+/// The shell keywords a skeleton keeps where a command starts. After `for` the command's words
+/// are its variable and list, all dropped.
+const KEYWORDS: [&str; 10] =
+    ["until", "while", "for", "do", "done", "if", "then", "else", "fi", "!"];
+/// The programs whose next word a skeleton keeps as their subcommand, and `kit` also the one
+/// after it (`kit pr show`).
+const SUBCOMMANDS: [&str; 14] = [
+    "git",
+    "cargo",
+    "npm",
+    "pnpm",
+    "yarn",
+    "uv",
+    "kit",
+    "docker",
+    "kubectl",
+    "tea",
+    "gh",
+    "brew",
+    "make",
+    "systemctl",
+];
 
-/// An option named as a secret and its value as the next word of a shell line (`--token X`,
-/// `--password 'a b'`, `--pw X`).
-static LINE_FLAG: LazyLock<Regex> = LazyLock::new(|| {
-    let flag = format!(r"(?:^|[\s;&|(])--?{LINE_SECRET}[ \t]+");
-    Regex::new(&format!(r#"(?i)({flag})(?:"[^"]*"|'[^']*'|[^\s"';&|)]+)"#))
-        .expect("the pattern compiles")
-});
-/// A word that joins a secret's name to another with `_`, `.` or `-`, and the next word
-/// (`aws configure set aws_secret_access_key X`).
-static LINE_WORD: LazyLock<Regex> = LazyLock::new(|| {
-    let core =
-        r"(?:token|secret|pass|pwd|api[_-]?key|access[_-]?key|auth|credential|private[_-]?key)";
-    let name = format!(
-        r"[a-z0-9]*[_.-][a-z0-9_.-]*{core}[a-z0-9_.-]*|[a-z0-9]*{core}[a-z0-9]*[_.-][a-z0-9_.-]*"
-    );
-    Regex::new(&format!(r"(?i)((?:^|[\s;&|(])(?:{name})[ \t]+)[^\s;&|)<>=:-][^\s;&|)<>]*"))
-        .expect("the pattern compiles")
-});
-/// `NAME=value` or `NAME: value` with a secret's name in a shell line (`PASS=x`, `DB_PW=x`).
-static LINE_ASSIGN: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(&format!(r#"(?i)({LINE_SECRET}[ \t]*[=:][ \t]*)[^\s"']+"#))
-        .expect("the pattern compiles")
-});
-/// A `-H` or `--header` and its header's value in a shell line, the name kept, also with no
-/// space before the name (`-HAuthorization:x`).
-static LINE_HEADER: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"((?:^|\s)(?:-H|--header)[ \t=]*["']?[^\s:"']*:)[^"'\r\n]*"#)
-        .expect("the pattern compiles")
-});
-/// curl's `-u`/`--user` and its value, glued or spaced (`-u user:pass`, `-uroot`).
-static LINE_USER: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"((?:^|[\s;&|(])(?:-u[ \t]*|--user(?:[ \t]+|=)))[^\s;&|)]+")
-        .expect("the pattern compiles")
-});
-/// The `-p` of the database clients and of `sshpass`, glued or spaced (`mysql -pX`,
-/// `sshpass -p X`).
-static LINE_P: LazyLock<Regex> = LazyLock::new(|| {
-    let program = r"(?:mysql|mysqldump|mysqladmin|mariadb|mariadb-dump|psql|pg_dump|sshpass)";
-    Regex::new(&format!(r"(?i)((?:^|[\s;&|(/]){program}\b[^;&|\n]*?[ \t]-p[ \t]*)[^\s;&|)]+"))
-        .expect("the pattern compiles")
-});
-/// What `echo` or `printf` pipes into a `--password-stdin`, and a here-string's word.
-static LINE_STDIN: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"((?:^|[\s;&(])(?:echo|printf)[ \t]+)[^|;&\n]*?([ \t]*\|[^;&\n]*--password-stdin)")
-        .expect("the pattern compiles")
-});
-static HERE_STRING: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(<<<[ \t]*)[^\s;&|)]+").expect("the pattern compiles"));
-/// Tokens by their shape wherever they stand: a JWT, GitHub's, OpenAI's, Slack's and AWS's
-/// keys, and any word of 32 or more hex or base64url characters.
-static TOKEN: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(concat!(
-        r"\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]*",
-        r"|\b(?:gh[opsur]_|github_pat_)[A-Za-z0-9_]+",
-        r"|\bsk-[A-Za-z0-9_-]{17,}",
-        r"|\bxox[abprs]-[A-Za-z0-9-]+",
-        r"|\bAKIA[A-Z0-9]{16}",
-        r"|[A-Za-z0-9_-]{32,}",
-    ))
-    .expect("the pattern compiles")
-});
-
-/// A shell command line with what `mask` finds masked, and also a secret option's next word,
-/// a secret `NAME=value`, a header's value, curl's user, a database client's or `sshpass`'s
-/// `-p`, what goes to a `--password-stdin` or a here-string, and tokens by their shape.
-pub fn mask_line(line: &str) -> String {
-    let line = mask(line);
-    let line = LINE_FLAG.replace_all(&line, "${1}***");
-    let line = LINE_WORD.replace_all(&line, "${1}***");
-    let line = LINE_ASSIGN.replace_all(&line, "${1}***");
-    let line = LINE_HEADER.replace_all(&line, "${1} ***");
-    let line = LINE_USER.replace_all(&line, "${1}***");
-    let line = LINE_P.replace_all(&line, "${1}***");
-    let line = LINE_STDIN.replace_all(&line, "${1}***${2}");
-    let line = HERE_STRING.replace_all(&line, "${1}***");
-    TOKEN.replace_all(&line, "***").into_owned()
-}
-
-/// The shape a hook event keeps of a command line, never its text: the first line, with
-/// ` … (+N lines)` when there are more, its quoted strings as `'…'`, `mask_line` on the rest,
-/// cut to `SHAPE_CHARS` characters.
-pub fn shape(line: &str) -> String {
+/// What a hook event keeps of a command line, an allowlist: of its first line, the operators
+/// between commands (`|`, `||`, `&&`, `;`, `&`), the redirections' operators without their
+/// targets, the keywords of `KEYWORDS`, of each command the names of its leading assignments
+/// (`NAME=…`), its program's basename, a subcommand (see `SUBCOMMANDS`), option names
+/// (`--name`, `--name=…`, `-x` and `-x…` for a longer word) and the words `-` and `--`. Each run
+/// of other words becomes one `…`; a line that leaves a quote or a substitution open is `…`.
+/// More lines add ` … (+N lines)`. The text is cut to `SKELETON_CHARS`, the count of lines
+/// kept; the flag says whether it was cut.
+pub fn skeleton(line: &str) -> (String, bool) {
     let (first, more) = first_line(line);
     let suffix = if more > 0 { format!(" … (+{more} lines)") } else { String::new() };
-    let text = mask_line(&elide_quotes(first));
-    format!("{}{suffix}", fit(&text, SHAPE_CHARS - suffix.chars().count()))
+    let text = match crate::shell::split_closed(first) {
+        Some(commands) => bones(&commands),
+        None => "…".to_owned(),
+    };
+    let room = SKELETON_CHARS - suffix.chars().count();
+    let cut = text.chars().count() > room;
+    (format!("{}{suffix}", fit(&text, room)).trim().to_owned(), cut)
 }
 
-/// `text`'s first line as `shape` keeps a line, without the count of the others, cut to
-/// `chars`: for a kit form that copies the command's text.
-pub fn shape_text(text: &str, chars: usize) -> String {
-    fit(&mask_line(&elide_quotes(first_line(text).0)), chars)
+/// The kept words and operators of `commands`, joined.
+fn bones(commands: &[crate::shell::Simple]) -> String {
+    let mut out: Vec<String> = Vec::new();
+    for command in commands {
+        let mut kept: Vec<Option<String>> = Vec::new();
+        let mut stage = Stage::Lead;
+        let mut redirects = command.redirects.iter().peekable();
+        for (at, word) in command.words.iter().enumerate() {
+            while let Some(redirect) = redirects.next_if(|redirect| redirect.at <= at) {
+                kept.push(Some(redirect.op.clone()));
+                if redirect.target {
+                    kept.push(None);
+                }
+            }
+            kept.push(bone(word, &mut stage));
+        }
+        for redirect in redirects {
+            kept.push(Some(redirect.op.clone()));
+            if redirect.target {
+                kept.push(None);
+            }
+        }
+        for word in kept {
+            match word {
+                Some(word) => out.push(word),
+                None if out.last().is_some_and(|last| last == "…") => {}
+                None => out.push("…".to_owned()),
+            }
+        }
+        match (command.end.as_str(), out.last_mut()) {
+            ("", _) => {}
+            (";", Some(last)) => last.push(';'),
+            (op, _) => out.push(op.to_owned()),
+        }
+    }
+    out.join(" ")
 }
 
-/// The shape a hook event keeps of an error, which may quote the command.
-pub fn shape_error(error: &str) -> String {
-    shape_text(error, ERROR_CHARS)
+/// Where a word stands in a simple command.
+enum Stage {
+    /// Before the program: keywords and assignments.
+    Lead,
+    /// After a program of `SUBCOMMANDS`, with the subcommand words it may still have.
+    Sub(usize),
+    /// Among the arguments.
+    Args,
+    /// After `for`: nothing is kept.
+    Dropped,
+}
+
+/// What a skeleton keeps of `word` at `stage`, None to drop it; moves `stage` on.
+fn bone(word: &str, stage: &mut Stage) -> Option<String> {
+    match stage {
+        Stage::Lead if KEYWORDS.contains(&word) => {
+            if word == "for" {
+                *stage = Stage::Dropped;
+            }
+            Some(word.to_owned())
+        }
+        Stage::Lead => {
+            if let Some((name, _)) = word.split_once('=')
+                && is_name(name)
+            {
+                return Some(format!("{name}=…"));
+            }
+            let base = word.rsplit('/').next().unwrap_or_default();
+            let program = lowercase(base, true, "._+-", 31);
+            *stage = match program && SUBCOMMANDS.contains(&base) {
+                true if base == "kit" => Stage::Sub(2),
+                true => Stage::Sub(1),
+                false => Stage::Args,
+            };
+            program.then(|| base.to_owned())
+        }
+        Stage::Sub(left) if lowercase(word, false, "-", 21) => {
+            *left -= 1;
+            if *left == 0 {
+                *stage = Stage::Args;
+            }
+            Some(word.to_owned())
+        }
+        Stage::Sub(_) | Stage::Args => {
+            *stage = Stage::Args;
+            option(word)
+        }
+        Stage::Dropped => None,
+    }
+}
+
+/// An option's name as a skeleton keeps it: `--name`, `--name=…`, `-x`, `-x…`, `-`, `--`.
+fn option(word: &str) -> Option<String> {
+    if word == "-" || word == "--" {
+        return Some(word.to_owned());
+    }
+    if let Some(long) = word.strip_prefix("--") {
+        let (name, value) = match long.split_once('=') {
+            Some((name, _)) => (name, "=…"),
+            None => (long, ""),
+        };
+        return lowercase(name, true, "-", 31).then(|| format!("--{name}{value}"));
+    }
+    let mut short = word.strip_prefix('-')?.chars();
+    let letter = short.next().filter(char::is_ascii_alphanumeric)?;
+    let rest = if short.next().is_some() { "…" } else { "" };
+    Some(format!("-{letter}{rest}"))
+}
+
+/// Whether `word` is a shell variable's name, `[A-Za-z_][A-Za-z0-9_]*`.
+fn is_name(word: &str) -> bool {
+    word.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+        && word.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+/// Whether `word` is a lowercase name of at most `max` characters: a lowercase letter, then
+/// lowercase letters, digits when `digits`, and characters of `extra`.
+fn lowercase(word: &str, digits: bool, extra: &str, max: usize) -> bool {
+    word.starts_with(|c: char| c.is_ascii_lowercase())
+        && word.chars().count() <= max
+        && word
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || digits && c.is_ascii_digit() || extra.contains(c))
 }
 
 /// The text up to the first line break, and the number of lines after it.
@@ -526,34 +606,6 @@ fn first_line(text: &str) -> (&str, usize) {
     let rest = &text[end..];
     let rest = rest.strip_prefix("\r\n").unwrap_or(&rest[1..]);
     (&text[..end], rest.lines().count())
-}
-
-/// `line` with each quoted string, single or double, as `'…'`. A backslash escapes a quote
-/// outside quotes, in double quotes and in `$'…'`; an unclosed quote runs to the end.
-fn elide_quotes(line: &str) -> String {
-    let mut out = String::with_capacity(line.len());
-    let mut chars = line.chars();
-    while let Some(c) = chars.next() {
-        match c {
-            '\\' => {
-                out.push(c);
-                out.extend(chars.next());
-            }
-            '\'' | '"' => {
-                let escapes = c == '"' || out.ends_with('$');
-                while let Some(inner) = chars.next() {
-                    if escapes && inner == '\\' {
-                        chars.next();
-                    } else if inner == c {
-                        break;
-                    }
-                }
-                out.push_str("'…'");
-            }
-            _ => out.push(c),
-        }
-    }
-    out
 }
 
 /// `text` within `chars` characters, ending in `…` when it had more.
@@ -634,27 +686,76 @@ mod tests {
     }
 
     #[test]
-    fn a_shape_keeps_no_quoted_text_later_line_or_token() {
-        assert_eq!(
-            shape("python3 - <<'PY'\nDB_PASS = \"zq1\"\nPY"),
-            "python3 - <<'…' … (+2 lines)"
-        );
-        assert_eq!(shape(r#"echo "a \" zq2" 'b'zq3'"#), "echo '…' '…'zq3'…'");
-        let tokens = [
-            "sk-zq4aaaaaaaaaaaaaaaaaaaa",
-            "xoxb-zq5-123",
-            "AKIAZQ6AAAAAAAAAAAAA",
-            "0123456789abcdef0123456789abcdefzq7",
+    fn a_skeleton_keeps_only_what_is_allowed() {
+        let kept = |line: &str| skeleton(line).0;
+        let examples = [
+            (
+                "sleep 30; curl -u user:FAKEMARK01 https://h/ | tail -1",
+                "sleep …; curl -u … | tail -1",
+            ),
+            (
+                "python3 - <<'PY'\nimport os\nDB_PASS = \"FAKEMARK02\"\nprint(DB_PASS)\nPY",
+                "python3 - << … … (+4 lines)",
+            ),
+            ("git show HEAD~3:src/main.rs | sed -n 10,20p", "git show … | sed -n …"),
+            (
+                "cargo test --package my-crate 2>&1 | tail -5",
+                "cargo test --package … 2>&1 | tail -5",
+            ),
+            (
+                "FOO_TOKEN=FAKEMARK03 kit run -- pnpm test | tail -3",
+                "FOO_TOKEN=… kit run -- … | tail -3",
+            ),
+            ("mysql -uroot -pFAKEMARK04 -e 'select 1'", "mysql -u… -p… -e …"),
+            // What the denylist broke stays readable.
+            ("git push -u origin x && sort -u names.txt", "git push -u … && sort -u …"),
+            ("kit pr show 375 --json", "kit pr show … --json"),
+            ("until grep -q FAKEMARK05 log; do sleep 5; done", "until grep -q …; do sleep …; done"),
+            ("for f in FAKEMARK06 b; do wc -l \"$f\"; done", "for …; do wc -l …; done"),
+            ("cat a > out 2>> err < in <<< FAKEMARK07 &", "cat … > … 2>> … < … <<< … &"),
+            // A variable's name, a lowercase program and a lowercase subcommand are kept.
+            ("FAKEMARK=1 make", "FAKEMARK=… make"),
+            ("./FAKEMARK08-tool run", "…"),
+            ("cargo fakemark | tail -1", "cargo fakemark | tail -1"),
+            ("cargo FAKEMARK09 | tail -1", "cargo … | tail -1"),
+            ("ls -5 - --FAKEMARK10 -/x", "ls -5 - …"),
+            // A line that leaves a quote or a substitution open is `…`.
+            ("echo \"FAKEMARK11", "…"),
+            ("x=$(echo FAKEMARK12\ny)", "… … (+1 lines)"),
         ];
-        for token in tokens {
-            assert_eq!(shape(&format!("echo {token} x")), "echo *** x");
+        for (line, expected) in examples {
+            assert_eq!(kept(line), expected, "{line}");
         }
-        let long = shape(&format!("sleep {}\nx", "9 ".repeat(400)));
+        let leaks = [
+            r#"echo "$(vault read -field=t "secret/FAKEMARK")""#,
+            r#"echo "`printf "FAKEMARK"`""#,
+            r#"echo "${X:-"FAKEMARK"}""#,
+            "FOO_TOKEN='y'FAKEMARK",
+            r#"curl --token=""FAKEMARK"#,
+            "ansible-playbook --vault-password-file <(echo FAKEMARK) p.yml",
+            "vault login FAKEMARK",
+            "docker login -p FAKEMARK",
+            "curl https://h/x?key=FAKEMARK",
+            "redis-cli -a FAKEMARK",
+            "tool --key FAKEMK",
+            "export FAKEKEYNAME=FAKEMARK",
+            "echo FAKEMARK | gh auth login --with-token",
+            "kubectl create secret generic s --from-literal=k=FAKEMARK",
+            "mysql -pFAKEMARK",
+            "git show 'HEAD:docs/FAKEMARK notes.rs' | sed -n 1,5p",
+            "tea comment 5 FAKEMARK",
+            "pkill -f FAKEMARK",
+            "sed -n 1,5p FAKEMARK.md",
+            "kit run -- FAKEMARK | tail -1",
+            "echo 0123456789abcdef0123456789abcdef01234567 sk-FAKEMARK # FAKEMARK",
+        ];
+        for leak in leaks {
+            let kept = kept(leak);
+            assert!(!kept.contains("FAKEM"), "{leak}: {kept}");
+        }
+        let (long, cut) = skeleton(&format!("{}\nx", "ls -a ".repeat(100)));
         assert_eq!(long.chars().count(), 300);
-        assert!(long.ends_with("… … (+1 lines)"), "{long}");
-        // An error that quotes the command keeps its first line's shape.
-        let error = "panic: no class for `curl -u u:zq8 -d 'zq9'`\nat zq10";
-        assert_eq!(shape_error(error), "panic: no class for `curl -u *** -d '…'`");
-        assert_eq!(shape(&shape(r#"a "b" --pw zq11"#)), shape(r#"a "b" --pw zq11"#));
+        assert!(cut && long.ends_with("… … (+1 lines)"), "{long}");
+        assert_eq!(skeleton("ls -a"), ("ls -a".to_owned(), false));
     }
 }

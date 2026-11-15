@@ -660,43 +660,39 @@ impl Last {
         }
     }
 
-    /// An event of `kit hook`: a line with the project, the time and what happened, a `text`
-    /// block with the shape of the agent's command line, and the kit form the hook named.
+    /// An event of `kit hook`: a line with the project, the time, the class ids and one fixed
+    /// sentence for the event, and a `text` block with the skeleton of the agent's command line.
     fn hook(project: &str, entry: journal::Entry, hook: journal::Hook) -> Last {
         let time = journal::local_time(entry.time);
         let classes = hook.classes.join(" ");
-        let what = match (hook.event.as_str(), &hook.error) {
-            ("ran", _) => format!("a command of the denied class [{classes}] ran as it was"),
-            ("again", _) => format!("a command of the hinted class [{classes}] came again"),
-            (_, Some(error)) => format!("kit hook failed ({error})"),
+        let error = hook.error.map(|error| error.described(hook.at.as_deref()));
+        let what = match (hook.event.as_str(), &error) {
+            ("ran", _) => format!(
+                "a command of the class [{classes}] ran as it was within 2 minutes of the hook's denial that named the class's kit form"
+            ),
+            ("again", _) => format!(
+                "a command of the class [{classes}] came again after the hook's hint that named the class's kit form"
+            ),
+            (_, Some(error)) => format!("kit hook failed on a command and let it run ({error})"),
             (event, None) => format!("kit hook: {event}"),
         };
-        let longest = hook.line.split(|c| c != '`').map(str::len).max();
-        let fence = "`".repeat(longest.unwrap_or(0).max(2) + 1);
-        // The shape is one line within 300 characters, so `appended:` stays one line.
-        let cut = " The command is shown by its shape: its first line, quoted text as `'…'`, \
-                   secrets as `***`.";
-        let cut = if entry.cut {
-            format!("{cut} The kit form is shortened at `…`.")
-        } else {
-            cut.into()
-        };
-        let kit = match hook.kit.as_str() {
-            "" => String::new(),
-            kit => format!("The kit form the hook named: {kit}\n\n"),
-        };
+        // The skeleton is one line within 300 characters, so `appended:` stays one line, and it
+        // holds no backtick.
+        let cut = if entry.cut { " It is cut at `…`." } else { "" };
         let markdown = format!(
-            "In {project} at {time}, {what}:{cut}\n\n{fence}text\n$ {}\n{fence}\n\n{kit}",
-            hook.line
+            "In {project} at {time}, {what}. The command is shown by its skeleton: program, \
+             subcommand, option and variable names, operators, and `…` for every other word.{cut}\
+             \n\n```text\n$ {}\n```\n\n",
+            hook.skeleton
         );
         Last {
             id: digest_id(&markdown),
             markdown,
-            command: hook.line,
+            command: hook.skeleton,
             exit: entry.exit,
             time,
             root: entry.project.map(|place| place.root),
-            stderr: hook.error.into_iter().collect(),
+            stderr: error.into_iter().collect(),
             event: Some(hook.event),
         }
     }

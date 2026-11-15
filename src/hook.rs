@@ -16,6 +16,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::Ctx;
+use crate::journal::Failure;
 use crate::output::print_json;
 use crate::project::{Project, state_dir};
 use crate::sessions::gaps::{Classifier, Rewrite, id};
@@ -263,13 +264,20 @@ pub fn serve() -> ExitCode {
     let Ok(dir) = state_dir() else { return ExitCode::SUCCESS };
     let dir = dir.join("hook");
     let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
+    // A panic's place in kit's source, never its message, which may quote the command.
+    let previous = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        if let (Some(location), Ok(mut at)) = (info.location(), PANICKED_AT.lock()) {
+            at.get_or_insert_with(|| source_place(location.file(), location.line()));
+        }
+        previous(info)
+    }));
     let answer = match std::panic::catch_unwind(|| answer(&input, &dir, now)) {
         Ok(answer) => answer,
-        Err(panic) => {
-            let text = panic.downcast_ref::<&str>().map(|text| text.to_string());
-            let text = text.or_else(|| panic.downcast_ref::<String>().cloned());
-            let error = format!("panic: {}", text.unwrap_or_else(|| "no message".into()));
-            std::panic::catch_unwind(|| panicked(&input, &dir, &error)).ok().flatten()
+        Err(_) => {
+            let at = PANICKED_AT.lock().ok().and_then(|mut at| at.take());
+            let failure = (Failure::Panic, at);
+            std::panic::catch_unwind(|| panicked(&input, &dir, &failure)).ok().flatten()
         }
     };
     if let Some(answer) = answer {
@@ -279,12 +287,31 @@ pub fn serve() -> ExitCode {
     ExitCode::SUCCESS
 }
 
+/// Where the first panic of a hook call happened, set by the panic hook `serve` installs.
+static PANICKED_AT: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+/// A panic's source file and line as an entry keeps them: a path of kit's own source as it is,
+/// a dependency's or std's absolute path from its crate's folder on, so no home folder shows.
+fn source_place(file: &str, line: u32) -> String {
+    let file = match file.strip_prefix('/') {
+        None => file,
+        Some(_) => match file.rfind("/src/") {
+            Some(src) => {
+                let crate_dir = file[..src].rfind('/').map_or(0, |slash| slash + 1);
+                &file[crate_dir..]
+            }
+            None => file.rsplit('/').next().unwrap_or(file),
+        },
+    };
+    format!("{file}:{line}")
+}
+
+/// A failure of the hook itself, and for a panic where it happened.
+type Failed = (Failure, Option<String>);
+
 /// The words the brackets of a line about the hook's own kit form hold after the classes:
 /// `kit sessions gaps` counts no such line as a denial or a hint.
 const RESERVED: [&str; 3] = ["ran", "again", "error"];
-
-/// The characters the journal keeps of a kit form that copies the command's text.
-const FORM_CHARS: usize = 300;
 
 /// What the hook answers, the command line and where it runs.
 struct Call<'a> {
@@ -296,36 +323,27 @@ struct Call<'a> {
 impl Call<'_> {
     /// Writes the event `event` (a word of `RESERVED`) of `found` to the hook's journal and
     /// returns the command that files it; None outside a project or when it cannot be written.
-    /// The journal keeps the command line's shape, and the shape of a kit form that copies text
-    /// from it other than paths and numbers.
-    fn filed(&self, event: &str, found: &[&Found], error: Option<&str>) -> Option<String> {
-        let kit = found.iter().map(|found| match found.class {
-            "sleep" | "tea" | "piped-build" | "piped-kit" => {
-                crate::journal::shape_text(&found.kit, FORM_CHARS)
-            }
-            _ => found.kit.clone(),
-        });
-        let kit = kit.collect::<Vec<_>>();
+    /// The journal keeps the command line's skeleton and the class ids, not the kit form.
+    fn filed(&self, event: &str, found: &[&Found], failed: Option<&Failed>) -> Option<String> {
         let hook = crate::journal::Hook {
             event: event.into(),
             classes: found.iter().map(|found| found.class.to_owned()).collect(),
-            kit: kit.join(" "),
-            line: self.line.into(),
-            error: error.map(str::to_owned),
+            skeleton: String::new(),
+            error: failed.map(|(failure, _)| *failure),
+            at: failed.and_then(|(_, at)| at.clone()),
         };
-        let written = crate::journal::hook_event(self.project.as_ref()?, hook)?;
+        let written = crate::journal::hook_event(self.project.as_ref()?, hook, self.line)?;
         Some(crate::output::file_command(&written, self.cwd.as_deref()))
     }
 
     /// The hook's own failure: an entry, and once per agent a line with the command that files
     /// it when `state` can record that it said so.
-    fn failed(&self, state: Option<&State>, error: &str) -> Option<Value> {
-        // A panic's message may quote the command: the line and the entry hold its shape.
-        let error = crate::journal::shape_error(error);
-        let command = self.filed("error", &[], Some(&error))?;
+    fn failed(&self, state: Option<&State>, failed: &Failed) -> Option<Value> {
+        let command = self.filed("error", &[], Some(failed))?;
         if !state?.add("error") {
             return None;
         }
+        let error = failed.0.described(failed.1.as_deref());
         let text = format!(
             "kit hook [error]: kit hook failed on this command and let it run ({error}). File it: {command}"
         );
@@ -345,7 +363,7 @@ fn context(text: String) -> Value {
 }
 
 /// After a panic in `answer`: the input read again and, for a Bash command, the failure filed.
-fn panicked(input: &str, dir: &Path, error: &str) -> Option<Value> {
+fn panicked(input: &str, dir: &Path, failed: &Failed) -> Option<Value> {
     let input: Value = serde_json::from_str(input).ok()?;
     if input["hook_event_name"] != "PreToolUse" || input["tool_name"] != "Bash" {
         return None;
@@ -355,7 +373,7 @@ fn panicked(input: &str, dir: &Path, error: &str) -> Option<Value> {
     let project = cwd.as_deref().and_then(Project::find);
     let call = Call { line, cwd, project };
     let state = State::open(dir, input["session_id"].as_str()?, input["agent_id"].as_str());
-    call.failed(state.as_ref(), error)
+    call.failed(state.as_ref(), failed)
 }
 
 /// The hook's answer to its input at `now` (Unix seconds), None to stay silent.
@@ -379,7 +397,7 @@ fn answer(input: &str, dir: &Path, now: u64) -> Option<Value> {
     let session = input["session_id"].as_str()?;
     let call = Call { line, cwd, project };
     let Some(state) = State::open(dir, session, input["agent_id"].as_str()) else {
-        return call.failed(None, "its state cannot be opened");
+        return call.failed(None, &(Failure::StateOpen, None));
     };
     let denied = found.iter().filter(|found| found.mode == Mode::Deny).collect::<Vec<_>>();
     let mut output = json!({ "hookEventName": "PreToolUse" });
@@ -418,7 +436,7 @@ fn answer(input: &str, dir: &Path, now: u64) -> Option<Value> {
         }
         // State that cannot be kept lets the call run.
         if !armed.iter().all(|found| state.push(&format!("denied {} {now}", found.class))) {
-            return call.failed(Some(&state), "its state cannot be written");
+            return call.failed(Some(&state), &(Failure::StateWrite, None));
         }
         let reasons = armed.iter().map(|found| found.kit.as_str()).collect::<Vec<_>>();
         let reason = message(&armed, &format!("{} {AGAIN}", reasons.join(" ")));
@@ -1482,6 +1500,18 @@ mod tests {
         assert!(denied("pkill -f vite", 1100));
         assert!(denied("sleep 60", 1000 + WINDOW + 1));
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_panic_is_placed_without_a_home_folder() {
+        assert_eq!(source_place("src/hook.rs", 12), "src/hook.rs:12");
+        let registry = "/Users/someone/.cargo/registry/src/index-1/serde_json-1.0.1/src/de.rs";
+        assert_eq!(source_place(registry, 3), "serde_json-1.0.1/src/de.rs:3");
+        assert_eq!(
+            source_place("/rustc/abc/library/core/src/str/mod.rs", 4),
+            "core/src/str/mod.rs:4"
+        );
+        assert_eq!(source_place("/opt/x/build.rs", 5), "build.rs:5");
     }
 
     #[test]

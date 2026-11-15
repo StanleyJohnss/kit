@@ -1,7 +1,8 @@
 //! A call clap refuses goes into kit's journal masked, and the ID its pointer prints is one
 //! `kit issue file --last` lists, also after another failure and from another directory; a
 //! failure that is not kit's own prints no pointer. `kit hook` hands an agent the same command
-//! once per event, with an ID `--last` lists and an entry masked like a call's.
+//! once per event, with an ID `--last` lists and an entry that keeps only the skeleton of the
+//! command.
 
 use std::path::PathBuf;
 use std::process::{Command, Output};
@@ -173,46 +174,70 @@ fn an_ignored_hint_is_handed_its_filing_once() {
 #[test]
 fn a_hook_event_is_journaled_masked() {
     let project = Project::new("hook-masked");
-    let line = "curl -s --token tok123 https://u:pw9@h.example/x; sleep 30; python3 - <<'EOF'\npassword=hunter2\nEOF";
+    let line = "curl -s --token FAKEMARK90 https://u:FAKEMARK91@h.example/x; sleep 30; python3 - <<'EOF'\npassword=FAKEMARK92\nEOF";
     project.hook(line);
     let ran = project.hook(line);
     handed(&ran);
     let journal = std::fs::read_to_string(project.0.join("state/kit/hook-journal.jsonl")).unwrap();
-    for secret in ["tok123", "pw9", "hunter2"] {
-        assert!(!journal.contains(secret) && !ran.contains(secret), "{secret}\n{journal}\n{ran}");
-    }
-    let shape =
-        "curl -s --token *** https://***@h.example/x; sleep 30; python3 - <<'…' … (+2 lines)";
-    assert!(journal.contains(&serde_json::to_string(shape).unwrap()), "{journal}");
-    // One command per shape of a leak, each in a session of its own: denied, then run.
+    assert!(!journal.contains("FAKEM") && !ran.contains("FAKEM"), "{journal}\n{ran}");
+    let skeleton = "curl -s --token …; sleep …; python3 - << … … (+2 lines)";
+    assert!(journal.contains(&serde_json::to_string(skeleton).unwrap()), "{journal}");
+    // One command per shape of a leak, each in a session of its own: denied, then run. `@@`
+    // is the case's number.
     let leaks = [
-        "python3 - <<'PY'\nimport re\npassword = \"zqa01\"\nPY",
-        "python3 - <<'PY'\nTOKEN='zqa02'\nPY",
-        r#"curl -d '{"token": "zqa03"}' https://h.example/"#,
-        r#"python3 -c "import requests; requests.get(u, headers={'Authorization': 'Bearer zqa04'})""#,
-        "tool --token='zqa05'",
-        r#"export GITEA_TOKEN="zqa06""#,
-        r#"curl -d '{"password": "zqa07"}' https://h.example/"#,
-        "curl -u user:zqa08 https://h.example/",
-        "mysql -pzqa09 -e 'select 1'",
-        "cat > id <<'EOF'\n-----BEGIN OPENSSH PRIVATE KEY-----\nzqa10\n-----END OPENSSH PRIVATE KEY-----\nEOF",
-        "echo aws_secret_access_key = zqa11 >> creds; aws configure set aws_secret_access_key zqa11",
-        "cat > c.yml <<'EOF'\ntoken: zqa12\nEOF",
-        "sshpass -p zqa13 ssh host true",
-        "echo zqa14 | docker login --password-stdin -u u registry.example",
-        "curl https://h.example/?q=eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.zqa15",
-        "echo ghp_zqa16AbCdEfGh > token-file",
-        "PASS=zqa17 ./run",
-        "tool --pass zqa18",
-        "tool --pw zqa19",
-        "tool --private-key zqa20",
-        "tool --credentials zqa21",
-        "curl -HAuthorization:zqa22 https://h.example/",
-        "token: zqa23",
-        "curl -s -H 'Authorization: Bearer zqa24' https://h.example/ | grep -q ok",
+        "python3 - <<'PY'\nimport re\npassword = \"FAKEMARK@@\"\nPY",
+        "python3 - <<'PY'\nTOKEN='FAKEMARK@@'\nPY",
+        r#"curl -d '{"token": "FAKEMARK@@"}' https://h.example/"#,
+        r#"python3 -c "import requests; requests.get(u, headers={'Authorization': 'Bearer FAKEMARK@@'})""#,
+        "tool --token='FAKEMARK@@'",
+        r#"export GITEA_TOKEN="FAKEMARK@@""#,
+        r#"curl -d '{"password": "FAKEMARK@@"}' https://h.example/"#,
+        "curl -u user:FAKEMARK@@ https://h.example/",
+        "mysql -pFAKEMARK@@ -e 'select 1'",
+        "cat > id <<'EOF'\n-----BEGIN OPENSSH PRIVATE KEY-----\nFAKEMARK@@\n-----END OPENSSH PRIVATE KEY-----\nEOF",
+        "echo aws_secret_access_key = FAKEMARK@@ >> creds; aws configure set aws_secret_access_key FAKEMARK@@",
+        "cat > c.yml <<'EOF'\ntoken: FAKEMARK@@\nEOF",
+        "sshpass -p FAKEMARK@@ ssh host true",
+        "echo FAKEMARK@@ | docker login --password-stdin -u u registry.example",
+        "curl https://h.example/?q=eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.FAKEMARK@@",
+        "echo ghp_FAKEMARK@@AbCdEfGh > token-file",
+        "PASS=FAKEMARK@@ ./run",
+        "tool --pass FAKEMARK@@",
+        "tool --pw FAKEMARK@@",
+        "tool --private-key FAKEMARK@@",
+        "tool --credentials FAKEMARK@@",
+        "curl -HAuthorization:FAKEMARK@@ https://h.example/",
+        "token: FAKEMARK@@",
+        "curl -s -H 'Authorization: Bearer FAKEMARK@@' https://h.example/ | grep -q ok",
+        r#"echo "$(vault read -field=t "secret/FAKEMARK@@")""#,
+        r#"echo "`printf "FAKEMARK@@"`""#,
+        r#"echo "${X:-"FAKEMARK@@"}""#,
+        "FOO_TOKEN='y'FAKEMARK@@ ./run",
+        r#"curl --token=""FAKEMARK@@ https://h.example/"#,
+        "ansible-playbook --vault-password-file <(echo FAKEMARK@@) site.yml",
+        "vault login FAKEMARK@@",
+        "docker login -p FAKEMARK@@",
+        "curl https://h/x?key=FAKEMARK@@",
+        "redis-cli -a FAKEMARK@@",
+        "tool --key FAKEMK@@",
+        "export FAKEKEYNAME=FAKEMARK@@",
+        "echo FAKEMARK@@ | gh auth login --with-token",
+        "kubectl create secret generic s --from-literal=k=FAKEMARK@@",
+        "mysql -pFAKEMARK@@",
+        "./FAKEMARK@@-tool run",
+        // A variable's name is kept, its value is not.
+        "FAKENAME=FAKEMARK@@ make",
+        "git show 'HEAD:docs/FAKEMARK@@ notes.rs' | sed -n 1,5p",
+        "until grep -q FAKEMARK@@ log; do sleep 5; done",
+        "tea comment 5 FAKEMARK@@",
+        "pkill -f FAKEMARK@@",
+        "sed -n 1,5p FAKEMARK@@.md",
+        "kit run -- FAKEMARK@@ | tail -1",
+        "cargo FAKEMARK@@ | tail -1",
     ];
     for (at, leak) in leaks.iter().enumerate() {
         let session = format!("leak{at}");
+        let leak = leak.replace("@@", &format!("{:02}", at + 1));
         let command = format!("sleep 30; {leak}");
         assert!(project.hook_in(&session, &command).contains("permissionDecision"), "{leak}");
         let ran = project.hook_in(&session, &command);
@@ -220,11 +245,14 @@ fn a_hook_event_is_journaled_masked() {
         let listed = project.kit(&["issue", "file", "--last"]);
         let listed = String::from_utf8_lossy(&listed.stdout).into_owned()
             + &String::from_utf8_lossy(&listed.stderr);
-        assert!(listed.contains("sleep 30; "), "{listed}");
-        let marker = format!("zqa{:02}", at + 1);
-        assert!(!ran.contains(&marker) && !listed.contains(&marker), "{leak}\n{ran}\n{listed}");
+        assert!(listed.contains("sleep …; "), "{listed}");
+        let marker = format!("{:02}", at + 1);
+        let marker = [format!("FAKEMARK{marker}"), format!("FAKEMK{marker}")];
+        let leaked = |text: &str| marker.iter().any(|marker| text.contains(marker.as_str()));
+        assert!(!leaked(&ran) && !leaked(&listed), "{leak}\n{ran}\n{listed}");
     }
     let journal = std::fs::read_to_string(project.0.join("state/kit/hook-journal.jsonl")).unwrap();
-    assert!(!journal.contains("zqa"), "{journal}");
+    assert!(!journal.contains("FAKEM"), "{journal}");
+    assert!(journal.contains(r#""skeleton":"sleep …; FAKENAME=… make""#), "{journal}");
     assert_eq!(journal.lines().count(), leaks.len() + 1, "{journal}");
 }
