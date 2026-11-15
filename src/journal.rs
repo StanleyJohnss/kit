@@ -11,7 +11,7 @@ use std::fmt;
 use std::fs::{self, File, TryLockError};
 use std::io::{self, Write};
 use std::os::unix::fs::OpenOptionsExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{LazyLock, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -129,12 +129,13 @@ pub fn start(project: Option<&Project>) {
 }
 
 /// Writes the call `start` began when it failed, once; without `start` or with exit 0 it does
-/// nothing. A detached run records its exit code here first.
-pub fn finish(code: i32) {
+/// nothing. A detached run records its exit code here first. Returns the entry when it wrote
+/// one.
+pub fn finish(code: i32) -> Option<Written> {
     crate::detach::finish(code);
-    let Some(mut entry) = CALL.lock().ok().and_then(|mut call| call.take()) else { return };
+    let mut entry = CALL.lock().ok().and_then(|mut call| call.take())?;
     if code == 0 {
-        return;
+        return None;
     }
     entry.time = slot::now();
     entry.exit = code;
@@ -146,7 +147,26 @@ pub fn finish(code: i32) {
     entry.cut = entry.more > 0 || args.iter().any(|arg| arg.chars().count() > ARG_CHARS);
     entry.args = args.iter().map(|arg| cut(arg, ARG_CHARS)).collect();
     entry.stderr = TAIL.lock().map(|tail| tail.iter().cloned().collect()).unwrap_or_default();
-    let _ = write(&entry);
+    write(&entry).ok()?;
+    let place = entry.project.take()?;
+    Some(Written { id: crate::issue::last_id(&place.name, entry), place })
+}
+
+/// A call `finish` wrote.
+pub struct Written {
+    /// The ID `kit issue file --last ID` takes.
+    pub id: String,
+    place: Place,
+}
+
+impl Written {
+    /// The call's project root when `kit issue file` run from the current directory would not
+    /// find the call: the directory is in another project, or in none kit can read.
+    pub fn elsewhere(&self) -> Option<&Path> {
+        let here = std::env::current_dir().ok().and_then(|cwd| Project::find(&cwd));
+        let found = here.is_some_and(|here| here.config_error.is_none() && self.place.is(&here));
+        (!found).then_some(self.place.root.as_path())
+    }
 }
 
 fn path() -> io::Result<PathBuf> {
@@ -184,7 +204,7 @@ fn write(entry: &Entry) -> io::Result<()> {
             Err(TryLockError::WouldBlock) if Instant::now() < deadline => {
                 thread::sleep(Duration::from_millis(20))
             }
-            Err(_) => return Ok(()),
+            Err(_) => return Err(io::Error::other("the journal stayed locked")),
         }
     }
     let mut line = serde_json::to_string(entry)? + "\n";

@@ -27,7 +27,7 @@ use serde::{Deserialize, Serialize};
 use crate::Ctx;
 use crate::capture::{self, Found};
 use crate::journal::local_time;
-use crate::output::{print_json, usage, usage_project};
+use crate::output::{bug, print_json, usage, usage_project};
 use crate::process::End;
 use crate::project::{OutBase, Project, default_out, out_base, root_hash, stamp, state_dir, words};
 use crate::shell::word;
@@ -1052,7 +1052,7 @@ pub fn run(ctx: &Ctx, mut args: Args) -> Result<()> {
                         Ok(result)
                     };
                     let outcome = panic::catch_unwind(AssertUnwindSafe(stage_run))
-                        .unwrap_or_else(|_| Err(anyhow!("the stage's thread panicked")));
+                        .unwrap_or_else(|_| Err(bug("the stage's thread panicked")));
                     let _ = send.send((index, log, outcome));
                 });
             }
