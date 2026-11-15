@@ -19,8 +19,9 @@ registers it; kit changes no settings file.
   the same event, such as `bash-guard.py` on the Mac, stand:
   - a denial: `{"hookSpecificOutput": {"hookEventName": "PreToolUse",
     "permissionDecision": "deny", "permissionDecisionReason": "kit hook [sleep]: … Nothing in
-    this command ran: resend all of it with that part changed. The next command of the same
-    class runs as it is."}}`; the agent reads the reason as the tool's error. The hook blocks
+    this command ran: resend all of it with that part changed. Sent again within 2 minutes, a
+    command of this class runs as it is."}}`; the agent reads the reason as the tool's error.
+    The hook blocks
     the whole Bash call, so the closing sentence says that no part of a compound line ran,
     an edit or a heredoc before the denied part included;
   - a hint: `{"hookSpecificOutput": {"hookEventName": "PreToolUse", "additionalContext":
@@ -28,18 +29,20 @@ registers it; kit changes no settings file.
     permission flow and runs, and the agent reads the line next to the tool's result.
   - The brackets name the classes the text answers, separated by spaces, for
     `kit sessions gaps`, so a change of the wording keeps the old events countable.
-- **Repeats.** After a denial for a class, the agent's next command that falls in that class
-  runs, whatever its text (the denied command, or one with another part changed), and the
-  class is armed again: deny, run, deny, run. A computed edit or a wrong class costs one turn
-  and no magic word. A command in several denied classes runs when each of them is released
-  that way; otherwise it is denied, naming only the classes still armed, and the released
-  ones stay released. A hint comes once per class. All of it is kept per agent: a file in
-  `hook/` of kit's state directory named by `session_id`, and `-agent_id` in a subagent (a
-  subagent's input carries the session's `session_id` and its own `agent_id`), with a line
-  `denied CLASS` per denial of a class, `ran CLASS` per command of a released class that ran,
-  and `hint CLASS` per hinted class; a class is released while its `denied` lines outnumber
-  its `ran` lines. The `deny HASH` lines of the first format name no class and are ignored.
-  Files untouched for three days go when a new one is made.
+- **Repeats.** For 120 seconds after a denial for a class, the agent's commands that fall in
+  that class run, whatever their text (the denied command, or one with another part changed),
+  and print nothing; after that the class is denied again. Nothing consumes the window: a
+  parallel call of the same class, sent before the agent read the denial, leaves the retry its
+  run, and two hooks that deny at once only both renew it. A computed edit or a wrong class
+  costs one turn and no magic word. A command in several denied classes is denied for the
+  classes with no live window, the text names only those, and each of them gets a new denial
+  time; it runs when every one of them is live. A hint comes once per class. All of it is kept
+  per agent: a file in `hook/` of kit's state directory named by `session_id`, and
+  `-agent_id` in a subagent (a subagent's input carries the session's `session_id` and its own
+  `agent_id`), with a line `denied CLASS UNIXSECS` per denial of a class and `hint CLASS` per
+  hinted class; a class's newest `denied` line decides, and a time in the future is not live.
+  The lines of older formats (`deny HASH`, `denied CLASS` with no time, `ran CLASS`) are
+  ignored. Files untouched for three days go when a new one is made.
 - **`kit hook --check COMMAND`** prints a line per class the command line falls in,
   `CLASS MODE: kit form`, or `no class: the command runs`, under the project's `[hook]`; it
   exits 1 when the hook would deny the command, and keeps no state. `--json` prints `classes`
@@ -134,7 +137,7 @@ reader skips attachment lines unless a reader asks for them (`transcripts::scan_
 `each_hooked`, as the `Role::Hook` item that no other view sees, so entry numbers stay), and a
 denial is the tool's error whose text starts with `PreToolUse:Bash hook error: kit hook`,
 whatever its closing sentence, so the denials that ended in `Repeat the command unchanged to
-run it anyway.` still count. An
+run it anyway.` or `The next command of the same class runs as it is.` still count. An
 event counts in each class its brackets name. The first format, `kit hook: …` with no
 brackets, counts in the classes the current classifier finds in the command with the event's
 default mode (`deny` for a denial, `hint` for a hint).

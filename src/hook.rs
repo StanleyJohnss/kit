@@ -9,7 +9,7 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io::{IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
@@ -63,9 +63,12 @@ const CLASSES: [(&str, Mode); 17] = [
     ("kit-head", Mode::Hint),
 ];
 
-/// How a denial ends: the hook blocks the whole Bash call, and the next command of a denied
-/// class runs.
-const AGAIN: &str = "Nothing in this command ran: resend all of it with that part changed. The next command of the same class runs as it is.";
+/// How a denial ends: the hook blocks the whole Bash call, and a command of a denied class runs
+/// within `WINDOW` of the denial.
+const AGAIN: &str = "Nothing in this command ran: resend all of it with that part changed. Sent again within 2 minutes, a command of this class runs as it is.";
+
+/// How long after a denial for a class the agent's commands of that class run, in seconds.
+const WINDOW: u64 = 120;
 
 /// How Claude Code's tool result of a denial starts, before the hook's own text.
 const DENIED: &str = "PreToolUse:Bash hook error: ";
@@ -226,15 +229,16 @@ pub fn serve() -> ExitCode {
     }
     let Ok(dir) = state_dir() else { return ExitCode::SUCCESS };
     let dir = dir.join("hook");
-    if let Ok(Some(answer)) = std::panic::catch_unwind(|| answer(&input, &dir)) {
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
+    if let Ok(Some(answer)) = std::panic::catch_unwind(|| answer(&input, &dir, now)) {
         let mut stdout = std::io::stdout();
         let _ = writeln!(stdout, "{answer}");
     }
     ExitCode::SUCCESS
 }
 
-/// The hook's answer to its input, None to stay silent.
-fn answer(input: &str, dir: &Path) -> Option<Value> {
+/// The hook's answer to its input at `now` (Unix seconds), None to stay silent.
+fn answer(input: &str, dir: &Path, now: u64) -> Option<Value> {
     let input: Value = serde_json::from_str(input).ok()?;
     if input["hook_event_name"] != "PreToolUse" || input["tool_name"] != "Bash" {
         return None;
@@ -254,16 +258,15 @@ fn answer(input: &str, dir: &Path) -> Option<Value> {
     let denied = found.iter().filter(|found| found.mode == Mode::Deny).collect::<Vec<_>>();
     let mut output = json!({ "hookEventName": "PreToolUse" });
     if !denied.is_empty() {
-        // After a denial for a class, the agent's next command of that class runs, whatever its
-        // text, and the class is armed again: a computed edit or a wrong class costs one turn.
-        let armed = denied.iter().filter(|found| !state.released(found.class));
+        // Within `WINDOW` of a denial for a class, the agent's commands of that class run,
+        // whatever their text, and nothing consumes the window, so a parallel call of the class
+        // leaves the retry its run: a computed edit or a wrong class costs one turn.
+        let armed = denied.iter().filter(|found| !state.live(found.class, now));
         let armed = armed.copied().collect::<Vec<_>>();
-        let marks = match armed.is_empty() {
-            true => denied.iter().map(|found| format!("ran {}", found.class)).collect::<Vec<_>>(),
-            false => armed.iter().map(|found| format!("denied {}", found.class)).collect(),
-        };
         // State that cannot be kept lets the call run.
-        if !marks.iter().all(|mark| state.push(mark)) || armed.is_empty() {
+        if armed.is_empty()
+            || !armed.iter().all(|found| state.push(&format!("denied {} {now}", found.class)))
+        {
             return None;
         }
         let reasons = armed.iter().map(|found| found.kit.as_str()).collect::<Vec<_>>();
@@ -314,10 +317,9 @@ fn hashed(value: impl Hash) -> u64 {
     hasher.finish()
 }
 
-/// What the hook told one agent of a session: a line per denial of a class (`denied CLASS`), per
-/// command of a denied class that ran after one (`ran CLASS`) and per hinted class
-/// (`hint CLASS`), in `hook/` of kit's state directory. Files a few days old go when a new
-/// session starts.
+/// What the hook told one agent of a session: a line per denial of a class with its time
+/// (`denied CLASS UNIXSECS`) and per hinted class (`hint CLASS`), in `hook/` of kit's state
+/// directory. Files a few days old go when a new session starts.
 struct State {
     path: PathBuf,
     lines: String,
@@ -354,11 +356,17 @@ impl State {
         file.and_then(|mut file| writeln!(file, "{mark}")).is_ok()
     }
 
-    /// Whether the class was denied and no command of it ran since: its next command runs.
-    /// The lines of the first format, `deny HASH` per denied command, name no class.
-    fn released(&self, class: &str) -> bool {
-        let count = |mark: String| self.lines.lines().filter(|line| *line == mark).count();
-        count(format!("denied {class}")) > count(format!("ran {class}"))
+    /// Whether the class's newest denial is at most `WINDOW` old at `now`: its commands run. A
+    /// denial time in the future is not live. Lines of older formats (`deny HASH`,
+    /// `denied CLASS` with no time, `ran CLASS`) are ignored.
+    fn live(&self, class: &str, now: u64) -> bool {
+        let mut times = self.lines.lines().filter_map(|line| {
+            let mut words = line.split(' ');
+            let mark = (words.next()?, words.next()?, words.next()?, words.next());
+            let ("denied", name, time, None) = mark else { return None };
+            (name == class).then(|| time.parse::<u64>().ok()).flatten()
+        });
+        times.next_back().is_some_and(|time| time <= now && now - time <= WINDOW)
     }
 }
 
@@ -1169,7 +1177,7 @@ mod tests {
     }
 
     #[test]
-    fn the_next_command_of_a_denied_class_runs() {
+    fn a_denied_class_runs_within_the_window() {
         let dir = std::env::temp_dir().join(format!("kit-hook-{}", std::process::id()));
         let input = |command: &str| {
             json!({
@@ -1178,12 +1186,18 @@ mod tests {
             })
             .to_string()
         };
-        // Deny, run an edited command of the class, deny again, run.
-        for command in ["sleep 30", "sleep 40; ls", "sleep 30", "sleep 30"].chunks(2) {
-            let first = answer(&input(command[0]), &dir).expect("a denial");
-            assert_eq!(first["hookSpecificOutput"]["permissionDecision"], "deny");
-            assert_eq!(answer(&input(command[1]), &dir), None);
-        }
+        let denied = |command: &str, now: u64| {
+            let answer = answer(&input(command), &dir, now);
+            answer
+                .is_some_and(|answer| answer["hookSpecificOutput"]["permissionDecision"] == "deny")
+        };
+        // Deny; inside the window an edited command of the class and the retry both run, and
+        // a command of another class is still denied; after the window the class is denied.
+        assert!(denied("sleep 30", 1000));
+        assert!(!denied("sleep 40; ls", 1010));
+        assert!(!denied("sleep 30", 1100));
+        assert!(denied("pkill -f vite", 1100));
+        assert!(denied("sleep 60", 1000 + WINDOW + 1));
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -1191,8 +1205,8 @@ mod tests {
     fn unreadable_input_passes() {
         // A directory of its own: making the state prunes old files in it.
         let dir = std::env::temp_dir().join(format!("kit-hook-input-{}", std::process::id()));
-        assert_eq!(answer("not json", &dir), None);
-        assert_eq!(answer(r#"{"tool_name":"Bash","tool_input":{}}"#, &dir), None);
+        assert_eq!(answer("not json", &dir, 0), None);
+        assert_eq!(answer(r#"{"tool_name":"Bash","tool_input":{}}"#, &dir, 0), None);
         let _ = fs::remove_dir_all(&dir);
     }
 }
