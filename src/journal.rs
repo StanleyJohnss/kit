@@ -29,17 +29,26 @@ const LINE_CHARS: usize = 400;
 /// and the arguments it keeps, so a call over many paths stays small too.
 const ARG_CHARS: usize = 300;
 const ARGS: usize = 100;
-/// A file of entries and the newest entries it keeps, within this many bytes.
+/// A file of entries, the newest entries it keeps within this many bytes, and how long a write
+/// waits for the journal's lock.
 struct Log {
     name: &'static str,
     entries: usize,
     bytes: usize,
+    wait: Duration,
 }
 
 /// kit's failed calls.
-const CALLS: Log = Log { name: "journal.jsonl", entries: 100, bytes: 256 * 1024 };
-/// `kit hook`'s events, in a file of their own so they never push failed calls out.
-const HOOK: Log = Log { name: "hook-journal.jsonl", entries: 50, bytes: 64 * 1024 };
+const CALLS: Log =
+    Log { name: "journal.jsonl", entries: 100, bytes: 256 * 1024, wait: Duration::from_secs(2) };
+/// `kit hook`'s events, in a file of their own so they never push failed calls out. The hook
+/// runs before every Bash call, so it waits for the lock only briefly.
+const HOOK: Log = Log {
+    name: "hook-journal.jsonl",
+    entries: 50,
+    bytes: 64 * 1024,
+    wait: Duration::from_millis(200),
+};
 /// The characters a hook event keeps of the kit form.
 const HOOK_CHARS: usize = 2000;
 /// The characters a hook event keeps of the command line's shape, and of an error's.
@@ -186,7 +195,8 @@ pub fn finish(code: i32) -> Option<Written> {
 }
 
 /// Writes a `kit hook` event in `project` to the hook's file: the shape of its command line and
-/// of its error, and its kit form cut. Returns the entry when it wrote one.
+/// of its error, and its kit form cut. An `error` event the newest entry already holds for the
+/// project is not written again. Returns the entry when it wrote or found one.
 pub fn hook_event(project: &Project, mut hook: Hook) -> Option<Written> {
     hook.line = shape(&hook.line);
     let cut_off = hook.kit.chars().count() > HOOK_CHARS;
@@ -197,6 +207,17 @@ pub fn hook_event(project: &Project, mut hook: Hook) -> Option<Written> {
         root: project.root.clone(),
         slug: project.slug.clone(),
     };
+    // A failure that repeats, such as state that can never be written, adds no entry.
+    if hook.event == "error"
+        && let Some(newest) = newest_hook()
+        && newest.project.as_ref().is_some_and(|place| place.is(project))
+        && newest
+            .hook
+            .as_ref()
+            .is_some_and(|old| old.event == hook.event && old.error == hook.error)
+    {
+        return Some(Written { id: crate::issue::last_id(&place.name, newest), place });
+    }
     let mut entry = Entry {
         time: slot::now(),
         args: Vec::new(),
@@ -210,6 +231,13 @@ pub fn hook_event(project: &Project, mut hook: Hook) -> Option<Written> {
     write(&entry, &HOOK).ok()?;
     let place = entry.project.take()?;
     Some(Written { id: crate::issue::last_id(&place.name, entry), place })
+}
+
+/// The hook's newest entry, read without the lock.
+fn newest_hook() -> Option<Entry> {
+    let text = read(&HOOK).ok()?;
+    let line = text.lines().rev().find(|line| !line.trim().is_empty())?;
+    serde_json::from_str(line).ok()
 }
 
 /// A call `finish` or an event `hook_event` wrote.
@@ -259,7 +287,7 @@ fn write(entry: &Entry, log: &Log) -> io::Result<()> {
     let lock = private().create(true).append(true).open(dir.join("journal.lock"))?;
     // Another kit holds the lock only while it writes; one that stalls costs this entry, not
     // the call's time.
-    let deadline = Instant::now() + Duration::from_secs(2);
+    let deadline = Instant::now() + log.wait;
     loop {
         match lock.try_lock() {
             Ok(()) => break,
@@ -296,9 +324,9 @@ fn write(entry: &Entry, log: &Log) -> io::Result<()> {
 }
 
 /// The calls in `project` that exited with a code other than 0 and the hook's events there,
-/// newest first.
+/// newest first. A hook journal that cannot be read leaves only the calls.
 pub fn failures(project: &Project) -> io::Result<Vec<Entry>> {
-    let (calls, hook) = (read(&CALLS)?, read(&HOOK)?);
+    let (calls, hook) = (read(&CALLS)?, read(&HOOK).unwrap_or_default());
     // A line cut short by a write in progress fails to parse and is skipped.
     let mut entries: Vec<Entry> = calls
         .lines()
@@ -309,7 +337,8 @@ pub fn failures(project: &Project) -> io::Result<Vec<Entry>> {
                 && entry.project.as_ref().is_some_and(|place| place.is(project))
         })
         .collect();
-    // Stable, so of two entries of one second the one written later stays first.
+    // Reversed, then sorted stably by time, so of two entries of one second the hook's event
+    // comes before the failed call, and of two in one file the one written later comes first.
     entries.reverse();
     entries.sort_by_key(|entry| std::cmp::Reverse(entry.time));
     Ok(entries)

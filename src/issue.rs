@@ -743,7 +743,7 @@ fn preview(ctx: &Ctx) -> Result<()> {
     let shown: Vec<Last> = failures.take(SHOWN).collect();
     if shown.is_empty() {
         return Err(usage(format!(
-            "--last: no failed kit call recorded in {project} on this machine"
+            "--last: no failed kit call or kit hook event recorded in {project} on this machine"
         )));
     }
     if ctx.json {
@@ -771,8 +771,8 @@ fn pinned(ctx: &Ctx, id: &str) -> Result<Last> {
     let id = id.to_ascii_lowercase();
     failures.find(|last| last.id == id).ok_or_else(|| {
         usage(format!(
-            "--last {id}: no failed kit call in {project} on this machine has this ID; see the \
-             newest with kit issue file --last; nothing was filed"
+            "--last {id}: no failed kit call or kit hook event in {project} on this machine has \
+             this ID; see the newest with kit issue file --last; nothing was filed"
         ))
     })
 }

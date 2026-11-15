@@ -4,12 +4,12 @@
 //! never allows a call, so the decisions of other hooks stand, and any error lets the call run.
 
 use std::collections::BTreeMap;
-use std::fs::{self, OpenOptions};
+use std::fs::{self, OpenOptions, TryLockError};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io::{IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
@@ -362,17 +362,23 @@ fn answer(input: &str, dir: &Path, now: u64) -> Option<Value> {
         let armed = armed.copied().collect::<Vec<_>>();
         if armed.is_empty() {
             // The first command of a class after each of its denials hears how to file what
-            // the kit form lacked.
+            // the kit form lacked. The mark goes in after the entry, under the state's lock, so
+            // parallel commands hear it once and a failed entry leaves a later one its turn.
             call.project.as_ref()?;
-            let ran = denied.iter().filter(|found| {
+            let mut locked = state.lock()?;
+            let marks = denied.iter().map(|found| {
                 let time = state.denial(found.class).unwrap_or_default();
-                state.add(&format!("ran {} {time}", found.class))
+                (*found, format!("ran {} {time}", found.class))
             });
-            let ran = ran.copied().collect::<Vec<_>>();
+            let (ran, marks): (Vec<_>, Vec<_>) =
+                marks.filter(|(_, mark)| !locked.has(mark)).unzip();
             if ran.is_empty() {
                 return None;
             }
             let command = call.filed("ran", &ran, None)?;
+            for mark in &marks {
+                locked.push(mark);
+            }
             return Some(context(tagged(
                 &ran,
                 "ran",
@@ -391,18 +397,22 @@ fn answer(input: &str, dir: &Path, now: u64) -> Option<Value> {
         output["permissionDecisionReason"] = json!(reason);
     } else {
         // A hint once per class and session.
-        let hints = found.iter().filter(|found| state.add(&format!("hint {}", found.class)));
+        let mut locked = state.lock()?;
+        let hints = found.iter().filter(|found| locked.add(&format!("hint {}", found.class)));
         let hints = hints.collect::<Vec<_>>();
         if hints.is_empty() {
             // The next command of a hinted class, once per class: the kit form again and how
-            // to file why it did not fit.
+            // to file why it did not fit, its mark written after the entry.
             call.project.as_ref()?;
-            let again = found.iter().filter(|found| state.add(&format!("again {}", found.class)));
+            let again = found.iter().filter(|found| !locked.has(&format!("again {}", found.class)));
             let again = again.collect::<Vec<_>>();
             if again.is_empty() {
                 return None;
             }
             let command = call.filed("again", &again, None)?;
+            for found in &again {
+                locked.push(&format!("again {}", found.class));
+            }
             let texts = again.iter().map(|found| found.kit.as_str()).collect::<Vec<_>>();
             let text = format!("{} If it does not fit here, file why: {command}", texts.join(" "));
             return Some(context(tagged(&again, "again", &text)));
@@ -480,7 +490,27 @@ impl State {
 
     /// Records `mark`; false when it was there already or cannot be kept.
     fn add(&self, mark: &str) -> bool {
-        !self.lines.lines().any(|line| line == mark) && self.push(mark)
+        self.lock().is_some_and(|mut locked| locked.add(mark))
+    }
+
+    /// The state file under an exclusive lock, its lines read again, so a test and an append
+    /// of parallel hooks do not interleave; None when it cannot be taken within `LOCK_WAIT`.
+    fn lock(&self) -> Option<Locked> {
+        let options = OpenOptions::new().create(true).read(true).append(true).open(&self.path);
+        let mut file = options.ok()?;
+        let deadline = Instant::now() + LOCK_WAIT;
+        loop {
+            match file.try_lock() {
+                Ok(()) => break,
+                Err(TryLockError::WouldBlock) if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(5))
+                }
+                Err(_) => return None,
+            }
+        }
+        let mut lines = String::new();
+        file.read_to_string(&mut lines).ok()?;
+        Some(Locked { file, lines })
     }
 
     /// Appends `mark`; false when it cannot be kept.
@@ -505,6 +535,36 @@ impl State {
             (name == class).then(|| time.parse::<u64>().ok()).flatten()
         });
         times.next_back()
+    }
+}
+
+/// How long a hook waits for another's lock on the agent's state.
+const LOCK_WAIT: Duration = Duration::from_millis(200);
+
+/// An agent's state under its lock, released when dropped.
+struct Locked {
+    file: fs::File,
+    lines: String,
+}
+
+impl Locked {
+    fn has(&self, mark: &str) -> bool {
+        self.lines.lines().any(|line| line == mark)
+    }
+
+    /// Appends `mark`; false when it cannot be kept.
+    fn push(&mut self, mark: &str) -> bool {
+        let written = writeln!(self.file, "{mark}").is_ok();
+        if written {
+            self.lines.push_str(mark);
+            self.lines.push('\n');
+        }
+        written
+    }
+
+    /// Records `mark`; false when it was there already or cannot be kept.
+    fn add(&mut self, mark: &str) -> bool {
+        !self.has(mark) && self.push(mark)
     }
 }
 
