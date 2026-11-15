@@ -87,28 +87,35 @@ fn message(found: &[&Found], texts: &str) -> String {
     format!("kit hook [{}]: {texts}", ids.join(" "))
 }
 
-/// The hook's text in a transcript item after `kit hook`: a denial (the tool's error) or a
-/// hint; None for any other text, and for a line whose brackets hold a word of `RESERVED`.
+/// The hook's text in a transcript item after `kit hook`: a denial (the tool's error), a hint,
+/// or a line about its kit form whose brackets end in a word of `RESERVED` (`[sleep ran]`,
+/// `[error]`); None for any other text. `--in hooks` of `kit sessions` shows all of them.
 pub(crate) fn own(text: &str, denied: bool) -> Option<&str> {
     let text = if denied { text.strip_prefix(DENIED)? } else { text };
     let rest = text.strip_prefix("kit hook")?;
-    let ids = rest.strip_prefix(" [").and_then(|rest| rest.split_once("]: "));
-    if ids.is_some_and(|(ids, _)| ids.split(' ').any(|id| RESERVED.contains(&id))) {
-        return None;
-    }
     (rest.starts_with(": ") || rest.starts_with(" [")).then_some(rest)
 }
 
+/// `own` for a denial or a hint, the events `kit sessions gaps` counts; None for a line about
+/// the kit form: the call such a line rides on is one gaps already sees as a call of the class.
+pub(crate) fn counted(text: &str, denied: bool) -> Option<&str> {
+    let rest = own(text, denied)?;
+    let ids = rest.strip_prefix(" [").and_then(|rest| rest.split_once("]: "));
+    let reserved = ids.is_some_and(|(ids, _)| ids.split(' ').any(|id| RESERVED.contains(&id)));
+    (!reserved).then_some(rest)
+}
+
 /// The classes a denial or a hint of the hook names for the command line it answered; None for
-/// a text not of the hook. A text of the first format (`kit hook: …`, with no ids) gets the
-/// classes the current classifier finds in the line with the event's default mode.
+/// a text not of the hook and for a line about its kit form (see `counted`). A text of the
+/// first format (`kit hook: …`, with no ids) gets the classes the current classifier finds in
+/// the line with the event's default mode.
 pub(crate) fn told(
     classifier: &Classifier,
     line: &str,
     text: &str,
     denied: bool,
 ) -> Option<Vec<&'static str>> {
-    let rest = own(text, denied)?;
+    let rest = counted(text, denied)?;
     let Some((ids, _)) = rest.strip_prefix(" [").and_then(|rest| rest.split_once("]: ")) else {
         let wanted = if denied { Mode::Deny } else { Mode::Hint };
         // The event keeps no cwd; it changes only the refs of a `rev-range` hint, not its class.
@@ -1500,6 +1507,37 @@ mod tests {
         assert!(denied("pkill -f vite", 1100));
         assert!(denied("sleep 60", 1000 + WINDOW + 1));
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// The hook's lines of each kind, each with whether it is the tool's error.
+    fn lines() -> [(String, bool); 5] {
+        [
+            ("kit hook [docs-range]: `kit docs show a.md:1-5` prints that range.".into(), false),
+            (format!("{DENIED}kit hook [sleep]: `kit wait --port 4321` waits. {AGAIN}"), true),
+            ("kit hook [sleep ran]: this command ran as it is. If the kit form …".into(), false),
+            ("kit hook [docs-range again]: `kit docs show a.md:6-9` …".into(), false),
+            (
+                "kit hook [error]: kit hook failed on this command and let it run (panic …".into(),
+                false,
+            ),
+        ]
+    }
+
+    #[test]
+    fn every_line_of_the_hook_is_its_own() {
+        for (text, denied) in lines() {
+            assert!(own(&text, denied).is_some(), "{text}");
+        }
+        for text in ["other hook: kit hook [sleep]: x", "kit hooks [sleep]: x", "kit hookx"] {
+            assert_eq!(own(text, false), None, "{text}");
+        }
+        assert_eq!(own("kit hook [sleep]: x", true), None);
+    }
+
+    #[test]
+    fn only_denials_and_hints_count() {
+        let counted = lines().map(|(text, denied)| counted(&text, denied).is_some());
+        assert_eq!(counted, [true, true, false, false, false]);
     }
 
     #[test]
