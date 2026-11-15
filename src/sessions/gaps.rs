@@ -98,9 +98,13 @@ const STDIO: &str =
     r#"readFileSync\(\s*(0\b|['"]/dev/stdin)|writeFileSync\(\s*(1\b|['"]/dev/stdout)"#;
 
 /// What makes a script's edit more than one literal replacement: a search for where to cut, a
-/// slice, an index assignment (`lines[3] = …`), a loop (over replacements or files), a glob.
-const SPANS: &str = r"\.(index|rindex|find|rfind|indexOf|lastIndexOf|slice|substring|splice)\(|\[[^\[\]\n]*:[^\[\]\n]*\]|\][ \t]*=[^=]|\b(for|while)\b|\.forEach\(|\.each\b|glob|os\.walk|readdirSync";
+/// slice, an index assignment (`lines[3] = …`, `lines[i] = …`, not `env['K'] = …`), a loop
+/// (over replacements or files), a glob.
+const SPANS: &str = r"\.(index|rindex|find|rfind|indexOf|lastIndexOf|slice|substring|splice)\(|\[[^\[\]\n]*:[^\[\]\n]*\]|\b[A-Za-z_]\w*\[[ \t]*(-?\d+|[A-Za-z_]\w*)[ \t]*\][ \t]*=[^=]|\b(for|while)\b|\.forEach\(|\.each\b|glob|os\.walk|readdirSync";
 const LITERALS: &str = r#"\b([A-Za-z_]\w*)\s*=\s*(?:(?:pathlib\.)?Path\(\s*)?(['"])([^'"\n]*)['"]"#;
+/// A name set to an expression, up to the end of its statement: `q = p`,
+/// `src = Path(sys.argv[1])`.
+const ALIASES: &str = r"\b([A-Za-z_]\w*)[ \t]*=[ \t]*([^=;\n\s][^;\n]*)";
 
 const VISUAL: &[&str] = &[
     "shot",
@@ -408,6 +412,8 @@ struct Patterns {
     spans: Regex,
     /// A name set to quoted text, or to a `Path` of it: `p = 'a.md'`.
     literals: Regex,
+    /// A name set to another expression: `q = p`.
+    aliases: Regex,
     imports: [Regex; 4],
     /// The functions a shell script defines: `name() {`, `function name`.
     functions: Regex,
@@ -446,6 +452,7 @@ impl Patterns {
             stdio: compile(STDIO),
             spans: compile(SPANS),
             literals: compile(LITERALS),
+            aliases: compile(ALIASES),
             imports: [
                 import(r"^\+?\s*(?:from|import)\s+([A-Za-z_][A-Za-z0-9_]*)"),
                 import(r#"(?:require\(\s*|\bfrom\s+|^\+?\s*import\s+)['"]([^'"]+)['"]"#),
@@ -543,21 +550,27 @@ impl Patterns {
             return None;
         }
         let (read, written) = self.paths(text);
-        // A write whose path kit cannot find or resolve to quoted text counts as a write back.
-        let back = written
-            .iter()
-            .any(|path| path.as_ref().is_none_or(|(path, known)| !known || read.contains(path)));
-        if !back {
+        // A write back is proven by a written path that resolves to the text a read one does,
+        // or is written as the same expression. A write whose path kit cannot find or resolve
+        // may be one, so the script is hinted, never denied.
+        let back = written.iter().flatten().any(|path| read.contains(path));
+        let unknown = written.iter().any(|path| path.as_ref().is_none_or(|(_, known)| !known));
+        if !back && !unknown {
             return None;
         }
         let calls = REPLACES.iter().map(|call| text.matches(call).count()).sum::<usize>();
         // `kit replace --old --new` takes a quoted first argument as it is, and the replaced
-        // text written as it is: no `.rstrip()` or `+ "more"` after the call.
+        // text written as it is: no `.rstrip()` or `+ "more"` after the call, though an
+        // `.encode()` or `.decode()` changes no text. A bytes or raw literal is quoted text.
         let literal = text.match_indices(".replace(").all(|(at, call)| {
             let rest = &text[at + call.len()..];
             let after = call_end(rest).map(|end| rest[end + 1..].trim_start());
-            rest.trim_start().starts_with(['\'', '"', '`'])
-                && after.is_some_and(|after| !after.starts_with(['.', '+']))
+            let arg = rest.trim_start();
+            let arg = arg.trim_start_matches(['b', 'B', 'r', 'R', 'u', 'U']);
+            let coded = |after: &str| [".encode(", ".decode("].iter().any(|c| after.starts_with(c));
+            arg.len() + 2 >= rest.trim_start().len()
+                && arg.starts_with(['\'', '"', '`'])
+                && after.is_some_and(|after| coded(after) || !after.starts_with(['.', '+']))
         });
         let files = written.iter().map(|path| path.as_ref().map(|(path, _)| path));
         let files = files.collect::<HashSet<_>>().len();
@@ -568,26 +581,38 @@ impl Patterns {
         });
         // The loops, globs and slices of the code, not of the text it replaces or inserts.
         let spans = self.spans.is_match(&unquoted(text));
-        let one = calls == 1 && !regex && literal && files == 1 && !append && !spans;
+        let one = back && calls == 1 && !regex && literal && files == 1 && !append && !spans;
         Some(if one { Rewrite::One } else { Rewrite::Many })
     }
 
-    /// The paths a script reads, as quoted text or the text a variable was set to, and the ones
-    /// it writes, each that text or the expression with whether it resolved to text; None for
-    /// a write whose path kit cannot find.
+    /// The paths a script reads and the ones it writes, each as the quoted text or the text a
+    /// name was set to, else as its expression, with whether it resolved to text; None for a
+    /// write whose path kit cannot find.
     #[allow(clippy::type_complexity)]
-    fn paths(&self, text: &str) -> (Vec<String>, Vec<Option<(String, bool)>>) {
+    fn paths(&self, text: &str) -> (Vec<(String, bool)>, Vec<Option<(String, bool)>>) {
         let mut names = HashMap::new();
         for found in self.literals.captures_iter(text) {
             names.entry(found[1].to_owned()).or_insert_with(|| found[3].to_owned());
         }
+        let mut aliases = HashMap::new();
+        for found in self.aliases.captures_iter(text) {
+            let value = found.get(2).map_or("", |value| value.as_str().trim());
+            aliases.entry(found[1].to_owned()).or_insert(value);
+        }
         let path = |arg: Option<&str>| {
-            let arg = arg?.trim();
-            let arg = arg.strip_prefix("pathlib.").unwrap_or(arg);
-            let arg = match arg.strip_prefix("Path(") {
-                Some(rest) => first_arg(rest)?.trim(),
-                None => arg,
-            };
+            let mut arg = arg?.trim();
+            // A name set to another expression stands for it, a few names deep.
+            for _ in 0..4 {
+                arg = arg.strip_prefix("pathlib.").unwrap_or(arg);
+                arg = match arg.strip_prefix("Path(") {
+                    Some(rest) => first_arg(rest)?.trim(),
+                    None => arg,
+                };
+                match aliases.get(arg) {
+                    Some(value) if !names.contains_key(arg) => arg = value,
+                    _ => break,
+                }
+            }
             let quoted = arg.len() >= 2
                 && (arg.starts_with('\'') || arg.starts_with('"'))
                 && arg.ends_with(&arg[..1]);
@@ -598,8 +623,6 @@ impl Patterns {
             };
             (!path.is_empty()).then(|| (path.to_owned(), known))
         };
-        // A read counts only by the text it resolved to.
-        let known = |path: Option<(String, bool)>| path.filter(|(_, known)| *known).map(|p| p.0);
         // `io.open(` and `codecs.open(` take the path first, as `open(` does.
         let module = |before: &str| {
             ["io.", "codecs."].iter().any(|module| {
@@ -624,7 +647,9 @@ impl Patterns {
                 // Perl's `open(FH, '>', PATH)` names the handle first.
                 if call.ends_with('>') { None } else { path(first_arg(&text[start + 5..])) }
             } else {
+                // `fs.writeFile` matches the start of `fs.writeFileSync(`.
                 let rest = &text[end..];
+                let rest = rest.strip_prefix("Sync").unwrap_or(rest);
                 let rest = rest.trim_start().strip_prefix('(').unwrap_or(rest);
                 path(first_arg(rest))
             };
@@ -639,21 +664,21 @@ impl Patterns {
             let plain = module(&text[..at])
                 || !text[..at].ends_with(|c: char| c.is_alphanumeric() || c == '_' || c == '.');
             if plain && !opens.contains(&at) {
-                read.extend(known(path(first_arg(&text[at + call.len()..]))));
+                read.extend(path(first_arg(&text[at + call.len()..])));
             }
         }
         for (at, _) in text.match_indices(".open(") {
             if !opens.contains(&at) && !module(&text[..at + 1]) {
-                read.extend(known(path(receiver(&text[..at + 1]))));
+                read.extend(path(receiver(&text[..at + 1])));
             }
         }
         for call in ["readFileSync(", "File.read(", "fs.readFile("] {
             for (at, _) in text.match_indices(call) {
-                read.extend(known(path(first_arg(&text[at + call.len()..]))));
+                read.extend(path(first_arg(&text[at + call.len()..])));
             }
         }
         for (at, _) in text.match_indices(".read_text(") {
-            read.extend(known(path(receiver(&text[..at + 1]))));
+            read.extend(path(receiver(&text[..at + 1])));
         }
         (read, written)
     }
@@ -668,11 +693,16 @@ pub(crate) enum Rewrite {
 }
 
 /// The first argument of a call whose text after the opening parenthesis is `rest`: up to the
-/// first comma or closing parenthesis outside brackets and quotes.
+/// first comma or closing parenthesis outside brackets and quotes, a backslash in quotes
+/// escaping the next character.
 fn first_arg(rest: &str) -> Option<&str> {
-    let (mut depth, mut quote) = (0usize, None);
+    let (mut depth, mut quote, mut escaped) = (0usize, None, false);
     for (at, c) in rest.char_indices() {
+        if std::mem::take(&mut escaped) {
+            continue;
+        }
         match (quote, c) {
+            (Some(_), '\\') => escaped = true,
             (Some(q), c) if c == q => quote = None,
             (Some(_), _) => {}
             (None, '\'' | '"' | '`') => quote = Some(c),
@@ -686,11 +716,15 @@ fn first_arg(rest: &str) -> Option<&str> {
 }
 
 /// Where the call whose text after the opening parenthesis is `rest` closes: the index of its
-/// `)` outside brackets and quotes.
+/// `)` outside brackets and quotes, a backslash in quotes escaping the next character.
 fn call_end(rest: &str) -> Option<usize> {
-    let (mut depth, mut quote) = (0usize, None);
+    let (mut depth, mut quote, mut escaped) = (0usize, None, false);
     for (at, c) in rest.char_indices() {
+        if std::mem::take(&mut escaped) {
+            continue;
+        }
         match (quote, c) {
+            (Some(_), '\\') => escaped = true,
             (Some(q), c) if c == q => quote = None,
             (Some(_), _) => {}
             (None, '\'' | '"' | '`') => quote = Some(c),
