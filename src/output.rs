@@ -103,14 +103,19 @@ pub fn report(why: Report, written: &crate::journal::Written) {
         Report::Lacking => "if kit lacks what you needed, file it",
         Report::Bug => "this is a bug in kit; file it",
     };
-    let project = match written.elsewhere() {
+    let command = file_command(written, None);
+    let _ = writeln!(std::io::stderr(), "kit: {lead}: {command}");
+}
+
+/// The command that files `written`, run from `cwd` (the current directory without one): with
+/// `--project ROOT` when the directory is in another project, or in none.
+pub fn file_command(written: &crate::journal::Written, cwd: Option<&std::path::Path>) -> String {
+    let project = match written.elsewhere(cwd) {
         Some(root) => format!("--project {} ", crate::shell::word(&root.to_string_lossy())),
         None => String::new(),
     };
     let id = &written.id;
-    let command =
-        format!(r#"kit {project}issue file --repo toolkit --last {id} --title "…" --body "…""#);
-    let _ = writeln!(std::io::stderr(), "kit: {lead}: {command}");
+    format!(r#"kit {project}issue file --repo toolkit --last {id} --title "…" --body "…""#)
 }
 
 /// Whether `error` exits with 2: a mistake in the arguments or what they name, rather than a

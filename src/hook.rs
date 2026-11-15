@@ -4,18 +4,19 @@
 //! never allows a call, so the decisions of other hooks stand, and any error lets the call run.
 
 use std::collections::BTreeMap;
-use std::fs::{self, OpenOptions};
+use std::fs::{self, OpenOptions, TryLockError};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io::{IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::Ctx;
+use crate::journal::Failure;
 use crate::output::print_json;
 use crate::project::{Project, state_dir};
 use crate::sessions::gaps::{Classifier, Rewrite, id};
@@ -86,24 +87,35 @@ fn message(found: &[&Found], texts: &str) -> String {
     format!("kit hook [{}]: {texts}", ids.join(" "))
 }
 
-/// The hook's text in a transcript item after `kit hook`: a denial (the tool's error) or a
-/// hint; None for any other text.
+/// The hook's text in a transcript item after `kit hook`: a denial (the tool's error), a hint,
+/// or a line about its kit form whose brackets end in a word of `RESERVED` (`[sleep ran]`,
+/// `[error]`); None for any other text. `--in hooks` of `kit sessions` shows all of them.
 pub(crate) fn own(text: &str, denied: bool) -> Option<&str> {
     let text = if denied { text.strip_prefix(DENIED)? } else { text };
     let rest = text.strip_prefix("kit hook")?;
     (rest.starts_with(": ") || rest.starts_with(" [")).then_some(rest)
 }
 
+/// `own` for a denial or a hint, the events `kit sessions gaps` counts; None for a line about
+/// the kit form: the call such a line rides on is one gaps already sees as a call of the class.
+pub(crate) fn counted(text: &str, denied: bool) -> Option<&str> {
+    let rest = own(text, denied)?;
+    let ids = rest.strip_prefix(" [").and_then(|rest| rest.split_once("]: "));
+    let reserved = ids.is_some_and(|(ids, _)| ids.split(' ').any(|id| RESERVED.contains(&id)));
+    (!reserved).then_some(rest)
+}
+
 /// The classes a denial or a hint of the hook names for the command line it answered; None for
-/// a text not of the hook. A text of the first format (`kit hook: …`, with no ids) gets the
-/// classes the current classifier finds in the line with the event's default mode.
+/// a text not of the hook and for a line about its kit form (see `counted`). A text of the
+/// first format (`kit hook: …`, with no ids) gets the classes the current classifier finds in
+/// the line with the event's default mode.
 pub(crate) fn told(
     classifier: &Classifier,
     line: &str,
     text: &str,
     denied: bool,
 ) -> Option<Vec<&'static str>> {
-    let rest = own(text, denied)?;
+    let rest = counted(text, denied)?;
     let Some((ids, _)) = rest.strip_prefix(" [").and_then(|rest| rest.split_once("]: ")) else {
         let wanted = if denied { Mode::Deny } else { Mode::Hint };
         // The event keeps no cwd; it changes only the refs of a `rev-range` hint, not its class.
@@ -259,11 +271,116 @@ pub fn serve() -> ExitCode {
     let Ok(dir) = state_dir() else { return ExitCode::SUCCESS };
     let dir = dir.join("hook");
     let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
-    if let Ok(Some(answer)) = std::panic::catch_unwind(|| answer(&input, &dir, now)) {
+    // A panic's place in kit's source, never its message, which may quote the command.
+    let previous = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        if let (Some(location), Ok(mut at)) = (info.location(), PANICKED_AT.lock()) {
+            at.get_or_insert_with(|| source_place(location.file(), location.line()));
+        }
+        previous(info)
+    }));
+    let answer = match std::panic::catch_unwind(|| answer(&input, &dir, now)) {
+        Ok(answer) => answer,
+        Err(_) => {
+            let at = PANICKED_AT.lock().ok().and_then(|mut at| at.take());
+            let failure = (Failure::Panic, at);
+            std::panic::catch_unwind(|| panicked(&input, &dir, &failure)).ok().flatten()
+        }
+    };
+    if let Some(answer) = answer {
         let mut stdout = std::io::stdout();
         let _ = writeln!(stdout, "{answer}");
     }
     ExitCode::SUCCESS
+}
+
+/// Where the first panic of a hook call happened, set by the panic hook `serve` installs.
+static PANICKED_AT: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+/// A panic's source file and line as an entry keeps them: a path of kit's own source as it is,
+/// a dependency's or std's absolute path from its crate's folder on, so no home folder shows.
+fn source_place(file: &str, line: u32) -> String {
+    let file = match file.strip_prefix('/') {
+        None => file,
+        Some(_) => match file.rfind("/src/") {
+            Some(src) => {
+                let crate_dir = file[..src].rfind('/').map_or(0, |slash| slash + 1);
+                &file[crate_dir..]
+            }
+            None => file.rsplit('/').next().unwrap_or(file),
+        },
+    };
+    format!("{file}:{line}")
+}
+
+/// A failure of the hook itself, and for a panic where it happened.
+type Failed = (Failure, Option<String>);
+
+/// The words the brackets of a line about the hook's own kit form hold after the classes:
+/// `kit sessions gaps` counts no such line as a denial or a hint.
+const RESERVED: [&str; 3] = ["ran", "again", "error"];
+
+/// What the hook answers, the command line and where it runs.
+struct Call<'a> {
+    line: &'a str,
+    cwd: Option<PathBuf>,
+    project: Option<Project>,
+}
+
+impl Call<'_> {
+    /// Writes the event `event` (a word of `RESERVED`) of `found` to the hook's journal and
+    /// returns the command that files it; None outside a project or when it cannot be written.
+    /// The journal keeps the command line's skeleton and the class ids, not the kit form.
+    fn filed(&self, event: &str, found: &[&Found], failed: Option<&Failed>) -> Option<String> {
+        let hook = crate::journal::Hook {
+            event: event.into(),
+            classes: found.iter().map(|found| found.class.to_owned()).collect(),
+            skeleton: String::new(),
+            error: failed.map(|(failure, _)| *failure),
+            at: failed.and_then(|(_, at)| at.clone()),
+        };
+        let written = crate::journal::hook_event(self.project.as_ref()?, hook, self.line)?;
+        Some(crate::output::file_command(&written, self.cwd.as_deref()))
+    }
+
+    /// The hook's own failure: an entry, and once per agent a line with the command that files
+    /// it when `state` can record that it said so.
+    fn failed(&self, state: Option<&State>, failed: &Failed) -> Option<Value> {
+        let command = self.filed("error", &[], Some(failed))?;
+        if !state?.add("error") {
+            return None;
+        }
+        let error = failed.0.described(failed.1.as_deref());
+        let text = format!(
+            "kit hook [error]: kit hook failed on this command and let it run ({error}). File it: {command}"
+        );
+        Some(context(text))
+    }
+}
+
+/// The agent's `cwd` as its real path, so an entry's root is the one `kit issue file` finds
+/// from the agent's shell, whose directory is real.
+fn real(cwd: Option<PathBuf>) -> Option<PathBuf> {
+    cwd.map(|cwd| cwd.canonicalize().unwrap_or(cwd))
+}
+
+/// A line of `additionalContext`, with no decision: the call runs.
+fn context(text: String) -> Value {
+    json!({ "hookSpecificOutput": { "hookEventName": "PreToolUse", "additionalContext": text } })
+}
+
+/// After a panic in `answer`: the input read again and, for a Bash command, the failure filed.
+fn panicked(input: &str, dir: &Path, failed: &Failed) -> Option<Value> {
+    let input: Value = serde_json::from_str(input).ok()?;
+    if input["hook_event_name"] != "PreToolUse" || input["tool_name"] != "Bash" {
+        return None;
+    }
+    let line = input["tool_input"]["command"].as_str()?;
+    let cwd = real(input["cwd"].as_str().map(PathBuf::from));
+    let project = cwd.as_deref().and_then(Project::find);
+    let call = Call { line, cwd, project };
+    let state = State::open(dir, input["session_id"].as_str()?, input["agent_id"].as_str());
+    call.failed(state.as_ref(), failed)
 }
 
 /// The hook's answer to its input at `now` (Unix seconds), None to stay silent.
@@ -278,12 +395,17 @@ fn answer(input: &str, dir: &Path, now: u64) -> Option<Value> {
     if found.is_empty() {
         return None;
     }
+    let cwd = real(cwd);
     let project = cwd.as_deref().and_then(Project::find);
     let found = with_modes(found, project.as_ref());
     if found.is_empty() {
         return None;
     }
-    let state = State::open(dir, input["session_id"].as_str()?, input["agent_id"].as_str())?;
+    let session = input["session_id"].as_str()?;
+    let call = Call { line, cwd, project };
+    let Some(state) = State::open(dir, session, input["agent_id"].as_str()) else {
+        return call.failed(None, &(Failure::StateOpen, None));
+    };
     let denied = found.iter().filter(|found| found.mode == Mode::Deny).collect::<Vec<_>>();
     let mut output = json!({ "hookEventName": "PreToolUse" });
     if !denied.is_empty() {
@@ -292,11 +414,36 @@ fn answer(input: &str, dir: &Path, now: u64) -> Option<Value> {
         // leaves the retry its run: a computed edit or a wrong class costs one turn.
         let armed = denied.iter().filter(|found| !state.live(found.class, now));
         let armed = armed.copied().collect::<Vec<_>>();
+        if armed.is_empty() {
+            // The first command of a class after each of its denials hears how to file what
+            // the kit form lacked. The mark goes in after the entry, under the state's lock, so
+            // parallel commands hear it once and a failed entry leaves a later one its turn.
+            call.project.as_ref()?;
+            let mut locked = state.lock()?;
+            let marks = denied.iter().map(|found| {
+                let time = state.denial(found.class).unwrap_or_default();
+                (*found, format!("ran {} {time}", found.class))
+            });
+            let (ran, marks): (Vec<_>, Vec<_>) =
+                marks.filter(|(_, mark)| !locked.has(mark)).unzip();
+            if ran.is_empty() {
+                return None;
+            }
+            let command = call.filed("ran", &ran, None)?;
+            for mark in &marks {
+                locked.push(mark);
+            }
+            return Some(context(tagged(
+                &ran,
+                "ran",
+                &format!(
+                    "this command ran as it is. If the kit form could not do it, file what it lacked: {command}"
+                ),
+            )));
+        }
         // State that cannot be kept lets the call run.
-        if armed.is_empty()
-            || !armed.iter().all(|found| state.push(&format!("denied {} {now}", found.class)))
-        {
-            return None;
+        if !armed.iter().all(|found| state.push(&format!("denied {} {now}", found.class))) {
+            return call.failed(Some(&state), &(Failure::StateWrite, None));
         }
         let reasons = armed.iter().map(|found| found.kit.as_str()).collect::<Vec<_>>();
         let reason = message(&armed, &format!("{} {AGAIN}", reasons.join(" ")));
@@ -304,15 +451,36 @@ fn answer(input: &str, dir: &Path, now: u64) -> Option<Value> {
         output["permissionDecisionReason"] = json!(reason);
     } else {
         // A hint once per class and session.
-        let hints = found.iter().filter(|found| state.add(&format!("hint {}", found.class)));
+        let mut locked = state.lock()?;
+        let hints = found.iter().filter(|found| locked.add(&format!("hint {}", found.class)));
         let hints = hints.collect::<Vec<_>>();
         if hints.is_empty() {
-            return None;
+            // The next command of a hinted class, once per class: the kit form again and how
+            // to file why it did not fit, its mark written after the entry.
+            call.project.as_ref()?;
+            let again = found.iter().filter(|found| !locked.has(&format!("again {}", found.class)));
+            let again = again.collect::<Vec<_>>();
+            if again.is_empty() {
+                return None;
+            }
+            let command = call.filed("again", &again, None)?;
+            for found in &again {
+                locked.push(&format!("again {}", found.class));
+            }
+            let texts = again.iter().map(|found| found.kit.as_str()).collect::<Vec<_>>();
+            let text = format!("{} If it does not fit here, file why: {command}", texts.join(" "));
+            return Some(context(tagged(&again, "again", &text)));
         }
         let texts = hints.iter().map(|found| found.kit.as_str()).collect::<Vec<_>>();
         output["additionalContext"] = json!(message(&hints, &texts.join(" ")));
     }
     Some(json!({ "hookSpecificOutput": output }))
+}
+
+/// The text of a line about the hook's kit form, `kit hook [sleep ran]: …`.
+fn tagged(found: &[&Found], word: &str, text: &str) -> String {
+    let ids = found.iter().map(|found| found.class).collect::<Vec<_>>();
+    format!("kit hook [{} {word}]: {text}", ids.join(" "))
 }
 
 /// The modes the project's `[hook]` sets, the classes it turns off left out, and so is a `tea`
@@ -376,7 +544,27 @@ impl State {
 
     /// Records `mark`; false when it was there already or cannot be kept.
     fn add(&self, mark: &str) -> bool {
-        !self.lines.lines().any(|line| line == mark) && self.push(mark)
+        self.lock().is_some_and(|mut locked| locked.add(mark))
+    }
+
+    /// The state file under an exclusive lock, its lines read again, so a test and an append
+    /// of parallel hooks do not interleave; None when it cannot be taken within `LOCK_WAIT`.
+    fn lock(&self) -> Option<Locked> {
+        let options = OpenOptions::new().create(true).read(true).append(true).open(&self.path);
+        let mut file = options.ok()?;
+        let deadline = Instant::now() + LOCK_WAIT;
+        loop {
+            match file.try_lock() {
+                Ok(()) => break,
+                Err(TryLockError::WouldBlock) if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(5))
+                }
+                Err(_) => return None,
+            }
+        }
+        let mut lines = String::new();
+        file.read_to_string(&mut lines).ok()?;
+        Some(Locked { file, lines })
     }
 
     /// Appends `mark`; false when it cannot be kept.
@@ -389,13 +577,48 @@ impl State {
     /// denial time in the future is not live. Lines of older formats (`deny HASH`,
     /// `denied CLASS` with no time, `ran CLASS`) are ignored.
     fn live(&self, class: &str, now: u64) -> bool {
+        self.denial(class).is_some_and(|time| time <= now && now - time <= WINDOW)
+    }
+
+    /// The time of the class's newest denial.
+    fn denial(&self, class: &str) -> Option<u64> {
         let mut times = self.lines.lines().filter_map(|line| {
             let mut words = line.split(' ');
             let mark = (words.next()?, words.next()?, words.next()?, words.next());
             let ("denied", name, time, None) = mark else { return None };
             (name == class).then(|| time.parse::<u64>().ok()).flatten()
         });
-        times.next_back().is_some_and(|time| time <= now && now - time <= WINDOW)
+        times.next_back()
+    }
+}
+
+/// How long a hook waits for another's lock on the agent's state.
+const LOCK_WAIT: Duration = Duration::from_millis(200);
+
+/// An agent's state under its lock, released when dropped.
+struct Locked {
+    file: fs::File,
+    lines: String,
+}
+
+impl Locked {
+    fn has(&self, mark: &str) -> bool {
+        self.lines.lines().any(|line| line == mark)
+    }
+
+    /// Appends `mark`; false when it cannot be kept.
+    fn push(&mut self, mark: &str) -> bool {
+        let written = writeln!(self.file, "{mark}").is_ok();
+        if written {
+            self.lines.push_str(mark);
+            self.lines.push('\n');
+        }
+        written
+    }
+
+    /// Records `mark`; false when it was there already or cannot be kept.
+    fn add(&mut self, mark: &str) -> bool {
+        !self.has(mark) && self.push(mark)
     }
 }
 
@@ -1284,6 +1507,49 @@ mod tests {
         assert!(denied("pkill -f vite", 1100));
         assert!(denied("sleep 60", 1000 + WINDOW + 1));
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// The hook's lines of each kind, each with whether it is the tool's error.
+    fn lines() -> [(String, bool); 5] {
+        [
+            ("kit hook [docs-range]: `kit docs show a.md:1-5` prints that range.".into(), false),
+            (format!("{DENIED}kit hook [sleep]: `kit wait --port 4321` waits. {AGAIN}"), true),
+            ("kit hook [sleep ran]: this command ran as it is. If the kit form …".into(), false),
+            ("kit hook [docs-range again]: `kit docs show a.md:6-9` …".into(), false),
+            (
+                "kit hook [error]: kit hook failed on this command and let it run (panic …".into(),
+                false,
+            ),
+        ]
+    }
+
+    #[test]
+    fn every_line_of_the_hook_is_its_own() {
+        for (text, denied) in lines() {
+            assert!(own(&text, denied).is_some(), "{text}");
+        }
+        for text in ["other hook: kit hook [sleep]: x", "kit hooks [sleep]: x", "kit hookx"] {
+            assert_eq!(own(text, false), None, "{text}");
+        }
+        assert_eq!(own("kit hook [sleep]: x", true), None);
+    }
+
+    #[test]
+    fn only_denials_and_hints_count() {
+        let counted = lines().map(|(text, denied)| counted(&text, denied).is_some());
+        assert_eq!(counted, [true, true, false, false, false]);
+    }
+
+    #[test]
+    fn a_panic_is_placed_without_a_home_folder() {
+        assert_eq!(source_place("src/hook.rs", 12), "src/hook.rs:12");
+        let registry = "/Users/someone/.cargo/registry/src/index-1/serde_json-1.0.1/src/de.rs";
+        assert_eq!(source_place(registry, 3), "serde_json-1.0.1/src/de.rs:3");
+        assert_eq!(
+            source_place("/rustc/abc/library/core/src/str/mod.rs", 4),
+            "core/src/str/mod.rs:4"
+        );
+        assert_eq!(source_place("/opt/x/build.rs", 5), "build.rs:5");
     }
 
     #[test]

@@ -1212,8 +1212,8 @@ fn follows(cover: &Regex, pipe: bool, line: &str) -> bool {
 /// Whether an item is a denial (the tool's error) or a hint of `kit hook` in the window.
 fn hook_event(item: &transcripts::Item, scope: &Scope, start: u64) -> bool {
     let event = match item.role {
-        Role::Output => item.error && hook::own(&item.text, true).is_some(),
-        Role::Hook => hook::own(&item.text, false).is_some(),
+        Role::Output => item.error && hook::counted(&item.text, true).is_some(),
+        Role::Hook => hook::counted(&item.text, false).is_some(),
         _ => false,
     };
     event && wanted(item, scope, Some(start))

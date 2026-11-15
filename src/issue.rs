@@ -479,13 +479,16 @@ fn file(ctx: &Ctx, repo: &Repo, args: FileArgs) -> Result<()> {
     if let Some(Some(id)) = &args.last {
         let last = pinned(ctx, id)?;
         appended.markdown.push_str(&last.markdown);
-        appended.lines.push(format!(
-            "the failed call {} (exit {} at {}, {} stderr lines)",
-            last.command,
-            last.exit,
-            last.time,
-            last.stderr.len()
-        ));
+        appended.lines.push(match &last.event {
+            Some(event) => format!("the hook event {event} at {} on {}", last.time, last.command),
+            None => format!(
+                "the failed call {} (exit {} at {}, {} stderr lines)",
+                last.command,
+                last.exit,
+                last.time,
+                last.stderr.len()
+            ),
+        });
         appended.json.insert("last".into(), last.json());
     }
     // An issue about kit names the build, the machine and the project, so its reader need not
@@ -612,6 +615,8 @@ struct Last {
     time: String,
     root: Option<PathBuf>,
     stderr: Vec<String>,
+    /// The hook's event (`ran`, `again`, `error`) for an entry of `kit hook`.
+    event: Option<String>,
 }
 
 impl Last {
@@ -619,7 +624,10 @@ impl Last {
     /// with the project, the local time and the exit code, and a `text` block with its command
     /// line and last stderr lines.
     fn new(project: &str, entry: journal::Entry) -> Last {
-        let entry = entry.redacted();
+        let mut entry = entry.redacted();
+        if let Some(hook) = entry.hook.take() {
+            return Last::hook(project, entry, hook);
+        }
         let mut command: Vec<String> =
             std::iter::once("kit".into()).chain(entry.args.iter().map(|arg| word(arg))).collect();
         if entry.more > 0 {
@@ -640,24 +648,70 @@ impl Last {
             entry.exit,
             lines.join("\n")
         );
-        let digest = ring::digest::digest(&ring::digest::SHA256, markdown.as_bytes());
-        let id = digest.as_ref()[..4].iter().map(|byte| format!("{byte:02x}")).collect();
         Last {
+            id: digest_id(&markdown),
             markdown,
-            id,
             command,
             exit: entry.exit,
             time,
             root: entry.project.map(|place| place.root),
             stderr: entry.stderr,
+            event: None,
+        }
+    }
+
+    /// An event of `kit hook`: a line with the project, the time, the class ids and one fixed
+    /// sentence for the event, and a `text` block with the skeleton of the agent's command line.
+    fn hook(project: &str, entry: journal::Entry, hook: journal::Hook) -> Last {
+        let time = journal::local_time(entry.time);
+        let classes = hook.classes.join(" ");
+        let error = hook.error.map(|error| error.described(hook.at.as_deref()));
+        let what = match (hook.event.as_str(), &error) {
+            ("ran", _) => format!(
+                "a command of the class [{classes}] ran as it was within 2 minutes of the hook's denial that named the class's kit form"
+            ),
+            ("again", _) => format!(
+                "a command of the class [{classes}] came again after the hook's hint that named the class's kit form"
+            ),
+            (_, Some(error)) => format!("kit hook failed on a command and let it run ({error})"),
+            (event, None) => format!("kit hook: {event}"),
+        };
+        // The skeleton is one line within 300 characters, so `appended:` stays one line, and it
+        // holds no backtick.
+        let cut = if entry.cut { " It is cut at `…`." } else { "" };
+        let markdown = format!(
+            "In {project} at {time}, {what}. The command is shown by its skeleton: operators, \
+             keywords, known programs and subcommands, and `…` for everything else.{cut}\
+             \n\n```text\n$ {}\n```\n\n",
+            hook.skeleton
+        );
+        Last {
+            id: digest_id(&markdown),
+            markdown,
+            command: hook.skeleton,
+            exit: entry.exit,
+            time,
+            root: entry.project.map(|place| place.root),
+            stderr: error.into_iter().collect(),
+            event: Some(hook.event),
         }
     }
 
     /// The `appended.last` object of `--json`.
     fn json(&self) -> Value {
-        json!({ "id": self.id, "command": self.command, "exit": self.exit, "time": self.time,
-                "root": self.root, "stderr": self.stderr })
+        let mut value = json!({ "id": self.id, "command": self.command, "exit": self.exit,
+                "time": self.time, "root": self.root, "stderr": self.stderr });
+        if let Some(event) = &self.event {
+            value["hook"] = event.as_str().into();
+        }
+        value
     }
+}
+
+/// The first 8 hex digits of `markdown`'s SHA-256.
+fn digest_id(markdown: &str) -> String {
+    let digest = ring::digest::digest(&ring::digest::SHA256, markdown.as_bytes());
+    digest.as_ref()[..4].iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
 /// The ID `--last` gives `entry`, a call the journal just wrote in the project named
@@ -685,7 +739,7 @@ fn preview(ctx: &Ctx) -> Result<()> {
     let shown: Vec<Last> = failures.take(SHOWN).collect();
     if shown.is_empty() {
         return Err(usage(format!(
-            "--last: no failed kit call recorded in {project} on this machine"
+            "--last: no failed kit call or kit hook event recorded in {project} on this machine"
         )));
     }
     if ctx.json {
@@ -713,8 +767,8 @@ fn pinned(ctx: &Ctx, id: &str) -> Result<Last> {
     let id = id.to_ascii_lowercase();
     failures.find(|last| last.id == id).ok_or_else(|| {
         usage(format!(
-            "--last {id}: no failed kit call in {project} on this machine has this ID; see the \
-             newest with kit issue file --last; nothing was filed"
+            "--last {id}: no failed kit call or kit hook event in {project} on this machine has \
+             this ID; see the newest with kit issue file --last; nothing was filed"
         ))
     })
 }
