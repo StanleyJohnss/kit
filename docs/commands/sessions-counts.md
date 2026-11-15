@@ -149,14 +149,14 @@ agents wrote, the second half of the adoption check:
 
 ```
 $ kit sessions gaps --all --since 14d --limit 2
- units  calls  share   prev change hook denied to-kit repeat hinted  class                                  kit command            projects, newest
- 77.4M   4878  69.5%   5978   -18% hint      0      0      0      0  scripts reading and writing a file back kit replace            acme-dashboard 2186, arcade 1057, toolkit 750 | 2026-11-14 15:24 dc62dbf8/agent-a745e79f #47
-  4.9M    516  14.3%   1615   -68% deny      1      1      0      0  sleep                                  kit wait, dev, test    acme-dashboard 174, quoteline 133, box 107 | 2026-11-14 15:30 be22c85b #2
+ units  calls  share   prev change hook denied to-kit repeat hinted heeded ignored class                                  kit command           projects, newest
+ 77.4M   4878  69.5%   5978   -18% hint      0      0      0      0      0       0 scripts reading and writing a file back kit replace           acme-dashboard 2186, arcade 1057, toolkit 750 | 2026-11-14 15:24 dc62dbf8/agent-a745e79f #47
+  2.3M    228  73.8%    194   +18% hint      0      0      0     56      5      19 sed -n A,Bp on Markdown                kit docs show         ledgerly 157, quoteline 34, toolkit 23 | 2026-11-15 19:55 1ccd16bb/agent-a0176cb2 #50
    ...
-     -      -      -      -      - deny      4      0      4      0  builds and tests piped into tail, head kit run, test
- units  files   runs   prev change                                   uncovered scripts: name (main import or command)
-  1.1M      1     33      0    new                                   metrics (python)                       acme-dashboard 1 | 2026-11-12 23:22 05362751 #40
-  1.0M      1     42      0    new                                   codex-run (codex)                      acme-dashboard 1 | 2026-11-13 00:50 05362751 #99
+     -      -      -      -      - deny      4      0      4      0      0       0 builds and tests piped into tail, head kit run, test
+ units  files   runs   prev change                                                 uncovered scripts: name (main import or command)
+  1.1M      1     33      0    new                                                 metrics (python)                       acme-dashboard 1 | 2026-11-12 23:22 05362751 #40
+  1.0M      1     42      0    new                                                 codex-run (codex)                      acme-dashboard 1 | 2026-11-13 00:50 05362751 #99
 533 scripts in no class, window 2026-10-31..2026-11-14 against 2026-10-17..2026-10-31, 6002 files read, all projects; 433 more names, raise --limit
 ```
 
@@ -241,7 +241,7 @@ command, and the rows of the adoption check (#234):
   the scripts making several edits (`rewrite-many`, which gaps counts in the row of `rewrite`),
   which gaps has no rule to count on their own, come last with `-` in the counting columns; their kit
   commands are not counted either, so no kit call is a hit of theirs. Once the hook has denied
-  or hinted a call in the window of the scope, four columns follow: `denied` counts its
+  or hinted a call in the window of the scope, six columns follow: `denied` counts its
   denials, `to-kit` those where the agent's next shell call was not denied and runs the row's
   kit command as gaps matches it, or another kit form its denial names (`kit wait`, `dev`,
   `test` or `run` for `sleep`, `kit pr` or `issue`
@@ -249,7 +249,14 @@ command, and the rows of the adoption check (#234):
   `piped-build`, any kit command for `piped-kit` and `kit-head`; for the three pipe classes
   one not piped into `tail`, `head` or `grep`), `repeat` those where it is the same command, trimmed,
   or falls in the denied class (whatever its text: the hook lets the commands of a denied class
-  run for 2 minutes), and was not denied, and `hinted` the hints. The next call is the first one in
+  run for 2 minutes), and was not denied, and `hinted` the hints. Of the hints, `heeded` counts
+  those after which a later shell call of the agent in the file (one another assistant message
+  issued after the hint) runs the row's kit form, by the test of `to-kit`, and none falls in the
+  hinted class, and `ignored` those after which one falls in the class; a hint with neither, an
+  agent that never needed the thing again, counts in neither. For `piped-kit` and `kit-head`
+  the kit form is the hinted kit command, by the words `piped-kit`'s form names (two at most
+  after kit's global flags, before `--`: `pr show`, `test --changed`), run without a pipe into
+  `tail`, `head` or `grep`; a hint whose line shows no such kit command counts in neither. The next call is the first one in
   the same transcript file (so the same agent) after the denial's result that another
   assistant message issued: a parallel call of the denied one went out before the agent read
   the denial. A denial or a hint counts in each class its `kit hook [CLASS …]:` names (one of
@@ -265,7 +272,7 @@ command, and the rows of the adoption check (#234):
   without a previous count), `runs` (`null` for a class of commands), `projects` (every project
   with `calls`) and `example` (`time`, `project`, `session`, `agent`, `entry`, `command`: the
   command, the first line of an inline script, or the script's path), `hook` (`null` where the
-  hook does not use the class), `denials`, `kit_after`, `repeats` and `hints` (always), and
+  hook does not use the class), `denials`, `kit_after`, `repeats`, `hints`, `heeded` and `ignored` (always), and
   `uncounted` (only when true, for the hook's pipe classes and `rewrite-many`), and `total`, `rest`, `window`.
   `kit` and `share` are `null` for uncovered scripts.
 
