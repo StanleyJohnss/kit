@@ -162,8 +162,9 @@ kit: similar open issues in owner/toolkit: 1; comment on one with --to N, or fil
   ran in, or `none`. Any other repository, another owner's `toolkit` included, gets no list at
   all. kit prints it after the result line as `appended: kit …; system …; host …; project …`,
   and `--json` adds it as the `appended` object.
-- `kit issue file --last`, without an ID, files nothing: it prints the three newest kit calls
-  that failed (exited other than 0) in the current project on this machine, newest first, each
+- `kit issue file --last`, without an ID, files nothing: it prints the three newest entries of
+  the current project on this machine, kit calls that failed (exited other than 0) and the
+  events of `kit hook` alike, newest first, each
   as the issue would hold it and followed by `--last ID`, then `nothing filed: check the text,
   then add --last ID of the call to file it`, and exits 0. Three, so a kit bug stays in reach
   after a check or two that failed since. It needs neither `--title` nor a text and ignores the
@@ -180,6 +181,12 @@ kit: similar open issues in owner/toolkit: 1; comment on one with --to N, or fil
   single-quoted. kit prints `appended: the failed call kit ARGS (exit N at TIME, N stderr
   lines)`, and `--json` adds `appended.last` (`id`, `command`, `exit`, `time`, `root`,
   `stderr`). Outside a project, or with no failure recorded, `--last` exits 2.
+- A hook event's text is a line with the project, the local time and the event (`a command of
+  the denied class [sleep] ran as it was`, `a command of the hinted class [docs-range] came
+  again`, `kit hook failed (ERROR)`), a `text` block with `$ ` and the agent's command line, and
+  `The kit form the hook named: …`; a shortened line or form is said to be shortened at `…`.
+  kit prints `appended: the hook event EVENT at TIME on LINE`, and `appended.last` adds `hook`,
+  the event (`ran`, `again` or `error`), with `exit` 0 and the error, if any, as `stderr`.
 - A failed call that may be kit's own gap or bug ends with a line that gives the command
   filing it, with the ID of its journal entry, so the agent files it in one call at the
   failure; kit sends nothing by itself. After an unknown subcommand or argument it follows the
@@ -194,7 +201,15 @@ kit: similar open issues in owner/toolkit: 1; comment on one with --to N, or fil
   ran, a page that did not answer, a remote exit code, a text `replace` did not find); a
   check's findings; exits 0, 2 from kit's own code and 3; an interrupted call; and a call the
   journal leaves out or fails to write. The line goes to the call's stderr, so the entry and
-  its ID do not hold it, and it changes neither stdout nor the exit code.
+  its ID do not hold it, and it changes neither stdout nor the exit code. `kit hook` builds the
+  same command, with `--project ROOT` when the agent's `cwd` is not in the entry's project,
+  for its own events ([hook.md](hook.md)).
+- The hook's events go to `<state>/hook-journal.jsonl` (mode 0600), a file of their own, so
+  they never push failed calls out: one JSON line per event with the time, the project, the
+  event, the classes, the kit form and the command line, each of those two masked as below
+  (and also `--token X`, `-H 'Name: value'` inside the line) and then cut to 2000
+  characters, and the error, masked and cut to 400. It keeps the newest 50 events within 64
+  KiB, dropping the oldest as the journal does, under the same lock.
 - The calls come from kit's journal, `<state>/journal.jsonl` (mode 0600), which keeps only
   failed calls: a call that exits 0 neither reads nor writes it, and the failures of one
   project survive the successes of every other on the machine. One JSON line per failure
@@ -224,7 +239,7 @@ kit: similar open issues in owner/toolkit: 1; comment on one with --to N, or fil
   kit drops the oldest down to three quarters of that, under the flock `<state>/journal.lock`;
   a kit that cannot take it in 2 s, or cannot lock the file at all, leaves its entry out. A journal that is not valid UTF-8,
   such as one a kit killed mid-write left, is read with the bad bytes replaced, so it stays
-  bounded. `kit issue file` itself, `kit hook`, the hidden browser keeper, `kit dev keep`, a
+  bounded. `kit issue file` itself, `kit hook` (whose events have their own file), the hidden browser keeper, `kit dev keep`, a
   call kit cannot place in a
   project (outside any, or with a kit.toml it cannot read), which `--last` could never show,
   and calls that clap refuses (`--help`, `--version`, a missing or bad value) stay out. A call

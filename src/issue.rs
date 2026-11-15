@@ -479,13 +479,16 @@ fn file(ctx: &Ctx, repo: &Repo, args: FileArgs) -> Result<()> {
     if let Some(Some(id)) = &args.last {
         let last = pinned(ctx, id)?;
         appended.markdown.push_str(&last.markdown);
-        appended.lines.push(format!(
-            "the failed call {} (exit {} at {}, {} stderr lines)",
-            last.command,
-            last.exit,
-            last.time,
-            last.stderr.len()
-        ));
+        appended.lines.push(match &last.event {
+            Some(event) => format!("the hook event {event} at {} on {}", last.time, last.command),
+            None => format!(
+                "the failed call {} (exit {} at {}, {} stderr lines)",
+                last.command,
+                last.exit,
+                last.time,
+                last.stderr.len()
+            ),
+        });
         appended.json.insert("last".into(), last.json());
     }
     // An issue about kit names the build, the machine and the project, so its reader need not
@@ -612,6 +615,8 @@ struct Last {
     time: String,
     root: Option<PathBuf>,
     stderr: Vec<String>,
+    /// The hook's event (`ran`, `again`, `error`) for an entry of `kit hook`.
+    event: Option<String>,
 }
 
 impl Last {
@@ -619,7 +624,10 @@ impl Last {
     /// with the project, the local time and the exit code, and a `text` block with its command
     /// line and last stderr lines.
     fn new(project: &str, entry: journal::Entry) -> Last {
-        let entry = entry.redacted();
+        let mut entry = entry.redacted();
+        if let Some(hook) = entry.hook.take() {
+            return Last::hook(project, entry, hook);
+        }
         let mut command: Vec<String> =
             std::iter::once("kit".into()).chain(entry.args.iter().map(|arg| word(arg))).collect();
         if entry.more > 0 {
@@ -640,24 +648,67 @@ impl Last {
             entry.exit,
             lines.join("\n")
         );
-        let digest = ring::digest::digest(&ring::digest::SHA256, markdown.as_bytes());
-        let id = digest.as_ref()[..4].iter().map(|byte| format!("{byte:02x}")).collect();
         Last {
+            id: digest_id(&markdown),
             markdown,
-            id,
             command,
             exit: entry.exit,
             time,
             root: entry.project.map(|place| place.root),
             stderr: entry.stderr,
+            event: None,
+        }
+    }
+
+    /// An event of `kit hook`: a line with the project, the time and what happened, a `text`
+    /// block with the agent's command line, and the kit form the hook named.
+    fn hook(project: &str, entry: journal::Entry, hook: journal::Hook) -> Last {
+        let time = journal::local_time(entry.time);
+        let classes = hook.classes.join(" ");
+        let what = match (hook.event.as_str(), &hook.error) {
+            ("ran", _) => format!("a command of the denied class [{classes}] ran as it was"),
+            ("again", _) => format!("a command of the hinted class [{classes}] came again"),
+            (_, Some(error)) => format!("kit hook failed ({error})"),
+            (event, None) => format!("kit hook: {event}"),
+        };
+        let longest = hook.line.split(|c| c != '`').map(str::len).max();
+        let fence = "`".repeat(longest.unwrap_or(0).max(2) + 1);
+        let cut = if entry.cut { " The text is shortened at `…`." } else { "" };
+        let kit = match hook.kit.as_str() {
+            "" => String::new(),
+            kit => format!("The kit form the hook named: {kit}\n\n"),
+        };
+        let markdown = format!(
+            "In {project} at {time}, {what}:{cut}\n\n{fence}text\n$ {}\n{fence}\n\n{kit}",
+            hook.line
+        );
+        Last {
+            id: digest_id(&markdown),
+            markdown,
+            command: hook.line,
+            exit: entry.exit,
+            time,
+            root: entry.project.map(|place| place.root),
+            stderr: hook.error.into_iter().collect(),
+            event: Some(hook.event),
         }
     }
 
     /// The `appended.last` object of `--json`.
     fn json(&self) -> Value {
-        json!({ "id": self.id, "command": self.command, "exit": self.exit, "time": self.time,
-                "root": self.root, "stderr": self.stderr })
+        let mut value = json!({ "id": self.id, "command": self.command, "exit": self.exit,
+                "time": self.time, "root": self.root, "stderr": self.stderr });
+        if let Some(event) = &self.event {
+            value["hook"] = event.as_str().into();
+        }
+        value
     }
+}
+
+/// The first 8 hex digits of `markdown`'s SHA-256.
+fn digest_id(markdown: &str) -> String {
+    let digest = ring::digest::digest(&ring::digest::SHA256, markdown.as_bytes());
+    digest.as_ref()[..4].iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
 /// The ID `--last` gives `entry`, a call the journal just wrote in the project named
