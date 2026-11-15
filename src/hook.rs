@@ -9,7 +9,7 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io::{IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
@@ -18,7 +18,7 @@ use serde_json::{Value, json};
 use crate::Ctx;
 use crate::output::print_json;
 use crate::project::{Project, state_dir};
-use crate::sessions::gaps::{Classifier, id};
+use crate::sessions::gaps::{Classifier, Rewrite, id};
 use crate::shell::{self, Simple, word};
 
 #[derive(clap::Args)]
@@ -43,13 +43,14 @@ pub type HookConfig = BTreeMap<String, Mode>;
 
 /// The classes and their default modes. `kit sessions gaps` judges the call after a denial
 /// by the cover pattern of the class's row there.
-const CLASSES: [(&str, Mode); 16] = [
+const CLASSES: [(&str, Mode); 17] = [
     ("sleep", Mode::Deny),
     ("tea", Mode::Deny),
     ("pkill", Mode::Deny),
     ("piped-build", Mode::Deny),
     ("piped-kit", Mode::Deny),
-    ("rewrite", Mode::Deny),
+    ("rewrite", Mode::Hint),
+    ("rewrite-many", Mode::Hint),
     ("docs-range", Mode::Hint),
     ("rev-range", Mode::Hint),
     ("in-place", Mode::Hint),
@@ -61,6 +62,13 @@ const CLASSES: [(&str, Mode); 16] = [
     ("transcripts", Mode::Hint),
     ("kit-head", Mode::Hint),
 ];
+
+/// How a denial ends: the hook blocks the whole Bash call, and a command of a denied class runs
+/// within `WINDOW` of the denial.
+const AGAIN: &str = "Nothing in this command ran: resend all of it with that part changed. Sent again within 2 minutes, a command of this class runs as it is.";
+
+/// How long after a denial for a class the agent's commands of that class run, in seconds.
+const WINDOW: u64 = 120;
 
 /// How Claude Code's tool result of a denial starts, before the hook's own text.
 const DENIED: &str = "PreToolUse:Bash hook error: ";
@@ -104,6 +112,13 @@ pub(crate) fn told(
     };
     let names = ids.split(' ').filter_map(|id| CLASSES.iter().find(|(name, _)| *name == id));
     Some(names.map(|(name, _)| *name).collect())
+}
+
+/// Whether a command line falls in a class of the hook, whatever its mode: after a denial for
+/// the class, `kit sessions gaps` counts such a next call as a repeat.
+pub(crate) fn falls_in(classifier: &Classifier, line: &str, class: &str) -> bool {
+    // As in `told`, no cwd: it changes only the refs of a `rev-range` hint.
+    classify(line, Path::new("/"), Some(classifier)).iter().any(|found| found.class == class)
 }
 
 /// The hint classes of `kit sessions gaps`, by their ids there, and their kit forms.
@@ -214,15 +229,16 @@ pub fn serve() -> ExitCode {
     }
     let Ok(dir) = state_dir() else { return ExitCode::SUCCESS };
     let dir = dir.join("hook");
-    if let Ok(Some(answer)) = std::panic::catch_unwind(|| answer(&input, &dir)) {
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
+    if let Ok(Some(answer)) = std::panic::catch_unwind(|| answer(&input, &dir, now)) {
         let mut stdout = std::io::stdout();
         let _ = writeln!(stdout, "{answer}");
     }
     ExitCode::SUCCESS
 }
 
-/// The hook's answer to its input, None to stay silent.
-fn answer(input: &str, dir: &Path) -> Option<Value> {
+/// The hook's answer to its input at `now` (Unix seconds), None to stay silent.
+fn answer(input: &str, dir: &Path, now: u64) -> Option<Value> {
     let input: Value = serde_json::from_str(input).ok()?;
     if input["hook_event_name"] != "PreToolUse" || input["tool_name"] != "Bash" {
         return None;
@@ -240,18 +256,21 @@ fn answer(input: &str, dir: &Path) -> Option<Value> {
     }
     let state = State::open(dir, input["session_id"].as_str()?, input["agent_id"].as_str())?;
     let denied = found.iter().filter(|found| found.mode == Mode::Deny).collect::<Vec<_>>();
-    let reasons = denied.iter().map(|found| found.kit.as_str()).collect::<Vec<_>>();
     let mut output = json!({ "hookEventName": "PreToolUse" });
-    if !reasons.is_empty() {
-        // The same command again after a denial runs: a computed edit or a wrong class costs
-        // one turn.
-        let mark = format!("deny {:016x}", hashed(line.trim()));
-        if !state.add(&mark) {
+    if !denied.is_empty() {
+        // Within `WINDOW` of a denial for a class, the agent's commands of that class run,
+        // whatever their text, and nothing consumes the window, so a parallel call of the class
+        // leaves the retry its run: a computed edit or a wrong class costs one turn.
+        let armed = denied.iter().filter(|found| !state.live(found.class, now));
+        let armed = armed.copied().collect::<Vec<_>>();
+        // State that cannot be kept lets the call run.
+        if armed.is_empty()
+            || !armed.iter().all(|found| state.push(&format!("denied {} {now}", found.class)))
+        {
             return None;
         }
-        let reasons = reasons.join(" ");
-        let reason =
-            message(&denied, &format!("{reasons} Repeat the command unchanged to run it anyway."));
+        let reasons = armed.iter().map(|found| found.kit.as_str()).collect::<Vec<_>>();
+        let reason = message(&armed, &format!("{} {AGAIN}", reasons.join(" ")));
         output["permissionDecision"] = json!("deny");
         output["permissionDecisionReason"] = json!(reason);
     } else {
@@ -298,8 +317,9 @@ fn hashed(value: impl Hash) -> u64 {
     hasher.finish()
 }
 
-/// What the hook told one agent of a session: a line per denied command and per hinted class,
-/// in `hook/` of kit's state directory. Files a few days old go when a new session starts.
+/// What the hook told one agent of a session: a line per denial of a class with its time
+/// (`denied CLASS UNIXSECS`) and per hinted class (`hint CLASS`), in `hook/` of kit's state
+/// directory. Files a few days old go when a new session starts.
 struct State {
     path: PathBuf,
     lines: String,
@@ -327,11 +347,26 @@ impl State {
 
     /// Records `mark`; false when it was there already or cannot be kept.
     fn add(&self, mark: &str) -> bool {
-        if self.lines.lines().any(|line| line == mark) {
-            return false;
-        }
+        !self.lines.lines().any(|line| line == mark) && self.push(mark)
+    }
+
+    /// Appends `mark`; false when it cannot be kept.
+    fn push(&self, mark: &str) -> bool {
         let file = OpenOptions::new().create(true).append(true).open(&self.path);
         file.and_then(|mut file| writeln!(file, "{mark}")).is_ok()
+    }
+
+    /// Whether the class's newest denial is at most `WINDOW` old at `now`: its commands run. A
+    /// denial time in the future is not live. Lines of older formats (`deny HASH`,
+    /// `denied CLASS` with no time, `ran CLASS`) are ignored.
+    fn live(&self, class: &str, now: u64) -> bool {
+        let mut times = self.lines.lines().filter_map(|line| {
+            let mut words = line.split(' ');
+            let mark = (words.next()?, words.next()?, words.next()?, words.next());
+            let ("denied", name, time, None) = mark else { return None };
+            (name == class).then(|| time.parse::<u64>().ok()).flatten()
+        });
+        times.next_back().is_some_and(|time| time <= now && now - time <= WINDOW)
     }
 }
 
@@ -381,11 +416,16 @@ fn classify(line: &str, cwd: &Path, classifier: Option<&Classifier>) -> Vec<Foun
     let mut fed: Option<&str> = None;
     for (at, command) in commands.iter().enumerate() {
         fed = if command.heredoc { Some(&command.body) } else { fed.filter(|_| command.piped) };
-        if classifier.rewrites(command, fed) {
-            add(
+        match classifier.rewrite(command, fed) {
+            Some(Rewrite::One) => add(
                 "rewrite",
                 "`kit replace FILE --old TEXT --new TEXT` reads, replaces and writes back all or nothing, with no Read first (multi-line text: `--old-file F`, `--new-file F` or `--pairs F.toml`).".to_owned(),
-            );
+            ),
+            Some(Rewrite::Many) => add(
+                "rewrite-many",
+                "`kit replace FILE... --pairs F.toml` makes several replacements all or nothing (`[[pair]]` tables of `old` and `new`, `regex = true` for a regex), and `--from TEXT --until TEXT` or `--through TEXT` with `--new TEXT` replaces a span.".to_owned(),
+            ),
+            None => {}
         }
         let (Some(start), Some((program, sub))) =
             (shell::program_at(&command.words), shell::program(&command.words))
@@ -427,15 +467,25 @@ fn classify(line: &str, cwd: &Path, classifier: Option<&Classifier>) -> Vec<Foun
         }
         if program == "kit" {
             let args = kit_args(args);
-            if exit_coded(&args) && into(&["tail", "head", "grep"]) {
+            // A help lookup is short and has no result to hide; words after `--` are a
+            // program's under `kit run`.
+            let mut words = args.iter().take_while(|w| **w != "--");
+            let help = matches!(args.first(), Some(&("skill" | "help")))
+                || words.any(|w| matches!(*w, "--help" | "-h"));
+            if !help && exit_coded(&args) && into(&["tail", "head", "grep"]) {
                 add(
                     "piped-kit",
                     format!(
                         "the output of `kit {}` is already short, and the pipe hides its exit code: run it without the pipe.",
-                        args.iter().take(2).copied().collect::<Vec<_>>().join(" ")
+                        args.iter()
+                            .take(2)
+                            .take_while(|w| **w != "--")
+                            .copied()
+                            .collect::<Vec<_>>()
+                            .join(" ")
                     ),
                 );
-            } else if !exit_coded(&args) && into(&["tail", "head"]) {
+            } else if !help && !exit_coded(&args) && into(&["tail", "head"]) {
                 add(
                     "kit-head",
                     "kit's output is already short: the `| head` is not needed.".into(),
@@ -1061,7 +1111,7 @@ fn rev_range(args: &[String], lines: &[(usize, usize)], cwd: &Path) -> Option<Ve
 fn exit_coded(args: &[&str]) -> bool {
     match (args.first().copied(), args.get(1).copied()) {
         (Some("task" | "dev"), Some("ls" | "list")) => false,
-        (Some("test" | "replace" | "deploy" | "task" | "dev"), _) => true,
+        (Some("test" | "run" | "replace" | "deploy" | "task" | "dev"), _) => true,
         (Some("pr"), Some("open" | "update" | "merge")) => true,
         _ => false,
     }
@@ -1088,10 +1138,7 @@ mod tests {
             ("pkill -f 'vite dev'", "pkill"),
             ("cargo test 2>&1 | tail -20", "piped-build"),
             ("kit test --changed | tail -5", "piped-kit"),
-            (
-                "python3 -c \"p='a.md';s=open(p).read();open(p,'w').write(s.replace('a','b'))\"",
-                "rewrite",
-            ),
+            ("kit run -- cargo test | tail -5", "piped-kit"),
         ];
         for (line, class) in denied {
             assert_eq!(mode(line), Some((class, Mode::Deny)), "{line}");
@@ -1108,6 +1155,19 @@ mod tests {
         for line in ["sleep 2", "tea releases ls", "tea api repos/o/r/releases", "pkill vite"] {
             assert_eq!(mode(line), None, "{line}");
         }
+        // A help lookup piped anywhere passes.
+        for line in ["kit replace --help 2>&1 | head -20", "kit test --help | grep -i fresh"] {
+            assert_eq!(mode(line), None, "{line}");
+        }
+        // A script that writes another file than it reads has no `kit replace` form.
+        let generate = "python3 -I - <<EOF\ns=open(\"index.html\").read()\nopen(\"picker.html\",\"w\").write(s.replace(\"<!--rows-->\",rows))\nEOF";
+        assert_eq!(mode(generate), None);
+        // One replacement written back is a `kit replace --old --new` hint, two are one
+        // `kit replace --pairs` hint.
+        let one = "python3 -c \"p='a.md';s=open(p).read();open(p,'w').write(s.replace('a','b'))\"";
+        assert_eq!(mode(one), Some(("rewrite", Mode::Hint)));
+        let pairs = "python3 -c \"p='a.md';s=open(p).read().replace('a','b');open(p,'w').write(s.replace('c','d'))\"";
+        assert_eq!(mode(pairs), Some(("rewrite-many", Mode::Hint)));
         // Every class of gaps the hook keys on keeps its id there.
         let ids = [id::SLEEP, id::TEA_API, id::TEA, id::PKILL, id::REV_RANGE];
         for id in ids.into_iter().chain(HINTS.map(|(id, ..)| id)) {
@@ -1115,17 +1175,90 @@ mod tests {
         }
     }
 
+    fn python(script: &str) -> String {
+        format!("python3 -c {}", shell::quote(script))
+    }
+
     #[test]
-    fn a_repeat_after_a_denial_runs() {
+    fn a_write_back_is_rewrite_only_where_proven() {
+        // The written path resolves to a read one or is written as the same expression.
+        for script in [
+            "import io; s = io.open('a.md', encoding='utf-8').read(); io.open('a.md', 'w').write(s.replace('x', 'y'))",
+            "import codecs; s = codecs.open('a.md','r','utf-8').read(); codecs.open('a.md','w','utf-8').write(s.replace('x','y'))",
+            "import sys; from pathlib import Path; src = Path(sys.argv[1]); s = src.read_text(); Path(sys.argv[1]).write_text(s.replace('x','y'))",
+            "p = 'a.md'; s = open(p).read(); q = p; open(q,'w').write(s.replace('x','y'))",
+        ] {
+            assert_eq!(mode(&python(script)), Some(("rewrite", Mode::Hint)), "{script}");
+        }
+        // A write through a path kit cannot resolve that matches no read may be a write back.
+        for script in [
+            "import sys; t = open('tpl.html').read(); open(sys.argv[2],'w').write(t.replace('{{title}}', 'Home'))",
+            "import os; t = open('tpl.html').read(); open(os.path.join('out','index.html'),'w').write(t.replace('{{title}}', 'Home'))",
+            "import os; p = 'a.md'; s = open(p).read(); open(p + '.tmp','w').write(s.replace('x','y')); os.replace(p + '.tmp', p)",
+        ] {
+            assert_eq!(mode(&python(script)), Some(("rewrite-many", Mode::Hint)), "{script}");
+        }
+    }
+
+    #[test]
+    fn the_replaced_text_holds_no_signal_of_several_edits() {
+        for script in [
+            "p='a.md';s=open(p).read();open(p,'w').write(s.replace('while','until'))",
+            "p='a.md';s=open(p).read();open(p,'w').write(s.replace('a','b'));print('done for x')",
+            "p='a.md'; d=open(p,'rb').read(); open(p,'wb').write(d.replace(b'abc', b'xyz'))",
+            "p='a.md'; s=open(p).read(); open(p,'wb').write(s.replace('abc','xyz').encode())",
+            "import os; os.environ['LC_ALL'] = 'C'; p='a.md'; s=open(p).read(); open(p,'w').write(s.replace('a','b'))",
+        ] {
+            assert_eq!(mode(&python(script)), Some(("rewrite", Mode::Hint)), "{script}");
+        }
+        let node = "const fs=require('fs');const p='a.md';const s=fs.readFileSync(p,'utf8');fs.writeFileSync(p,s.replace('it\\'s','it is'))";
+        let node = format!("node -e {}", shell::quote(node));
+        assert_eq!(mode(&node), Some(("rewrite", Mode::Hint)), "{node}");
+    }
+
+    #[test]
+    fn an_edit_with_no_old_new_form_is_hinted() {
+        let node = "const fs=require('fs');const p='a.md';const re=/a/g;const s=fs.readFileSync(p,'utf8');fs.writeFileSync(p,s.replace(re,'b'))";
+        let lines = [
+            python(
+                "import re; rx = re.compile('a+'); p='a.md'; s=open(p).read(); s = rx.sub('b', s); open(p,'w').write(s.replace('c','d'))",
+            ),
+            python(
+                "p='a.md'; lines=open(p).readlines(); lines[3] = lines[3].replace('a','b'); open(p,'w').writelines(lines)",
+            ),
+            python(
+                "p='a.md'; s=open(p).read(); open(p,'w').write(s.replace('a','b').rstrip() + '\\nnew line\\n')",
+            ),
+            python("p='a.md'; s=open(p).read(); open(p,'a').write(s.replace('a','b'))"),
+            format!("node -e {}", shell::quote(node)),
+        ];
+        for line in lines {
+            assert_eq!(mode(&line), Some(("rewrite-many", Mode::Hint)), "{line}");
+        }
+    }
+
+    #[test]
+    fn a_denied_class_runs_within_the_window() {
         let dir = std::env::temp_dir().join(format!("kit-hook-{}", std::process::id()));
-        let input = json!({
-            "session_id": "s1", "hook_event_name": "PreToolUse", "tool_name": "Bash",
-            "tool_input": { "command": "sleep 30" }
-        })
-        .to_string();
-        let first = answer(&input, &dir).expect("a denial");
-        assert_eq!(first["hookSpecificOutput"]["permissionDecision"], "deny");
-        assert_eq!(answer(&input, &dir), None);
+        let input = |command: &str| {
+            json!({
+                "session_id": "s1", "hook_event_name": "PreToolUse", "tool_name": "Bash",
+                "tool_input": { "command": command }
+            })
+            .to_string()
+        };
+        let denied = |command: &str, now: u64| {
+            let answer = answer(&input(command), &dir, now);
+            answer
+                .is_some_and(|answer| answer["hookSpecificOutput"]["permissionDecision"] == "deny")
+        };
+        // Deny; inside the window an edited command of the class and the retry both run, and
+        // a command of another class is still denied; after the window the class is denied.
+        assert!(denied("sleep 30", 1000));
+        assert!(!denied("sleep 40; ls", 1010));
+        assert!(!denied("sleep 30", 1100));
+        assert!(denied("pkill -f vite", 1100));
+        assert!(denied("sleep 60", 1000 + WINDOW + 1));
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -1133,8 +1266,8 @@ mod tests {
     fn unreadable_input_passes() {
         // A directory of its own: making the state prunes old files in it.
         let dir = std::env::temp_dir().join(format!("kit-hook-input-{}", std::process::id()));
-        assert_eq!(answer("not json", &dir), None);
-        assert_eq!(answer(r#"{"tool_name":"Bash","tool_input":{}}"#, &dir), None);
+        assert_eq!(answer("not json", &dir, 0), None);
+        assert_eq!(answer(r#"{"tool_name":"Bash","tool_input":{}}"#, &dir, 0), None);
         let _ = fs::remove_dir_all(&dir);
     }
 }
