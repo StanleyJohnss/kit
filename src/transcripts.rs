@@ -97,9 +97,11 @@ pub enum Role {
     /// What a tool call returned.
     Output,
     /// The context a PreToolUse hook added to a tool call, keyed by the call: Claude's
-    /// `hook_additional_context` attachment. Only `scan_hooks` and `each_hooked` read it, so the
-    /// entry numbers of `show` stay as they were.
-    #[value(skip)]
+    /// `hook_additional_context` attachment. Only the readers asked for it (`scan_hooks`,
+    /// `scan_hooked`, `each_hooked`, `each` with `hooks`) see it, and `show` numbers it as its
+    /// call, so the entry numbers stay as they were. As a part of `--in`, also a denial of
+    /// `kit hook`.
+    #[value(name = "hooks")]
     Hook,
 }
 
@@ -185,9 +187,11 @@ pub fn under(dir: &Path) -> Vec<Source> {
     found
 }
 
-/// Every item of one transcript in file order; an error when the file cannot be read.
-pub fn each(source: &Source, emit: &mut impl FnMut(Item)) -> io::Result<()> {
-    until(source, &mut |item| {
+/// Every item of one transcript in file order, with `hooks` the hook items (`Role::Hook`) among
+/// them; an error when the file cannot be read.
+pub fn each(source: &Source, hooks: bool, emit: &mut impl FnMut(Item)) -> io::Result<()> {
+    let home = home().map(|home| home.to_string_lossy().into_owned()).unwrap_or_default();
+    read(source, &[], &home, None, hooks, &mut |item| {
         emit(item);
         true
     })
@@ -202,11 +206,7 @@ pub fn until(source: &Source, emit: &mut impl FnMut(Item) -> bool) -> io::Result
 
 /// Every item of one transcript in file order, the hook items (`Role::Hook`) among them.
 pub fn each_hooked(source: &Source, emit: &mut impl FnMut(Item)) -> io::Result<()> {
-    let home = home().map(|home| home.to_string_lossy().into_owned()).unwrap_or_default();
-    read(source, &[], &home, None, true, &mut |item| {
-        emit(item);
-        true
-    })
+    each(source, true, emit)
 }
 
 fn walk(
@@ -270,6 +270,17 @@ pub fn scan_hooks<'a, T: Send>(
     pick: impl Fn(&'a Source, Item) -> Option<T> + Sync,
 ) -> Vec<T> {
     scan_in(sources, None, only, true, pick)
+}
+
+/// `scan`, with the hook items (`Role::Hook`) too when `hooks` is set.
+pub fn scan_hooked<'a, T: Send>(
+    sources: &'a [Source],
+    needle: Option<&str>,
+    only: Option<&Only>,
+    hooks: bool,
+    pick: impl Fn(&'a Source, Item) -> Option<T> + Sync,
+) -> Vec<T> {
+    scan_in(sources, needle, only, hooks, pick)
 }
 
 fn scan_in<'a, T: Send>(

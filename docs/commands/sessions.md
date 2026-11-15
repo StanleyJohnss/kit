@@ -33,7 +33,7 @@ prints the transcript entries that hold PATTERN, newest first:
 - One line per match: the UTC time to the minute, the project, the first 8 characters of the
   session id, then for an entry of a Claude subagent's file `/agent-` and 8 characters of the
   agent's id, the entry's number in its file (`#146`), the role (`prompt`, `reply`,
-  `command/TOOL`, `output`) and ~160 characters around
+  `command/TOOL`, `output`, `hook`) and ~160 characters around
   the match with whitespace and control characters (so no escape sequence reaches the terminal)
   folded into spaces. `kit sessions show agent-a8893bec --entry 146` (or the session's id for
   an entry without an agent) prints the entry whole. An OpenCode id keeps 20 characters
@@ -59,7 +59,10 @@ prints the transcript entries that hold PATTERN, newest first:
   itself; the current directory, from its repository root.
 - `--in` limits the search to `prompts` (what the user or the launching agent typed),
   `replies` (the agent's text), `commands` (a shell call's command, or the text arguments of
-  another tool, such as Write's path and content) and `output` (what a call returned). A Codex
+  another tool, such as Write's path and content), `output` (what a call returned) and `hooks`
+  (what `kit hook` told the agent: a hint, numbered as the call it answered, and a denial, the
+  call's output, which then prints as `hook` rather than `output`; only when named, so the
+  default parts are the other four; [hook.md](hook.md#in-the-transcript)). A Codex
   `exec` call, JavaScript that runs shell commands, is searched as its commands, unescaped and
   one per line, when each `cmd` is a lone string literal. A `cmd` built another way
   (`"cat "+p`, a template literal, a variable) leaves the whole JavaScript to search. kit reads
@@ -119,7 +122,9 @@ its own:
   50 entries print, `--tail N` sets how many. `--from` starts at an entry's number or at a UTC
   time as `grep` prints it (`2026-10-29 11:37`, with a space or `T`, to the hour, minute or
   second) and prints `--tail` entries from there. `--in` keeps only some parts, numbered as
-  before. The last lines count the entries left out before and after, with the `--from` that
+  before; `hooks` adds each hint after its call under the call's number, and prints a denial,
+  its output entry, as `hook`, so `--in hooks,commands` shows what each agent ran after the
+  hook told it something. The last lines count the entries left out before and after, with the `--from` that
   shows them. `--entry N` prints one entry whole and takes no `--tail` or `--from`; with
   `--in` it prints the entry when it is of one of those parts, else the line `entry 161 is of
   part commands, not of --in prompts`, and exits 0 either way; its `--json` adds `filtered`,
