@@ -1,8 +1,8 @@
 //! A call clap refuses goes into kit's journal masked, and the ID its pointer prints is one
 //! `kit issue file --last` lists, also after another failure and from another directory; a
 //! failure that is not kit's own prints no pointer. `kit hook` hands an agent the same command
-//! once per event, with an ID `--last` lists and an entry that keeps only the skeleton of the
-//! command.
+//! once per event, with an ID `--last` lists and an entry whose skeleton of the command holds
+//! only the words of a closed vocabulary.
 
 use std::path::PathBuf;
 use std::process::{Command, Output};
@@ -172,19 +172,12 @@ fn an_ignored_hint_is_handed_its_filing_once() {
 }
 
 #[test]
-fn a_hook_event_is_journaled_masked() {
-    let project = Project::new("hook-masked");
-    let line = "curl -s --token FAKEMARK90 https://u:FAKEMARK91@h.example/x; sleep 30; python3 - <<'EOF'\npassword=FAKEMARK92\nEOF";
-    project.hook(line);
-    let ran = project.hook(line);
-    handed(&ran);
-    let journal = std::fs::read_to_string(project.0.join("state/kit/hook-journal.jsonl")).unwrap();
-    assert!(!journal.contains("FAKEM") && !ran.contains("FAKEM"), "{journal}\n{ran}");
-    let skeleton = "curl -s --token …; sleep …; python3 - << … … (+2 lines)";
-    assert!(journal.contains(&serde_json::to_string(skeleton).unwrap()), "{journal}");
-    // One command per shape of a leak, each in a session of its own: denied, then run. `@@`
-    // is the case's number.
-    let leaks = [
+fn a_hook_event_keeps_only_vocabulary_words() {
+    let project = Project::new("hook-closed");
+    let words = vocabulary(&project);
+    // The shapes of earlier leaks, `@@` the case's number; the misreads of a shell parser,
+    // quoted from its last review; and generated lines of shell syntax, words and markers.
+    let shapes = [
         "python3 - <<'PY'\nimport re\npassword = \"FAKEMARK@@\"\nPY",
         "python3 - <<'PY'\nTOKEN='FAKEMARK@@'\nPY",
         r#"curl -d '{"token": "FAKEMARK@@"}' https://h.example/"#,
@@ -225,7 +218,6 @@ fn a_hook_event_is_journaled_masked() {
         "kubectl create secret generic s --from-literal=k=FAKEMARK@@",
         "mysql -pFAKEMARK@@",
         "./FAKEMARK@@-tool run",
-        // A variable's name is kept, its value is not.
         "FAKENAME=FAKEMARK@@ make",
         "git show 'HEAD:docs/FAKEMARK@@ notes.rs' | sed -n 1,5p",
         "until grep -q FAKEMARK@@ log; do sleep 5; done",
@@ -235,24 +227,123 @@ fn a_hook_event_is_journaled_masked() {
         "kit run -- FAKEMARK@@ | tail -1",
         "cargo FAKEMARK@@ | tail -1",
     ];
-    for (at, leak) in leaks.iter().enumerate() {
-        let session = format!("leak{at}");
-        let leak = leak.replace("@@", &format!("{:02}", at + 1));
-        let command = format!("sleep 30; {leak}");
-        assert!(project.hook_in(&session, &command).contains("permissionDecision"), "{leak}");
+    let misreads = [
+        "echo 482913>otp.txt",
+        "echo x >&9876543210",
+        "A+=x/word cmd",
+        "A[0]=x/word cmd",
+        "echo ${X:-(word)}",
+        "[[ $x =~ ^(word|b)$ ]]",
+        "case $x in a|word) echo;; esac",
+        r"$'\' ; NAME=1 ' \'",
+        r#"echo "$(printf "%s" "FAKEMARK@@")" ; ls"#,
+    ];
+    let mut lines: Vec<String> =
+        shapes.iter().chain(&misreads).map(|line| line.to_string()).collect();
+    lines.extend((0..240).map(generated));
+    for (at, line) in lines.iter().enumerate() {
+        let line = line.replace("@@", &format!("{:02}", at + 1));
+        let session = format!("closed{at}");
+        let command = format!("sleep 30; {line}");
+        assert!(project.hook_in(&session, &command).contains("permissionDecision"), "{line}");
         let ran = project.hook_in(&session, &command);
         handed(&ran);
-        let listed = project.kit(&["issue", "file", "--last"]);
-        let listed = String::from_utf8_lossy(&listed.stdout).into_owned()
-            + &String::from_utf8_lossy(&listed.stderr);
-        assert!(listed.contains("sleep …; "), "{listed}");
-        let marker = format!("{:02}", at + 1);
-        let marker = [format!("FAKEMARK{marker}"), format!("FAKEMK{marker}")];
-        let leaked = |text: &str| marker.iter().any(|marker| text.contains(marker.as_str()));
-        assert!(!leaked(&ran) && !leaked(&listed), "{leak}\n{ran}\n{listed}");
+        assert!(!ran.contains("FAKEM"), "{line}\n{ran}");
+        // `--last` shows the newest three events, the journal keeps more than 30.
+        let mut seen = String::new();
+        if at % 3 == 2 || at + 1 == lines.len() {
+            let listed = project.kit(&["issue", "file", "--last"]);
+            seen = String::from_utf8_lossy(&listed.stdout).into_owned();
+            seen += &String::from_utf8_lossy(&listed.stderr);
+            assert!(seen.contains("$ sleep … ; "), "{seen}");
+        }
+        if at % 30 == 29 || at + 1 == lines.len() {
+            let journal = project.0.join("state/kit/hook-journal.jsonl");
+            seen += &std::fs::read_to_string(journal).unwrap();
+            for entry in seen.lines().filter(|line| line.starts_with('{')) {
+                let entry: serde_json::Value = serde_json::from_str(entry).unwrap();
+                let skeleton = entry["hook"]["skeleton"].as_str().unwrap();
+                assert!(skeleton.chars().count() <= 300, "{skeleton}");
+                let suffix = |word: &str| {
+                    word == "lines)"
+                        || word
+                            .strip_prefix("(+")
+                            .is_some_and(|n| n.bytes().all(|c| c.is_ascii_digit()))
+                };
+                let foreign =
+                    skeleton.split(' ').find(|word| !words.contains(*word) && !suffix(word));
+                assert!(foreign.is_none(), "{foreign:?} in {skeleton}");
+            }
+        }
+        assert!(!seen.contains("FAKEM"), "{seen}");
+        for digits in ["482913", "9876543210"] {
+            assert!(!seen.contains(digits), "{seen}");
+        }
+        for n in 0..=at {
+            assert!(!seen.contains(&format!("31{n:07}")), "{seen}");
+        }
     }
-    let journal = std::fs::read_to_string(project.0.join("state/kit/hook-journal.jsonl")).unwrap();
-    assert!(!journal.contains("FAKEM"), "{journal}");
-    assert!(journal.contains(r#""skeleton":"sleep …; FAKENAME=… make""#), "{journal}");
-    assert_eq!(journal.lines().count(), leaks.len() + 1, "{journal}");
+}
+
+/// The words of the vocabulary a hook event's skeleton is made of.
+#[allow(dead_code)]
+#[path = "../src/journal/vocabulary.rs"]
+mod vocabulary;
+
+/// Every word a skeleton may hold: the vocabulary's and kit's command names, from its help.
+fn vocabulary(project: &Project) -> std::collections::HashSet<String> {
+    use vocabulary::*;
+    let mut words: std::collections::HashSet<String> =
+        [GAP].iter().chain(&KEYWORDS).chain(PROGRAMS).map(|word| word.to_string()).collect();
+    words.extend(SYNTAX.iter().map(|(_, shown, _)| shown.to_string()));
+    words.extend(SUBCOMMANDS.iter().flat_map(|(_, subs)| subs.iter().map(|sub| sub.to_string())));
+    let commands = |args: &[&str]| -> Vec<String> {
+        let help = project.kit(&[args, &["--help"]].concat());
+        let help = String::from_utf8_lossy(&help.stdout).into_owned();
+        let listed = help.split("Commands:\n").nth(1).unwrap_or_default();
+        let lines = listed.lines().take_while(|line| line.starts_with("  "));
+        lines.filter_map(|line| line.split_whitespace().next()).map(str::to_owned).collect()
+    };
+    let top = commands(&[]);
+    assert!(top.iter().any(|name| name == "pr"), "{top:?}");
+    for name in &top {
+        words.extend(commands(&[name]));
+    }
+    words.extend(top);
+    words
+}
+
+/// The `n`th generated line: shell syntax, vocabulary words, `FAKEMARK` words and the digits
+/// `31` and `n` in seven, glued or apart, from a fixed seed.
+fn generated(n: usize) -> String {
+    const PIECES: [&str; 52] = [
+        "|", "||", "|&", "&", "&&", ";", ";;", "(", ")", "((", "$(", "${", "}", "`", "'", "\"",
+        "\\", "<", ">", ">>", "2>", "2>&1", ">&", "<&", "&>", "<<", "<<<", "<(", ">(", "#", "=",
+        "+=", "[", "]", "[[", "]]", "{", "*", "?", "!", "~", "$'", "\n", "\t", "-", "--", "/", ":",
+        "@(", "$", "%", ",",
+    ];
+    const WORDS: [&str; 16] = [
+        "git", "cat", "kit", "status", "pr", "show", "for", "do", "case", "esac", "in", "NAME",
+        "./x/", "-x", "--long", "echo",
+    ];
+    let mut state = 0x9e37_79b9_7f4a_7c15_u64 ^ (n as u64).wrapping_mul(0x2545_f491_4f6c_dd1d);
+    let mut next = |below: usize| {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        (state % below as u64) as usize
+    };
+    let mut line = String::new();
+    for _ in 0..6 + next(25) {
+        match next(4) {
+            0 => line += PIECES[next(PIECES.len())],
+            1 => line += WORDS[next(WORDS.len())],
+            2 => line += "FAKEMARK",
+            _ => line += &format!("31{n:07}"),
+        }
+        if next(2) == 0 {
+            line.push(' ');
+        }
+    }
+    line
 }

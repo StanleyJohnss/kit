@@ -47,20 +47,6 @@ pub struct Simple {
     pub piped: bool,
     /// Whether a lone `&` ends it, so it runs in the background.
     pub background: bool,
-    /// Its redirections' operators, in order, each with where it stands among the words.
-    pub redirects: Vec<Redirect>,
-    /// The operator after it: `|`, `|&`, `||`, `&&`, `;` or `&`; empty at the end of the line.
-    /// A parenthesis counts as none, and an operator right after `)` goes to the command before.
-    pub end: String,
-}
-
-/// A redirection's operator as written, `>`, `2>>`, `2>&1`, `<<-` or `<<<`, before the word
-/// at index `at` of the command's words.
-pub struct Redirect {
-    pub at: usize,
-    pub op: String,
-    /// Whether a word follows it (a file, a heredoc's delimiter, a here-string), unlike `2>&1`.
-    pub target: bool,
 }
 
 /// What the next word is.
@@ -82,23 +68,11 @@ struct Parser {
     next: Next,
     /// The heredocs the line opened: the index of the command that reads each, and its delimiter.
     heredocs: Vec<(usize, String)>,
-    /// Whether a quote, a backtick or a parenthesis is left open.
-    open: bool,
 }
 
 /// The simple commands of a shell line, in order. A heredoc's body goes to `body` of the command
 /// that reads it, not into the commands.
 pub fn split(line: &str) -> Vec<Simple> {
-    parse(line).0
-}
-
-/// `split`, and None when the line leaves a quote, a backtick or a parenthesis open.
-pub fn split_closed(line: &str) -> Option<Vec<Simple>> {
-    let (commands, open) = parse(line);
-    (!open).then_some(commands)
-}
-
-fn parse(line: &str) -> (Vec<Simple>, bool) {
     let mut parser = Parser {
         chars: line.chars().collect(),
         at: 0,
@@ -108,13 +82,12 @@ fn parse(line: &str) -> (Vec<Simple>, bool) {
         started: false,
         next: Next::Word,
         heredocs: Vec::new(),
-        open: false,
     };
     while let Some(c) = parser.take() {
         parser.step(c);
     }
-    parser.end_command("");
-    (parser.commands, parser.open)
+    parser.end_command();
+    parser.commands
 }
 
 impl Parser {
@@ -137,7 +110,7 @@ impl Parser {
         match c {
             ' ' | '\t' | '\r' => self.end_word(),
             '\n' => {
-                self.end_command(";");
+                self.end_command();
                 self.skip_heredocs();
             }
             '#' if !self.started => {
@@ -150,7 +123,6 @@ impl Parser {
                 while let Some(c) = self.take().filter(|&c| c != '\'') {
                     self.word.push(c);
                 }
-                self.closed('\'');
             }
             '"' => {
                 self.started = true;
@@ -164,7 +136,6 @@ impl Parser {
                         _ => self.word.push(c),
                     }
                 }
-                self.closed('"');
             }
             '\\' => match self.take() {
                 Some('\n') | None => {}
@@ -173,8 +144,7 @@ impl Parser {
             '$' if self.peek() == Some('(') => self.substitution(c),
             '`' => self.substitution(c),
             '<' => {
-                let start = self.at - 1;
-                let fd = self.end_redirect_word();
+                self.end_redirect_word();
                 match (self.peek(), self.chars.get(self.at + 1)) {
                     (Some('<'), Some('<')) => {
                         self.at += 2;
@@ -188,49 +158,35 @@ impl Parser {
                         self.current.heredoc = true;
                         self.next = Next::Delimiter;
                     }
-                    (Some('('), _) => return self.substitution(c),
+                    (Some('('), _) => self.substitution(c),
                     _ => self.next = Next::Skip,
                 }
-                self.redirected(fd, start, true);
             }
             '>' => {
-                let start = self.at - 1;
-                let fd = self.end_redirect_word();
+                self.end_redirect_word();
                 if self.peek() == Some('(') {
                     return self.substitution(c);
                 }
                 if matches!(self.peek(), Some('>' | '|')) {
                     self.at += 1;
                 }
-                let target = self.redirect();
-                self.redirected(fd, start, target);
+                self.redirect();
             }
             '&' if self.peek() == Some('>') => {
-                let start = self.at - 1;
                 self.end_word();
                 self.at += 1;
                 if self.peek() == Some('>') {
                     self.at += 1;
                 }
                 self.next = Next::Target;
-                self.redirected(String::new(), start, true);
             }
             '|' => {
                 let pipe = self.peek() != Some('|');
-                let op = match self.peek() {
-                    Some('|') => "||",
-                    Some('&') => "|&",
-                    _ => "|",
-                };
                 if matches!(self.peek(), Some('|' | '&')) {
                     self.at += 1;
                 }
-                self.end_command(op);
+                self.end_command();
                 self.current.piped = pipe;
-            }
-            '&' if self.peek() == Some('&') => {
-                self.at += 1;
-                self.end_command("&&");
             }
             '(' if self.started && self.word.ends_with('=') => {
                 self.at -= 1;
@@ -257,11 +213,9 @@ impl Parser {
                 } else {
                     self.current.background = true;
                 }
-                self.end_command("&");
+                self.end_command();
             }
-            '&' => self.end_command("&"),
-            ';' => self.end_command(";"),
-            '(' | ')' => self.end_command(""),
+            '&' | ';' | '(' | ')' => self.end_command(),
             c => self.push(c),
         }
     }
@@ -285,9 +239,8 @@ impl Parser {
         false
     }
 
-    /// After `>`: `>&2` and `>&-` duplicate a descriptor, anything else names a file, the
-    /// target. Returns whether a target follows.
-    fn redirect(&mut self) -> bool {
+    /// After `>`: `>&2` and `>&-` duplicate a descriptor, anything else names a file.
+    fn redirect(&mut self) {
         if self.peek() == Some('&') {
             self.at += 1;
             let start = self.at;
@@ -295,38 +248,19 @@ impl Parser {
                 self.at += 1;
             }
             if self.at > start {
-                return false;
+                return;
             }
         }
         self.next = Next::Target;
-        true
     }
 
-    /// Records the redirection whose operator runs from `start` to the current character,
-    /// after the descriptor number `fd`.
-    fn redirected(&mut self, fd: String, start: usize, target: bool) {
-        let end = self.at.min(self.chars.len());
-        let op = fd + &self.chars[start..end].iter().collect::<String>();
-        let at = self.current.words.len();
-        self.current.redirects.push(Redirect { at, op, target });
-    }
-
-    /// Ends the word before a redirection; a descriptor number such as the `2` of `2>` is
-    /// dropped from the words and returned.
-    fn end_redirect_word(&mut self) -> String {
+    /// Ends the word before a redirection; a descriptor number such as the `2` of `2>` is dropped.
+    fn end_redirect_word(&mut self) {
         if self.started && self.word.chars().all(|c| c.is_ascii_digit()) {
+            self.word.clear();
             self.started = false;
-            std::mem::take(&mut self.word)
         } else {
             self.end_word();
-            String::new()
-        }
-    }
-
-    /// Marks the line open unless the character just taken is `close`.
-    fn closed(&mut self, close: char) {
-        if self.at > self.chars.len() || self.chars[self.at - 1] != close {
-            self.open = true;
         }
     }
 
@@ -340,7 +274,7 @@ impl Parser {
                     break;
                 }
             }
-            return self.closed('`');
+            return;
         }
         self.parens();
     }
@@ -359,7 +293,6 @@ impl Parser {
                 _ => {}
             }
         }
-        self.closed(')');
     }
 
     fn end_word(&mut self) {
@@ -377,20 +310,14 @@ impl Parser {
         self.started = false;
     }
 
-    /// Ends the current command, `op` the operator after it.
-    fn end_command(&mut self, op: &str) {
+    fn end_command(&mut self) {
         self.end_word();
-        let mut current = std::mem::take(&mut self.current);
+        let current = std::mem::take(&mut self.current);
         if !current.words.is_empty() || !current.targets.is_empty() || current.heredoc {
-            current.end = op.to_owned();
             self.commands.push(current);
         } else {
             // A newline after `|` continues the pipe.
             self.current.piped = current.piped;
-            // An operator after `)` follows the group's last command.
-            if let Some(last) = self.commands.last_mut().filter(|last| last.end.is_empty()) {
-                last.end = op.to_owned();
-            }
         }
     }
 

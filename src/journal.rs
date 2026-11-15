@@ -22,6 +22,9 @@ use serde::{Deserialize, Serialize};
 use crate::project::{Project, state_dir};
 use crate::slot;
 
+mod vocabulary;
+use vocabulary::{GAP, KEYWORDS, PROGRAMS, SUBCOMMANDS, SYNTAX, WRAPPERS};
+
 /// The stderr lines an entry keeps, and the characters it keeps of each.
 const LINES: usize = 20;
 const LINE_CHARS: usize = 400;
@@ -79,7 +82,8 @@ pub struct Entry {
 }
 
 /// An event of `kit hook`: its kit form was not used, or the hook failed. It holds no text of
-/// the command but its skeleton, and no kit form: the class ids stand for it.
+/// the command: its skeleton is made of a closed vocabulary's words. Nor does it hold the kit
+/// form: the class ids stand for it.
 #[derive(Serialize, Deserialize)]
 pub struct Hook {
     /// `ran` (a command of a denied class ran), `again` (a hinted class came again) or `error`.
@@ -434,170 +438,329 @@ fn mask_args(mut args: Vec<String>) -> Vec<String> {
     args
 }
 
-/// The shell keywords a skeleton keeps where a command starts. After `for` the command's words
-/// are its variable and list, all dropped.
-const KEYWORDS: [&str; 10] =
-    ["until", "while", "for", "do", "done", "if", "then", "else", "fi", "!"];
-/// The programs whose next word a skeleton keeps as their subcommand, and `kit` also the one
-/// after it (`kit pr show`).
-const SUBCOMMANDS: [&str; 14] = [
-    "git",
-    "cargo",
-    "npm",
-    "pnpm",
-    "yarn",
-    "uv",
-    "kit",
-    "docker",
-    "kubectl",
-    "tea",
-    "gh",
-    "brew",
-    "make",
-    "systemctl",
-];
+/// kit's command tree, whose command names a skeleton shows after `kit`.
+static KIT: LazyLock<clap::Command> = LazyLock::new(|| {
+    use clap::CommandFactory;
+    crate::Cli::command()
+});
 
-/// What a hook event keeps of a command line, an allowlist: of its first line, the operators
-/// between commands (`|`, `||`, `&&`, `;`, `&`), the redirections' operators without their
-/// targets, the keywords of `KEYWORDS`, of each command the names of its leading assignments
-/// (`NAME=…`), its program's basename, a subcommand (see `SUBCOMMANDS`), option names
-/// (`--name`, `--name=…`, `-x` and `-x…` for a longer word) and the words `-` and `--`. Each run
-/// of other words becomes one `…`; a line that leaves a quote or a substitution open is `…`.
-/// More lines add ` … (+N lines)`. The text is cut to `SKELETON_CHARS`, the count of lines
-/// kept; the flag says whether it was cut.
+/// What a hook event keeps of a command line: of its first line, the words of the closed
+/// vocabulary (`vocabulary.rs`: operators, redirections without descriptor or target, keywords,
+/// programs, their subcommands) and kit's command names, with `…` for every run of anything
+/// else. More lines add ` … (+N lines)`. The text stays within `SKELETON_CHARS`, cut between
+/// words; the flag says whether it was cut.
 pub fn skeleton(line: &str) -> (String, bool) {
     let (first, more) = first_line(line);
-    let suffix = if more > 0 { format!(" … (+{more} lines)") } else { String::new() };
-    let text = match crate::shell::split_closed(first) {
-        Some(commands) => bones(&commands),
-        None => "…".to_owned(),
-    };
+    let mut words = bones(first);
+    let suffix = if more > 0 { format!(" {GAP} (+{more} lines)") } else { String::new() };
     let room = SKELETON_CHARS - suffix.chars().count();
-    let cut = text.chars().count() > room;
-    (format!("{}{suffix}", fit(&text, room)).trim().to_owned(), cut)
-}
-
-/// The kept words and operators of `commands`, joined.
-fn bones(commands: &[crate::shell::Simple]) -> String {
-    let mut out: Vec<String> = Vec::new();
-    for command in commands {
-        let mut kept: Vec<Option<String>> = Vec::new();
-        let mut stage = Stage::Lead;
-        let mut redirects = command.redirects.iter().peekable();
-        for (at, word) in command.words.iter().enumerate() {
-            while let Some(redirect) = redirects.next_if(|redirect| redirect.at <= at) {
-                kept.push(Some(redirect.op.clone()));
-                if redirect.target {
-                    kept.push(None);
-                }
-            }
-            kept.push(bone(word, &mut stage));
-        }
-        for redirect in redirects {
-            kept.push(Some(redirect.op.clone()));
-            if redirect.target {
-                kept.push(None);
-            }
-        }
-        for word in kept {
-            match word {
-                Some(word) => out.push(word),
-                None if out.last().is_some_and(|last| last == "…") => {}
-                None => out.push("…".to_owned()),
-            }
-        }
-        match (command.end.as_str(), out.last_mut()) {
-            ("", _) => {}
-            (";", Some(last)) => last.push(';'),
-            (op, _) => out.push(op.to_owned()),
+    // Each word's end in the joined text.
+    let ends: Vec<usize> = words
+        .iter()
+        .scan(0, |end, word| {
+            *end += usize::from(*end > 0) + word.chars().count();
+            Some(*end)
+        })
+        .collect();
+    let cut = ends.last().is_some_and(|&end| end > room);
+    if cut {
+        // The words that leave room for ` …`.
+        words.truncate(ends.iter().take_while(|&&end| end + 2 <= room).count());
+        if words.last() != Some(&GAP) {
+            words.push(GAP);
         }
     }
-    out.join(" ")
+    ((words.join(" ") + &suffix).trim_start().to_owned(), cut)
+}
+
+/// The skeleton's words for `line`. Each is a `&'static str` of the vocabulary or of kit's
+/// command tree, and the signature lets no slice of `line` through: a misread can at worst show
+/// a vocabulary word in the wrong place. The line is only compared with the vocabulary.
+fn bones(line: &str) -> Vec<&'static str> {
+    let s = line.as_bytes();
+    let mut bones = Bones {
+        out: Vec::new(),
+        stage: Stage::Lead { wrapped: false },
+        target: false,
+        until: None,
+    };
+    // The word being read: where it starts, and whether it is bare, with no quote, escape,
+    // expansion or substitution, so it may be a vocabulary word.
+    let mut word: Option<(usize, bool)> = None;
+    let mut at = 0;
+    while at < s.len() {
+        let c = s[at];
+        let opaque =
+            move |word: &mut Option<(usize, bool)>| *word = Some((word.map_or(at, |w| w.0), false));
+        match c {
+            b' ' | b'\t' | b'\r' => {
+                bones.end(line, word.take(), at);
+                at += 1;
+            }
+            b'#' if word.is_none() => break,
+            b'\'' => {
+                opaque(&mut word);
+                at = quote_end(s, at + 1);
+            }
+            b'"' | b'`' => {
+                opaque(&mut word);
+                at = skip(s, at + 1, c);
+            }
+            b'\\' => {
+                opaque(&mut word);
+                at += 2;
+            }
+            b'$' => {
+                opaque(&mut word);
+                at = match s.get(at + 1) {
+                    Some(b'(') => skip(s, at + 2, b')'),
+                    Some(b'{') => skip(s, at + 2, b'}'),
+                    Some(b'"') => skip(s, at + 2, b'"'),
+                    Some(b'\'') => ansi_end(s, at + 2),
+                    _ => at + 1,
+                };
+            }
+            // Inside a word, an extglob or an array's list; at a word's start, `((`.
+            b'(' if word.is_some() || s.get(at + 1) == Some(&b'(') => {
+                opaque(&mut word);
+                at = skip(s, at + 1, b')');
+            }
+            b'<' | b'>' if s.get(at + 1) == Some(&b'(') => {
+                opaque(&mut word);
+                at = skip(s, at + 2, b')');
+            }
+            // A subshell or a group.
+            b'(' | b')' => {
+                bones.end(line, word.take(), at);
+                bones.group();
+                at += 1;
+            }
+            b'|' | b'&' | b';' | b'<' | b'>' => {
+                // A descriptor's digits before a redirection belong to it.
+                let fd = word.is_some_and(|(start, bare)| {
+                    bare && matches!(c, b'<' | b'>') && s[start..at].iter().all(u8::is_ascii_digit)
+                });
+                if fd {
+                    word = None;
+                } else {
+                    bones.end(line, word.take(), at);
+                }
+                let rest = &s[at..];
+                let found =
+                    SYNTAX.iter().find(|(written, ..)| rest.starts_with(written.as_bytes()));
+                if let Some(&(_, shown, redirect)) = found {
+                    bones.operator(shown, redirect);
+                }
+                at += found.map_or(1, |(written, ..)| written.len());
+            }
+            _ => {
+                word.get_or_insert((at, true));
+                at += 1;
+            }
+        }
+    }
+    bones.end(line, word, s.len());
+    bones.out
+}
+
+/// The skeleton being built, and where the next word stands.
+struct Bones {
+    out: Vec<&'static str>,
+    stage: Stage,
+    /// Whether the next word is a redirection's target.
+    target: bool,
+    /// Inside `case … esac` or `[[ … ]]`, the word that ends it: until it, all is `…`.
+    until: Option<&'static str>,
 }
 
 /// Where a word stands in a simple command.
 enum Stage {
-    /// Before the program: keywords and assignments.
-    Lead,
-    /// After a program of `SUBCOMMANDS`, with the subcommand words it may still have.
-    Sub(usize),
-    /// Among the arguments.
+    /// Where a program may come, after keywords and assignments; `wrapped` after a program of
+    /// `WRAPPERS`, whose options and values pass over.
+    Lead { wrapped: bool },
+    /// After a program of `SUBCOMMANDS`, its subcommands.
+    Sub(&'static [&'static str]),
+    /// After `kit` or one of its command groups, the commands under it.
+    Kit(&'static clap::Command),
+    /// Among the arguments, or after `for`.
     Args,
-    /// After `for`: nothing is kept.
-    Dropped,
 }
 
-/// What a skeleton keeps of `word` at `stage`, None to drop it; moves `stage` on.
-fn bone(word: &str, stage: &mut Stage) -> Option<String> {
-    match stage {
-        Stage::Lead if KEYWORDS.contains(&word) => {
-            if word == "for" {
-                *stage = Stage::Dropped;
-            }
-            Some(word.to_owned())
+impl Bones {
+    fn push(&mut self, word: &'static str) {
+        if word != GAP || self.out.last() != Some(&GAP) {
+            self.out.push(word);
         }
-        Stage::Lead => {
-            if let Some((name, _)) = word.split_once('=')
-                && is_name(name)
-            {
-                return Some(format!("{name}=…"));
-            }
-            let base = word.rsplit('/').next().unwrap_or_default();
-            let program = lowercase(base, true, "._+-", 31);
-            *stage = match program && SUBCOMMANDS.contains(&base) {
-                true if base == "kit" => Stage::Sub(2),
-                true => Stage::Sub(1),
-                false => Stage::Args,
-            };
-            program.then(|| base.to_owned())
-        }
-        Stage::Sub(left) if lowercase(word, false, "-", 21) => {
-            *left -= 1;
-            if *left == 0 {
-                *stage = Stage::Args;
-            }
-            Some(word.to_owned())
-        }
-        Stage::Sub(_) | Stage::Args => {
-            *stage = Stage::Args;
-            option(word)
-        }
-        Stage::Dropped => None,
     }
-}
 
-/// An option's name as a skeleton keeps it: `--name`, `--name=…`, `-x`, `-x…`, `-`, `--`.
-fn option(word: &str) -> Option<String> {
-    if word == "-" || word == "--" {
-        return Some(word.to_owned());
+    /// An operator between commands, which starts the next one, or a redirection.
+    fn operator(&mut self, shown: &'static str, redirect: bool) {
+        if self.until.is_some() {
+            return self.push(GAP);
+        }
+        self.push(shown);
+        self.target = redirect;
+        if !redirect {
+            self.stage = Stage::Lead { wrapped: false };
+        }
     }
-    if let Some(long) = word.strip_prefix("--") {
-        let (name, value) = match long.split_once('=') {
-            Some((name, _)) => (name, "=…"),
-            None => (long, ""),
+
+    /// A parenthesis of a subshell: a command starts after it.
+    fn group(&mut self) {
+        if self.until.is_none() {
+            self.stage = Stage::Lead { wrapped: false };
+            self.target = false;
+        }
+    }
+
+    /// Ends the word `word` of `line`, which runs to `end`.
+    fn end(&mut self, line: &str, word: Option<(usize, bool)>, end: usize) {
+        if let Some((start, bare)) = word {
+            match line.get(start..end) {
+                Some(text) => self.word(text, bare),
+                None => self.word("", false),
+            }
+        }
+    }
+
+    /// The skeleton's word for the line's word `text`, `bare` when it may be a vocabulary word.
+    fn word(&mut self, text: &str, bare: bool) {
+        if std::mem::take(&mut self.target) {
+            return self.push(GAP);
+        }
+        if let Some(until) = self.until {
+            if bare && text == until {
+                self.until = None;
+                self.stage = Stage::Args;
+            }
+            return self.push(GAP);
+        }
+        match self.stage {
+            Stage::Lead { wrapped } => self.lead(text, bare, wrapped),
+            Stage::Sub(_) | Stage::Kit(_) if text.starts_with('-') => self.push(GAP),
+            Stage::Sub(subs) => {
+                self.stage = Stage::Args;
+                let sub = subs.iter().find(|sub| bare && **sub == text);
+                self.push(sub.copied().unwrap_or(GAP));
+            }
+            Stage::Kit(group) => {
+                self.stage = Stage::Args;
+                let mut subs = group.get_subcommands().filter(|sub| !sub.is_hide_set());
+                match subs.find(|sub| bare && sub.get_name() == text) {
+                    Some(sub) => {
+                        if sub.has_subcommands() {
+                            self.stage = Stage::Kit(sub);
+                        }
+                        self.push(sub.get_name());
+                    }
+                    None => self.push(GAP),
+                }
+            }
+            Stage::Args => self.push(GAP),
+        }
+    }
+
+    /// A word where a program may come.
+    fn lead(&mut self, text: &str, bare: bool, wrapped: bool) {
+        if bare {
+            if let Some(&keyword) = KEYWORDS.iter().find(|keyword| **keyword == text) {
+                if keyword == "for" {
+                    self.stage = Stage::Args;
+                }
+                return self.push(keyword);
+            }
+            match text {
+                "{" | "}" => return,
+                "elif" => return self.push(GAP),
+                "case" | "[[" => {
+                    self.until = Some(if text == "case" { "esac" } else { "]]" });
+                    return self.push(GAP);
+                }
+                _ => {}
+            }
+        }
+        let passed = wrapped && text.starts_with(|c: char| c == '-' || c.is_ascii_digit());
+        if passed || assignment(text) {
+            return self.push(GAP);
+        }
+        let base = text.rsplit('/').next().unwrap_or_default();
+        let Some(&program) = PROGRAMS.iter().find(|program| bare && **program == base) else {
+            self.stage = Stage::Args;
+            return self.push(GAP);
         };
-        return lowercase(name, true, "-", 31).then(|| format!("--{name}{value}"));
+        self.stage = match SUBCOMMANDS.iter().find(|(name, _)| *name == program) {
+            _ if WRAPPERS.contains(&program) => Stage::Lead { wrapped: true },
+            _ if program == "kit" => Stage::Kit(&KIT),
+            Some((_, subs)) => Stage::Sub(subs),
+            None => Stage::Args,
+        };
+        self.push(program);
     }
-    let mut short = word.strip_prefix('-')?.chars();
-    let letter = short.next().filter(char::is_ascii_alphanumeric)?;
-    let rest = if short.next().is_some() { "…" } else { "" };
-    Some(format!("-{letter}{rest}"))
 }
 
-/// Whether `word` is a shell variable's name, `[A-Za-z_][A-Za-z0-9_]*`.
-fn is_name(word: &str) -> bool {
+/// Whether `word` is an assignment: `NAME=`, `NAME+=`, `NAME[…]=` or `NAME[…]+=` and a value.
+fn assignment(word: &str) -> bool {
+    let rest = word.trim_start_matches(|c: char| c.is_ascii_alphanumeric() || c == '_');
     word.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
-        && word.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+        && (rest.starts_with('=')
+            || rest.starts_with("+=")
+            || rest.starts_with('[') && (rest.contains("]=") || rest.contains("]+=")))
 }
 
-/// Whether `word` is a lowercase name of at most `max` characters: a lowercase letter, then
-/// lowercase letters, digits when `digits`, and characters of `extra`.
-fn lowercase(word: &str, digits: bool, extra: &str, max: usize) -> bool {
-    word.starts_with(|c: char| c.is_ascii_lowercase())
-        && word.chars().count() <= max
-        && word
-            .chars()
-            .all(|c| c.is_ascii_lowercase() || digits && c.is_ascii_digit() || extra.contains(c))
+/// The index past the `'` that closes a quoted string whose text starts at `at`.
+fn quote_end(s: &[u8], at: usize) -> usize {
+    let text = s.get(at..).unwrap_or_default();
+    text.iter().position(|&c| c == b'\'').map_or(s.len(), |end| at + end + 1)
+}
+
+/// The index past the `'` that closes a `$'…'` string whose text starts at `at`; a backslash
+/// escapes the next character.
+fn ansi_end(s: &[u8], mut at: usize) -> usize {
+    while let Some(&c) = s.get(at) {
+        at += 1;
+        match c {
+            b'\\' => at += 1,
+            b'\'' => return at,
+            _ => {}
+        }
+    }
+    s.len()
+}
+
+/// The index past the `close` that ends what an opener just before `at` began (`"`, a
+/// backtick, the `)` of `$(` or `(`, the `}` of `${`), past the quotes and substitutions
+/// nested in it; the line's end when it stays open. A stack, not recursion, so no nesting
+/// overflows it.
+fn skip(s: &[u8], mut at: usize, close: u8) -> usize {
+    let mut open = vec![close];
+    while let Some(&inner) = open.last() {
+        let Some(&c) = s.get(at) else { return s.len() };
+        at += 1;
+        let quoted = inner == b'"' || inner == b'`';
+        match c {
+            b'\\' => at += 1,
+            _ if c == inner => {
+                open.pop();
+            }
+            b'$' if s.get(at) == Some(&b'(') => {
+                at += 1;
+                open.push(b')');
+            }
+            b'$' if s.get(at) == Some(&b'{') => {
+                at += 1;
+                open.push(b'}');
+            }
+            b'`' => open.push(b'`'),
+            _ if quoted => {}
+            b'"' => open.push(b'"'),
+            b'\'' => at = quote_end(s, at),
+            b'$' if s.get(at) == Some(&b'\'') => at = ansi_end(s, at + 1),
+            b'(' if inner == b')' => open.push(b')'),
+            b'{' if inner == b'}' => open.push(b'}'),
+            _ => {}
+        }
+    }
+    at.min(s.len())
 }
 
 /// The text up to the first line break, and the number of lines after it.
@@ -606,15 +769,6 @@ fn first_line(text: &str) -> (&str, usize) {
     let rest = &text[end..];
     let rest = rest.strip_prefix("\r\n").unwrap_or(&rest[1..]);
     (&text[..end], rest.lines().count())
-}
-
-/// `text` within `chars` characters, ending in `…` when it had more.
-fn fit(text: &str, chars: usize) -> String {
-    if text.chars().count() <= chars {
-        return text.to_owned();
-    }
-    let kept: String = text.chars().take(chars.saturating_sub(1)).collect();
-    kept + "…"
 }
 
 /// A header's value as `***`, its name kept.
@@ -683,79 +837,5 @@ mod tests {
         );
         let cause = "kit: reading the tea token: No such file; Api-Key: k";
         assert_eq!(mask(cause), "kit: reading the tea token: No such file; Api-Key: ***");
-    }
-
-    #[test]
-    fn a_skeleton_keeps_only_what_is_allowed() {
-        let kept = |line: &str| skeleton(line).0;
-        let examples = [
-            (
-                "sleep 30; curl -u user:FAKEMARK01 https://h/ | tail -1",
-                "sleep …; curl -u … | tail -1",
-            ),
-            (
-                "python3 - <<'PY'\nimport os\nDB_PASS = \"FAKEMARK02\"\nprint(DB_PASS)\nPY",
-                "python3 - << … … (+4 lines)",
-            ),
-            ("git show HEAD~3:src/main.rs | sed -n 10,20p", "git show … | sed -n …"),
-            (
-                "cargo test --package my-crate 2>&1 | tail -5",
-                "cargo test --package … 2>&1 | tail -5",
-            ),
-            (
-                "FOO_TOKEN=FAKEMARK03 kit run -- pnpm test | tail -3",
-                "FOO_TOKEN=… kit run -- … | tail -3",
-            ),
-            ("mysql -uroot -pFAKEMARK04 -e 'select 1'", "mysql -u… -p… -e …"),
-            // What the denylist broke stays readable.
-            ("git push -u origin x && sort -u names.txt", "git push -u … && sort -u …"),
-            ("kit pr show 375 --json", "kit pr show … --json"),
-            ("until grep -q FAKEMARK05 log; do sleep 5; done", "until grep -q …; do sleep …; done"),
-            ("for f in FAKEMARK06 b; do wc -l \"$f\"; done", "for …; do wc -l …; done"),
-            ("cat a > out 2>> err < in <<< FAKEMARK07 &", "cat … > … 2>> … < … <<< … &"),
-            // A variable's name, a lowercase program and a lowercase subcommand are kept.
-            ("FAKEMARK=1 make", "FAKEMARK=… make"),
-            ("./FAKEMARK08-tool run", "…"),
-            ("cargo fakemark | tail -1", "cargo fakemark | tail -1"),
-            ("cargo FAKEMARK09 | tail -1", "cargo … | tail -1"),
-            ("ls -5 - --FAKEMARK10 -/x", "ls -5 - …"),
-            // A line that leaves a quote or a substitution open is `…`.
-            ("echo \"FAKEMARK11", "…"),
-            ("x=$(echo FAKEMARK12\ny)", "… … (+1 lines)"),
-        ];
-        for (line, expected) in examples {
-            assert_eq!(kept(line), expected, "{line}");
-        }
-        let leaks = [
-            r#"echo "$(vault read -field=t "secret/FAKEMARK")""#,
-            r#"echo "`printf "FAKEMARK"`""#,
-            r#"echo "${X:-"FAKEMARK"}""#,
-            "FOO_TOKEN='y'FAKEMARK",
-            r#"curl --token=""FAKEMARK"#,
-            "ansible-playbook --vault-password-file <(echo FAKEMARK) p.yml",
-            "vault login FAKEMARK",
-            "docker login -p FAKEMARK",
-            "curl https://h/x?key=FAKEMARK",
-            "redis-cli -a FAKEMARK",
-            "tool --key FAKEMK",
-            "export FAKEKEYNAME=FAKEMARK",
-            "echo FAKEMARK | gh auth login --with-token",
-            "kubectl create secret generic s --from-literal=k=FAKEMARK",
-            "mysql -pFAKEMARK",
-            "git show 'HEAD:docs/FAKEMARK notes.rs' | sed -n 1,5p",
-            "tea comment 5 FAKEMARK",
-            "pkill -f FAKEMARK",
-            "sed -n 1,5p FAKEMARK.md",
-            "kit run -- FAKEMARK | tail -1",
-            "echo 0123456789abcdef0123456789abcdef01234567 sk-FAKEMARK # FAKEMARK",
-        ];
-        for leak in leaks {
-            let kept = kept(leak);
-            assert!(!kept.contains("FAKEM"), "{leak}: {kept}");
-        }
-        let (long, cut) = skeleton(&format!("{}\nx", "ls -a ".repeat(100)));
-        assert_eq!(long.chars().count(), 300);
-        assert!(cut && long.ends_with("… … (+1 lines)"), "{long}");
-        assert_eq!(skeleton("ls -a"), ("ls -a".to_owned(), false));
     }
 }

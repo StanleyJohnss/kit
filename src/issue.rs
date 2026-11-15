@@ -680,8 +680,8 @@ impl Last {
         // holds no backtick.
         let cut = if entry.cut { " It is cut at `…`." } else { "" };
         let markdown = format!(
-            "In {project} at {time}, {what}. The command is shown by its skeleton: program, \
-             subcommand, option and variable names, operators, and `…` for every other word.{cut}\
+            "In {project} at {time}, {what}. The command is shown by its skeleton: operators, \
+             keywords, known programs and subcommands, and `…` for everything else.{cut}\
              \n\n```text\n$ {}\n```\n\n",
             hook.skeleton
         );
