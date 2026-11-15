@@ -33,7 +33,9 @@ since the sheet says nothing about it; an error about a setting or about stages,
 `[db]` with both host and container or a `kit.toml` with no `[test.NAME]` stages, keeps the
 pointer, since the sheets document those exits. The error carries where its pointer leads, and
 the pointer goes straight to stderr, so it stays out of the journal and of
-`kit issue file --last`. `--help` and
+`kit issue file --last`. After an unknown subcommand or argument clap suggests no similar
+name for, the line that gives the `kit issue file --last ID` command follows it
+([issue.md](issue.md)). `--help` and
 `--version` print and exit as clap makes them.
 
 The skill file in agent-config keeps its front matter, whose description decides when the
