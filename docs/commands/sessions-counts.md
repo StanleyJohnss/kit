@@ -150,7 +150,7 @@ agents wrote, the second half of the adoption check:
 ```
 $ kit sessions gaps --all --since 14d --limit 2
  units  calls  share   prev change hook denied to-kit repeat hinted  class                                  kit command            projects, newest
- 77.4M   4878  69.5%   5978   -18% deny      0      0      0      0  scripts reading and writing a file back kit replace            acme-dashboard 2186, arcade 1057, toolkit 750 | 2026-11-14 15:24 dc62dbf8/agent-a745e79f #47
+ 77.4M   4878  69.5%   5978   -18% hint      0      0      0      0  scripts reading and writing a file back kit replace            acme-dashboard 2186, arcade 1057, toolkit 750 | 2026-11-14 15:24 dc62dbf8/agent-a745e79f #47
   4.9M    516  14.3%   1615   -68% deny      1      1      0      0  sleep                                  kit wait, dev, test    acme-dashboard 174, quoteline 133, box 107 | 2026-11-14 15:30 be22c85b #2
    ...
      -      -      -      -      - deny      4      0      4      0  builds and tests piped into tail, head kit run, test

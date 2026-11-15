@@ -94,6 +94,12 @@ Denied by default, where the kit form saves turns or prevents a wrong result:
   the output is short and the pipe hides the exit code. A help lookup, a kit command line with
   `--help` or `-h` before any `--`, `kit help` or `kit skill`, piped into anything, falls in no
   class.
+
+Hinted by default, one line, the command runs. The classifier reads a script by its patterns
+and cannot be sure that it makes one replacement written back (a structured edit or a
+generator can look the same), so `rewrite` is hinted, and `[hook] rewrite = "deny"` restores
+its denial; the two rewrite classes choose which `kit replace` form the hint names:
+
 - `rewrite`: an inline python, perl, node or ruby script that reads a file, replaces text and
   writes back a path it read, where the edit is one literal replacement call on one file, its
   first argument quoted text (`b'…'` and `r'…'` too) and its result written as it is (no
@@ -112,7 +118,7 @@ Denied by default, where the kit form saves turns or prevents a wrong result:
   falls in no class. The test is gaps' `rewrites`,
   shared with its "scripts reading and writing a file back" row.
 
-Hinted by default, one line, the command runs: `rewrite-many` (a `rewrite` script whose edit
+The other hinted classes: `rewrite-many` (a `rewrite` script whose edit
 is more than one literal replacement: two or more replacement calls, `re.sub`, a compiled
 regex's `rx.sub`, `.gsub`, a `.replace` whose first argument is not quoted text (a
 JavaScript regex, a variable) or whose result is changed before the write, writes to more
