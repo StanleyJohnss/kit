@@ -180,6 +180,19 @@ kit: similar open issues in owner/toolkit: 1; comment on one with --to N, or fil
   single-quoted. kit prints `appended: the failed call kit ARGS (exit N at TIME, N stderr
   lines)`, and `--json` adds `appended.last` (`id`, `command`, `exit`, `time`, `root`,
   `stderr`). Outside a project, or with no failure recorded, `--last` exits 2.
+- A failed call that may be kit's own gap or bug ends with a line that gives the command
+  filing it, with the ID of its journal entry, so the agent files it in one call at the
+  failure; kit sends nothing by itself. After an unknown subcommand or argument it follows the
+  `kit: see kit skill CMD` pointer: `kit: if kit lacks what you needed, file it: kit issue file
+  --repo toolkit --last ID --title "…" --body "…"`. After a panic: `kit: this is a bug in kit;
+  file it: …`. After an error that exits 1: `kit: if this is kit's own fault, not the
+  network, a conflict, a missing file or a timeout, file it: …`. A check's findings
+  (`output::found`: `kit test`'s failed stages, `site check`, `probe`, `docs check`, `img diff`,
+  `json --keys-diff`, `render --max-kb`, `task sync --check`, failed `check` steps), exits 0,
+  2 from kit's own code and 3, an exit code a run passes on (`kit wait --run`, `code find`
+  with no match), an interrupted call and a call the journal leaves out or fails to write get
+  no line. The line goes straight to stderr, so the entry and its ID do not hold it, and it
+  changes neither stdout nor the exit code.
 - The calls come from kit's journal, `<state>/journal.jsonl` (mode 0600), which keeps only
   failed calls: a call that exits 0 neither reads nor writes it, and the failures of one
   project survive the successes of every other on the machine. One JSON line per failure
@@ -211,7 +224,11 @@ kit: similar open issues in owner/toolkit: 1; comment on one with --to N, or fil
   such as one a kit killed mid-write left, is read with the bad bytes replaced, so it stays
   bounded. `kit issue file` itself, the hidden browser keeper, a call kit cannot place in a
   project (outside any, or with a kit.toml it cannot read), which `--last` could never show,
-  and calls that clap refuses (bad arguments, `--help`, `--version`) stay out, and so does a call that panics; an interrupted
+  and calls that clap refuses (`--help`, `--version`, a missing or bad value) stay out. A call
+  clap refuses for an unknown subcommand or argument (the agent guessed a name kit does not
+  have) is in with exit 2 and clap's error as its stderr; kit places it from `--project DIR`
+  or the current directory, and a `--project` that names no directory leaves it out. A call
+  that panics is in with exit 101 and the panic's message; an interrupted
   call is in with its exit code, 128 plus the signal. The stderr lines are those kit itself
   writes with `eprintln!`, which main.rs replaces for every module so it also keeps the line,
   its final error among them. Lines kit writes with `writeln!` to stderr (`kit: interrupted`

@@ -11,7 +11,7 @@ use std::str::FromStr;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Context, Result, bail};
 use image::codecs::jpeg::JpegEncoder;
 use image::codecs::png::{CompressionType, FilterType as PngFilter, PngEncoder};
 use image::codecs::webp::WebPEncoder;
@@ -998,7 +998,7 @@ fn diff(ctx: &Ctx, args: DiffArgs) -> Result<()> {
     } else {
         print_diff(&report);
     }
-    if report.differing > 0 { Err(anyhow!("the images differ")) } else { Ok(()) }
+    if report.differing > 0 { Err(crate::output::found("the images differ")) } else { Ok(()) }
 }
 
 /// The size of the picture of the difference between `a` and `b`: both over each other.

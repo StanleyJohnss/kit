@@ -6,7 +6,7 @@ use std::fs;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Context, Result};
 use serde::Serialize;
 
 use super::sheet::{self, Layout};
@@ -172,7 +172,9 @@ pub fn diff(ctx: &Ctx, args: DiffArgs) -> Result<()> {
     }
     match (differ, unpaired) {
         (0, 0) => Ok(()),
-        _ => Err(anyhow!("{differ} of {total} pairs differ, {unpaired} files have no pair")),
+        _ => Err(crate::output::found(format!(
+            "{differ} of {total} pairs differ, {unpaired} files have no pair"
+        ))),
     }
 }
 

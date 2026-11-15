@@ -389,7 +389,7 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
         return Err(error);
     }
     if !over.is_empty() {
-        return Err(anyhow!("over {max_kb} KB: {}", over.join(", ")));
+        return Err(crate::output::found(format!("over {max_kb} KB: {}", over.join(", "))));
     }
     Ok(())
 }

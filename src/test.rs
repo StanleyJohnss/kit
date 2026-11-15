@@ -1155,7 +1155,7 @@ pub fn run(ctx: &Ctx, mut args: Args) -> Result<()> {
         }
     }
     if !failed.is_empty() {
-        bail!("failed: {}", failed.join(", "));
+        return Err(crate::output::found(format!("failed: {}", failed.join(", "))));
     }
     Ok(())
 }

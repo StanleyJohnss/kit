@@ -1242,7 +1242,7 @@ pub fn outcome(entries: &[Entry], failure: Option<anyhow::Error>) -> Result<()> 
     let checks = (failed > 0).then(|| format!("{failed} of {} checks failed", ok + failed));
     match (failure, checks) {
         (None, None) => Ok(()),
-        (None, Some(checks)) => Err(anyhow!(checks)),
+        (None, Some(checks)) => Err(output::found(checks)),
         (Some(failure), None) => Err(failure),
         // A usage or missing-program failure keeps its exit code with the checks' line.
         (Some(failure), Some(checks)) => {

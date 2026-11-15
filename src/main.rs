@@ -237,7 +237,9 @@ fn main() -> ExitCode {
         }
         Err(panic) => {
             // A crash is the call most worth filing with `kit issue file --last`.
-            journal::finish(101);
+            if let Some(id) = journal::finish(101) {
+                output::report(output::Report::Bug, &id);
+            }
             std::panic::resume_unwind(panic)
         }
     }
@@ -375,6 +377,51 @@ fn plain_words(command: &clap::Command, tail: &[String]) -> Vec<usize> {
     plain
 }
 
+/// Ends a call clap refused. One that names a subcommand or argument kit does not have, which
+/// may be a gap in kit, goes into the journal with clap's error and ends with the command that
+/// files it; `kit issue file` itself and a call kit cannot place in a project stay out.
+fn refused(error: clap::Error, sheet: Option<&str>) -> ExitCode {
+    use clap::error::ErrorKind;
+    let guessed = matches!(error.kind(), ErrorKind::InvalidSubcommand | ErrorKind::UnknownArgument);
+    let args: Vec<OsString> = std::env::args_os().collect();
+    let filing = skill::command_at(args.iter().cloned())
+        .is_some_and(|(at, name)| name == "issue" && args.get(at + 1).is_some_and(|w| w == "file"));
+    if guessed && !filing {
+        journal::start(refused_project(&args).as_ref());
+        journal::keep(&error.render().to_string());
+    }
+    let code = error.exit_code();
+    let exit = output::clap_exit(error, sheet);
+    if guessed
+        && !filing
+        && let Some(id) = journal::finish(code)
+    {
+        output::report(output::Report::Lacking, &id);
+    }
+    exit
+}
+
+/// The project of a call clap refused: around `--project DIR` or the current directory, with a
+/// kit.toml kit can read. A `--project` that names no directory places the call nowhere.
+fn refused_project(args: &[OsString]) -> Option<Project> {
+    let mut words = args.iter().skip(1).take_while(|word| *word != "--");
+    let mut named = None;
+    while let Some(word) = words.next() {
+        if word == "--project" {
+            named = Some(PathBuf::from(words.next()?));
+        } else if let Some(dir) = word.to_str().and_then(|word| word.strip_prefix("--project=")) {
+            named = Some(PathBuf::from(dir));
+        }
+    }
+    let cwd = std::env::current_dir().ok()?;
+    let start = match named {
+        Some(dir) if !cwd.join(&dir).is_dir() => return None,
+        Some(dir) => absolute(&cwd.join(dir)),
+        None => cwd,
+    };
+    Project::find(&start).filter(|project| project.config_error.is_none())
+}
+
 fn kit_main() -> ExitCode {
     // A usage error about the arguments, clap's or a command's, ends with a pointer to the
     // command's sheet; one about the project or kit.toml does not.
@@ -390,7 +437,7 @@ fn kit_main() -> ExitCode {
         Err(error) => match reform(error) {
             Ok(cli) => cli,
             Err(Refused::Usage(problem)) => return output::exit(Err(problem), sheet),
-            Err(Refused::Clap(error)) => return output::clap_exit(error, sheet),
+            Err(Refused::Clap(error)) => return refused(error, sheet),
         },
     };
     // The hook answers before kit looks for a project, and stays out of the journal.

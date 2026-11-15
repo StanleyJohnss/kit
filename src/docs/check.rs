@@ -4,7 +4,7 @@
 
 use std::sync::LazyLock;
 
-use anyhow::{Result, anyhow};
+use anyhow::Result;
 use percent_encoding::percent_decode_str;
 use regex::Regex;
 use serde::Serialize;
@@ -145,7 +145,7 @@ pub fn run(ctx: &Ctx, args: CheckArgs) -> Result<()> {
     }
     match count {
         0 => Ok(()),
-        _ => Err(anyhow!("the docs have problems")),
+        _ => Err(crate::output::found("the docs have problems")),
     }
 }
 

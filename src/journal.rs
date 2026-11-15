@@ -129,12 +129,13 @@ pub fn start(project: Option<&Project>) {
 }
 
 /// Writes the call `start` began when it failed, once; without `start` or with exit 0 it does
-/// nothing. A detached run records its exit code here first.
-pub fn finish(code: i32) {
+/// nothing. A detached run records its exit code here first. Returns the entry's ID, which
+/// `kit issue file --last ID` takes, when it wrote one.
+pub fn finish(code: i32) -> Option<String> {
     crate::detach::finish(code);
-    let Some(mut entry) = CALL.lock().ok().and_then(|mut call| call.take()) else { return };
+    let mut entry = CALL.lock().ok().and_then(|mut call| call.take())?;
     if code == 0 {
-        return;
+        return None;
     }
     entry.time = slot::now();
     entry.exit = code;
@@ -146,7 +147,8 @@ pub fn finish(code: i32) {
     entry.cut = entry.more > 0 || args.iter().any(|arg| arg.chars().count() > ARG_CHARS);
     entry.args = args.iter().map(|arg| cut(arg, ARG_CHARS)).collect();
     entry.stderr = TAIL.lock().map(|tail| tail.iter().cloned().collect()).unwrap_or_default();
-    let _ = write(&entry);
+    write(&entry).ok()?;
+    Some(crate::issue::last_id(entry))
 }
 
 fn path() -> io::Result<PathBuf> {
@@ -184,7 +186,7 @@ fn write(entry: &Entry) -> io::Result<()> {
             Err(TryLockError::WouldBlock) if Instant::now() < deadline => {
                 thread::sleep(Duration::from_millis(20))
             }
-            Err(_) => return Ok(()),
+            Err(_) => return Err(io::Error::other("the journal stayed locked")),
         }
     }
     let mut line = serde_json::to_string(entry)? + "\n";

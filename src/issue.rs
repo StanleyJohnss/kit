@@ -660,6 +660,13 @@ impl Last {
     }
 }
 
+/// The ID `--last` gives `entry`, a call the journal just wrote, as a call in its project
+/// renders it.
+pub fn last_id(entry: journal::Entry) -> String {
+    let project = entry.project.as_ref().map(|place| place.name.clone()).unwrap_or_default();
+    Last::new(&project, entry).id
+}
+
 /// The failed calls `kit issue file --last` shows, so a kit bug stays in reach after a check or
 /// two that failed since.
 const SHOWN: usize = 3;

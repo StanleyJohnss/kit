@@ -8,7 +8,7 @@ Gitea commands go through tea, with the repository from origin; they take no `--
 - `kit issue edit N --replace OLD NEW | --old-file OLD --new-file NEW | --body-file F | --tick TEXT`: exactly one change, under the `content_version` guard: one place replaced (the files hold OLD and NEW, for text too long for an argument; the files lose all their trailing newlines, as `$(cat FILE)` does, and CRLF bodies still match), the whole body replaced by the file (exit 2 on a blank file, as for `issue new --body-file`), or a checklist item ticked.
 - `kit issue close N [--body TEXT | --comment F]`: closes, after a comment.
 - `kit issue new --title T --body TEXT | --body-file F`: a new issue.
-- `kit issue file --title T --body TEXT | --body-file F [--repo NAME|OWNER/REPO] [--label L] [--to N | --new] [--last ID]`: a bug found outside the task, unless similar open issues exist; adds kit's build and host for toolkit; `--last` alone lists your last three failed kit calls, `--last ID` adds one.
+- `kit issue file --title T --body TEXT | --body-file F [--repo NAME|OWNER/REPO] [--label L] [--to N | --new] [--last ID]`: a bug found outside the task, unless similar open issues exist; adds kit's build and host for toolkit; `--last` alone lists your last three failed kit calls, `--last ID` adds one; a failed call that may be kit's gap or bug prints that command with its ID as its last line.
 
 Mistakes:
 
