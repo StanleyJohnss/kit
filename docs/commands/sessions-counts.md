@@ -154,9 +154,9 @@ $ kit sessions gaps --all --since 14d --limit 2
   2.3M    228  73.8%    194   +18% hint      0      0      0     56      5      19 sed -n A,Bp on Markdown                kit docs show         ledgerly 157, quoteline 34, toolkit 23 | 2026-11-15 19:55 1ccd16bb/agent-a0176cb2 #50
    ...
      -      -      -      -      - deny      4      0      4      0      0       0 builds and tests piped into tail, head kit run, test
- units  files   runs   prev change                                                  uncovered scripts: name (main import or command)
-  1.1M      1     33      0    new                                                  metrics (python)                       acme-dashboard 1 | 2026-11-12 23:22 05362751 #40
-  1.0M      1     42      0    new                                                  codex-run (codex)                      acme-dashboard 1 | 2026-11-13 00:50 05362751 #99
+ units  files   runs   prev change                                                 uncovered scripts: name (main import or command)
+  1.1M      1     33      0    new                                                 metrics (python)                       acme-dashboard 1 | 2026-11-12 23:22 05362751 #40
+  1.0M      1     42      0    new                                                 codex-run (codex)                      acme-dashboard 1 | 2026-11-13 00:50 05362751 #99
 533 scripts in no class, window 2026-10-31..2026-11-14 against 2026-10-17..2026-10-31, 6002 files read, all projects; 433 more names, raise --limit
 ```
 
@@ -253,7 +253,10 @@ command, and the rows of the adoption check (#234):
   those after which a later shell call of the agent in the file (one another assistant message
   issued after the hint) runs the row's kit form, by the test of `to-kit`, and none falls in the
   hinted class, and `ignored` those after which one falls in the class; a hint with neither, an
-  agent that never needed the thing again, counts in neither. The next call is the first one in
+  agent that never needed the thing again, counts in neither. For `piped-kit` and `kit-head`
+  the kit form is the hinted kit command, by the words `piped-kit`'s form names (two at most
+  after kit's global flags, before `--`: `pr show`, `test --changed`), run without a pipe into
+  `tail`, `head` or `grep`; a hint whose line shows no such kit command counts in neither. The next call is the first one in
   the same transcript file (so the same agent) after the denial's result that another
   assistant message issued: a parallel call of the denied one went out before the agent read
   the denial. A denial or a hint counts in each class its `kit hook [CLASS …]:` names (one of

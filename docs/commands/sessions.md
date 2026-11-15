@@ -124,7 +124,8 @@ its own:
   second) and prints `--tail` entries from there. `--in` keeps only some parts, numbered as
   before; `hooks` adds each hint after its call under the call's number, and prints a denial,
   its output entry, as `hook`, so `--in hooks,commands` shows what each agent ran after the
-  hook told it something. The last lines count the entries left out before and after, with the `--from` that
+  hook told it something; a page that would end between a call and its hints takes them too.
+  The last lines count the entries left out before and after, with the `--from` that
   shows them. `--entry N` prints one entry whole and takes no `--tail` or `--from`; with
   `--in` it prints the entry when it is of one of those parts, else the line `entry 161 is of
   part commands, not of --in prompts`, and exits 0 either way; its `--json` adds `filtered`,
