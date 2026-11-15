@@ -255,6 +255,8 @@ command, and the rows of the adoption check (#234):
   the denial. A denial or a hint counts in each class its `kit hook [CLASS …]:` names (one of
   the first format, `kit hook: …` with no ids, in the classes the current classifier finds in
   the command with the event's default mode), in the `tea` row whose command the call holds; a
+  line whose brackets hold `ran`, `again` or `error` (the hook handing over `kit issue file`)
+  counts nowhere; a
   call copied into several files counts once, by the copy that has a next call, else the
   newest. Only the files that hold an event are read a second time, in order. These are the
   numbers for moving a class from `deny` to `hint`: repeats over kit forms mean the denial costs

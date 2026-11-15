@@ -87,10 +87,14 @@ fn message(found: &[&Found], texts: &str) -> String {
 }
 
 /// The hook's text in a transcript item after `kit hook`: a denial (the tool's error) or a
-/// hint; None for any other text.
+/// hint; None for any other text, and for a line whose brackets hold a word of `RESERVED`.
 pub(crate) fn own(text: &str, denied: bool) -> Option<&str> {
     let text = if denied { text.strip_prefix(DENIED)? } else { text };
     let rest = text.strip_prefix("kit hook")?;
+    let ids = rest.strip_prefix(" [").and_then(|rest| rest.split_once("]: "));
+    if ids.is_some_and(|(ids, _)| ids.split(' ').any(|id| RESERVED.contains(&id))) {
+        return None;
+    }
     (rest.starts_with(": ") || rest.starts_with(" [")).then_some(rest)
 }
 
@@ -230,11 +234,87 @@ pub fn serve() -> ExitCode {
     let Ok(dir) = state_dir() else { return ExitCode::SUCCESS };
     let dir = dir.join("hook");
     let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
-    if let Ok(Some(answer)) = std::panic::catch_unwind(|| answer(&input, &dir, now)) {
+    let answer = match std::panic::catch_unwind(|| answer(&input, &dir, now)) {
+        Ok(answer) => answer,
+        Err(panic) => {
+            let text = panic.downcast_ref::<&str>().map(|text| text.to_string());
+            let text = text.or_else(|| panic.downcast_ref::<String>().cloned());
+            let error = format!("panic: {}", text.unwrap_or_else(|| "no message".into()));
+            std::panic::catch_unwind(|| panicked(&input, &dir, &error)).ok().flatten()
+        }
+    };
+    if let Some(answer) = answer {
         let mut stdout = std::io::stdout();
         let _ = writeln!(stdout, "{answer}");
     }
     ExitCode::SUCCESS
+}
+
+/// The words the brackets of a line about the hook's own kit form hold after the classes:
+/// `kit sessions gaps` counts no such line as a denial or a hint.
+const RESERVED: [&str; 3] = ["ran", "again", "error"];
+
+/// What the hook answers, the command line and where it runs.
+struct Call<'a> {
+    line: &'a str,
+    cwd: Option<PathBuf>,
+    project: Option<Project>,
+}
+
+impl Call<'_> {
+    /// Writes the event `event` (a word of `RESERVED`) of `found` to the hook's journal and
+    /// returns the command that files it; None outside a project or when it cannot be written.
+    fn filed(&self, event: &str, found: &[&Found], error: Option<&str>) -> Option<String> {
+        let kit = found.iter().map(|found| found.kit.as_str()).collect::<Vec<_>>();
+        let hook = crate::journal::Hook {
+            event: event.into(),
+            classes: found.iter().map(|found| found.class.to_owned()).collect(),
+            kit: kit.join(" "),
+            line: self.line.into(),
+            error: error.map(str::to_owned),
+        };
+        let written = crate::journal::hook_event(self.project.as_ref()?, hook)?;
+        Some(crate::output::file_command(&written, self.cwd.as_deref()))
+    }
+
+    /// The hook's own failure: an entry, and once per agent a line with the command that files
+    /// it when `state` can record that it said so.
+    fn failed(&self, state: Option<&State>, error: &str) -> Option<Value> {
+        let command = self.filed("error", &[], Some(error))?;
+        if !state?.add("error") {
+            return None;
+        }
+        let text = format!(
+            "kit hook [error]: kit hook failed on this command and let it run ({}). File it: {command}",
+            crate::output::cut(error, 200)
+        );
+        Some(context(text))
+    }
+}
+
+/// The agent's `cwd` as its real path, so an entry's root is the one `kit issue file` finds
+/// from the agent's shell, whose directory is real.
+fn real(cwd: Option<PathBuf>) -> Option<PathBuf> {
+    cwd.map(|cwd| cwd.canonicalize().unwrap_or(cwd))
+}
+
+/// A line of `additionalContext`, with no decision: the call runs.
+fn context(text: String) -> Value {
+    json!({ "hookSpecificOutput": { "hookEventName": "PreToolUse", "additionalContext": text } })
+}
+
+/// After a panic in `answer`: the input read again and, for a Bash command, the failure filed.
+fn panicked(input: &str, dir: &Path, error: &str) -> Option<Value> {
+    let input: Value = serde_json::from_str(input).ok()?;
+    if input["hook_event_name"] != "PreToolUse" || input["tool_name"] != "Bash" {
+        return None;
+    }
+    let line = input["tool_input"]["command"].as_str()?;
+    let cwd = real(input["cwd"].as_str().map(PathBuf::from));
+    let project = cwd.as_deref().and_then(Project::find);
+    let call = Call { line, cwd, project };
+    let state = State::open(dir, input["session_id"].as_str()?, input["agent_id"].as_str());
+    call.failed(state.as_ref(), error)
 }
 
 /// The hook's answer to its input at `now` (Unix seconds), None to stay silent.
@@ -249,12 +329,17 @@ fn answer(input: &str, dir: &Path, now: u64) -> Option<Value> {
     if found.is_empty() {
         return None;
     }
+    let cwd = real(cwd);
     let project = cwd.as_deref().and_then(Project::find);
     let found = with_modes(found, project.as_ref());
     if found.is_empty() {
         return None;
     }
-    let state = State::open(dir, input["session_id"].as_str()?, input["agent_id"].as_str())?;
+    let session = input["session_id"].as_str()?;
+    let call = Call { line, cwd, project };
+    let Some(state) = State::open(dir, session, input["agent_id"].as_str()) else {
+        return call.failed(None, "its state cannot be opened");
+    };
     let denied = found.iter().filter(|found| found.mode == Mode::Deny).collect::<Vec<_>>();
     let mut output = json!({ "hookEventName": "PreToolUse" });
     if !denied.is_empty() {
@@ -263,11 +348,30 @@ fn answer(input: &str, dir: &Path, now: u64) -> Option<Value> {
         // leaves the retry its run: a computed edit or a wrong class costs one turn.
         let armed = denied.iter().filter(|found| !state.live(found.class, now));
         let armed = armed.copied().collect::<Vec<_>>();
+        if armed.is_empty() {
+            // The first command of a class after each of its denials hears how to file what
+            // the kit form lacked.
+            call.project.as_ref()?;
+            let ran = denied.iter().filter(|found| {
+                let time = state.denial(found.class).unwrap_or_default();
+                state.add(&format!("ran {} {time}", found.class))
+            });
+            let ran = ran.copied().collect::<Vec<_>>();
+            if ran.is_empty() {
+                return None;
+            }
+            let command = call.filed("ran", &ran, None)?;
+            return Some(context(tagged(
+                &ran,
+                "ran",
+                &format!(
+                    "this command ran as it is. If the kit form could not do it, file what it lacked: {command}"
+                ),
+            )));
+        }
         // State that cannot be kept lets the call run.
-        if armed.is_empty()
-            || !armed.iter().all(|found| state.push(&format!("denied {} {now}", found.class)))
-        {
-            return None;
+        if !armed.iter().all(|found| state.push(&format!("denied {} {now}", found.class))) {
+            return call.failed(Some(&state), "its state cannot be written");
         }
         let reasons = armed.iter().map(|found| found.kit.as_str()).collect::<Vec<_>>();
         let reason = message(&armed, &format!("{} {AGAIN}", reasons.join(" ")));
@@ -278,12 +382,29 @@ fn answer(input: &str, dir: &Path, now: u64) -> Option<Value> {
         let hints = found.iter().filter(|found| state.add(&format!("hint {}", found.class)));
         let hints = hints.collect::<Vec<_>>();
         if hints.is_empty() {
-            return None;
+            // The next command of a hinted class, once per class: the kit form again and how
+            // to file why it did not fit.
+            call.project.as_ref()?;
+            let again = found.iter().filter(|found| state.add(&format!("again {}", found.class)));
+            let again = again.collect::<Vec<_>>();
+            if again.is_empty() {
+                return None;
+            }
+            let command = call.filed("again", &again, None)?;
+            let texts = again.iter().map(|found| found.kit.as_str()).collect::<Vec<_>>();
+            let text = format!("{} If it does not fit here, file why: {command}", texts.join(" "));
+            return Some(context(tagged(&again, "again", &text)));
         }
         let texts = hints.iter().map(|found| found.kit.as_str()).collect::<Vec<_>>();
         output["additionalContext"] = json!(message(&hints, &texts.join(" ")));
     }
     Some(json!({ "hookSpecificOutput": output }))
+}
+
+/// The text of a line about the hook's kit form, `kit hook [sleep ran]: …`.
+fn tagged(found: &[&Found], word: &str, text: &str) -> String {
+    let ids = found.iter().map(|found| found.class).collect::<Vec<_>>();
+    format!("kit hook [{} {word}]: {text}", ids.join(" "))
 }
 
 /// The modes the project's `[hook]` sets, the classes it turns off left out, and so is a `tea`
@@ -360,13 +481,18 @@ impl State {
     /// denial time in the future is not live. Lines of older formats (`deny HASH`,
     /// `denied CLASS` with no time, `ran CLASS`) are ignored.
     fn live(&self, class: &str, now: u64) -> bool {
+        self.denial(class).is_some_and(|time| time <= now && now - time <= WINDOW)
+    }
+
+    /// The time of the class's newest denial.
+    fn denial(&self, class: &str) -> Option<u64> {
         let mut times = self.lines.lines().filter_map(|line| {
             let mut words = line.split(' ');
             let mark = (words.next()?, words.next()?, words.next()?, words.next());
             let ("denied", name, time, None) = mark else { return None };
             (name == class).then(|| time.parse::<u64>().ok()).flatten()
         });
-        times.next_back().is_some_and(|time| time <= now && now - time <= WINDOW)
+        times.next_back()
     }
 }
 

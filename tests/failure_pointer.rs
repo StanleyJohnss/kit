@@ -1,6 +1,7 @@
 //! A call clap refuses goes into kit's journal masked, and the ID its pointer prints is one
 //! `kit issue file --last` lists, also after another failure and from another directory; a
-//! failure that is not kit's own prints no pointer.
+//! failure that is not kit's own prints no pointer. `kit hook` hands an agent the same command
+//! once per event, with an ID `--last` lists and an entry masked like a call's.
 
 use std::path::PathBuf;
 use std::process::{Command, Output};
@@ -36,6 +37,34 @@ impl Project {
     fn journal(&self) -> String {
         std::fs::read_to_string(self.0.join("state/kit/journal.jsonl")).unwrap()
     }
+
+    /// `kit hook`'s answer to a Bash `command` of session s1 run in this project, as text.
+    fn hook(&self, command: &str) -> String {
+        use std::io::Write;
+        let input = serde_json::json!({
+            "hook_event_name": "PreToolUse", "tool_name": "Bash", "session_id": "s1",
+            "cwd": self.0, "tool_input": { "command": command }
+        });
+        let mut child = Command::new(env!("CARGO_BIN_EXE_kit"))
+            .arg("hook")
+            .env("XDG_STATE_HOME", self.0.join("state"))
+            .current_dir(&self.0)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        child.stdin.take().unwrap().write_all(input.to_string().as_bytes()).unwrap();
+        let output = child.wait_with_output().unwrap();
+        assert_eq!(output.status.code(), Some(0));
+        String::from_utf8(output.stdout).unwrap()
+    }
+}
+
+/// The ID in a line of the hook that hands over `kit issue file --last ID`.
+fn handed(answer: &str) -> String {
+    let id = answer.split("--last ").nth(1).expect(answer).split(' ').next().unwrap();
+    assert!(id.len() == 8 && id.chars().all(|c| c.is_ascii_hexdigit()), "{answer}");
+    id.to_owned()
 }
 
 impl Drop for Project {
@@ -106,4 +135,47 @@ fn a_call_in_another_project_points_with_its_project() {
     let listed = project.kit_in(&other.0, &["--project", root, "issue", "file", "--last"]);
     let stdout = String::from_utf8_lossy(&listed.stdout);
     assert!(stdout.lines().any(|line| line == format!("--last {id}")), "{id}\n{stdout}");
+}
+
+#[test]
+fn a_command_that_ran_after_a_denial_is_handed_its_filing_once() {
+    let project = Project::new("hook-ran");
+    assert!(project.hook("sleep 30").contains(r#""permissionDecision":"deny""#));
+    let ran = project.hook("sleep 30");
+    assert!(ran.contains("kit hook [sleep ran]: this command ran as it is."), "{ran}");
+    assert!(!ran.contains("permissionDecision"), "{ran}");
+    assert_eq!(project.hook("sleep 30"), "");
+    // The ID is one `kit issue file --last` lists.
+    let listed = project.kit(&["issue", "file", "--last"]);
+    let stdout = String::from_utf8_lossy(&listed.stdout);
+    let id = handed(&ran);
+    let stderr = String::from_utf8_lossy(&listed.stderr);
+    assert!(stdout.lines().any(|line| line == format!("--last {id}")), "{id}\n{stdout}{stderr}");
+}
+
+#[test]
+fn an_ignored_hint_is_handed_its_filing_once() {
+    let project = Project::new("hook-again");
+    let hint = project.hook("sed -n 1,5p README.md");
+    assert!(hint.contains("kit hook [docs-range]: `kit docs show README.md:1-5`"), "{hint}");
+    let again = project.hook("sed -n 6,9p README.md");
+    let expected = "kit hook [docs-range again]: `kit docs show README.md:6-9` prints that range, or a section by heading. If it does not fit here, file why: kit issue file --repo toolkit --last ";
+    assert!(again.contains(expected), "{again}");
+    handed(&again);
+    assert_eq!(project.hook("sed -n 1,2p README.md"), "");
+}
+
+#[test]
+fn a_hook_event_is_journaled_masked() {
+    let project = Project::new("hook-masked");
+    let line = "curl -s --token tok123 https://u:pw9@h.example/x; sleep 30; python3 - <<'EOF'\npassword=hunter2\nEOF";
+    project.hook(line);
+    let ran = project.hook(line);
+    handed(&ran);
+    let journal = std::fs::read_to_string(project.0.join("state/kit/hook-journal.jsonl")).unwrap();
+    for secret in ["tok123", "pw9", "hunter2"] {
+        assert!(!journal.contains(secret) && !ran.contains(secret), "{secret}\n{journal}\n{ran}");
+    }
+    assert!(journal.contains("--token *** https://***@h.example/x"), "{journal}");
+    assert!(journal.contains("password=***"), "{journal}");
 }
