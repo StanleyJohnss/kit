@@ -254,6 +254,9 @@ pub fn serve() -> ExitCode {
 /// `kit sessions gaps` counts no such line as a denial or a hint.
 const RESERVED: [&str; 3] = ["ran", "again", "error"];
 
+/// The characters the journal keeps of a kit form that copies the command's text.
+const FORM_CHARS: usize = 300;
+
 /// What the hook answers, the command line and where it runs.
 struct Call<'a> {
     line: &'a str,
@@ -264,8 +267,16 @@ struct Call<'a> {
 impl Call<'_> {
     /// Writes the event `event` (a word of `RESERVED`) of `found` to the hook's journal and
     /// returns the command that files it; None outside a project or when it cannot be written.
+    /// The journal keeps the command line's shape, and the shape of a kit form that copies text
+    /// from it other than paths and numbers.
     fn filed(&self, event: &str, found: &[&Found], error: Option<&str>) -> Option<String> {
-        let kit = found.iter().map(|found| found.kit.as_str()).collect::<Vec<_>>();
+        let kit = found.iter().map(|found| match found.class {
+            "sleep" | "tea" | "piped-build" | "piped-kit" => {
+                crate::journal::shape_text(&found.kit, FORM_CHARS)
+            }
+            _ => found.kit.clone(),
+        });
+        let kit = kit.collect::<Vec<_>>();
         let hook = crate::journal::Hook {
             event: event.into(),
             classes: found.iter().map(|found| found.class.to_owned()).collect(),
@@ -280,13 +291,14 @@ impl Call<'_> {
     /// The hook's own failure: an entry, and once per agent a line with the command that files
     /// it when `state` can record that it said so.
     fn failed(&self, state: Option<&State>, error: &str) -> Option<Value> {
-        let command = self.filed("error", &[], Some(error))?;
+        // A panic's message may quote the command: the line and the entry hold its shape.
+        let error = crate::journal::shape_error(error);
+        let command = self.filed("error", &[], Some(&error))?;
         if !state?.add("error") {
             return None;
         }
         let text = format!(
-            "kit hook [error]: kit hook failed on this command and let it run ({}). File it: {command}",
-            crate::output::cut(error, 200)
+            "kit hook [error]: kit hook failed on this command and let it run ({error}). File it: {command}"
         );
         Some(context(text))
     }

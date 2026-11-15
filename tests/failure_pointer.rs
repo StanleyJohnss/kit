@@ -40,9 +40,14 @@ impl Project {
 
     /// `kit hook`'s answer to a Bash `command` of session s1 run in this project, as text.
     fn hook(&self, command: &str) -> String {
+        self.hook_in("s1", command)
+    }
+
+    /// `kit hook`'s answer to a Bash `command` of `session` run in this project, as text.
+    fn hook_in(&self, session: &str, command: &str) -> String {
         use std::io::Write;
         let input = serde_json::json!({
-            "hook_event_name": "PreToolUse", "tool_name": "Bash", "session_id": "s1",
+            "hook_event_name": "PreToolUse", "tool_name": "Bash", "session_id": session,
             "cwd": self.0, "tool_input": { "command": command }
         });
         let mut child = Command::new(env!("CARGO_BIN_EXE_kit"))
@@ -176,6 +181,50 @@ fn a_hook_event_is_journaled_masked() {
     for secret in ["tok123", "pw9", "hunter2"] {
         assert!(!journal.contains(secret) && !ran.contains(secret), "{secret}\n{journal}\n{ran}");
     }
-    assert!(journal.contains("--token *** https://***@h.example/x"), "{journal}");
-    assert!(journal.contains("password=***"), "{journal}");
+    let shape =
+        "curl -s --token *** https://***@h.example/x; sleep 30; python3 - <<'…' … (+2 lines)";
+    assert!(journal.contains(&serde_json::to_string(shape).unwrap()), "{journal}");
+    // One command per shape of a leak, each in a session of its own: denied, then run.
+    let leaks = [
+        "python3 - <<'PY'\nimport re\npassword = \"zqa01\"\nPY",
+        "python3 - <<'PY'\nTOKEN='zqa02'\nPY",
+        r#"curl -d '{"token": "zqa03"}' https://h.example/"#,
+        r#"python3 -c "import requests; requests.get(u, headers={'Authorization': 'Bearer zqa04'})""#,
+        "tool --token='zqa05'",
+        r#"export GITEA_TOKEN="zqa06""#,
+        r#"curl -d '{"password": "zqa07"}' https://h.example/"#,
+        "curl -u user:zqa08 https://h.example/",
+        "mysql -pzqa09 -e 'select 1'",
+        "cat > id <<'EOF'\n-----BEGIN OPENSSH PRIVATE KEY-----\nzqa10\n-----END OPENSSH PRIVATE KEY-----\nEOF",
+        "echo aws_secret_access_key = zqa11 >> creds; aws configure set aws_secret_access_key zqa11",
+        "cat > c.yml <<'EOF'\ntoken: zqa12\nEOF",
+        "sshpass -p zqa13 ssh host true",
+        "echo zqa14 | docker login --password-stdin -u u registry.example",
+        "curl https://h.example/?q=eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.zqa15",
+        "echo ghp_zqa16AbCdEfGh > token-file",
+        "PASS=zqa17 ./run",
+        "tool --pass zqa18",
+        "tool --pw zqa19",
+        "tool --private-key zqa20",
+        "tool --credentials zqa21",
+        "curl -HAuthorization:zqa22 https://h.example/",
+        "token: zqa23",
+        "curl -s -H 'Authorization: Bearer zqa24' https://h.example/ | grep -q ok",
+    ];
+    for (at, leak) in leaks.iter().enumerate() {
+        let session = format!("leak{at}");
+        let command = format!("sleep 30; {leak}");
+        assert!(project.hook_in(&session, &command).contains("permissionDecision"), "{leak}");
+        let ran = project.hook_in(&session, &command);
+        handed(&ran);
+        let listed = project.kit(&["issue", "file", "--last"]);
+        let listed = String::from_utf8_lossy(&listed.stdout).into_owned()
+            + &String::from_utf8_lossy(&listed.stderr);
+        assert!(listed.contains("sleep 30; "), "{listed}");
+        let marker = format!("zqa{:02}", at + 1);
+        assert!(!ran.contains(&marker) && !listed.contains(&marker), "{leak}\n{ran}\n{listed}");
+    }
+    let journal = std::fs::read_to_string(project.0.join("state/kit/hook-journal.jsonl")).unwrap();
+    assert!(!journal.contains("zqa"), "{journal}");
+    assert_eq!(journal.lines().count(), leaks.len() + 1, "{journal}");
 }

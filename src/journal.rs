@@ -40,8 +40,11 @@ struct Log {
 const CALLS: Log = Log { name: "journal.jsonl", entries: 100, bytes: 256 * 1024 };
 /// `kit hook`'s events, in a file of their own so they never push failed calls out.
 const HOOK: Log = Log { name: "hook-journal.jsonl", entries: 50, bytes: 64 * 1024 };
-/// The characters a hook event keeps of the command line and of the kit form.
+/// The characters a hook event keeps of the kit form.
 const HOOK_CHARS: usize = 2000;
+/// The characters a hook event keeps of the command line's shape, and of an error's.
+const SHAPE_CHARS: usize = 300;
+const ERROR_CHARS: usize = 200;
 
 /// The last lines kit wrote to stderr.
 static TAIL: Mutex<VecDeque<String>> = Mutex::new(VecDeque::new());
@@ -75,10 +78,12 @@ pub struct Hook {
     /// `ran` (a command of a denied class ran), `again` (a hinted class came again) or `error`.
     pub event: String,
     pub classes: Vec<String>,
-    /// The kit form the hook named, masked and cut to `HOOK_CHARS`.
+    /// The kit form the hook named, cut to `HOOK_CHARS`; `kit hook` gives the forms that copy
+    /// text from the command line other than paths and numbers by their shape (`shape_text`).
     pub kit: String,
-    /// The agent's command line, masked and cut to `HOOK_CHARS`.
+    /// The shape of the agent's command line (`shape`), never its text.
     pub line: String,
+    /// The shape of the hook's error (`shape_error`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
 }
@@ -180,15 +185,13 @@ pub fn finish(code: i32) -> Option<Written> {
     Some(Written { id: crate::issue::last_id(&place.name, entry), place })
 }
 
-/// Writes a `kit hook` event in `project` to the hook's file, its command line, kit form and
-/// error masked before they are cut. Returns the entry when it wrote one.
+/// Writes a `kit hook` event in `project` to the hook's file: the shape of its command line and
+/// of its error, and its kit form cut. Returns the entry when it wrote one.
 pub fn hook_event(project: &Project, mut hook: Hook) -> Option<Written> {
-    let line = mask_line(&hook.line);
-    let kit = mask_line(&hook.kit);
-    let cut_off = line.chars().count() > HOOK_CHARS || kit.chars().count() > HOOK_CHARS;
-    hook.line = cut(&line, HOOK_CHARS);
-    hook.kit = cut(&kit, HOOK_CHARS);
-    hook.error = hook.error.map(|error| cut(&mask(&error), LINE_CHARS));
+    hook.line = shape(&hook.line);
+    let cut_off = hook.kit.chars().count() > HOOK_CHARS;
+    hook.kit = cut(&hook.kit, HOOK_CHARS);
+    hook.error = hook.error.map(|error| shape_error(&error));
     let place = Place {
         name: project.name.clone(),
         root: project.root.clone(),
@@ -320,8 +323,9 @@ impl Entry {
             *line = mask(line);
         }
         if let Some(hook) = &mut self.hook {
-            hook.line = mask_line(&hook.line);
+            hook.line = shape(&hook.line);
             hook.kit = mask_line(&hook.kit);
+            hook.error = hook.error.as_deref().map(shape_error);
         }
         self
     }
@@ -384,25 +388,152 @@ fn mask_args(mut args: Vec<String>) -> Vec<String> {
     args
 }
 
+/// The words in a shell line's names that make their value a secret, wider than `SECRET`; `pw`
+/// counts only as a whole word between separators.
+const LINE_SECRET: &str = r"(?:[a-z0-9_.-]*(?:token|secret|pass|pwd|api[_-]?key|access[_-]?key|auth|credential|private[_-]?key)[a-z0-9_.-]*|(?:[a-z0-9_.-]*[_.-]|\b)pw(?:[_.-][a-z0-9_.-]*)?)";
+
 /// An option named as a secret and its value as the next word of a shell line (`--token X`,
-/// `--password 'a b'`).
+/// `--password 'a b'`, `--pw X`).
 static LINE_FLAG: LazyLock<Regex> = LazyLock::new(|| {
-    let flag = format!(r"(?:^|[\s;&|(])--?[a-z0-9_-]*{SECRET}[a-z0-9_-]*[ \t]+");
+    let flag = format!(r"(?:^|[\s;&|(])--?{LINE_SECRET}[ \t]+");
     Regex::new(&format!(r#"(?i)({flag})(?:"[^"]*"|'[^']*'|[^\s"';&|)]+)"#))
         .expect("the pattern compiles")
 });
-/// A `-H` or `--header` and its header's value in a shell line, the name kept.
-static LINE_HEADER: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"((?:^|\s)(?:-H|--header)[ \t=]+["']?[^\s:"']*:)[^"'\r\n]*"#)
+/// A word that joins a secret's name to another with `_`, `.` or `-`, and the next word
+/// (`aws configure set aws_secret_access_key X`).
+static LINE_WORD: LazyLock<Regex> = LazyLock::new(|| {
+    let core =
+        r"(?:token|secret|pass|pwd|api[_-]?key|access[_-]?key|auth|credential|private[_-]?key)";
+    let name = format!(
+        r"[a-z0-9]*[_.-][a-z0-9_.-]*{core}[a-z0-9_.-]*|[a-z0-9]*{core}[a-z0-9]*[_.-][a-z0-9_.-]*"
+    );
+    Regex::new(&format!(r"(?i)((?:^|[\s;&|(])(?:{name})[ \t]+)[^\s;&|)<>=:-][^\s;&|)<>]*"))
         .expect("the pattern compiles")
 });
+/// `NAME=value` or `NAME: value` with a secret's name in a shell line (`PASS=x`, `DB_PW=x`).
+static LINE_ASSIGN: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(&format!(r#"(?i)({LINE_SECRET}[ \t]*[=:][ \t]*)[^\s"']+"#))
+        .expect("the pattern compiles")
+});
+/// A `-H` or `--header` and its header's value in a shell line, the name kept, also with no
+/// space before the name (`-HAuthorization:x`).
+static LINE_HEADER: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"((?:^|\s)(?:-H|--header)[ \t=]*["']?[^\s:"']*:)[^"'\r\n]*"#)
+        .expect("the pattern compiles")
+});
+/// curl's `-u`/`--user` and its value, glued or spaced (`-u user:pass`, `-uroot`).
+static LINE_USER: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"((?:^|[\s;&|(])(?:-u[ \t]*|--user(?:[ \t]+|=)))[^\s;&|)]+")
+        .expect("the pattern compiles")
+});
+/// The `-p` of the database clients and of `sshpass`, glued or spaced (`mysql -pX`,
+/// `sshpass -p X`).
+static LINE_P: LazyLock<Regex> = LazyLock::new(|| {
+    let program = r"(?:mysql|mysqldump|mysqladmin|mariadb|mariadb-dump|psql|pg_dump|sshpass)";
+    Regex::new(&format!(r"(?i)((?:^|[\s;&|(/]){program}\b[^;&|\n]*?[ \t]-p[ \t]*)[^\s;&|)]+"))
+        .expect("the pattern compiles")
+});
+/// What `echo` or `printf` pipes into a `--password-stdin`, and a here-string's word.
+static LINE_STDIN: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"((?:^|[\s;&(])(?:echo|printf)[ \t]+)[^|;&\n]*?([ \t]*\|[^;&\n]*--password-stdin)")
+        .expect("the pattern compiles")
+});
+static HERE_STRING: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(<<<[ \t]*)[^\s;&|)]+").expect("the pattern compiles"));
+/// Tokens by their shape wherever they stand: a JWT, GitHub's, OpenAI's, Slack's and AWS's
+/// keys, and any word of 32 or more hex or base64url characters.
+static TOKEN: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(concat!(
+        r"\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]*",
+        r"|\b(?:gh[opsur]_|github_pat_)[A-Za-z0-9_]+",
+        r"|\bsk-[A-Za-z0-9_-]{17,}",
+        r"|\bxox[abprs]-[A-Za-z0-9-]+",
+        r"|\bAKIA[A-Z0-9]{16}",
+        r"|[A-Za-z0-9_-]{32,}",
+    ))
+    .expect("the pattern compiles")
+});
 
-/// A shell command line with what `mask` finds, a secret option's next word and a header's
-/// value masked.
+/// A shell command line with what `mask` finds masked, and also a secret option's next word,
+/// a secret `NAME=value`, a header's value, curl's user, a database client's or `sshpass`'s
+/// `-p`, what goes to a `--password-stdin` or a here-string, and tokens by their shape.
 pub fn mask_line(line: &str) -> String {
     let line = mask(line);
     let line = LINE_FLAG.replace_all(&line, "${1}***");
-    LINE_HEADER.replace_all(&line, "${1} ***").into_owned()
+    let line = LINE_WORD.replace_all(&line, "${1}***");
+    let line = LINE_ASSIGN.replace_all(&line, "${1}***");
+    let line = LINE_HEADER.replace_all(&line, "${1} ***");
+    let line = LINE_USER.replace_all(&line, "${1}***");
+    let line = LINE_P.replace_all(&line, "${1}***");
+    let line = LINE_STDIN.replace_all(&line, "${1}***${2}");
+    let line = HERE_STRING.replace_all(&line, "${1}***");
+    TOKEN.replace_all(&line, "***").into_owned()
+}
+
+/// The shape a hook event keeps of a command line, never its text: the first line, with
+/// ` … (+N lines)` when there are more, its quoted strings as `'…'`, `mask_line` on the rest,
+/// cut to `SHAPE_CHARS` characters.
+pub fn shape(line: &str) -> String {
+    let (first, more) = first_line(line);
+    let suffix = if more > 0 { format!(" … (+{more} lines)") } else { String::new() };
+    let text = mask_line(&elide_quotes(first));
+    format!("{}{suffix}", fit(&text, SHAPE_CHARS - suffix.chars().count()))
+}
+
+/// `text`'s first line as `shape` keeps a line, without the count of the others, cut to
+/// `chars`: for a kit form that copies the command's text.
+pub fn shape_text(text: &str, chars: usize) -> String {
+    fit(&mask_line(&elide_quotes(first_line(text).0)), chars)
+}
+
+/// The shape a hook event keeps of an error, which may quote the command.
+pub fn shape_error(error: &str) -> String {
+    shape_text(error, ERROR_CHARS)
+}
+
+/// The text up to the first line break, and the number of lines after it.
+fn first_line(text: &str) -> (&str, usize) {
+    let Some(end) = text.find(['\n', '\r']) else { return (text, 0) };
+    let rest = &text[end..];
+    let rest = rest.strip_prefix("\r\n").unwrap_or(&rest[1..]);
+    (&text[..end], rest.lines().count())
+}
+
+/// `line` with each quoted string, single or double, as `'…'`. A backslash escapes a quote
+/// outside quotes, in double quotes and in `$'…'`; an unclosed quote runs to the end.
+fn elide_quotes(line: &str) -> String {
+    let mut out = String::with_capacity(line.len());
+    let mut chars = line.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' => {
+                out.push(c);
+                out.extend(chars.next());
+            }
+            '\'' | '"' => {
+                let escapes = c == '"' || out.ends_with('$');
+                while let Some(inner) = chars.next() {
+                    if escapes && inner == '\\' {
+                        chars.next();
+                    } else if inner == c {
+                        break;
+                    }
+                }
+                out.push_str("'…'");
+            }
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+/// `text` within `chars` characters, ending in `…` when it had more.
+fn fit(text: &str, chars: usize) -> String {
+    if text.chars().count() <= chars {
+        return text.to_owned();
+    }
+    let kept: String = text.chars().take(chars.saturating_sub(1)).collect();
+    kept + "…"
 }
 
 /// A header's value as `***`, its name kept.
@@ -471,5 +602,30 @@ mod tests {
         );
         let cause = "kit: reading the tea token: No such file; Api-Key: k";
         assert_eq!(mask(cause), "kit: reading the tea token: No such file; Api-Key: ***");
+    }
+
+    #[test]
+    fn a_shape_keeps_no_quoted_text_later_line_or_token() {
+        assert_eq!(
+            shape("python3 - <<'PY'\nDB_PASS = \"zq1\"\nPY"),
+            "python3 - <<'…' … (+2 lines)"
+        );
+        assert_eq!(shape(r#"echo "a \" zq2" 'b'zq3'"#), "echo '…' '…'zq3'…'");
+        let tokens = [
+            "sk-zq4aaaaaaaaaaaaaaaaaaaa",
+            "xoxb-zq5-123",
+            "AKIAZQ6AAAAAAAAAAAAA",
+            "0123456789abcdef0123456789abcdefzq7",
+        ];
+        for token in tokens {
+            assert_eq!(shape(&format!("echo {token} x")), "echo *** x");
+        }
+        let long = shape(&format!("sleep {}\nx", "9 ".repeat(400)));
+        assert_eq!(long.chars().count(), 300);
+        assert!(long.ends_with("… … (+1 lines)"), "{long}");
+        // An error that quotes the command keeps its first line's shape.
+        let error = "panic: no class for `curl -u u:zq8 -d 'zq9'`\nat zq10";
+        assert_eq!(shape_error(error), "panic: no class for `curl -u *** -d '…'`");
+        assert_eq!(shape(&shape(r#"a "b" --pw zq11"#)), shape(r#"a "b" --pw zq11"#));
     }
 }

@@ -661,7 +661,7 @@ impl Last {
     }
 
     /// An event of `kit hook`: a line with the project, the time and what happened, a `text`
-    /// block with the agent's command line, and the kit form the hook named.
+    /// block with the shape of the agent's command line, and the kit form the hook named.
     fn hook(project: &str, entry: journal::Entry, hook: journal::Hook) -> Last {
         let time = journal::local_time(entry.time);
         let classes = hook.classes.join(" ");
@@ -673,7 +673,14 @@ impl Last {
         };
         let longest = hook.line.split(|c| c != '`').map(str::len).max();
         let fence = "`".repeat(longest.unwrap_or(0).max(2) + 1);
-        let cut = if entry.cut { " The text is shortened at `…`." } else { "" };
+        // The shape is one line within 300 characters, so `appended:` stays one line.
+        let cut = " The command is shown by its shape: its first line, quoted text as `'…'`, \
+                   secrets as `***`.";
+        let cut = if entry.cut {
+            format!("{cut} The kit form is shortened at `…`.")
+        } else {
+            cut.into()
+        };
         let kit = match hook.kit.as_str() {
             "" => String::new(),
             kit => format!("The kit form the hook named: {kit}\n\n"),
