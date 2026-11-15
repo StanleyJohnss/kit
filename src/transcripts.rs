@@ -23,6 +23,7 @@ use ruzstd::decoding::{BlockDecodingStrategy, FrameDecoder};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::hook;
 use crate::project::home;
 
 #[derive(Clone, Copy, PartialEq)]
@@ -96,10 +97,12 @@ pub enum Role {
     Command,
     /// What a tool call returned.
     Output,
-    /// The context a PreToolUse hook added to a tool call, keyed by the call: Claude's
-    /// `hook_additional_context` attachment. Only `scan_hooks` and `each_hooked` read it, so the
-    /// entry numbers of `show` stay as they were.
-    #[value(skip)]
+    /// The context `kit hook` added to a tool call as a PreToolUse hook, keyed by the call: Claude's
+    /// `hook_additional_context` attachment. Only the readers asked for it (`scan_hooks`,
+    /// `scan_hooked`, `each_hooked`, `each` with `hooks`) see it, and `show` numbers it as its
+    /// call, so the entry numbers stay as they were. As a part of `--in`, also a denial of
+    /// `kit hook`.
+    #[value(name = "hooks")]
     Hook,
 }
 
@@ -185,9 +188,11 @@ pub fn under(dir: &Path) -> Vec<Source> {
     found
 }
 
-/// Every item of one transcript in file order; an error when the file cannot be read.
-pub fn each(source: &Source, emit: &mut impl FnMut(Item)) -> io::Result<()> {
-    until(source, &mut |item| {
+/// Every item of one transcript in file order, with `hooks` the hook items (`Role::Hook`) among
+/// them; an error when the file cannot be read.
+pub fn each(source: &Source, hooks: bool, emit: &mut impl FnMut(Item)) -> io::Result<()> {
+    let home = home().map(|home| home.to_string_lossy().into_owned()).unwrap_or_default();
+    read(source, &[], &home, None, hooks, &mut |item| {
         emit(item);
         true
     })
@@ -202,11 +207,7 @@ pub fn until(source: &Source, emit: &mut impl FnMut(Item) -> bool) -> io::Result
 
 /// Every item of one transcript in file order, the hook items (`Role::Hook`) among them.
 pub fn each_hooked(source: &Source, emit: &mut impl FnMut(Item)) -> io::Result<()> {
-    let home = home().map(|home| home.to_string_lossy().into_owned()).unwrap_or_default();
-    read(source, &[], &home, None, true, &mut |item| {
-        emit(item);
-        true
-    })
+    each(source, true, emit)
 }
 
 fn walk(
@@ -270,6 +271,17 @@ pub fn scan_hooks<'a, T: Send>(
     pick: impl Fn(&'a Source, Item) -> Option<T> + Sync,
 ) -> Vec<T> {
     scan_in(sources, None, only, true, pick)
+}
+
+/// `scan`, with the hook items (`Role::Hook`) too when `hooks` is set.
+pub fn scan_hooked<'a, T: Send>(
+    sources: &'a [Source],
+    needle: Option<&str>,
+    only: Option<&Only>,
+    hooks: bool,
+    pick: impl Fn(&'a Source, Item) -> Option<T> + Sync,
+) -> Vec<T> {
+    scan_in(sources, needle, only, hooks, pick)
 }
 
 fn scan_in<'a, T: Send>(
@@ -738,7 +750,7 @@ pub(crate) fn skipped(line: &[u8], kept: &[&[u8]]) -> bool {
     !kept.iter().any(|kind| rest.starts_with(kind))
 }
 
-/// A Claude line's items; with `hooks`, also the context a PreToolUse hook added to a call (see
+/// A Claude line's items; with `hooks`, also the context `kit hook` added to a call (see
 /// `Role::Hook`).
 fn claude(line: &Value, home: &str, hooks: bool, emit: &mut impl FnMut(Item)) {
     let attachment = &line["attachment"];
@@ -772,7 +784,12 @@ fn claude(line: &Value, home: &str, hooks: bool, emit: &mut impl FnMut(Item)) {
         |role, key, tool: Option<&str>, text| at.item(role, key, tool.map(str::to_owned), text);
     if line["type"] == "attachment" {
         let texts = attachment["content"].as_array().into_iter().flatten();
-        let texts = texts.filter_map(Value::as_str).collect::<Vec<_>>();
+        // Only `kit hook`'s own hints: other PreToolUse hooks add context too.
+        let texts = texts.filter_map(Value::as_str).filter(|text| hook::own(text, false).is_some());
+        let texts = texts.collect::<Vec<_>>();
+        if texts.is_empty() {
+            return;
+        }
         let key = text(&attachment["toolUseID"]).to_owned();
         return emit(item(Role::Hook, key, None, texts.join("\n")));
     }

@@ -186,9 +186,13 @@ before the result: `{"type": "hook_success", "hookName": "PreToolUse:Bash", "too
 "stdout": "{…}", "exitCode": 0, "durationMs": …}` and `{"type": "hook_additional_context",
 "content": ["kit hook [CLASS …]: …"], "hookName": "PreToolUse:Bash", "toolUseID": …}`.
 
-`kit sessions gaps` counts both ([sessions-counts.md](sessions-counts.md)): the transcript
+`kit sessions gaps` counts both ([sessions-counts.md](sessions-counts.md)), with what the
+agent did next: after a denial its next call (`to-kit`, `repeat`), after a hint its later calls
+(`heeded`, `ignored`). `kit sessions grep` and `show` print them with `--in hooks`
+([sessions.md](sessions.md)). The transcript
 reader skips attachment lines unless a reader asks for them (`transcripts::scan_hooks`,
-`each_hooked`, as the `Role::Hook` item that no other view sees, so entry numbers stay), and a
+`each_hooked`, `--in hooks`, as the `Role::Hook` item that `show` numbers as its call, so entry
+numbers stay), and a
 denial is the tool's error whose text starts with `PreToolUse:Bash hook error: kit hook`,
 whatever its closing sentence, so the denials that ended in `Repeat the command unchanged to
 run it anyway.` or `The next command of the same class runs as it is.` still count. An
