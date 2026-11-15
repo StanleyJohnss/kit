@@ -67,22 +67,22 @@ pub fn missing(message: impl Into<String>) -> anyhow::Error {
     Fail::Missing(message.into()).into()
 }
 
-/// A check's findings: exit 1 like any other error, but kit did its work, so no pointer to
-/// `kit issue file` follows. A type of its own, since code that tells `Fail` from other
-/// errors treats findings as the latter.
+/// A failure that can only be kit's own, as a broken invariant: exit 1 like any other error,
+/// then the command that files it, as after a panic. Any other error that exits 1 is likelier
+/// the agent's or the environment's, and gets no such line.
 #[derive(Debug)]
-pub struct Found(pub String);
+pub struct Bug(pub String);
 
-impl fmt::Display for Found {
+impl fmt::Display for Bug {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(&self.0)
     }
 }
 
-impl std::error::Error for Found {}
+impl std::error::Error for Bug {}
 
-pub fn found(message: impl Into<String>) -> anyhow::Error {
-    Found(message.into()).into()
+pub fn bug(message: impl Into<String>) -> anyhow::Error {
+    Bug(message.into()).into()
 }
 
 /// Why a failed call may be kit's own gap or bug, which `report` points at `kit issue file`.
@@ -90,25 +90,26 @@ pub fn found(message: impl Into<String>) -> anyhow::Error {
 pub enum Report {
     /// Clap refused a subcommand or argument kit does not have.
     Lacking,
-    /// kit panicked.
+    /// kit panicked, or failed with a `bug`.
     Bug,
-    /// An error that exits 1 and is no check's findings.
-    Error,
 }
 
-/// The line after a failed call's last line that gives the command to file it, with `id`, the
-/// call's ID in the journal. It goes straight to stderr, so the journal entry and its ID do not
-/// hold it, and a stderr that is gone costs nothing.
-pub fn report(why: Report, id: &str) {
+/// The line after a failed call's last line that gives the command to file it, `written`, the
+/// call's entry in the journal: its ID and, when the current directory is in another project
+/// or none, the `--project` that finds it. It goes straight to stderr, so the journal entry and
+/// its ID do not hold it, and a stderr that is gone costs nothing.
+pub fn report(why: Report, written: &crate::journal::Written) {
     let lead = match why {
         Report::Lacking => "if kit lacks what you needed, file it",
         Report::Bug => "this is a bug in kit; file it",
-        Report::Error => {
-            "if this is kit's own fault, not the network, a conflict, a missing file or a \
-             timeout, file it"
-        }
     };
-    let command = format!(r#"kit issue file --repo toolkit --last {id} --title "…" --body "…""#);
+    let project = match written.elsewhere() {
+        Some(root) => format!("--project {} ", crate::shell::word(&root.to_string_lossy())),
+        None => String::new(),
+    };
+    let id = &written.id;
+    let command =
+        format!(r#"kit {project}issue file --repo toolkit --last {id} --title "…" --body "…""#);
     let _ = writeln!(std::io::stderr(), "kit: {lead}: {command}");
 }
 
@@ -168,11 +169,8 @@ pub fn deadline(timeout: Duration) -> anyhow::Result<Instant> {
 /// results, so it exits with 1 like a failed operation. An error after a signal that
 /// `process::catch_signals` caught exits with 128 + the signal. A usage error ends with the
 /// pointer to `sheet`, the sheet of the command typed, when it is about the arguments, or to the
-/// core when the call names no sheet. Any other error that exits 1, no check's findings, ends
-/// with the command that files it (`report`).
+/// core when the call names no sheet. A `bug` ends with the command that files it (`report`).
 pub fn exit(result: anyhow::Result<()>, sheet: Option<&str>) -> ExitCode {
-    // Whether the error is kit's own: no usage error, missing program, passed-on exit code or
-    // check's findings.
     let mut reported = false;
     let code = match result {
         Ok(()) => 0,
@@ -182,7 +180,7 @@ pub fn exit(result: anyhow::Result<()>, sheet: Option<&str>) -> ExitCode {
             128 + process::interrupted() as u8
         }
         Err(error) => {
-            reported = error.downcast_ref::<Fail>().is_none() && !error.is::<Found>();
+            reported = error.is::<Bug>();
             let quiet =
                 matches!(error.downcast_ref(), Some(Fail::Exit(_, message)) if message.is_empty());
             if !quiet {
@@ -208,10 +206,10 @@ pub fn exit(result: anyhow::Result<()>, sheet: Option<&str>) -> ExitCode {
         }
     };
     // A call the journal leaves out has no ID, and so no pointer.
-    if let Some(id) = crate::journal::finish(code.into())
+    if let Some(written) = crate::journal::finish(code.into())
         && reported
     {
-        report(Report::Error, &id);
+        report(Report::Bug, &written);
     }
     ExitCode::from(code)
 }

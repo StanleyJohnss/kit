@@ -237,10 +237,7 @@ pub fn run(ctx: &Ctx, command: Command) -> Result<()> {
             let failed = |each: &&Checked| each.error.is_some() || !each.conflicts.is_empty();
             match checked.iter().filter(failed).count() {
                 0 => Ok(()),
-                n => Err(crate::output::found(format!(
-                    "{n} of {} branches do not merge cleanly",
-                    checked.len()
-                ))),
+                n => bail!("{n} of {} branches do not merge cleanly", checked.len()),
             }
         }
         Command::Sync { targets, check: false, .. } => {

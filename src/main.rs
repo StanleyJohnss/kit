@@ -237,8 +237,8 @@ fn main() -> ExitCode {
         }
         Err(panic) => {
             // A crash is the call most worth filing with `kit issue file --last`.
-            if let Some(id) = journal::finish(101) {
-                output::report(output::Report::Bug, &id);
+            if let Some(written) = journal::finish(101) {
+                output::report(output::Report::Bug, &written);
             }
             std::panic::resume_unwind(panic)
         }
@@ -379,24 +379,28 @@ fn plain_words(command: &clap::Command, tail: &[String]) -> Vec<usize> {
 
 /// Ends a call clap refused. One that names a subcommand or argument kit does not have, which
 /// may be a gap in kit, goes into the journal with clap's error and ends with the command that
-/// files it; `kit issue file` itself and a call kit cannot place in a project stay out.
+/// files it, unless clap suggests a similar name, the likelier typo; `kit issue file` itself
+/// and a call kit cannot place in a project stay out.
 fn refused(error: clap::Error, sheet: Option<&str>) -> ExitCode {
-    use clap::error::ErrorKind;
+    use clap::error::{ContextKind, ErrorKind};
     let guessed = matches!(error.kind(), ErrorKind::InvalidSubcommand | ErrorKind::UnknownArgument);
+    let rendered = error.render().to_string();
+    let suggested = error.get(ContextKind::SuggestedArg).is_some()
+        || error.get(ContextKind::SuggestedSubcommand).is_some()
+        || rendered.contains("tip: a similar");
     let args: Vec<OsString> = std::env::args_os().collect();
     let filing = skill::command_at(args.iter().cloned())
         .is_some_and(|(at, name)| name == "issue" && args.get(at + 1).is_some_and(|w| w == "file"));
     if guessed && !filing {
         journal::start(refused_project(&args).as_ref());
-        journal::keep(&error.render().to_string());
+        journal::keep(&rendered);
     }
     let code = error.exit_code();
     let exit = output::clap_exit(error, sheet);
-    if guessed
-        && !filing
-        && let Some(id) = journal::finish(code)
+    if let Some(written) = (guessed && !filing).then(|| journal::finish(code)).flatten()
+        && !suggested
     {
-        output::report(output::Report::Lacking, &id);
+        output::report(output::Report::Lacking, &written);
     }
     exit
 }

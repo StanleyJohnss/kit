@@ -1,5 +1,6 @@
 //! A call clap refuses goes into kit's journal masked, and the ID its pointer prints is one
-//! `kit issue file --last` lists, also after another failure.
+//! `kit issue file --last` lists, also after another failure and from another directory; a
+//! failure that is not kit's own prints no pointer.
 
 use std::path::PathBuf;
 use std::process::{Command, Output};
@@ -18,11 +19,16 @@ impl Project {
     }
 
     fn kit(&self, args: &[&str]) -> Output {
+        self.kit_in(&self.0, args)
+    }
+
+    /// `kit ARGS` with this project's journal, run in `dir`.
+    fn kit_in(&self, dir: &std::path::Path, args: &[&str]) -> Output {
         Command::new(env!("CARGO_BIN_EXE_kit"))
             .args(args)
             .env("XDG_STATE_HOME", self.0.join("state"))
             .env_remove("CLAUDE_JOB_DIR")
-            .current_dir(&self.0)
+            .current_dir(dir)
             .output()
             .unwrap()
     }
@@ -42,7 +48,7 @@ impl Drop for Project {
 fn pointed(output: &Output) -> String {
     let stderr = String::from_utf8_lossy(&output.stderr);
     let last = stderr.lines().last().unwrap_or_default();
-    assert!(last.contains("kit issue file --repo toolkit --last "), "{stderr}");
+    assert!(last.contains(" issue file --repo toolkit --last "), "{stderr}");
     let id = last.split("--last ").nth(1).unwrap().split(' ').next().unwrap();
     assert!(id.len() == 8 && id.chars().all(|c| c.is_ascii_hexdigit()), "{last}");
     id.to_owned()
@@ -76,4 +82,28 @@ fn the_pointer_names_an_id_last_accepts() {
     for id in [first, second] {
         assert!(stdout.lines().any(|line| line == format!("--last {id}")), "{id}\n{stdout}");
     }
+}
+
+#[test]
+fn a_failure_not_kits_own_prints_no_pointer() {
+    let project = Project::new("not-own");
+    let failed = project.kit(&["json", "/dev/null"]);
+    assert_eq!(failed.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&failed.stderr);
+    assert!(!stderr.contains("kit issue file"), "{stderr}");
+}
+
+#[test]
+fn a_call_in_another_project_points_with_its_project() {
+    let project = Project::new("pointer-project");
+    let other = Project::new("pointer-other");
+    let root = project.0.to_str().unwrap();
+    let refused = project.kit_in(&other.0, &["--project", root, "shot", "--no-such-flag"]);
+    let id = pointed(&refused);
+    let stderr = String::from_utf8_lossy(&refused.stderr);
+    let printed = format!("kit --project {root} issue file --repo toolkit --last {id} ");
+    assert!(stderr.lines().last().unwrap().contains(&printed), "{stderr}");
+    let listed = project.kit_in(&other.0, &["--project", root, "issue", "file", "--last"]);
+    let stdout = String::from_utf8_lossy(&listed.stdout);
+    assert!(stdout.lines().any(|line| line == format!("--last {id}")), "{id}\n{stdout}");
 }

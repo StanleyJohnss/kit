@@ -475,10 +475,7 @@ pub fn run(ctx: &Ctx, group: Group) -> Result<()> {
     let reports = groups.iter().flat_map(|(_, reports)| reports);
     let failing = reports.clone().filter(|report| !report.problems.is_empty()).count();
     if failing > 0 {
-        return Err(crate::output::found(format!(
-            "problems on {failing} of {} pages",
-            reports.count()
-        )));
+        bail!("problems on {failing} of {} pages", reports.count());
     }
     Ok(())
 }

@@ -482,6 +482,6 @@ fn keys_diff(ctx: &Ctx, args: &Args, a: &str, b: &str) -> Result<()> {
     }
     match diff.only_a.len() + diff.only_b.len() {
         0 => Ok(()),
-        n => Err(crate::output::found(format!("{n} places differ in their keys"))),
+        n => Err(anyhow!("{n} places differ in their keys")),
     }
 }

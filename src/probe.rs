@@ -11,7 +11,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Context, Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
 
 use crate::Ctx;
@@ -572,8 +572,7 @@ fn report(
     let failing = probes.iter().filter(|probe| probe.report.problems() > 0).count();
     if failing > 0 {
         let engines = if browsers.len() > 1 { " over both engines" } else { "" };
-        let found = format!("layout problems at {failing} of {} widths{engines}", probes.len());
-        return Err(crate::output::found(found));
+        bail!("layout problems at {failing} of {} widths{engines}", probes.len());
     }
     Ok(())
 }
