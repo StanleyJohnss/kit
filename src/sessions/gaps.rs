@@ -995,7 +995,8 @@ fn events<'a>(sources: &[&'a Source], scope: &Scope, start: u64) -> Vec<Event<'a
 }
 
 /// The hook's events by class of `CLASSES`: denials, kit forms after one, repeats after one (a
-/// next call the hook did not deny that falls in the denied class), and hints. An event counts
+/// next call the hook did not deny that is the same text, trimmed, or falls in the denied
+/// class), and hints. An event counts
 /// in each class it names, and of two rows of one class (`tea api`, `tea`) in the one whose
 /// commands the call holds. A kit form is a next call the hook did not
 /// deny that the row's kit command pattern or its `also` matches, for a pipe class one not
@@ -1028,7 +1029,12 @@ fn by_class(events: &[Event], classifier: &Classifier) -> Vec<[u64; 4]> {
             count[0] += 1;
             let pipe = matches!(id, id::PIPED_BUILD | id::PIPED_KIT | id::KIT_HEAD);
             match &event.next {
-                Some((next, false)) if hook::falls_in(classifier, next, class) => count[2] += 1,
+                Some((next, false))
+                    if next.trim() == event.command.trim()
+                        || hook::falls_in(classifier, next, class) =>
+                {
+                    count[2] += 1
+                }
                 Some((next, false)) if follows(&covers[at], pipe, next) => count[1] += 1,
                 _ => {}
             }

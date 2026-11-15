@@ -247,8 +247,9 @@ command, and the rows of the adoption check (#234):
   `test` or `run` for `sleep`, `kit pr` or `issue`
   for `tea`, `kit replace` for `rewrite`, `rewrite-many` and `in-place`, `kit run` or `test` for
   `piped-build`, any kit command for `piped-kit` and `kit-head`; for the three pipe classes
-  one not piped into `tail`, `head` or `grep`), `repeat` those where it falls in the denied class
-  (whatever its text: the hook lets the next command of a denied class run) and was not denied, and `hinted` the hints. The next call is the first one in
+  one not piped into `tail`, `head` or `grep`), `repeat` those where it is the same command, trimmed,
+  or falls in the denied class (whatever its text: the hook lets the commands of a denied class
+  run for 2 minutes), and was not denied, and `hinted` the hints. The next call is the first one in
   the same transcript file (so the same agent) after the denial's result that another
   assistant message issued: a parallel call of the denied one went out before the agent read
   the denial. A denial or a hint counts in each class its `kit hook [CLASS …]:` names (one of
