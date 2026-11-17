@@ -249,10 +249,19 @@ checkout that predates a `kit.toml` the task added would look for the PR from NA
 `feat/NAME`. land finds the open PR from the branch in this repository, or else the most
 recently updated one in any state, and
 
-- refuses with exit 2 when the current directory is inside the task's worktree (6 times
-  removing it broke the cwd) or when the branch is origin's default branch or the one the main
-  checkout is on, and with exit 1, deleting nothing, when the PR is not merged;
-- runs `git fetch --prune origin`;
+- runs from the main checkout, the first worktree git lists, when the current directory is
+  inside the task's worktree (a harness may refuse `cd` there): it changes its own directory
+  before anything else, so nothing depends on the folder it removes, though the calling shell
+  stays in it; NAME is still required there;
+- refuses with exit 2 when the branch is origin's default branch or the one the main checkout
+  is on, and with exit 1, deleting nothing, when the PR is not merged;
+- lands a branch with no PR (a checkout made only to deploy or check a commit, `kit task start
+  deploy-SHA --from origin/main`) when its tip, or without a local branch its worktree's HEAD,
+  is in origin's default branch once fetched: then that branch stands in for the PR's head and
+  base below, and the remote branch goes only at a commit in it; a branch with commits outside
+  it gets one line `kept branch BRANCH: no PR, and SHA is not in origin/BASE: nothing deleted`
+  and exit 1, and one with no branch and no worktree exits 1 with `BRANCH has no PR`;
+- runs `git fetch --prune origin` after a merged PR;
 - deletes the remote branch only when `git ls-remote --heads` still shows it (13 times the
   deletion failed because the server had already deleted it), and only at the PR's merged head
   or a commit in the base; the push carries `--force-with-lease` at the SHA it checked, so a
@@ -265,7 +274,11 @@ recently updated one in any state, and
   PR's head, with no commits yet, is removed); a PR head missing locally
   (Gitea's merge commit from `kit pr merge --update`) is fetched from `refs/pull/N/head`;
   `git worktree remove` runs without `--force`, so changes and untracked files keep it, but
-  ignored files in it (`.env`, `runtime/`, `node_modules/`) are deleted with it;
+  ignored files in it (`.env`, `runtime/`, `node_modules/`) are deleted with it; a worktree
+  `git worktree lock` locked is never unlocked or forced: its `kept` line quotes the lock's
+  reason and, when the reason names a pid, as Claude Code's `claude agent NAME (pid N start S)`
+  does, says `a live agent holds it` while that pid runs, or that it no longer runs and
+  `git worktree unlock` frees it; the branch checked out there is kept with it;
 - stops, once nothing else it can check keeps the worktree (it is not locked and has no
   changes or untracked files, which `git worktree remove` would refuse), the dev servers that
   run in it or a folder of it (`kit dev start` or `--serve`, warm or kept), as `kit dev stop`
@@ -322,8 +335,10 @@ the `kit.toml` around the current directory, else origin's, whatever the worktre
 out or its own `kit.toml` says. Before it closes or deletes anything it decides what refuses
 and what stays; a worktree whose folder is gone holds nothing to lose. It
 
-- refuses, deleting nothing, as `land` does when the current directory is inside the task's
-  worktree or the branch is origin's default branch or the main checkout's (exit 2), when the
+- runs from the main checkout when the current directory is inside the task's worktree, as
+  `land` does;
+- refuses, deleting nothing, as `land` does when the branch is origin's default branch or the
+  main checkout's (exit 2), when the
   task's worktree has another branch checked out (exit 2), and when that worktree has changes
   or untracked files, which it lists (exit 1); ignored files go with the worktree, as in
   `land`;
