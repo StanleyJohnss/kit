@@ -1,7 +1,9 @@
 # kit deploy — releases on a host
 
-**`deploy [--timeout 60]`** publishes HEAD to the host in `[deploy]` of `kit.toml` as a new
-release; **`deploy rollback [RELEASE] [--timeout 60]`** points the host back at an earlier one,
+**`deploy [--timeout 60]`** publishes the files of HEAD's commit, or with `publish` that
+directory's files as they are on disk at the upload, to the host in `[deploy]` of `kit.toml`
+as a new release named after that commit;
+**`deploy rollback [RELEASE] [--timeout 60]`** points the host back at an earlier one,
 **`deploy list`** prints the releases, oldest first, with ` live` after the live one and
 ` rollback` after the one a bare rollback goes back to, and
 **`deploy unlock`** removes the lock that a deploy or rollback left on the host when it was
@@ -9,12 +11,12 @@ stopped before its switch started, or that a switch which ended without a result
 refuses while a switch still runs on the host. A release is a directory in `releases/` with
 a name kit gives, `YYYYMMDDTHHMMSSZ-SHA`: `list`, `rollback` and pruning see no other.
 In a sub-project (a folder below the git toplevel with its own `kit.toml`) `kit deploy` covers
-that folder alone: `paths`, `build`, `publish` and `health_cacert` are relative to it, the
-release holds HEAD's files below it with paths relative to it (`kit ssh diff` compares it with
-`HEAD:FOLDER`), and the check for uncommitted changes looks only at it; with a `build` and a
-`publish` directory, one `git status` of the whole repository, split by the folder, also
-finds uncommitted changes elsewhere, which only get a warning, since a build that reads them
-puts them into the release. The warning names the first three paths `git status` gives (an
+that folder alone: `paths`, `build`, `publish` and `health_cacert` are relative to it, without
+`publish` the release holds the files below it of the commit whose short SHA ends its name,
+with paths relative to it (`kit ssh diff` compares it with `SHA:FOLDER`), and the check for uncommitted
+changes looks only at it; with a `build` and a `publish` directory, one `git status` of the
+whole repository, split by the folder, also finds uncommitted changes elsewhere, which only get
+a warning, since a build that reads them puts them into the release. The warning names the first three paths `git status` gives (an
 untracked folder as one, both paths of a rename) and counts the rest, goes to stderr and the
 log, and is `warning` in `--json`; when that `git status` fails, the warning says so and kit
 checks the folder alone. It needs git 2.41 or later (exit 3 before it), whose `git archive`
@@ -56,23 +58,40 @@ removed old release 20261027T110312Z-0c9a7e1
    starts (step 4), kit lets the lock go when the deploy ends, also after a failure or a
    signal, and when taking it fails partway, ssh dropping among the causes; from then on the
    host lets it go. With `build` set, changes that are not committed, untracked files among
-   them, stop the deploy before the lock.
+   them, stop the deploy before the lock. Before the lock kit also resolves HEAD once into its
+   full SHA, and a HEAD with no commit yet exits 2: that commit is the one checked and named.
+   Without `publish` it is also the one archived (step 3), so a commit or checkout in another
+   shell after the check changes neither what ships nor the release's name. With `publish`
+   and no `build`, kit checks and lists the directory's files here; they go as they are on
+   disk at the upload, so a checkout or a write in another shell during the deploy changes
+   what ships, though not the name.
 2. `build`, when set, runs under the lock, so a second deploy cannot rewrite the files this one
    packs, with `sh -c` in the project root, its output in the log. A build that fails stops the
    deploy with the build's last line. kit runs it to the end: `--timeout` does not bound it.
-3. `git archive --format=tar.gz HEAD -- PATHS` goes to the host over ssh; uncommitted changes
-   and untracked files under PATHS that git does not ignore stay out, and kit says so
-   (`uncommitted` in `--json`). With `publish`, the files of that directory of the working tree
-   go instead, under their paths in it, through `git archive --add-file`: a link goes as the
-   file it points to, a link to a directory stops the deploy, and a `publish` that is not a
-   directory after the build exits 2. A `publish` that holds no file, only empty folders or
-   nothing, stops the deploy before the upload as a failed build does, and the live
-   release stays. Each file is an argument of git, so a `publish` of more
-   than about 10,000 files can exceed the system's limit on arguments. On the host the archive
-   unpacks into `releases/NAME.partial`, which is renamed to `releases/NAME`, where NAME is the
-   UTC time and the short SHA, so names sort by the time of the deploy, and the live release is
-   recorded in `releases/NAME.previous`. kit stops no process on the host: ssh may leave an
-   unpack running after kit stopped a stalled upload, so a removal renames `NAME.partial` to
+   When HEAD names another commit after the build, because the build committed
+   (`npm version patch`) or another shell did, a deploy with `publish` stops before the upload
+   as a failed build does, with `HEAD moved during the build (OLD -> NEW)`, since the directory
+   may hold what the build made of the new commit: commit before `kit deploy`, not in `build`.
+   Without `publish` the archive holds the checked commit anyway, so the deploy goes on with
+   the warning `HEAD moved during the build (OLD -> NEW); the release holds OLD, the checked
+   commit` on stderr, in the log and as `warning` in `--json`. A failure to read HEAD after the
+   build, an unborn branch included, fails the deploy with exit 1, the log and the outcome.
+3. `git archive --format=tar.gz SHA -- PATHS`, SHA the commit of step 1, goes to the host over
+   ssh; uncommitted changes and untracked files under PATHS that git does not ignore stay out,
+   and kit says so (`uncommitted` in `--json`). With `publish`, the files of that directory of
+   the working tree go instead, as they are on disk at the upload (listed after the build, or
+   in step 1 without one), under their paths in it, through `git archive --add-file`: a link
+   goes as the regular file it points to. A `publish` that is not a directory, holds anything
+   else (a link to a directory, a FIFO, a socket, a device, a link to one of them or a link kit
+   cannot follow, named), or holds no file
+   (only empty folders or nothing), exits 2 before kit reaches the host when there is no
+   `build`; after a build it stops the deploy before the upload as a failed build does, exit 1
+   with the log and the outcome, and the live release stays. Each file is an argument of git,
+   so a `publish` of more than about 10,000 files can exceed the system's limit on arguments.
+   On the host the archive unpacks into `releases/NAME.partial`, which is renamed to
+   `releases/NAME`, where NAME is the UTC time and the short SHA of that commit, so names sort
+   by the time of the deploy, and the live release is recorded in `releases/NAME.previous`.
+   kit stops no process on the host: ssh may leave an unpack running after kit stopped a stalled upload, so a removal renames `NAME.partial` to
    `.NAME.partial.dead.PID` in one step before it deletes it. The unpack then writes on into the
    renamed directory, and renames `NAME.partial` to `NAME` only while that name still exists, so
    it never puts in a release; what stays of it, the next lock removes. Before the rename each
@@ -360,7 +379,7 @@ health URL answered and kit's last line go to
 (`-rollback.log`) in kit's output directory, named in local time with `-2`, `-3` added for a
 second run in the same second, and an error quotes its last line. `--json` prints, also when
 the deploy fails before the switch, `release` (null before kit named one), `bytes`,
-`uncommitted`, `warning` (null without one), `previous`, `health`, `health_checks` (step 5),
+`uncommitted`, `warning` (the sub-project's above or step 2's, null without one), `previous`, `health`, `health_checks` (step 5),
 `failure`, `live` (null when kit cannot tell, or nothing is live), `rolled_back`, `removed`
 (the old releases, or the failed one after a switch back), `error`, `interrupted` (the
 signal's name, or null), `settled` (false when kit left the transaction to the host, or the

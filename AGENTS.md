@@ -104,7 +104,7 @@ the affected tests. Fresh numbers come from `kit sessions`.
 12. **Machine slots on flock** guard heavy work: the browser, video rendering, tests;
     `kit slots` shows who holds them.
 13. **Project settings** live in `kit.toml` at the project root: `[page]`, `[shot]`, `[site]`,
-    `[dev]`, `[task]`, `[test.NAME]`, `[deploy]`, `[db]`, `[docs]`, `[slots]` and `[hook]`,
+    `[dev]`, `[task]`, `[test.NAME]`, `[deploy]`, `[db]`, `[docs]` and `[slots]`,
     described in docs/commands.md. Without the file `kit` runs on defaults.
 14. **Don't duplicate box.** Box already has `show` (opens a file, port or URL for the owner),
     `ask-codex`, `box-hygiene` (cleanup of merged worktrees) and `claude-project-info` (the
