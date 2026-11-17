@@ -611,8 +611,10 @@ pub fn write(path: &Path, saved: &Saved) -> Result<()> {
 }
 
 /// Whether `host` is one of the `sessions` hosts or of their site family: a host in the family
-/// of a session host is under the session's parent (the host without its first label) and has
-/// the session's registrable domain by the Public Suffix List kit carries. A session host that
+/// of a session host has the session's registrable domain by the Public Suffix List kit carries
+/// and is under the session's parent (the host without its first label) or one the session
+/// host is under, as `example.com` for `a.b.example.com`, whose cookies with that domain the
+/// browser sends to the session host, as an SSO sets them. A session host that
 /// is an IP address, `localhost`, a public suffix or a name with an empty label stands alone.
 /// Trailing dots are set aside to find the family, and a host belongs to it only with the same
 /// trailing dots as the session host, since the browser keeps `app.example.com.` apart from
@@ -636,8 +638,8 @@ fn kin(session: &str, host: &str) -> bool {
     else {
         return false;
     };
-    (other == parent || other.ends_with(&format!(".{parent}")))
-        && psl::domain_str(other) == Some(registrable)
+    let below = other == parent || other.ends_with(&format!(".{parent}"));
+    (below || name.ends_with(&format!(".{other}"))) && psl::domain_str(other) == Some(registrable)
 }
 
 /// Whether `name`, a host without trailing dots, is a domain name other than `localhost` with
@@ -715,7 +717,7 @@ impl Auth {
 
     /// Whether `host` is one of the session hosts or of their site family: the run's browsed
     /// hosts (targets, servers, the pages a steps file opens) and, as `family` says, the hosts
-    /// under each one's parent that share its registrable domain. Stored cookies,
+    /// under each one's parent or that it is under, of its registrable domain. Stored cookies,
     /// localStorage and site check's HTTP rules all follow it.
     pub fn bound(&self, host: &str) -> bool {
         let targets = self.targets.iter().filter_map(|target| target.host_str());
@@ -1010,5 +1012,17 @@ mod tests {
         assert!(!family(["www.amazonaws.com"], "bucket.s3.amazonaws.com"));
         assert!(!own_site("myapp.vercel.app..", "vercel.app.."));
         assert!(own_site("app.corp.internal", "corp.internal"));
+    }
+
+    #[test]
+    fn save_auth_keeps_a_parent_domain_sso_cookie_and_no_other_site() {
+        let cookie =
+            |domain: &str| serde_json::json!({"name": "sid", "value": SECRET, "domain": domain});
+        let domains = [".example.com", "c.example.com", ".example.org", ".com"];
+        let cookies = Value::from(domains.map(cookie).to_vec());
+        let hosts = ["a.b.example.com".to_owned()];
+        let (kept, left) = listed(&cookies, Engine::Chromium, &hosts).unwrap();
+        let kept: Vec<_> = kept.iter().filter_map(|cookie| cookie.domain.as_deref()).collect();
+        assert_eq!((kept, left), (vec![".example.com"], 3));
     }
 }

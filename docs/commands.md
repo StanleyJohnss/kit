@@ -247,12 +247,14 @@ transcript study AGENTS.md describes.
 
   Stored cookies and localStorage go only to the session hosts: the browsed hosts (the
   target, the servers of `--serve` and `--compare`, every page a steps file opens) and their
-  site family: the hosts that are its parent (the host without its first label) or under
-  that parent and have its registrable domain by the Public Suffix List kit carries. So
-  `app.example.com` takes cookies of `example.com` and `api.example.com`, and `example.com`
-  those of `www.example.com`, while `myapp.vercel.app`, `user.github.io` and
-  `www.amazonaws.com` share nothing with `other.vercel.app`, `github.io` or
-  `bucket.s3.amazonaws.com`. A name the list does not know falls under its last label, so
+  site family: the hosts that have its registrable domain by the Public Suffix List kit
+  carries and are its parent (the host without its first label), under that parent, or a
+  host it is under, whose domain cookies the browser sends it. So `app.example.com` takes
+  cookies of `example.com` and `api.example.com`, `example.com` those of
+  `www.example.com`, and `a.b.example.com` those of `b.example.com`, `c.b.example.com` and
+  `example.com`, such as an SSO sets, but none of `c.example.com`. `myapp.vercel.app`,
+  `user.github.io` and `www.amazonaws.com` share nothing with `other.vercel.app`,
+  `github.io` or `bucket.s3.amazonaws.com`. A name the list does not know falls under its last label, so
   `a.b.localhost` takes cookies of `b.localhost`, and `app.localhost` those of
   `x.app.localhost`. An IP address, `localhost`, a public suffix and a name with an empty
   label stand alone. Trailing dots are set aside to find the family, but the browser keeps
