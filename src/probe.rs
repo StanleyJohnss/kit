@@ -366,35 +366,6 @@ enum Timed {
     Measured { capture: u64 },
 }
 
-/// The words after `kit probe` with a bare `--scheme` or `--contrast` before the target made
-/// explicit, as clap would take the target for their value: `--scheme` followed by a word that
-/// is no scheme list becomes `--scheme=dark`, and `--contrast` followed by a URL, a path or an
-/// existing file `--contrast=body`.
-pub fn bare_flags(tail: &mut [String]) {
-    let scheme = |word: &str| {
-        let parse = |name: &str| <Scheme as clap::ValueEnum>::from_str(name, true).is_ok();
-        word.split(',').all(parse)
-    };
-    let target = |word: &str| {
-        let starts = ["http://", "https://", "/", "./", "../"];
-        starts.iter().any(|start| word.starts_with(start)) || Path::new(word).is_file()
-    };
-    for at in 0..tail.len().saturating_sub(1) {
-        let next = tail[at + 1].as_str();
-        if tail[at] == "--" {
-            break;
-        }
-        if next.starts_with('-') {
-            continue;
-        }
-        if tail[at] == "--scheme" && !scheme(next) {
-            tail[at] = "--scheme=dark".into();
-        } else if tail[at] == "--contrast" && target(next) {
-            tail[at] = "--contrast=body".into();
-        }
-    }
-}
-
 pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
     let mut widths =
         if args.width.is_empty() { vec![360, 390, 768, 1024, 1440] } else { args.width.clone() };
@@ -540,7 +511,7 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
         let plan = Plan::for_steps(browsers, load, views, jobs);
         let (probes, entries, failure) = after_steps(&plan, steps, &measuring, &places, &tabs)?;
         drop(tabs);
-        return report(ctx.json, probes, Some(entries), failure, &styles, plan.browsers());
+        return report(ctx.json, probes, Some(entries), failure, &styles, plan.browsers(), several);
     }
     // One engine's widths, as many at once as `tabs` allows; those measured before a failure,
     // and beside it, included.
@@ -556,7 +527,10 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
             let visit = page::visit(browser, &load, view, async |page| {
                 measuring.page(page, view, place, engine, deadline).await
             });
-            let visit = visit.await.map_err(|error| error.context(format!("{place}{tag}")))?;
+            let scheme_tag = scheme.map(|name| format!(" {name}")).unwrap_or_default();
+            let visit = visit.await;
+            let visit =
+                visit.map_err(|error| error.context(format!("{width}px{scheme_tag}{tag}")))?;
             let (report, failed, took) = visit.value;
             let timings = Timed::Visit(Timings {
                 capture: millis(took),
@@ -616,11 +590,12 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
         }
     }
     drop(tabs);
-    report(ctx.json, probes, None, views::failure(failures), &styles, &browsers)
+    report(ctx.json, probes, None, views::failure(failures), &styles, &browsers, several)
 }
 
 /// Prints the probes, after the steps' lines with `--steps`, and fails on the run's failure,
-/// then on the steps' failed checks, then on layout problems.
+/// then on the steps' failed checks, then on layout problems; `several` when the run has
+/// several schemes, so that a probe is a width in a scheme.
 fn report(
     json: bool,
     mut probes: Vec<Probe>,
@@ -628,6 +603,7 @@ fn report(
     failure: Option<anyhow::Error>,
     styles: &[String],
     browsers: &[(Engine, crate::tools::Found)],
+    several: bool,
 ) -> Result<()> {
     differ(&mut probes);
     match &entries {
@@ -647,8 +623,6 @@ fn report(
     let failing = probes.iter().filter(|probe| probe.report.problems() > 0).count();
     if failing > 0 {
         let engines = if browsers.len() > 1 { " over both engines" } else { "" };
-        // Only several schemes name the light one: then a probe is a width in a scheme.
-        let several = probes.iter().any(|probe| probe.scheme == Some("light"));
         let views = if several { "views" } else { "widths" };
         bail!("layout problems at {failing} of {} {views}{engines}", probes.len());
     }
@@ -1285,7 +1259,7 @@ fn print(
                 // With two engines the lines name the engine after the width.
                 let tag = engine.map(|engine| page::engine_tag(browsers, engine));
                 // A place with a scheme has a space, so places join with ", " then.
-                let schemed = widths.iter().any(|place| place.contains(' '));
+                let schemed = probes.iter().any(|probe| probe.scheme.is_some());
                 let (widths, tag) =
                     (widths.join(if schemed { ", " } else { "," }), tag.unwrap_or_default());
                 println!("{widths}{tag} warning: {}", short(warning));

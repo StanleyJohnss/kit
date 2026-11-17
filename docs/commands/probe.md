@@ -15,7 +15,7 @@ Flags:
   `kit shot`.
 - `--scheme light,dark`: the color schemes, comma-separated, each measured at every width; the
   default is light, and `--scheme` alone is dark, also before the target
-  (`--scheme https://…`). A run with a scheme other than a single light
+  (`--scheme https://…`); a word that is neither a scheme nor a target is refused. A run with a scheme other than a single light
   one names it after the width on each line (`390 dark contrast: …`), in `scheme` in the JSON
   and in the crops' names (`pricing-390-dark-1.png`).
 - `--engine chromium,webkit`, comma-separated or repeated: the browser engines, as in `kit shot`.
@@ -40,8 +40,9 @@ Flags:
 - `--select CSS`, repeated for more selectors: the box of every element that matches, in page
   pixels, and with `--style font-size,padding` its computed styles.
 - `--contrast CSS`, repeated for more selectors, or `--contrast` alone for `body`, all the
-  page's text (before the target too: `--contrast https://…`, `--contrast /pricing` or
-  `--contrast page.html` takes the target as the target, not as a selector): the contrast of the shown text inside the elements that match, in open shadow roots too, text inside `[role=img]` included, which axe
+  page's text: alone before a flag, or before the target (a URL, `/path`, `./`, `../` or an
+  existing file) when the call has no other target, as `--contrast https://…`; with `--serve`,
+  which needs no target, `--contrast /pricing` checks the selector `/pricing`. It measures the contrast of the shown text inside the elements that match, in open shadow roots too, text inside `[role=img]` included, which axe
   skips: mockups drawn in HTML. Each box's text colour (an SVG text's `fill` and
   `fill-opacity`) is measured against its background: the background colours of the box and
   the boxes around it painted over the canvas colour, which is white, or dark under
