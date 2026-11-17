@@ -16,7 +16,6 @@ use std::time::Duration;
 
 use anyhow::{Result, anyhow};
 use clap::{ArgGroup, ArgMatches, FromArgMatches};
-use globset::GlobMatcher;
 use memchr::memmem;
 use regex::bytes::Regex;
 use serde::{Deserialize, Serialize, Serializer};
@@ -144,8 +143,9 @@ struct Flags {
     /// in each named file, one span]; with --pairs, the count of pairs that set none.
     #[arg(long, value_name = "N")]
     count: Option<usize>,
-    /// Replace every match, as a call without --count does.
-    #[arg(long, conflicts_with = "count")]
+    /// Replace every match: every span of a span call, in place of one per file; a text or
+    /// regex call replaces every match without it too.
+    #[arg(long, conflicts_with_all = ["count", "section", "pairs"])]
     all: bool,
     /// Read the old texts, or the anchors of a span, as regular expressions; the new text may
     /// use $1 and ${name}, except in a span. With --pairs, the default of pairs that set no regex.
@@ -326,9 +326,7 @@ pub fn positional(command: &clap::Command, tail: &[String]) -> Option<Result<Vec
     // A reading runs only when it is the one possible: its paths are files that exist as
     // written (no glob, which could match files meant as text), and its texts name no path.
     // Any other call is refused with both forms, so a guess never writes a file.
-    let file = |word: &&str| {
-        !word.contains(['*', '?', '[']) && fs::metadata(word).is_ok_and(|meta| meta.is_file())
-    };
+    let file = |word: &&str| !is_glob(word) && fs::metadata(word).is_ok_and(|meta| meta.is_file());
     let text = |word: &&str| fs::metadata(word).is_err();
     let call = |paths: &[&str], old: &str, new: &str| {
         let mut call = paths.iter().map(|path| path.to_string()).collect::<Vec<_>>();
@@ -540,7 +538,8 @@ fn replace(
 
 /// What breaks the all-or-nothing rule for the pair at `index`: its count for all files
 /// together, else at least one match in each named file; a section or a span must be found
-/// once per file. A text that is not found comes with the closest line of the file.
+/// once per file, a span any number of times with --all. A text that is not found comes with
+/// the closest line of the file.
 fn mismatch(changes: &[Change], index: usize, pairs: &[Pair]) -> Option<String> {
     let pair = &pairs[index];
     let found = |change: &Change| change.pairs[index];
@@ -576,12 +575,13 @@ fn mismatch(changes: &[Change], index: usize, pairs: &[Pair]) -> Option<String> 
     {
         return Some(format!("{}: '{heading}' {} times", change.path.display(), found(change)));
     }
-    if let Edit::Span(_) = &pair.edit
+    if let Edit::Span(span) = &pair.edit
+        && !span.all
         && let Some(change) = changes.iter().find(|change| found(change) > 1)
     {
         let path = change.path.display();
         let n = found(change);
-        return Some(format!("{path}: {n} spans, one expected (--count N allows more)"));
+        return Some(format!("{path}: {n} spans, one expected (--all or --count N allows more)"));
     }
     if let Some(change) = changes.iter().find(|change| change.named && found(change) == 0) {
         let path = change.path.display();
@@ -627,11 +627,17 @@ impl Pair {
         }
         let several = sources.len() > 1;
         let pairs = sources.into_iter().zip(news).enumerate();
-        pairs
+        let mut pairs = pairs
             .map(|(index, (source, new))| {
                 Pair::new(index, several, source, new, args.flags.count, args.flags.regex)
             })
-            .collect()
+            .collect::<Result<Vec<Pair>>>()?;
+        for pair in &mut pairs {
+            if let Edit::Span(span) = &mut pair.edit {
+                span.all = args.flags.all;
+            }
+        }
+        Ok(pairs)
     }
 
     /// The pairs of a TOML file of `[[pair]]` tables; `count` and `regex` are the defaults of
@@ -720,6 +726,7 @@ impl Pair {
                     until_source: end,
                     through,
                     new: new.into_bytes(),
+                    all: false,
                 };
                 return Ok(Pair { edit: Edit::Span(span), count, label });
             }
@@ -899,7 +906,7 @@ fn expand(paths: &[String]) -> Result<Vec<Target>> {
     for path in paths {
         let (files, named) = match fs::metadata(path) {
             Ok(meta) if meta.is_file() => (vec![PathBuf::from(path)], true),
-            Ok(meta) if meta.is_dir() => (tracked(path, Path::new(path), None, None)?, false),
+            Ok(meta) if meta.is_dir() => (tracked(path, Path::new(path), &[])?, false),
             Ok(_) => return Err(usage(format!("{path}: not a file or a folder"))),
             Err(error) if error.kind() == ErrorKind::NotFound && is_glob(path) => {
                 // git runs in the folder before the first part with a wildcard, so the glob is
@@ -921,18 +928,21 @@ fn expand(paths: &[String]) -> Result<Vec<Target>> {
                 if !Path::new(&dir).is_dir() {
                     return Err(usage(format!("{path}: no files under git")));
                 }
-                // git's `:(glob)` takes no braces, so a glob with braces is matched as kit.toml
-                // globs are, `{,x}` included, against every file under git in the folder.
+                // git's `:(glob)` takes no braces, so a glob with braces becomes one pathspec
+                // per alternate, `{,x}` included, as kit.toml reads braces, all for one git call.
                 let glob = parts[fixed..].join("/");
-                let files = if glob.contains('{') {
-                    let matcher = crate::test::glob(&glob)
-                        .map_err(|error| usage(format!("{path}: {error}")))?
-                        .compile_matcher();
-                    tracked(path, Path::new(&dir), None, Some(&matcher))?
-                } else {
-                    tracked(path, Path::new(&dir), Some(&format!(":(glob){glob}")), None)?
-                };
-                (files, false)
+                if glob.contains(['{', '}']) {
+                    crate::test::glob(&glob).map_err(|error| usage(format!("{path}: {error}")))?;
+                }
+                let specs: Vec<String> = alternates(&glob)
+                    .into_iter()
+                    .filter(|glob| !glob.is_empty())
+                    .map(|glob| format!(":(glob){glob}"))
+                    .collect();
+                if specs.is_empty() {
+                    return Err(usage(format!("{path}: no files under git")));
+                }
+                (tracked(path, Path::new(&dir), &specs)?, false)
             }
             Err(error) => return Err(usage(format!("{path}: {error}"))),
         };
@@ -954,19 +964,80 @@ fn is_glob(path: &str) -> bool {
     path.contains(['*', '?', '[', '{'])
 }
 
-/// The regular files under git in `dir`, all of them or the ones `pathspec` names relative to
-/// `dir`, as paths from the current directory, and of those the ones `matcher` takes relative
-/// to `dir`. git runs in `dir`, so it uses the repository that holds it. Symlinks, submodules
-/// and files deleted from the worktree are left out.
-fn tracked(
-    path: &str,
-    dir: &Path,
-    pathspec: Option<&str>,
-    matcher: Option<&GlobMatcher>,
-) -> Result<Vec<PathBuf>> {
+/// The globs without braces that a glob with them stands for, in order and each once:
+/// `vite{,.studio}.config.ts` is `vite.config.ts` and `vite.studio.config.ts`. Braces nest; a
+/// backslash and a `[...]` class keep what they hold. The glob must parse as kit.toml's do.
+fn alternates(glob: &str) -> Vec<String> {
+    let chars: Vec<char> = glob.chars().collect();
+    let mut globs = Vec::new();
+    for glob in sequence(&chars, &mut 0, false) {
+        if !globs.contains(&glob) {
+            globs.push(glob);
+        }
+    }
+    globs
+}
+
+/// The expansions of `chars` from `at` to the end, or inside braces (`nested`) to the `,` or
+/// `}` that ends the alternate, which stays unread.
+fn sequence(chars: &[char], at: &mut usize, nested: bool) -> Vec<String> {
+    let mut heads = vec![String::new()];
+    let push = |heads: &mut Vec<String>, text: &[char]| {
+        for head in heads.iter_mut() {
+            head.extend(text);
+        }
+    };
+    while let Some(&c) = chars.get(*at) {
+        match c {
+            ',' | '}' if nested => break,
+            '\\' => {
+                let end = (*at + 2).min(chars.len());
+                push(&mut heads, &chars[*at..end]);
+                *at = end;
+            }
+            '[' => {
+                // A class runs to the first `]` after its first character, `!` or `^` aside.
+                let mut end = *at + 1;
+                if matches!(chars.get(end), Some('!' | '^')) {
+                    end += 1;
+                }
+                end += 1;
+                while end < chars.len() && chars[end] != ']' {
+                    end += 1;
+                }
+                let end = (end + 1).min(chars.len());
+                push(&mut heads, &chars[*at..end]);
+                *at = end;
+            }
+            '{' => {
+                *at += 1;
+                let mut options = sequence(chars, at, true);
+                while chars.get(*at) == Some(&',') {
+                    *at += 1;
+                    options.extend(sequence(chars, at, true));
+                }
+                *at += 1;
+                heads = heads
+                    .iter()
+                    .flat_map(|head| options.iter().map(move |option| format!("{head}{option}")))
+                    .collect();
+            }
+            c => {
+                push(&mut heads, &[c]);
+                *at += 1;
+            }
+        }
+    }
+    heads
+}
+
+/// The regular files under git in `dir`, all of them or the ones `pathspecs` name relative to
+/// `dir`, as paths from the current directory. git runs in `dir`, so it uses the repository
+/// that holds it. Symlinks, submodules and files deleted from the worktree are left out.
+fn tracked(path: &str, dir: &Path, pathspecs: &[String]) -> Result<Vec<PathBuf>> {
     let output = Command::new("git")
         .args(["ls-files", "-z", "--"])
-        .args(pathspec)
+        .args(pathspecs)
         .current_dir(dir)
         .stdin(Stdio::null())
         .output()
@@ -980,7 +1051,6 @@ fn tracked(
         .split(|&byte| byte == 0)
         .filter(|name| !name.is_empty())
         .map(|name| Path::new(OsStr::from_bytes(name)))
-        .filter(|name| matcher.is_none_or(|matcher| matcher.is_match(name)))
         .map(|name| if dir == Path::new(".") { name.to_path_buf() } else { dir.join(name) })
         .filter(|file| fs::symlink_metadata(file).is_ok_and(|meta| meta.is_file()))
         .collect();
@@ -1040,10 +1110,10 @@ fn check_groups(old: &Regex, new: &str) -> Result<()> {
     Ok(())
 }
 
-/// Accepts an --old-file, --new-file or --pairs file that exists, so clap names a missing one
-/// by its path before it checks anything else of the call.
+/// Accepts an --old-file, --new-file or --pairs file that exists, so clap reports a missing
+/// one, with its path in clap's own words, before kit's own checks of the call.
 fn existing(value: &str) -> Result<PathBuf, String> {
-    fs::metadata(value).map(|_| PathBuf::from(value)).map_err(|error| format!("{value}: {error}"))
+    fs::metadata(value).map(|_| PathBuf::from(value)).map_err(|error| error.to_string())
 }
 
 fn read_text(path: &Path) -> Result<String> {
@@ -1214,7 +1284,18 @@ mod tests {
     /// matches and no other.
     #[test]
     fn brace_glob_edits_matching_files() {
-        let dir = std::env::temp_dir().join(format!("kit-replace-brace-{}", std::process::id()));
+        /// Removes the fixture folder when the test ends, passed or failed.
+        struct Fixture(PathBuf);
+        impl Drop for Fixture {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+        let unique =
+            format!("kit-replace-brace-{}-{}", std::process::id(), nanos.unwrap().as_nanos());
+        let fixture = Fixture(std::env::temp_dir().join(unique));
+        let dir = fixture.0.clone();
         let front = dir.join("frontend");
         fs::create_dir_all(&front).unwrap();
         let names = ["vite.config.ts", "vite.studio.config.ts", "vite.other.config.ts"];
@@ -1233,6 +1314,5 @@ mod tests {
         assert!(failure.is_none() && written == Written::All);
         let text = |name: &str| fs::read_to_string(front.join(name)).unwrap();
         assert_eq!([text(names[0]), text(names[1]), text(names[2])], ["c\n", "c\n", "b\n"]);
-        fs::remove_dir_all(&dir).unwrap();
     }
 }
