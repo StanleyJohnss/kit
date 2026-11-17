@@ -176,6 +176,69 @@ pub struct Args {
     timeout: Option<u64>,
 }
 
+/// The words after `wait` of a call that gave what to wait for as plain words, which clap
+/// refuses, in the form kit takes: a bare number as `--pid N`, a URL as `--url URL`, anything
+/// else as the program of `--until -- PROGRAM...`, one word with spaces split as a shell would
+/// or run under `sh -c`.
+/// The flags given stay. None when `tail` holds no plain word.
+pub fn ready_form(command: &clap::Command, tail: &[String]) -> Option<Vec<String>> {
+    let plain = crate::plain_words(command, tail);
+    let end = tail.iter().position(|word| word == "--").unwrap_or(tail.len());
+    // After `--until`, the first plain word starts the program, up to a long flag of `kit wait`:
+    // `--until test -f x --timeout 5`.
+    let until = tail[..end].iter().position(|word| word == "--until");
+    let start = until.and_then(|until| plain.iter().copied().find(|&at| at > until));
+    let ours = |word: &String| {
+        let long = word.strip_prefix("--").map(|long| long.split('=').next().unwrap_or(long));
+        long.is_some_and(|long| command.get_arguments().any(|arg| arg.get_long() == Some(long)))
+    };
+    let stop = start.map(|start| (start..end).find(|&at| ours(&tail[at])).unwrap_or(end));
+    let in_program =
+        |at: usize| start.zip(stop).is_some_and(|(start, stop)| (start..stop).contains(&at));
+    let mut flags: Vec<String> = Vec::new();
+    let mut given: Vec<&String> = Vec::new();
+    for (at, word) in tail[..end].iter().enumerate() {
+        match plain.contains(&at) || in_program(at) {
+            true => given.push(word),
+            false if word == "--until" => {}
+            false => flags.push(word.clone()),
+        }
+    }
+    let program: Vec<&String> = tail.get(end + 1..).unwrap_or_default().iter().collect();
+    match (given.as_slice(), program.is_empty()) {
+        ([], _) => return None,
+        ([word], true) if !word.is_empty() && word.bytes().all(|b| b.is_ascii_digit()) => {
+            flags.extend(["--pid".to_owned(), (*word).clone()]);
+        }
+        ([word], true) if word.starts_with("http://") || word.starts_with("https://") => {
+            flags.extend(["--url".to_owned(), (*word).clone()]);
+        }
+        _ => {
+            flags.extend(["--until".to_owned(), "--".to_owned()]);
+            // One word is a command line in quotes: a simple command splits into its words, and
+            // a pipe, list or redirection runs under `sh -c`. More are the words.
+            let line = match given.as_slice() {
+                [word] if program.is_empty() => Some((word, crate::shell::split(word))),
+                _ => None,
+            };
+            match line {
+                Some((_, line)) if simple(&line) => flags.extend(line[0].words.iter().cloned()),
+                Some((word, _)) if word.contains(char::is_whitespace) => {
+                    flags.extend(["sh".to_owned(), "-c".to_owned(), (*word).clone()]);
+                }
+                _ => flags.extend(given.into_iter().cloned()),
+            }
+            flags.extend(program.into_iter().cloned());
+        }
+    }
+    Some(flags)
+}
+
+/// Whether a split command line is one simple command with words, no redirection or heredoc.
+fn simple(line: &[crate::shell::Simple]) -> bool {
+    matches!(line, [one] if one.targets.is_empty() && !one.heredoc && !one.words.is_empty())
+}
+
 /// What kit waits for; a `Url` whose `status` is None takes any 2xx status.
 pub enum Target {
     Url {

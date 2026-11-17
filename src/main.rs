@@ -338,6 +338,17 @@ fn rewrite(error: &clap::Error) -> Option<anyhow::Result<Vec<String>>> {
                 "kit test takes stages after --stage: kit test {tail}"
             ))));
         }
+        ("wait", ErrorKind::UnknownArgument) => {
+            let command = wait::ready_form(&subcommand(sheet)?, args.get(at + 1..)?)?;
+            let mut call = args[..=at].to_vec();
+            call.extend(command.iter().cloned());
+            Cli::try_parse_from(call).ok()?;
+            let words = args[1..=at].iter().chain(&command).map(|arg| shell::word(arg));
+            let words = words.collect::<Vec<_>>().join(" ");
+            return Some(Err(output::usage(format!(
+                "kit wait takes what it waits for as a flag: kit {words}"
+            ))));
+        }
         _ => return None,
     }
     Some(Ok(args))
