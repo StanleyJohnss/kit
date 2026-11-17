@@ -16,6 +16,12 @@ The target is a URL, `host:port/path` (kit adds `http://`) or a local HTML file,
 `file://`, or over loopback with `--css` (29 scratch scripts shot logos and mockups that way, with Google fonts through the
 proxy).
 
+Several targets in one call (`kit shot a.html b.html`, or `kit shot /a /b --serve`) are shot
+as `--pages` shoots its paths: in one browser, with the same flags for each, their files named
+as each target alone would name them, in one directory, one line per file. Two targets that
+would make one file exit 2 before anything is shot, and so do `--out` with a file name, `--css`
+and `--steps`, which take one target.
+
 `kit shot --pages --base URL` takes no target: it shoots every page of `pages` in `[page]` of
 `kit.toml`, the list `kit site check` reads, on the site at URL, page after page in one
 browser, with the same flags and settings for each. The pages are paths joined to URL as in

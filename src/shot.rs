@@ -35,9 +35,10 @@ pub struct HelpSteps {
 
 #[derive(clap::Args)]
 pub struct Args {
-    /// A URL or a local HTML file; with --serve a path such as /pricing [default: /].
+    /// A URL or a local HTML file; with --serve a path such as /pricing [default: /]. Several
+    /// targets are each shot into one directory, as --pages shoots its paths.
     #[arg(required_unless_present_any = ["pages", "serve", "help_steps"])]
-    target: Option<String>,
+    target: Vec<String>,
     #[command(flatten)]
     pub(crate) help: HelpSteps,
     /// Shoot every page of `[page] pages` in kit.toml (the server's own with --serve=NAME) on
@@ -616,20 +617,45 @@ fn plan(ctx: &Ctx, args: Args) -> Result<Plan> {
             "--compare compares page captures and goes without --sheet, --look and --slice",
         ));
     }
+    // Several targets are shot as --pages shoots its paths, each into its own files.
+    let several = args.target.len() > 1;
+    if several {
+        let alone = [
+            (args.steps.is_some(), "--steps takes one target: the steps open their own pages"),
+            (!args.css.is_empty(), "--css takes one local HTML target"),
+            (named.is_some(), "--out with several targets is a directory: each gets its files"),
+        ];
+        if let Some((_, message)) = alone.into_iter().find(|(given, _)| *given) {
+            return Err(usage(message));
+        }
+    }
     let compare = args.compare.as_deref();
     let compare = compare.map(|at| compare::prepare(ctx, at, args.out.as_deref())).transpose()?;
-    let path = if args.pages { "/" } else { args.target.as_deref().unwrap_or("/") };
+    let first = args.target.first().map(String::as_str);
+    let path = if args.pages { "/" } else { first.unwrap_or("/") };
     // With --serve the run is checked on a stand-in server first, so a mistake starts nothing.
     let url = match (&args.serve, &args.base) {
         (Some(name), _) => {
             dev::served_project(ctx, name)?;
+            for target in args.target.iter().skip(1) {
+                dev::stand_in(target)?;
+            }
             dev::stand_in(path)?
         }
         // A local file is not a site, and its sitemap would be fetched.
         (None, Some(base)) => site::site_url(base)
             .map_err(|_| usage(format!("--base {base}: not an http:// or https:// URL")))?
             .into(),
-        (None, None) => page::target_url(args.target.as_deref().unwrap_or_default())?,
+        (None, None) => page::target_url(first.unwrap_or_default())?,
+    };
+    // Several targets: their paths on the server with --serve, else their URLs.
+    let target_paths: Vec<(String, String)> =
+        args.target.iter().map(|target| (target.clone(), String::new())).collect();
+    let target_urls: Vec<(&str, String, &str)> = match (several, &args.serve) {
+        (true, None) => (args.target.iter())
+            .map(|target| Ok((target.as_str(), page::target_url(target)?, "")))
+            .collect::<Result<_>>()?,
+        _ => Vec::new(),
     };
     // With --css kit opens the target on its own server; the files are named after the target.
     let open = if args.css.is_empty() { url.clone() } else { styled_url(ctx, &url, &args.css)? };
@@ -667,6 +693,15 @@ fn plan(ctx: &Ctx, args: Args) -> Result<Plan> {
         // which each engine's come from.
         let (paths, pages) = if args.pages {
             let pages = page_files(ctx, url, wanted, from, out, &views, several_schemes, format)?;
+            (Vec::new(), pages)
+        } else if several {
+            let from = "the targets";
+            let pages = match &args.serve {
+                Some(_) => {
+                    page_files(ctx, url, &target_paths, from, out, &views, several_schemes, format)
+                }
+                None => named_files(ctx, &target_urls, from, out, &views, several_schemes, format),
+            }?;
             (Vec::new(), pages)
         } else if steps.as_ref().is_some_and(|steps| !steps.shoots) {
             (Vec::new(), Vec::new())
@@ -718,10 +753,11 @@ fn plan(ctx: &Ctx, args: Args) -> Result<Plan> {
     for &engine in &engines {
         page::check_cookies(&setup, engine, urls.iter().copied())?;
     }
-    // A session goes to the target's origin, the server's once it starts.
+    // A session goes to the targets' origins, the server's once it starts.
+    let targets = || target_urls.iter().map(|(_, url, _)| url.as_str());
     let mut auth = page::auth::read(&args.auth)?;
     if let Some(auth) = &mut auth {
-        auth.bind([url.as_str()], &engines)?;
+        auth.bind([url.as_str()].into_iter().chain(targets()), &engines)?;
     }
     // What the engines cannot do exits 2 here, before a browser or server starts.
     let mut asks = page::Asks { views: views.clone(), clip: args.clip, ..Default::default() };
@@ -773,7 +809,10 @@ fn plan(ctx: &Ctx, args: Args) -> Result<Plan> {
     pages.extend(others);
     if let Some(auth) = &mut auth {
         auth.bind(
-            [url.as_str()].into_iter().chain(other.as_ref().map(|o| o.url.as_str())),
+            [url.as_str()]
+                .into_iter()
+                .chain(other.as_ref().map(|o| o.url.as_str()))
+                .chain(targets()),
             &engines,
         )?;
         auth.opens(steps.iter().flat_map(|steps| steps.urls()));
@@ -944,12 +983,32 @@ fn page_files(
 ) -> Result<Vec<(String, Vec<PathBuf>)>> {
     let base = site::site_url(base)
         .map_err(|_| usage(format!("--base {base}: not an http:// or https:// URL")))?;
-    let mut pages = Vec::new();
-    let mut owners: HashMap<String, (&str, PathBuf)> = HashMap::new();
+    let mut urls = Vec::new();
     for (path, suffix) in paths {
         let url = page::on_site(&base, path)
             .ok_or_else(|| usage(format!("{from}: {path} is not a path")))?;
-        let url = url.to_string();
+        urls.push((path.as_str(), url.to_string(), suffix.as_str()));
+    }
+    named_files(ctx, &urls, from, out, views, several_schemes, format)
+}
+
+/// The URL and files of each target, given as it was typed, its URL and its suffix, named as
+/// the files of a target with that URL followed by the suffix, or exit 2 when two of them would
+/// make one file; `from` names where the targets come from in errors.
+#[allow(clippy::too_many_arguments)]
+fn named_files(
+    ctx: &Ctx,
+    targets: &[(&str, String, &str)],
+    from: &str,
+    out: Option<(&Path, bool)>,
+    views: &[View],
+    several_schemes: bool,
+    format: Format,
+) -> Result<Vec<(String, Vec<PathBuf>)>> {
+    let mut pages = Vec::new();
+    let mut owners: HashMap<String, (&str, PathBuf)> = HashMap::new();
+    for &(path, ref url, suffix) in targets {
+        let url = url.clone();
         let files = output_paths(ctx, out, &url, suffix, views, several_schemes, format)?;
         for file in &files {
             let key = file_key(&file.to_string_lossy());
