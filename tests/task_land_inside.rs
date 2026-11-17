@@ -53,4 +53,6 @@ fn land_from_inside_the_tasks_worktree() {
     let _ = std::fs::remove_dir_all(&dir);
     assert!(status.success(), "{stdout}{stderr}");
     assert!(gone && stdout.contains("deleted branch t1"), "{stdout}");
+    let last = stdout.lines().last().unwrap_or_default();
+    assert!(last.starts_with("removed the current directory") && last.contains("main checkout"));
 }

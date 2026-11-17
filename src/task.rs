@@ -200,11 +200,14 @@ pub fn run(ctx: &Ctx, command: Command) -> Result<()> {
                 true => task.started(has_config, origin)?,
                 false => task.checked_out(has_config, origin)?,
             };
-            let mut cwd = std::env::current_dir().context("reading the current directory")?;
+            let started_in = std::env::current_dir().context("reading the current directory")?;
+            let mut cwd = started_in.clone();
             // From inside the task's worktree, which goes, kit works from the main checkout, the
             // first worktree git lists from the common dir.
-            let inside = |path: &Path| resolved(&cwd).starts_with(resolved(path));
-            if inside(task.home()) || task.worktree()?.is_some_and(|own| inside(&own.path)) {
+            let inside = |path: &Path| resolved(&started_in).starts_with(resolved(path));
+            let moved =
+                inside(task.home()) || task.worktree()?.is_some_and(|own| inside(&own.path));
+            if moved {
                 std::env::set_current_dir(&task.root)
                     .with_context(|| format!("changing to {}", task.root.display()))?;
                 cwd = task.root.clone();
@@ -223,6 +226,13 @@ pub fn run(ctx: &Ctx, command: Command) -> Result<()> {
                         Some(reason) => println!("{} {}: {reason}", step.action, step.what),
                         None => println!("{} {}", step.action, step.what),
                     }
+                }
+                // The calling shell still stands in the folder kit removed.
+                if moved && fs::symlink_metadata(&started_in).is_err() {
+                    let (gone, root) = (started_in.display(), task.root.display());
+                    println!(
+                        "removed the current directory {gone}: work from the main checkout {root}"
+                    );
                 }
             }
             match steps.iter().filter(|step| step.action == "kept").count() {

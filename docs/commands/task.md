@@ -252,7 +252,8 @@ recently updated one in any state, and
 - runs from the main checkout, the first worktree git lists, when the current directory is
   inside the task's worktree (a harness may refuse `cd` there): it changes its own directory
   before anything else, so nothing depends on the folder it removes, though the calling shell
-  stays in it; NAME is still required there;
+  stays in it, and its last line is `removed the current directory DIR: work from the main
+  checkout ROOT` once that folder has gone; NAME is still required there;
 - refuses with exit 2 when the branch is origin's default branch or the one the main checkout
   is on, and with exit 1, deleting nothing, when the PR is not merged or when the task's
   worktree is locked (`git worktree lock`), which kit never unlocks or forces. The message
