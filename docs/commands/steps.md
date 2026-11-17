@@ -495,7 +495,9 @@ of a view follow its lines once each as `warning 1440px: page error: ...`. With 
 time and no `--json`, as `--steps` runs by default, each step's lines print as the step ends, so
 a later failure or an outer kill leaves those of the steps before it; a reload that makes kit
 run the view again voids them with `warning 1440px: the page reloaded, so the 2 lines above from
-it do not count`, one per reload, and a `save-auth` line that the view's end leaves unwritten
+it do not count`, one per reload with the lines that reload voided, an error that stops the
+run ends them with `warning 1440px: the run failed, so the 2 lines above from it do not count`,
+and a `save-auth` line that the view's end leaves unwritten
 prints again as its `save-auth wrote nothing` warning. The last line counts
 the checks, `4 OK, 1 FAIL`, and any FAIL makes kit exit with 1, after every view ran unless a failed step stopped the views after it. `--json`
 prints the captures and a `{result, view, step, action, text}` object per line, with `result`

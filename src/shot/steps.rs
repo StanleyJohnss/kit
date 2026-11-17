@@ -1460,7 +1460,7 @@ pub async fn run(
             // The view of an error that stops every view, and those after it, go unlisted.
             Err(error) => {
                 run.written().await;
-                run.forget(0);
+                run.forget_failed();
                 if !error.is::<page::Stopped>() {
                     stopping.set(stopping.get().min(index));
                     halted.notify_waiters();
@@ -1648,6 +1648,7 @@ async fn run_view(
         }
         run.view.set(view);
         run.forget(start);
+        run.warn_voided();
         run.forget_after();
         failures.borrow_mut().clear();
         notes.borrow_mut().clear();
@@ -1822,6 +1823,7 @@ async fn run_view(
     }
     let mut failures = failures.into_inner();
     failures.extend(result.err());
+    run.warn_voided();
     run.write_saved(start, &mut failures);
     run.stream();
     Ok(failures)
@@ -1836,7 +1838,8 @@ impl Run<'_> {
     }
 
     /// Drops the lines from `from` on and deletes the files of their captures, which show a
-    /// document that a reload replaced.
+    /// document that a reload replaced. The printed lines it drops wait for `warn_voided`, so
+    /// that the stage's drop and the next attempt's of one reload print one warning.
     fn forget(&self, from: usize) {
         let printed = self.printed.get();
         if from < printed {
@@ -1884,18 +1887,37 @@ impl Run<'_> {
         }
     }
 
-    /// Prints the view's lines since the last call, with `live`, after one warning for the
+    /// Prints, with `live`, one warning for the printed lines a reload voided since the last
+    /// call.
+    fn warn_voided(&self) {
+        let lines = self.voided.replace(0);
+        if self.plan.live && lines > 0 {
+            let name = &self.name;
+            println!(
+                "warning {name}: the page reloaded, so the {lines} lines above from it do not count"
+            );
+        }
+    }
+
+    /// Drops all the view's lines for an error that stops the run, and says, with `live`, that
+    /// those printed do not count.
+    fn forget_failed(&self) {
+        let lines = self.printed.get() + self.voided.replace(0);
+        self.forget(0);
+        self.voided.set(0);
+        if self.plan.live && lines > 0 {
+            let name = &self.name;
+            println!(
+                "warning {name}: the run failed, so the {lines} lines above from it do not count"
+            );
+        }
+    }
+
+    /// Prints the view's lines since the last call, with `live`, after the warning for the
     /// printed lines a reload voided since then.
     fn stream(&self) {
         if self.plan.live {
-            let lines = self.voided.replace(0);
-            if lines > 0 {
-                let name = &self.name;
-                println!(
-                    "warning {name}: the page reloaded, so the {lines} lines above from it do not \
-                     count"
-                );
-            }
+            self.warn_voided();
             let out = self.out.borrow();
             print_entries(&out[self.printed.get().min(out.len())..]);
             self.printed.set(out.len());
