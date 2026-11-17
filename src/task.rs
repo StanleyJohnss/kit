@@ -34,8 +34,9 @@ pub enum Command {
         #[arg(long, value_name = "PATTERN")]
         sparse: Vec<String>,
     },
-    /// After the task's PR merged, or without an origin once the base branch holds its commits,
-    /// delete its branches, its worktree and runtime/NAME/.
+    /// After the task's PR merged, with no PR once origin's default branch holds its tip, or
+    /// without an origin once the base branch holds its commits, delete its branches, its
+    /// worktree and runtime/NAME/; from inside the worktree it works from the main checkout.
     Land {
         name: String,
         /// Throw the task's work away unmerged: close its open PR, delete its branches, its
@@ -206,21 +207,44 @@ pub fn run(ctx: &Ctx, command: Command) -> Result<()> {
                 true => task.started(has_config, origin)?,
                 false => task.checked_out(has_config, origin)?,
             };
-            let cwd = std::env::current_dir().context("reading the current directory")?;
+            let started_in = std::env::current_dir().context("reading the current directory")?;
+            let mut cwd = started_in.clone();
+            // From inside the task's worktree, which goes, kit works from the main checkout, the
+            // first worktree git lists from the common dir.
+            let inside = |path: &Path| resolved(&started_in).starts_with(resolved(path));
+            let moved =
+                inside(task.home()) || task.worktree()?.is_some_and(|own| inside(&own.path));
+            if moved {
+                std::env::set_current_dir(&task.root)
+                    .with_context(|| format!("changing to {}", task.root.display()))?;
+                cwd = task.root.clone();
+            }
             // Gitea is reached only with an origin, and only once nothing refuses.
             let steps = if drop {
                 discard(&task, &cwd, &base, |branch| pr::close_open(&Repo::find(ctx)?, branch))?
             } else {
                 land(&task, &cwd, &base, |branch| pr::latest(&Repo::find(ctx)?, branch))?
             };
+            // The calling shell still stands in the folder kit removed.
+            let gone = moved && fs::symlink_metadata(&started_in).is_err();
             if ctx.json {
-                print_json(&steps)?;
+                let (cwd_removed, work_from) = match gone {
+                    true => (Some(started_in.as_path()), Some(task.root.as_path())),
+                    false => (None, None),
+                };
+                print_json(&Landed { steps: &steps, cwd_removed, work_from })?;
             } else {
                 for step in &steps {
                     match &step.reason {
                         Some(reason) => println!("{} {}: {reason}", step.action, step.what),
                         None => println!("{} {}", step.action, step.what),
                     }
+                }
+                if gone {
+                    let (gone, root) = (started_in.display(), task.root.display());
+                    println!(
+                        "removed the current directory {gone}: work from the main checkout {root}"
+                    );
                 }
             }
             match steps.iter().filter(|step| step.action == "kept").count() {
@@ -1145,8 +1169,9 @@ struct Worktree {
     path: PathBuf,
     head: Option<String>,
     branch: Option<String>,
-    /// `git worktree lock` locked it, so `git worktree remove` without `--force` refuses it.
-    locked: bool,
+    /// The reason `git worktree lock` gave, empty when it gave none, when it locked the worktree,
+    /// which `git worktree remove` without `--force` then refuses.
+    lock: Option<String>,
 }
 
 impl Worktree {
@@ -1166,17 +1191,17 @@ fn worktrees(dir: &Path) -> Result<Vec<Worktree>> {
     for line in list.lines() {
         if let Some(path) = line.strip_prefix("worktree ") {
             let path = PathBuf::from(path);
-            found.push(Worktree { path, head: None, branch: None, locked: false });
+            found.push(Worktree { path, head: None, branch: None, lock: None });
         } else if let (Some(head), Some(last)) = (line.strip_prefix("HEAD "), found.last_mut()) {
             last.head = Some(head.to_owned());
         } else if let (Some(branch), Some(last)) =
             (line.strip_prefix("branch refs/heads/"), found.last_mut())
         {
             last.branch = Some(branch.to_owned());
-        } else if let (true, Some(last)) =
-            (line == "locked" || line.starts_with("locked "), found.last_mut())
+        } else if let (Some(reason), Some(last)) = (line.strip_prefix("locked"), found.last_mut())
+            && (reason.is_empty() || reason.starts_with(' '))
         {
-            last.locked = true;
+            last.lock = Some(reason.trim_start().to_owned());
         }
     }
     Ok(found)
@@ -1193,6 +1218,17 @@ struct Step {
     /// The container of a scratch db that stays, when docker listed it.
     #[serde(skip_serializing_if = "Option::is_none")]
     id: Option<String>,
+}
+
+/// What `kit task land --json` prints: its steps and, when it removed the current directory it
+/// started in, that directory and the main checkout to work from.
+#[derive(Serialize)]
+struct Landed<'a> {
+    steps: &'a [Step],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cwd_removed: Option<&'a Path>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    work_from: Option<&'a Path>,
 }
 
 /// Whether `a` and `b` are one directory, which their spellings do not show where the file
@@ -1235,6 +1271,7 @@ fn remove_worktree(
             (pr.head_sha.clone(), format!("#{}", pr.number))
         }
         Evidence::Local(base) => (format!("refs/heads/{base}"), base.clone()),
+        Evidence::InBase(base) => (format!("refs/remotes/origin/{base}"), format!("origin/{base}")),
     };
     let head = worktree.head.as_deref().ok_or("git lists no HEAD for it")?;
     if git(root, &["merge-base", "--is-ancestor", head, &merged]).is_err() {
@@ -1245,9 +1282,9 @@ fn remove_worktree(
 
 /// Stops the dev servers that run in `worktree`, of the project in its folder `dir`, then
 /// removes it, by force with `force`: a `stopped` step for each server. Without `force`, a
-/// locked worktree or one with changes or untracked files, which `git worktree remove` refuses,
-/// stays with its servers running. A server that may still run, or whose pidfile kit cannot
-/// read, gets a `kept` step and keeps the worktree, and the error says so. No server starts
+/// worktree with changes or untracked files, which `git worktree remove` refuses, stays with its
+/// servers running. A server that may still run, or whose pidfile kit cannot read, gets a
+/// `kept` step and keeps the worktree, and the error says so. No server starts
 /// there until the worktree has gone. Once the servers stopped, the detached runs there stop, and
 /// one that does not gets a `kept` step and keeps the worktree too; then the scratch dbs go
 /// (`kit db scratch`), a step each; one land cannot remove gets a `stays` step and does not keep
@@ -1260,9 +1297,6 @@ fn remove_stopped(
     steps: &mut Vec<Step>,
 ) -> Result<(), String> {
     let path = &worktree.path;
-    if !force && worktree.locked {
-        return Err("it is locked: git worktree unlock it first".into());
-    }
     if !force && fs::symlink_metadata(path).is_ok() {
         let status = git(path, &["status", "--porcelain", "--untracked-files=all"]);
         if !status.map_err(|error| error.to_string())?.is_empty() {
@@ -1319,6 +1353,57 @@ fn remove_stopped(
     removed
 }
 
+/// The agent's name, the pid and, when it names one that parses, the start time in Claude Code's
+/// lock reason `claude agent NAME (pid N start S)`; None for any other reason.
+fn claude_lock(reason: &str) -> Option<(&str, i32, Option<u64>)> {
+    let rest = reason.strip_prefix("claude agent ")?.strip_suffix(')')?;
+    let (name, inner) = rest.rsplit_once(" (pid ")?;
+    let (pid, start) = match inner.split_once(" start ") {
+        Some((pid, start)) => (pid, start.parse().ok()),
+        None => (inner, None),
+    };
+    Some((name, pid.parse().ok()?, start))
+}
+
+/// Exit 1 when the task's worktree `own` is locked, saying why it stays; kit never unlocks or
+/// forces it. Claude Code locks the worktree an agent works in with `claude agent NAME (pid N
+/// start S)`, where N is the session's Claude Code process, shared by all its agents, which
+/// keeps a worktree with commits locked for the session's life, and, on Linux, S its start in
+/// clock ticks since boot, as in `/proc/PID/stat`, so a pid reused by another process is not
+/// taken for the session. A start kit cannot read (hidepid, another user) counts as the
+/// session's, and so does any on macOS, whose unit for S is unverified.
+fn refuse_locked(own: Option<&Worktree>) -> Result<()> {
+    let Some(Worktree { path, lock: Some(reason), .. }) = own else { return Ok(()) };
+    let path = path.display();
+    let Some((name, pid, start)) = claude_lock(reason) else {
+        let reason = match reason.is_empty() {
+            true => "no reason given".to_owned(),
+            false => format!("reason: {reason}"),
+        };
+        bail!("{path} is locked ({reason}): nothing deleted; kit leaves locked worktrees alone");
+    };
+    let recycled = |start: u64| {
+        cfg!(target_os = "linux") && process::start_time(pid).is_some_and(|now| now != start)
+    };
+    if !process::alive(pid) || start.is_some_and(recycled) {
+        bail!(
+            "{path} is locked, but the Claude Code session that locked it (pid {pid}) has ended: \
+             nothing deleted; git worktree unlock {path}, then land again"
+        );
+    }
+    if process::lineage().contains(&pid) {
+        bail!(
+            "{path} is locked by this Claude Code session for agent {name} (pid {pid}): nothing \
+             deleted; kit cannot tell whether that agent still works there: if it has finished, \
+             run git worktree unlock {path} and land again"
+        );
+    }
+    bail!(
+        "{path} is locked by a running Claude Code session for agent {name} (pid {pid}): nothing \
+         deleted; land it from that session, or once it ends"
+    )
+}
+
 /// `path` without `.` and with each `..` dropping the part before it, by spelling alone.
 fn lexical(path: &Path) -> PathBuf {
     let mut clean = PathBuf::new();
@@ -1353,11 +1438,17 @@ fn resolved(path: &Path) -> PathBuf {
     }
 }
 
-/// The task's own worktree and the paths of the other worktrees with its branch checked out,
-/// after the checks `land` and `--drop` make before anything else: exit 2 when `cwd` is inside
-/// the task's worktree, or when the branch is the main checkout's or the `base` branch, origin's
-/// default branch or the local one (a drop without an origin may know none).
-fn guard(task: &Task, cwd: &Path, base: &Base) -> Result<(Option<Worktree>, Vec<PathBuf>)> {
+/// What `guard` found: the task's own worktree and the paths of the other worktrees with its
+/// branch checked out.
+struct Guarded {
+    own: Option<Worktree>,
+    others: Vec<PathBuf>,
+}
+
+/// The check `land` and `--drop` make before anything else: exit 2 when the branch is the main
+/// checkout's or `default`, the `base` branch, origin's default branch or the local one (a drop
+/// without an origin may know none). Their other usage checks follow, then `refuse_locked`.
+fn guard(task: &Task, base: &Base, default: Option<&str>) -> Result<Guarded> {
     let (root, branch) = (&task.root, task.branch.as_str());
     let home = task.home();
     // Only the linked worktree at the task's path is removed, even on a detached HEAD; another
@@ -1370,26 +1461,17 @@ fn guard(task: &Task, cwd: &Path, base: &Base) -> Result<(Option<Worktree>, Vec<
         .filter(|worktree| worktree.branch.as_deref() == Some(branch))
         .map(|worktree| worktree.path)
         .collect();
-    if let Some(Worktree { path, .. }) = &own
-        && resolved(cwd).starts_with(resolved(path))
-    {
-        return Err(usage(format!(
-            "the current directory is inside {}: run kit task land from {}",
-            path.display(),
-            root.display()
-        )));
-    }
     // Landing the base branch or the main checkout's would delete it. Other long-lived branches
     // are not detected.
     let checked_out = worktrees(root)?.into_iter().next().and_then(|main| main.branch);
-    let (default, what) = match base {
-        Base::Origin => (Some(default_branch(root)?), "origin's default branch"),
-        Base::Local(base) => (base.clone(), "the base branch"),
+    let what = match base {
+        Base::Origin => "origin's default branch",
+        Base::Local(_) => "the base branch",
     };
-    if checked_out.as_deref() == Some(branch) || default.as_deref() == Some(branch) {
+    if checked_out.as_deref() == Some(branch) || default == Some(branch) {
         return Err(usage(format!("{branch} is {what} or the main checkout's branch, not a task")));
     }
-    Ok((own, others))
+    Ok(Guarded { own, others })
 }
 
 /// The SHA of `branch` on origin, by `git ls-remote`; none when origin has no such branch.
@@ -1425,10 +1507,12 @@ fn kept_elsewhere(steps: &mut Vec<Step>, branch: &str, others: &[PathBuf]) {
 }
 
 /// What shows that the task merged: its PR, or without an origin the local base branch, which
-/// holds the task's own commits.
+/// holds the task's own commits, or for a task with no PR origin's default branch as fetched,
+/// which holds its tip, so it has no commits of its own there.
 enum Evidence {
     Pr(Landing),
     Local(String),
+    InBase(String),
 }
 
 /// Exit 1 unless the task `branch` merged into the local branch `base`: its `tip`, the branch's
@@ -1449,8 +1533,9 @@ fn merged_locally(root: &Path, branch: &str, tip: &str, base: &str) -> Result<()
 
 /// Deletes what the merged task left: the remote branch, the worktree, the local branch and
 /// `runtime/NAME/`, each only when nothing in it is lost. With an origin `lookup` finds the
-/// branch's PR, which must have merged; without one the task must have merged into the local
-/// `base` (`merged_locally`).
+/// branch's PR, which must have merged; a branch with no PR lands only when its tip, else its
+/// worktree's HEAD, is in origin's default branch as fetched, and otherwise gets one `kept`
+/// step. Without an origin the task must have merged into the local `base` (`merged_locally`).
 fn land(
     task: &Task,
     cwd: &Path,
@@ -1459,51 +1544,86 @@ fn land(
 ) -> Result<Vec<Step>> {
     let (root, branch) = (&task.root, task.branch.as_str());
     let home = task.home();
-    let (own, others) = guard(task, cwd, base)?;
+    // origin's default branch, or without an origin the local base.
+    let base_branch = match base {
+        Base::Origin => default_branch(root)?,
+        Base::Local(local) => Base::local(local)?,
+    };
+    let Guarded { own, others } = guard(task, base, Some(&base_branch))?;
+    refuse_locked(own.as_ref())?;
     let reference = format!("refs/heads/{branch}");
+    // The branch's tip, or without a local branch its worktree's HEAD.
+    let tip = git(root, &["rev-parse", "--verify", "-q", &reference]).ok();
+    let tip = tip.or_else(|| own.as_ref().and_then(|own| own.head.clone()));
     let evidence = match base {
-        Base::Origin => {
-            let pr = lookup(branch)?.ok_or_else(|| anyhow!("{branch} has no PR"))?;
-            if !pr.merged {
-                bail!("#{} from {branch} is {}, not merged: nothing deleted", pr.number, pr.state);
+        Base::Origin => match lookup(branch)? {
+            Some(pr) => {
+                if !pr.merged {
+                    let (number, state) = (pr.number, &pr.state);
+                    bail!("#{number} from {branch} is {state}, not merged: nothing deleted");
+                }
+                git(root, &["fetch", "-q", "--prune", "origin"])?;
+                Evidence::Pr(pr)
             }
-            git(root, &["fetch", "-q", "--prune", "origin"])?;
-            Evidence::Pr(pr)
-        }
-        Base::Local(local) => {
-            let local = Base::local(local)?;
-            let tip = git(root, &["rev-parse", "--verify", "-q", &reference]).ok();
-            match tip.or_else(|| own.as_ref().and_then(|own| own.head.clone())) {
-                Some(tip) => merged_locally(root, branch, &tip, &local)?,
+            // A checkout made only to deploy or check a commit has no PR and nothing to lose.
+            None => {
+                let tip = tip.ok_or_else(|| anyhow!("{branch} has no PR"))?;
+                let remote = fetch(root, &base_branch)?;
+                if git(root, &["merge-base", "--is-ancestor", &tip, &remote]).is_err() {
+                    let reason = format!("no PR, and {tip} is not in origin/{base_branch}");
+                    let reason = Some(format!("{reason}: nothing deleted"));
+                    return Ok(vec![step("kept", format!("branch {branch}"), reason)]);
+                }
+                Evidence::InBase(base_branch)
+            }
+        },
+        Base::Local(_) => {
+            match tip {
+                Some(tip) => merged_locally(root, branch, &tip, &base_branch)?,
                 // Nothing to lose; runtime/NAME/ and the candidate may still be left.
                 None if fs::symlink_metadata(root.join("runtime").join(&task.name)).is_ok() => {}
                 None => bail!("{branch} has no branch or worktree to land"),
             }
-            Evidence::Local(local)
+            Evidence::Local(base_branch)
         }
     };
     let (base_ref, base_name) = match &evidence {
         Evidence::Pr(pr) => (format!("refs/remotes/origin/{}", pr.base), base.shown(&pr.base)),
         Evidence::Local(local) => (format!("refs/heads/{local}"), local.clone()),
+        Evidence::InBase(default) => {
+            (format!("refs/remotes/origin/{default}"), base.shown(default))
+        }
     };
     let in_base =
         |commit: &str| git(root, &["merge-base", "--is-ancestor", commit, &base_ref]).is_ok();
     let mut steps = Vec::new();
 
     let remote = format!("origin/{branch}");
+    // The head a PR merged, or a commit in the base: deleting the remote branch there loses
+    // nothing.
+    let merged_head = match &evidence {
+        Evidence::Pr(pr) => Some(pr.head_sha.as_str()),
+        _ => None,
+    };
     steps.push(match &evidence {
         Evidence::Local(_) => step("skipped", remote, Some("no origin".into())),
-        Evidence::Pr(pr) => match remote_sha(root, branch)? {
+        Evidence::Pr(_) | Evidence::InBase(_) => match remote_sha(root, branch)? {
             None => step("skipped", remote, Some("not on origin".into())),
-            // The head the PR merged, or a commit in the base: deleting it loses nothing.
-            Some(sha) if sha == pr.head_sha || in_base(&sha) => {
+            Some(sha) if merged_head == Some(sha.as_str()) || in_base(&sha) => {
                 delete_remote(root, branch, &sha, remote)
             }
-            Some(sha) => step("kept", remote, Some(format!("at {sha}, past the merged head"))),
+            Some(sha) => {
+                let reason = match merged_head {
+                    Some(_) => format!("at {sha}, past the merged head"),
+                    None => format!("at {sha}, not in {base_name}"),
+                };
+                step("kept", remote, Some(reason))
+            }
         },
     });
 
     // A worktree that stays may hold a later task with the same name, which owns runtime/NAME/.
+    let mut kept_in = None;
     let worktree_stays = match own {
         None => {
             steps.push(step("skipped", home.display().to_string(), Some("none".into())));
@@ -1511,6 +1631,9 @@ fn land(
         }
         Some(worktree) => {
             let what = worktree.path.display().to_string();
+            if worktree.branch.as_deref() == Some(branch) {
+                kept_in = Some(what.clone());
+            }
             let removed = remove_worktree(root, &worktree, &task.dir, &evidence, &mut steps);
             let (removed, stays) = match removed {
                 Ok(()) => {
@@ -1531,6 +1654,8 @@ fn land(
         step("skipped", local, Some("none".into()))
     } else if let Some(path) = others.first() {
         step("kept", local, Some(format!("checked out in {}", path.display())))
+    } else if let (true, Some(path)) = (worktree_stays, &kept_in) {
+        step("kept", local, Some(format!("checked out in {path}, which stays")))
     } else if !in_base(&reference) {
         step("kept", local, Some(format!("not in {base_name}")))
     } else {
@@ -1556,7 +1681,11 @@ fn discard(
     close: impl FnOnce(&str) -> Result<Option<Done>>,
 ) -> Result<Vec<Step>> {
     let (root, branch) = (&task.root, task.branch.as_str());
-    let (own, others) = guard(task, cwd, base)?;
+    let default = match base {
+        Base::Origin => Some(default_branch(root)?),
+        Base::Local(local) => local.clone(),
+    };
+    let Guarded { own, others } = guard(task, base, default.as_deref())?;
     let started = git(root, &["config", "--get", &format!("branch.{branch}.kitStart")]).is_ok();
     if matches!(base, Base::Local(None)) && !started {
         return Err(usage(format!(
@@ -1573,6 +1702,7 @@ fn discard(
             path.display()
         )));
     }
+    refuse_locked(own.as_ref())?;
     // Everything that refuses or keeps is decided before the PR closes or a branch goes. A
     // worktree whose folder was deleted by hand holds nothing to lose.
     let present = own.as_ref().filter(|own| fs::symlink_metadata(&own.path).is_ok());
@@ -2400,6 +2530,26 @@ pub(crate) mod tests {
         assert!(fixture.worktree.exists() && fixture.task.root.join("runtime/t1/log").exists());
     }
 
+    #[test]
+    fn task_without_a_pr_lands_only_without_commits_of_its_own() {
+        // t2 is a checkout of origin's main, as for a deploy; t1 has a commit main lacks.
+        let fixture = fixture("no-pr", false);
+        let root = &fixture.task.root;
+        let home = root.join(".claude/worktrees/t2");
+        run(root, &["worktree", "add", "-q", "-b", "t2", home.to_str().unwrap(), "origin/main"]);
+        fs::create_dir_all(root.join("runtime/t2")).unwrap();
+        let task = Task::new(root, Path::new(""), &TaskConfig::default(), "t2").unwrap();
+        let steps = land(&task, &fixture.dir, &Base::Origin, |_| Ok(None)).unwrap();
+        assert_eq!(Fixture::actions(&steps), ["skipped", "deleted", "deleted", "deleted"]);
+        assert!(!home.exists() && run(root, &["branch", "--list", "t2"]).is_empty());
+        assert!(!root.join("runtime/t2").exists());
+        let steps = land(&fixture.task, &fixture.dir, &Base::Origin, |_| Ok(None)).unwrap();
+        assert_eq!(Fixture::actions(&steps), ["kept"]);
+        let (local, remote) = fixture.branches();
+        assert!(!local.is_empty() && remote.contains("refs/heads/t1"));
+        assert!(fixture.worktree.exists() && root.join("runtime/t1/log").exists());
+    }
+
     /// The fixture's repository without its origin, and its local base, main.
     fn without_origin(fixture: &Fixture) -> Base {
         let root = &fixture.task.root;
@@ -2810,12 +2960,28 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn cwd_inside_the_worktree_refuses() {
-        let fixture = fixture("inside", true);
-        let inside = fixture.worktree.join(".");
-        let result = land(&fixture.task, &inside, &Base::Origin, |_| panic!("looked up the PR"));
-        assert!(result.is_err());
-        assert!(fixture.worktree.exists() && fixture.branches().1.contains("refs/heads/t1"));
+    fn locked_worktree_refuses_before_anything_changes() {
+        // A Claude Code lock whose pid runs, but whose start is not that process's.
+        let fixture = fixture("locked", false);
+        let reason = format!("claude agent t1 (pid {} start 1)", std::process::id());
+        let path = fixture.worktree.to_str().unwrap();
+        run(&fixture.task.root, &["worktree", "lock", "--reason", &reason, path]);
+        let result = discard(&fixture.task, &fixture.dir, &Base::Origin, |_| panic!("closed"));
+        let error = result.err().expect("a refusal").to_string();
+        assert!(error.contains("nothing deleted"), "{error}");
+        if cfg!(target_os = "linux") {
+            assert!(error.contains("has ended"), "{error}");
+        }
+        // The calling session's own lock, which never ends while it lands.
+        let own = format!("claude agent t1 (pid {})", std::process::id());
+        run(&fixture.task.root, &["worktree", "unlock", path]);
+        run(&fixture.task.root, &["worktree", "lock", "--reason", &own, path]);
+        let result = land(&fixture.task, &fixture.dir, &Base::Origin, |_| panic!("looked up"));
+        let error = result.err().expect("a refusal").to_string();
+        assert!(error.contains("this Claude Code session for agent t1"), "{error}");
+        let (local, remote) = fixture.branches();
+        assert!(!local.is_empty() && remote.contains("refs/heads/t1"));
+        assert!(fixture.worktree.exists() && fixture.task.root.join("runtime/t1/log").exists());
     }
 
     /// The task `t1` one commit behind origin's main, which wrote `file`; the clone's config

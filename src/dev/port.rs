@@ -242,8 +242,11 @@ fn listens_again<'a>(
 ) -> Result<()> {
     let until = Instant::now() + AGAIN;
     loop {
-        let again = relist()?.into_iter().find(|listener| listener.port == port);
-        if let Some(listener) = again {
+        let listeners: Vec<Listener> =
+            relist()?.into_iter().filter(|listener| listener.port == port).collect();
+        // Where several share the port, one with a pid tells more than one of another uid.
+        let again = listeners.iter().find(|listener| listener.pid.is_some());
+        if let Some(listener) = again.or(listeners.first()) {
             let Some(pid) = listener.pid else {
                 bail!("port {port} listens again: {OTHER_UID}");
             };

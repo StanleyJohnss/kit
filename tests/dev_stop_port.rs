@@ -3,7 +3,7 @@
 //! shell, with exit 144.
 
 use std::io::{Read, Write};
-use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
+use std::net::{Ipv4Addr, SocketAddr, TcpStream};
 use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
@@ -23,11 +23,13 @@ struct Run {
     down: bool,
 }
 
-/// Kills the shell's process group, the server in it too, and removes the test's folder when
-/// the test ends, also when it fails before the stop or the stop fails. `group` is set only
-/// while the shell is not reaped, so its pid, the group's id, cannot belong to another process.
+/// Kills the shell's process group, the server in it too, ends the port's lease and removes the
+/// test's folder when the test ends, also when it fails before the stop or the stop fails.
+/// `group` is set only while the shell is not reaped, so its pid, the group's id, cannot belong
+/// to another process.
 struct Cleanup {
     group: Option<i32>,
+    port: Option<u16>,
     dir: PathBuf,
 }
 
@@ -37,15 +39,36 @@ impl Drop for Cleanup {
             // SAFETY: killpg has no memory effects; a group that is gone gives ESRCH.
             unsafe { libc::killpg(group, libc::SIGKILL) };
         }
+        if let Some(port) = self.port {
+            let release = Command::new(env!("CARGO_BIN_EXE_kit"))
+                .args(["port", "--release", &port.to_string()])
+                .stdout(Stdio::null())
+                .status();
+            drop(release);
+        }
         let _ = std::fs::remove_dir_all(&self.dir);
     }
 }
 
+/// A port leased from the machine's port lock with `kit port`, as a test harness takes one: below
+/// the ephemeral range where the system has one, so no bind to port 0 elsewhere takes it, and
+/// skipped by every other kit that takes a port while the lease lasts.
+fn leased_port() -> u16 {
+    let output = Command::new(env!("CARGO_BIN_EXE_kit"))
+        .args(["port", "--hold", "120"])
+        .stderr(Stdio::inherit())
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "kit port failed");
+    String::from_utf8(output.stdout).unwrap().trim().parse().unwrap()
+}
+
 fn in_shell(name: &str, serve: &str, script: &str) -> Run {
     let dir = std::env::temp_dir().join(format!("kit-{name}-{}", std::process::id()));
-    let mut cleanup = Cleanup { group: None, dir: dir.clone() };
+    let mut cleanup = Cleanup { group: None, port: None, dir: dir.clone() };
     std::fs::create_dir_all(dir.join("site")).unwrap();
-    let port = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap().local_addr().unwrap().port();
+    let port = leased_port();
+    cleanup.port = Some(port);
     // The shell is the leader of a group of its own, and the server joins it.
     let script = format!("{serve}\nread go\n{script}");
     let mut shell = Command::new("sh")
