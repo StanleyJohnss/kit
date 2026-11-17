@@ -356,6 +356,7 @@ enum Timed {
 }
 
 pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
+    crate::shot::seconds(args.timeout)?;
     let mut widths =
         if args.width.is_empty() { vec![360, 390, 768, 1024, 1440] } else { args.width.clone() };
     // A width given twice is measured once, in its first place.

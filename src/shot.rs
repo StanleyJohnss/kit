@@ -305,6 +305,8 @@ pub(crate) struct Plan {
     steps: Option<steps::Steps>,
     /// With `--keep-going`, the views after one whose step failed still run.
     keep_going: bool,
+    /// With `--steps` one view at a time and no `--json`, each step's lines print as it ends.
+    live: bool,
     /// The server of `--serve`, stopped when the plan is dropped if kit started it.
     server: Option<dev::Served>,
     /// With `--compare`, the folders and the server and worktree of REF, whose pages follow the
@@ -342,6 +344,7 @@ impl Plan {
             jobs,
             steps: None,
             keep_going: true,
+            live: false,
             server: None,
             compare: None,
             other: None,
@@ -381,6 +384,10 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
     if let Some(steps) = &plan.steps {
         let (entries, failure) = steps::run_engines(&plan, steps, &tabs, None)?;
         drop(tabs);
+        if plan.live {
+            steps::print_count(&entries);
+            return steps::outcome(&entries, failure);
+        }
         return steps::print(ctx.json, &entries, failure);
     }
     // Each capture is followed by its strips. The files written before a failure are on disk, so
@@ -543,6 +550,7 @@ async fn shoot(
 }
 
 fn plan(ctx: &Ctx, args: Args) -> Result<Plan> {
+    seconds(args.timeout)?;
     let config = ctx.project.as_ref().map(|project| &project.config.shot);
     let empty = ShotConfig::default();
     let shot = config.unwrap_or(&empty);
@@ -792,6 +800,7 @@ fn plan(ctx: &Ctx, args: Args) -> Result<Plan> {
         Some(steps) => steps.jobs(args.jobs, args.keep_going),
         None => (views::jobs(args.jobs, &load.setup), args.keep_going),
     };
+    let live = steps.is_some() && jobs == 1 && !ctx.json;
     Ok(Plan {
         browsers,
         load,
@@ -817,10 +826,39 @@ fn plan(ctx: &Ctx, args: Args) -> Result<Plan> {
         jobs,
         steps,
         keep_going,
+        live,
         server,
         compare,
         other,
     })
+}
+
+/// The least `--timeout` taken for milliseconds, as a step's `timeout = MS` counts them: 1000
+/// seconds is past any page's wait.
+const MILLIS: u64 = 1000;
+
+/// Refuses a `--timeout` of `MILLIS` or more with the call to type, its value in seconds, so
+/// `--timeout 20000` meant as 20 s does not wait five hours.
+pub(crate) fn seconds(timeout: u64) -> Result<()> {
+    if timeout < MILLIS {
+        return Ok(());
+    }
+    let seconds = timeout.div_ceil(1000).to_string();
+    let mut args: Vec<String> =
+        std::env::args_os().skip(1).map(|arg| arg.to_string_lossy().into_owned()).collect();
+    // The value at the flag's place, however it was written (`020000`, `+20000`).
+    let mut at = 0;
+    while at < args.len() && args[at] != "--" {
+        if args[at] == "--timeout" && at + 1 < args.len() {
+            args[at + 1] = seconds.clone();
+            at += 1;
+        } else if args[at].starts_with("--timeout=") {
+            args[at] = format!("--timeout={seconds}");
+        }
+        at += 1;
+    }
+    let call: Vec<String> = args.iter().map(|arg| crate::shell::word(arg)).collect();
+    Err(usage(format!("--timeout is in seconds: kit {}", call.join(" "))))
 }
 
 /// `--css`: the URL of a local HTML target on kit's server in this process, which serves the

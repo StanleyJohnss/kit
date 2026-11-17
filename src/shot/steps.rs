@@ -55,7 +55,7 @@ struct File {
 
 /// One step as written: one action, with `text` for `fill`, `option` for `select` and `on` for
 /// `press` and `dispatch`.
-#[derive(Deserialize)]
+#[derive(Deserialize, Default, PartialEq)]
 #[serde(deny_unknown_fields, rename_all = "kebab-case")]
 struct Fields {
     open: Option<String>,
@@ -119,7 +119,7 @@ struct Fields {
     timeout: Option<u64>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, PartialEq)]
 #[serde(untagged, expecting = "milliseconds or a CSS selector")]
 enum Wait {
     Millis(u64),
@@ -127,7 +127,7 @@ enum Wait {
 }
 
 /// The frame a step runs in: a frame element's selector, or one per level for nested frames.
-#[derive(Deserialize)]
+#[derive(Deserialize, PartialEq)]
 #[serde(untagged, expecting = "a CSS selector or a list of them")]
 enum Frame {
     One(String),
@@ -510,7 +510,17 @@ pub fn read(source: &Source, target: &str, slice: bool, mobile: bool) -> Result<
     let mut selectors = Vec::new();
     let (mut clipboard, mut serial) = (false, false);
     let dir = path.parent().unwrap_or(Path::new("."));
-    for (index, mut fields) in file.steps.into_iter().enumerate() {
+    // The `[[steps]]` with no keys at the end, left from an edit, are ignored; one between
+    // steps is a step kit cannot guess.
+    let mut listed = file.steps;
+    let empty = Fields::default();
+    while listed.last() == Some(&empty) {
+        listed.pop();
+    }
+    if let Some(index) = listed.iter().position(|fields| *fields == empty) {
+        return Err(output::usage_steps(format!("{file_name}: step {} is empty", index + 1)));
+    }
+    for (index, mut fields) in listed.into_iter().enumerate() {
         let number = index + 1;
         let fail =
             |message: String| output::usage_steps(format!("{file_name}: step {number}: {message}"));
@@ -1201,7 +1211,12 @@ fn checks(entries: &[Entry], result: &str) -> usize {
 
 /// Prints the run's lines in its order, then the count of checks.
 pub fn print_lines(entries: &[Entry]) {
-    let (ok, failed) = (checks(entries, "ok"), checks(entries, "fail"));
+    print_entries(entries);
+    print_count(entries);
+}
+
+/// Prints the lines in their order.
+fn print_entries(entries: &[Entry]) {
     // The views left unrun share one line, which the JSON gives a line each.
     // A line of another text, as another engine's, starts a line of its own.
     let mut skipped: Vec<(&str, &str)> = Vec::new();
@@ -1231,6 +1246,11 @@ pub fn print_lines(entries: &[Entry]) {
         }
     }
     flush(&mut skipped);
+}
+
+/// Prints the count of checks, if the run had any.
+pub fn print_count(entries: &[Entry]) {
+    let (ok, failed) = (checks(entries, "ok"), checks(entries, "fail"));
     if ok + failed > 0 {
         println!("{ok} OK, {failed} FAIL");
     }
@@ -1289,6 +1309,10 @@ struct Run<'a> {
     /// The id of the script of the last `clock` step in the tab, which the next one replaces,
     /// and its moment.
     clock: RefCell<Option<(String, page::clock::Clock)>>,
+    /// How many of `out`'s lines `stream` printed.
+    printed: Cell<usize>,
+    /// How many printed lines a reload voided since `stream` last ran.
+    voided: Cell<usize>,
 }
 
 /// How many navigations in a row kit follows during one step or wait before it gives up.
@@ -1422,6 +1446,8 @@ pub async fn run(
             swapped: Cell::new(false),
             navigated: RefCell::new(None),
             clock: RefCell::new(None),
+            printed: Cell::new(0),
+            voided: Cell::new(0),
         };
         // The views that start at once each check the selectors before their first step, so a
         // bad one stops all of them before a capture is written; a view after them starts once
@@ -1434,7 +1460,7 @@ pub async fn run(
             // The view of an error that stops every view, and those after it, go unlisted.
             Err(error) => {
                 run.written().await;
-                run.forget(0);
+                run.forget_failed();
                 if !error.is::<page::Stopped>() {
                     stopping.set(stopping.get().min(index));
                     halted.notify_waiters();
@@ -1479,6 +1505,8 @@ pub async fn run(
         errors.extend(joined(failures));
         return (out, Err(errors));
     }
+    // The views printed their lines as they ran; the run's own lines follow.
+    let viewed = out.len();
     let stopped = ran < plan.views.len();
     if stopped {
         let text = format!(
@@ -1511,6 +1539,9 @@ pub async fn run(
                 },
             }));
         }
+    }
+    if plan.live {
+        print_entries(&out[viewed..]);
     }
     (out, Ok(joined(failures)))
 }
@@ -1617,6 +1648,7 @@ async fn run_view(
         }
         run.view.set(view);
         run.forget(start);
+        run.warn_voided();
         run.forget_after();
         failures.borrow_mut().clear();
         notes.borrow_mut().clear();
@@ -1791,7 +1823,9 @@ async fn run_view(
     }
     let mut failures = failures.into_inner();
     failures.extend(result.err());
+    run.warn_voided();
     run.write_saved(start, &mut failures);
+    run.stream();
     Ok(failures)
 }
 
@@ -1804,8 +1838,14 @@ impl Run<'_> {
     }
 
     /// Drops the lines from `from` on and deletes the files of their captures, which show a
-    /// document that a reload replaced.
+    /// document that a reload replaced. The printed lines it drops wait for `warn_voided`, so
+    /// that the stage's drop and the next attempt's of one reload print one warning.
     fn forget(&self, from: usize) {
+        let printed = self.printed.get();
+        if from < printed {
+            self.voided.set(self.voided.get() + printed - from);
+            self.printed.set(from);
+        }
         for entry in self.out.borrow_mut().drain(from..) {
             if let Entry::File(file) = entry {
                 remove(&file.path);
@@ -1839,7 +1879,49 @@ impl Run<'_> {
         if let Some(why) = unwritten.filter(|_| saved.is_empty()) {
             self.line("warning", None, format!("save-auth wrote nothing: {why}"));
         }
-        finish_saves(saved, unwritten, &mut self.out.borrow_mut(), failures);
+        let rewritten = finish_saves(saved, unwritten, &mut self.out.borrow_mut(), failures);
+        // A line already printed as saved prints again as the warning it became.
+        let out = self.out.borrow();
+        for at in rewritten.into_iter().filter(|&at| at < self.printed.get()) {
+            print_entries(std::slice::from_ref(&out[at]));
+        }
+    }
+
+    /// Prints, with `live`, one warning for the printed lines a reload voided since the last
+    /// call.
+    fn warn_voided(&self) {
+        let lines = self.voided.replace(0);
+        if self.plan.live && lines > 0 {
+            let name = &self.name;
+            println!(
+                "warning {name}: the page reloaded, so the {lines} lines above from it do not count"
+            );
+        }
+    }
+
+    /// Drops all the view's lines for an error that stops the run, and says, with `live`, that
+    /// those printed do not count.
+    fn forget_failed(&self) {
+        let lines = self.printed.get() + self.voided.replace(0);
+        self.forget(0);
+        self.voided.set(0);
+        if self.plan.live && lines > 0 {
+            let name = &self.name;
+            println!(
+                "warning {name}: the run failed, so the {lines} lines above from it do not count"
+            );
+        }
+    }
+
+    /// Prints the view's lines since the last call, with `live`, after the warning for the
+    /// printed lines a reload voided since then.
+    fn stream(&self) {
+        if self.plan.live {
+            self.warn_voided();
+            let out = self.out.borrow();
+            print_entries(&out[self.printed.get().min(out.len())..]);
+            self.printed.set(out.len());
+        }
     }
 
     /// Adds a line of the view, for a step or of the whole view.
@@ -1881,7 +1963,9 @@ impl Run<'_> {
             }
             // A wait-response step looks at the responses from the step before it on.
             let since = started.replace(Instant::now());
-            let followed = match self.step(page, watch, step, since).await? {
+            let stepped = self.step(page, watch, step, since).await;
+            self.stream();
+            let followed = match stepped? {
                 Ok(followed) => followed,
                 Err(error) => return Ok(Err(anyhow!(self.noted(format!("{error:#}"))))),
             };
@@ -2594,13 +2678,14 @@ fn view_failed(out: &[Entry], failures: &[anyhow::Error]) -> bool {
 
 /// Writes each pending session, unless `unwritten` says why it must not, in which case the
 /// file stays as it was. A session not written, for that reason or a failed write, is a
-/// failure of the view, and its line says so.
+/// failure of the view, and its line says so. Returns the places of the lines it rewrote.
 fn finish_saves(
     saved: Vec<Pending>,
     unwritten: Option<&str>,
     out: &mut [Entry],
     failures: &mut Vec<anyhow::Error>,
-) {
+) -> Vec<usize> {
+    let mut rewritten = Vec::new();
     for Pending { at, label, path, saved } in saved {
         let Some(Entry::Line(line)) = out.get_mut(at) else { continue };
         let why = match unwritten {
@@ -2614,7 +2699,9 @@ fn finish_saves(
         line.result = "warning";
         line.text = format!("{label} wrote nothing: {why}");
         failures.push(anyhow!("{label} wrote nothing: {why}"));
+        rewritten.push(at);
     }
+    rewritten
 }
 
 /// Gathers, for `--auth`, the cookies of the run's session hosts (the pages `steps` opens and
@@ -3227,5 +3314,19 @@ mod tests {
         };
         let error = steps.view_deadline(timeout).unwrap_err();
         assert!(output::is_usage(&error));
+    }
+
+    #[test]
+    fn a_last_empty_step_is_ignored_and_one_between_steps_is_refused() {
+        let read_text = |text: &str| {
+            let (path, flag, saves) = (PathBuf::from("a.toml"), String::new(), Default::default());
+            let source = Source { path, flag, text: text.into(), saves };
+            read(&source, "http://localhost/", false, false)
+        };
+        let steps = read_text("[[steps]]\nwait = 10\n[[steps]]\n[[steps]]\n").unwrap();
+        assert_eq!(steps.stages.iter().map(|stage| stage.steps.len()).sum::<usize>(), 1);
+        let error = read_text("[[steps]]\n[[steps]]\nwait = 10\n").err().unwrap();
+        assert!(output::is_usage(&error));
+        assert!(format!("{error:#}").contains("a.toml: step 1 is empty"), "{error:#}");
     }
 }
