@@ -309,7 +309,7 @@ pub enum Pidfile {
 /// `exchange`. A timeout or a signal kills ssh alone, never a ControlMaster it forked. The
 /// caller sweeps once (`sweep`) and bounds each call. Returns ssh's exit code and its stdout
 /// and stderr together, the last MiB, or Err with how a signal killed ssh; None when `limit`
-/// passed first.
+/// passed first. After a refusal on the retry too, the output ends with `REFUSED_TWICE`.
 pub fn sh(
     ssh: &Path,
     host: &str,
@@ -318,11 +318,17 @@ pub fn sh(
     pidfile: Pidfile,
     limit: Duration,
 ) -> Result<Option<Result<(i32, String), String>>> {
-    let input = bytes_input(command)?;
+    let input = Input::Sh(command);
     let read = pidfile == Pidfile::Write;
     let answer = exchange(ssh, host, options, "sh -s", input, true, read, limit, Stop::Leader)?;
     Ok(answer.map(|answer| match answer.status.code() {
-        Some(code) => Ok((code, String::from_utf8_lossy(&answer.stdout).into_owned())),
+        Some(code) => {
+            let mut output = String::from_utf8_lossy(&answer.stdout).into_owned();
+            if answer.twice {
+                output = format!("{}\n{REFUSED_TWICE}\n", output.trim_end());
+            }
+            Ok((code, output))
+        }
         None => Err(format!("ssh {}", signalled(answer.status))),
     }))
 }
@@ -333,6 +339,52 @@ pub(crate) fn ssh_args(options: &[String], host: &str, command: &str) -> Vec<Str
     let words = ["-o", "BatchMode=yes"].map(str::to_owned).into_iter().chain(options.to_vec());
     let end = ["-T", "--", host, command].map(str::to_owned);
     words.chain(end).collect()
+}
+
+/// The pause before kit's one retry of an ssh that failed before the remote command started.
+pub(crate) const RETRY_PAUSE: Duration = Duration::from_millis(1500);
+
+/// What an error adds when the host refused the connection again on kit's retry.
+pub(crate) const REFUSED_TWICE: &str = "the host refused or dropped the connection twice, \
+     before the command started; such a refusal often passes within a minute: run the same kit \
+     command again then, as plain ssh meets the same refusal";
+
+/// Whether ssh's exit `code` and `output`, its stderr (or its stdout and stderr together when
+/// nothing else wrote there), show a connection that failed before the login, so the remote
+/// command never started: ssh exited 255, and every line is one of ssh's own lines of a refused,
+/// unroutable, reset or closed connection or of a banner exchange that timed out, with at least
+/// one from before the key exchange. `Connection closed by` and `Connection reset by` alone
+/// also end a session that ran, so they count only beside such a line.
+pub(crate) fn refused(code: i32, output: &[u8]) -> bool {
+    let text = String::from_utf8_lossy(output);
+    let mut early = false;
+    for line in text.lines().map(str::trim).filter(|line| !line.is_empty()) {
+        let connect = line.starts_with("ssh: connect to host ")
+            && (line.ends_with(": Connection refused") || line.ends_with(": No route to host"));
+        let exchange = line.starts_with("kex_exchange_identification: ")
+            || line.starts_with("ssh_exchange_identification: ")
+            || line.contains("Connection timed out during banner exchange")
+            || (line.starts_with("banner exchange: ") && line.ends_with("timed out"));
+        let ended = (line.starts_with("Connection closed by ")
+            || line.starts_with("Connection reset by "))
+            && line.contains(" port ");
+        if !(connect || exchange || ended) {
+            return false;
+        }
+        early |= connect || exchange;
+    }
+    code == 255 && early
+}
+
+/// Waits `RETRY_PAUSE` for a retry when `deadline` leaves room for it and a second try; false,
+/// at once, when it does not or a signal came.
+pub(crate) fn pause_for_retry(deadline: Instant) -> bool {
+    let room = RETRY_PAUSE + Duration::from_secs(1);
+    if process::interrupted() != 0 || deadline.saturating_duration_since(Instant::now()) < room {
+        return false;
+    }
+    thread::sleep(RETRY_PAUSE);
+    process::interrupted() == 0
 }
 
 /// `command` as the stdin of `sh -s` (see `grouped`), from an unlinked file, which ssh reads at
@@ -1039,30 +1091,52 @@ fn execute(ctx: &Ctx, job: Job, out: Option<&Path>) -> Result<()> {
     }
     let start = Instant::now();
     let deadline = deadline(timeout)?;
-    let errors = file.try_clone()?;
-    let mut command = Process::new(ssh);
-    command
-        .args(ssh_args(&[], &job.host, &job.interpreter))
-        .stdin(Stdio::piped())
-        .stdout(file)
-        .stderr(errors);
-    // ssh started: what it writes stays, also when its pidfile cannot be written.
-    let (mut child, key) = spawn_ssh(&mut command, !job.write, &path, || unstarted.keep())?;
-    let pid = child.id() as libc::pid_t;
-    let mut stdin = child.stdin.take().context("ssh without stdin")?;
-    // A script larger than the pipe would block until the host reads it.
-    let input = job.input;
-    let writer = thread::spawn(move || {
-        let _ = stdin.write_all(&input);
-    });
-    // On a timeout or signal finish kills ssh's whole group at once, a ProxyCommand with it,
-    // before it reaps ssh, whose pid names the group until then. An ssh that exits by itself
-    // leaves its group alone: a ControlMaster it started still uses the ProxyCommand.
-    let finished = process::finish(&mut child, start, deadline, Stop::Kill);
-    let forgotten = key.map_or(Ok(()), |key| process::forget(&key, pid));
-    let (status, seconds) = settle(&path, signals, finished)?;
-    forgotten?;
-    let _ = writer.join();
+    let mut unstarted = Some(unstarted);
+    let mut retried = false;
+    let (status, seconds) = loop {
+        let mut command = Process::new(&ssh);
+        command
+            .args(ssh_args(&[], &job.host, &job.interpreter))
+            .stdin(Stdio::piped())
+            .stdout(file.try_clone()?)
+            .stderr(file.try_clone()?);
+        // ssh started: what it writes stays, also when its pidfile cannot be written.
+        let (mut child, key) = spawn_ssh(&mut command, !job.write, &path, || {
+            if let Some(unstarted) = unstarted.take() {
+                unstarted.keep();
+            }
+        })?;
+        let pid = child.id() as libc::pid_t;
+        let mut stdin = child.stdin.take().context("ssh without stdin")?;
+        // A script larger than the pipe would block until the host reads it.
+        let input = job.input.clone();
+        let writer = thread::spawn(move || {
+            let _ = stdin.write_all(&input);
+        });
+        // On a timeout or signal finish kills ssh's whole group at once, a ProxyCommand with
+        // it, before it reaps ssh, whose pid names the group until then. An ssh that exits by
+        // itself leaves its group alone: a ControlMaster it started still uses the
+        // ProxyCommand.
+        let finished = process::finish(&mut child, start, deadline, Stop::Kill);
+        let forgotten = key.map_or(Ok(()), |key| process::forget(&key, pid));
+        let _ = writer.join();
+        let exited =
+            matches!(&finished, Ok((End::Exited, status, _)) if status.code() == Some(255));
+        // A connection that failed before the command started: the log holds only ssh's lines,
+        // and a retry, also of a write, starts the command once at most. The log starts anew.
+        if exited && !retried && refused_log(&path) && pause_for_retry(deadline) {
+            forgotten?;
+            retried = true;
+            file.set_len(0)?;
+            std::io::Seek::rewind(&mut &file)?;
+            continue;
+        }
+        let settled = settle(&path, signals, finished)?;
+        forgotten?;
+        break settled;
+    };
+    let twice =
+        retried && status.and_then(|status| status.code()) == Some(255) && refused_log(&path);
     let capped = read_capped(&path, job.lines, None, true)?;
     let (lines, shown) = (capped.lines, capped.shown());
     let outcome = Outcome {
@@ -1106,6 +1180,7 @@ fn execute(ctx: &Ctx, job: Job, out: Option<&Path>) -> Result<()> {
             outcome.host,
             job.timeout
         ),
+        (_, Some(255)) if twice => bail!("{}: ssh exited with 255: {REFUSED_TWICE}", outcome.host),
         (_, Some(255)) => {
             bail!(
                 "{}: ssh exited with 255: no connection or login, or the {what}'s 255",
@@ -1118,6 +1193,14 @@ fn execute(ctx: &Ctx, job: Job, out: Option<&Path>) -> Result<()> {
         }
         (Some(status), None) => bail!("{}: ssh {}", outcome.host, signalled(status)),
     }
+}
+
+/// Whether the log of `execute` holds only the lines of an ssh whose connection failed before
+/// the command started (see `refused`).
+fn refused_log(path: &Path) -> bool {
+    let mut text = Vec::new();
+    let read = File::open(path).and_then(|file| file.take(1 << 16).read_to_end(&mut text));
+    read.is_ok() && text.len() < 1 << 16 && refused(255, &text)
 }
 
 /// Starts `command`, an ssh, in a process group of its own, and runs `spawned` once it has
@@ -1163,6 +1246,41 @@ pub(crate) struct Answer {
     /// Empty when stderr went with stdout; the first MiB.
     pub(crate) stderr: Vec<u8>,
     seconds: f64,
+    /// The host refused the connection before the command started, also on kit's retry.
+    pub(crate) twice: bool,
+}
+
+impl Answer {
+    /// The connection failed before the remote command started (see `refused`).
+    fn refused(&self) -> bool {
+        match self.stderr.is_empty() {
+            true => refused(self.code, &self.stdout),
+            false => self.stdout.is_empty() && refused(self.code, &self.stderr),
+        }
+    }
+}
+
+/// The stdin of the ssh of `call` and `sh`, given anew to a retry.
+pub(crate) enum Input<'a> {
+    Null,
+    /// The commands of `sh -s` (see `bytes_input`).
+    Sh(&'a [u8]),
+    /// A file, read from its start.
+    File(&'a File),
+}
+
+impl Input<'_> {
+    fn stdio(&self) -> Result<Stdio> {
+        Ok(match self {
+            Input::Null => Stdio::null(),
+            Input::Sh(command) => bytes_input(command)?,
+            Input::File(file) => {
+                let mut file = file.try_clone()?;
+                std::io::Seek::rewind(&mut file)?;
+                Stdio::from(file)
+            }
+        })
+    }
 }
 
 /// Runs `command` on `host` over ssh with `input` on its stdin, and returns what it printed.
@@ -1176,7 +1294,7 @@ pub(crate) fn call(
     host: &str,
     at: &str,
     command: &str,
-    input: Stdio,
+    input: Input,
     merge: bool,
     read: bool,
     timeout: u64,
@@ -1197,9 +1315,42 @@ pub(crate) fn call(
 
 /// `call` with `options` before the host, its time `limit` and how a timeout or a signal stops
 /// ssh, without the sweep: a `read` gets a pidfile; None when the limit passed. An ssh killed
-/// by a signal kit did not send has a `status` without a code, and `code` -1.
+/// by a signal kit did not send has a `status` without a code, and `code` -1. A connection
+/// that failed before the command started (`refused`) is tried once more after `RETRY_PAUSE`
+/// when the limit leaves room; `twice` says the retry failed the same way.
 #[allow(clippy::too_many_arguments, reason = "the options of one ssh call")]
 fn exchange(
+    ssh: &Path,
+    host: &str,
+    options: &[String],
+    command: &str,
+    input: Input,
+    merge: bool,
+    read: bool,
+    limit: Duration,
+    stop: Stop,
+) -> Result<Option<Answer>> {
+    let end = deadline(limit)?;
+    let once = |limit| {
+        let stdin = input.stdio()?;
+        exchange_once(ssh, host, options, command, stdin, merge, read, limit, stop)
+    };
+    let answer = once(limit)?;
+    match answer {
+        Some(answer) if answer.refused() && pause_for_retry(end) => {
+            let mut again = once(end.saturating_duration_since(Instant::now()))?;
+            if let Some(again) = &mut again {
+                again.twice = again.refused();
+            }
+            Ok(again)
+        }
+        answer => Ok(answer),
+    }
+}
+
+/// One try of `exchange`.
+#[allow(clippy::too_many_arguments, reason = "the options of one ssh call")]
+fn exchange_once(
     ssh: &Path,
     host: &str,
     options: &[String],
@@ -1262,7 +1413,7 @@ fn exchange(
         reader.take(1 << 20).read_to_end(&mut stderr)?;
     }
     let code = status.code().unwrap_or(-1);
-    Ok(Some(Answer { code, status, stdout, stderr, seconds }))
+    Ok(Some(Answer { code, status, stdout, stderr, seconds, twice: false }))
 }
 
 /// The remote command that reads the script from stdin: `python3 -` for a python or python3
@@ -1305,4 +1456,21 @@ fn interpreter(path: &Path, script: &[u8]) -> Result<String> {
         )));
     }
     Ok([program].into_iter().chain(options).chain([last]).collect::<Vec<_>>().join(" "))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::refused;
+
+    /// kit retries only a connection that failed before the remote command started, also for a
+    /// write: never after the command printed, nor on a drop that may end a running session.
+    #[test]
+    fn retries_only_a_connection_that_never_started() {
+        let kex = b"kex_exchange_identification: read: Connection reset by peer\nConnection reset by 10.0.0.1 port 22\n";
+        assert!(refused(255, kex));
+        assert!(refused(255, b"ssh: connect to host box port 22: Connection refused\n"));
+        assert!(!refused(1, kex));
+        assert!(!refused(255, b"Connection reset by 10.0.0.1 port 22\n"));
+        assert!(!refused(255, b"started\nssh: connect to host box port 22: No route to host\n"));
+    }
 }

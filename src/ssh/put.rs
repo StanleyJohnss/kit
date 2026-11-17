@@ -7,13 +7,12 @@ use std::fs::{self, File};
 use std::io::{Read, Seek, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use serde::Serialize;
 
-use super::{SUDO, host_name, remote_path, sudo_refused};
+use super::{Input, REFUSED_TWICE, SUDO, host_name, remote_path, sudo_refused};
 use crate::Ctx;
 use crate::output::{deadline, missing, print_json, size, usage};
 use crate::shell::quote;
@@ -259,38 +258,47 @@ pub(super) struct Failed {
 pub(super) struct Unreached {
     at: String,
     pub(super) lines: Vec<String>,
+    /// The host refused the connection before the command started, also on kit's retry.
+    twice: bool,
 }
 
 impl std::fmt::Display for Unreached {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-        write!(f, "{}: ssh exited with 255: no connection or login", self.at)
+        match self.twice {
+            true => write!(f, "{}: ssh exited with 255: {REFUSED_TWICE}", self.at),
+            false => write!(f, "{}: ssh exited with 255: no connection or login", self.at),
+        }
     }
 }
 
 impl std::error::Error for Unreached {}
 
 /// The error for an ssh that exited 255, after printing ssh's own lines (the first 20) on
-/// stderr as `ssh run` shows them; they stay in the error for `--json`.
-pub(super) fn unreached(at: String, errors: &[&str]) -> anyhow::Error {
+/// stderr as `ssh run` shows them; they stay in the error for `--json`. `twice`: the host refused
+/// the connection on kit's retry too.
+pub(super) fn unreached(at: String, errors: &[&str], twice: bool) -> anyhow::Error {
     let lines: Vec<String> = errors.iter().take(20).map(|line| line.to_string()).collect();
     for line in &lines {
         let _ = writeln!(std::io::stderr(), "{line}");
     }
-    Unreached { at, lines }.into()
+    Unreached { at, lines, twice }.into()
 }
 
 /// The error for an ssh whose host script exited `code`, other than 0, with `errors` the lines
-/// it printed: ssh's own after a 255, sudo's refusal, else the last line and what `hint` adds.
+/// it printed: ssh's own after a 255 (`twice`: refused on kit's retry too), sudo's refusal, else
+/// the last line and what `hint` adds.
+#[allow(clippy::too_many_arguments, reason = "the parts of one error")]
 pub(super) fn failure(
     host: &str,
     sudo: bool,
     at: &str,
     code: i32,
     errors: &[&str],
+    twice: bool,
     hint: impl Fn(&str) -> &'static str,
 ) -> anyhow::Error {
     match code {
-        255 => unreached(at.to_string(), errors),
+        255 => unreached(at.to_string(), errors, twice),
         code if sudo && sudo_refused(code, errors.last().copied()) => {
             anyhow::anyhow!("{host}: sudo needs a password (sudo -n)")
         }
@@ -331,7 +339,7 @@ impl Target<'_> {
         // ssh hands the command to the login shell on the host, which splits it into words.
         let command =
             format!("{sudo}sh -c {} kit {word} {hash} {mode} {local_mode:o}", quote(SCRIPT));
-        let (code, output, seconds) = self.call(&at, &command, file)?;
+        let (code, output, seconds, twice) = self.call(&at, &command, &file)?;
         let lines: Vec<&str> = output.lines().filter(|line| !line.trim().is_empty()).collect();
         let errors: Vec<&str> = lines
             .iter()
@@ -341,7 +349,7 @@ impl Target<'_> {
         if code != 0 {
             // After a 255, ssh's own errors, such as a refused key, say why: `run` adds them to
             // the failed file's `errors` in `--json`.
-            return Err(failure(self.host, self.sudo, &at, code, &errors, |error| {
+            return Err(failure(self.host, self.sudo, &at, code, &errors, twice, |error| {
                 if error.ends_with(" is a directory") && !self.into {
                     "; end REMOTE with / to put the file in it"
                 } else {
@@ -379,21 +387,23 @@ impl Target<'_> {
     }
 
     /// Runs `command` on the host over ssh with `input` on its stdin, and returns ssh's exit
-    /// code, its stdout and stderr together, and the seconds it took.
-    fn call(&self, at: &str, command: &str, input: File) -> Result<(i32, String, f64)> {
+    /// code, its stdout and stderr together, the seconds it took, and whether the host refused
+    /// the connection on kit's retry too.
+    fn call(&self, at: &str, command: &str, input: &File) -> Result<(i32, String, f64, bool)> {
         let note = "; the file is replaced only if the host got it whole";
         let answer = super::call(
             self.ssh,
             self.host,
             at,
             command,
-            Stdio::from(input),
+            Input::File(input),
             true,
             false,
             self.timeout,
             note,
         )?;
-        Ok((answer.code, String::from_utf8_lossy(&answer.stdout).into_owned(), answer.seconds))
+        let output = String::from_utf8_lossy(&answer.stdout).into_owned();
+        Ok((answer.code, output, answer.seconds, answer.twice))
     }
 }
 
@@ -420,7 +430,7 @@ pub(super) fn hex(digest: ring::digest::Digest) -> String {
 
 #[cfg(test)]
 mod tests {
-    use std::process::Command as Process;
+    use std::process::{Command as Process, Stdio};
 
     use super::*;
 

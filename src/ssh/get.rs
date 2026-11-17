@@ -538,7 +538,8 @@ fn settle(
 /// for the files `again` names. A receiver thread takes the stream and lands the files; this
 /// thread waits for it until `deadline` and for signals, and stops ssh's whole group on a
 /// timeout, a signal or an error of the receiver. What it lands, fails and plans goes into
-/// `tally`, also when it fails.
+/// `tally`, also when it fails. A connection that failed before the script started is tried
+/// once more after a short pause, when `deadline` leaves room.
 fn round(
     ctx: &Ctx,
     args: &GetArgs,
@@ -546,6 +547,37 @@ fn round(
     tally: &mut Tally,
     again: Option<Vec<Item>>,
     deadline: Instant,
+) -> Result<()> {
+    match round_once(ctx, args, ssh, tally, again.clone(), deadline, false) {
+        Err(error) if error.is::<Retry>() => {
+            round_once(ctx, args, ssh, tally, again, deadline, true)
+        }
+        result => result,
+    }
+}
+
+/// What `round_once` returns, after the pause, for a connection that failed before the script
+/// started: try again.
+#[derive(Debug)]
+struct Retry;
+
+impl std::fmt::Display for Retry {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        write!(f, "ssh failed before the script started")
+    }
+}
+
+impl std::error::Error for Retry {}
+
+/// One try of `round`; `retried` when it is the retry.
+fn round_once(
+    ctx: &Ctx,
+    args: &GetArgs,
+    ssh: &Path,
+    tally: &mut Tally,
+    again: Option<Vec<Item>>,
+    deadline: Instant,
+    retried: bool,
 ) -> Result<()> {
     let at = format!("{}:{}", args.alias, args.remote.join(" "));
     let sudo = if args.sudo { SUDO } else { "" };
@@ -574,6 +606,11 @@ fn round(
         .stderr(errors);
     let (mut child, key) = spawn_ssh(&mut ssh, true, &path, || {})?;
     let pid = child.id() as libc::pid_t;
+    let counts = |tally: &Tally| {
+        let Tally { entries, failures, planned, settled, refetch, .. } = tally;
+        [entries.len(), failures.len(), planned.len(), settled.len(), refetch.len()]
+    };
+    let before = counts(tally);
     let stdout = child.stdout.take().context("ssh without stdout")?;
     let stdin = child.stdin.take().context("ssh without stdin")?;
     let (waited, rx, result, finished, forgotten) = std::thread::scope(|scope| {
@@ -632,7 +669,13 @@ fn round(
     // ssh exited 255 on its own (kit stops it with a signal): the connection broke, and what
     // the receiver made of the stream's end matters less than ssh's own lines.
     if status.code() == Some(255) && !receiver_error {
-        return Err(failure(&args.alias, args.sudo, &at, 255, &lines, |_| ""));
+        // Nothing came from the host: the call left the tally as it was.
+        let early = super::refused(255, stderr.as_bytes()) && counts(tally) == before;
+        if early && !retried && super::pause_for_retry(deadline) {
+            return Err(Retry.into());
+        }
+        let twice = early && retried;
+        return Err(failure(&args.alias, args.sudo, &at, 255, &lines, twice, |_| ""));
     }
     if waited == Waited::TimedOut || (matches!(end, End::TimedOut) && !receiver_error) {
         bail!(
@@ -652,7 +695,7 @@ fn round(
     match status.code() {
         Some(0) => {}
         Some(code) => {
-            return Err(failure(&args.alias, args.sudo, &at, code, &lines, |error| {
+            return Err(failure(&args.alias, args.sudo, &at, code, &lines, false, |error| {
                 if !args.sudo && error.ends_with("Permission denied") {
                     "; use --sudo to read it as root"
                 } else {

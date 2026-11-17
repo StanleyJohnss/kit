@@ -37,6 +37,18 @@ pub struct Host {
     ssh: PathBuf,
 }
 
+/// An upload whose ssh failed before the host's script started (`ssh::refused`).
+#[derive(Debug)]
+struct Refused(String);
+
+impl std::fmt::Display for Refused {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Refused {}
+
 /// Checks `--on ALIAS` before anything starts: a git checkout, a host ssh takes and ssh on
 /// PATH.
 pub fn host(alias: &str, git: bool) -> Result<Host> {
@@ -249,8 +261,35 @@ impl Host {
     /// Streams a pack of the commit `head`, which kit read as HEAD, and the commits since its
     /// merge bases with `bases` into a new git repository on the host and checks `head` out
     /// there, on its branch, within `timeout`; `project` is the project's folder below the
-    /// repository root.
+    /// repository root. A connection that failed before the host's script started is tried once
+    /// more after a short pause, when `timeout` leaves room.
     pub fn upload(
+        &self,
+        repo: &Path,
+        project: &Path,
+        head: &Head,
+        bases: &[Base],
+        timeout: Duration,
+    ) -> Result<Upload<'_>> {
+        let deadline = Instant::now() + timeout;
+        match self.upload_once(repo, project, head, bases, timeout) {
+            Err(error) if error.is::<Refused>() && ssh::pause_for_retry(deadline) => {
+                let left = deadline.saturating_duration_since(Instant::now());
+                self.upload_once(repo, project, head, bases, left).map_err(|error| {
+                    match error.is::<Refused>() {
+                        true => {
+                            anyhow::anyhow!("uploading to {}: {}", self.alias, ssh::REFUSED_TWICE)
+                        }
+                        false => error,
+                    }
+                })
+            }
+            result => result,
+        }
+    }
+
+    /// One try of `upload`.
+    fn upload_once(
         &self,
         repo: &Path,
         project: &Path,
@@ -329,7 +368,15 @@ impl Host {
             End::Exited if listed.code().is_some_and(|code| code != 0) => {
                 bail!("git rev-list --objects {}: {listed}", upload.head)
             }
-            End::Exited => bail!("uploading to {alias}: ssh {status}: {}", text(err).trim()),
+            End::Exited => {
+                let err = text(err);
+                let message = format!("uploading to {alias}: ssh {status}: {}", err.trim());
+                // ssh failed before the script started.
+                if printed.is_empty() && ssh::refused(status.code().unwrap_or(-1), err.as_bytes()) {
+                    return Err(Refused(message).into());
+                }
+                bail!(message)
+            }
             End::TimedOut => bail!("uploading to {alias}: not done in {}s", timeout.as_secs()),
             End::Interrupted => bail!("interrupted"),
         }

@@ -728,40 +728,51 @@ fn host_checks(
         fs::remove_file(&path)?;
         Ok((reader.with_context(|| format!("reading {}", path.display()))?, file))
     };
-    let ((mut out, out_file), (mut err, err_file)) = (stream()?, stream()?);
-    let mut command = Process::new(file);
-    command.args(ssh::ssh_args(&[], host, "sh -s"));
-    command.stdin(ssh::sh_input(&script)?).stdout(out_file).stderr(err_file);
-    let begin = Instant::now();
-    let mut child = process::own_group(&mut command).spawn().context("starting ssh")?;
-    let pid = child.id() as libc::pid_t;
-    // The login ends when sh prints its limits, the first thing it does.
-    let mut seen = Vec::new();
-    let login = loop {
-        let from = seen.len().saturating_sub(MARK.len());
+    let mut retried = false;
+    let (status, took, seen, errors, twice) = loop {
+        let ((mut out, out_file), (mut err, err_file)) = (stream()?, stream()?);
+        let mut command = Process::new(file);
+        command.args(ssh::ssh_args(&[], host, "sh -s"));
+        command.stdin(ssh::sh_input(&script)?).stdout(out_file).stderr(err_file);
+        let begin = Instant::now();
+        let mut child = process::own_group(&mut command).spawn().context("starting ssh")?;
+        let pid = child.id() as libc::pid_t;
+        // The login ends when sh prints its limits, the first thing it does.
+        let mut seen = Vec::new();
+        let login = loop {
+            let from = seen.len().saturating_sub(MARK.len());
+            out.read_to_end(&mut seen)?;
+            if seen[from..].windows(MARK.len()).any(|window| window == MARK) {
+                break Some(Instant::now());
+            }
+            let now = Instant::now();
+            if process::exited(pid)? || process::interrupted() != 0 || now >= limit.stop {
+                break None;
+            }
+            thread::sleep(Duration::from_millis(50));
+        };
+        let ladders = Duration::from_secs(first + second + 2 * LADDER + REMOTE_GRACE);
+        let backstop = login.map_or(limit.stop, |at| (at + ladders).max(limit.stop));
+        // At the backstop, or on a signal, ssh's whole group, a ProxyCommand with it.
+        let (end, status, _) = process::finish(&mut child, begin, backstop, Stop::Kill)?;
+        match end {
+            End::Exited => {}
+            End::TimedOut => return Err(stopped()),
+            End::Interrupted => bail!("interrupted"),
+        }
+        let took = login.map_or(Duration::ZERO, |at| at - begin);
         out.read_to_end(&mut seen)?;
-        if seen[from..].windows(MARK.len()).any(|window| window == MARK) {
-            break Some(Instant::now());
+        let mut errors = Vec::new();
+        err.read_to_end(&mut errors)?;
+        // A connection that failed before sh started: once more, from the start.
+        let early = seen.is_empty() && ssh::refused(status.code().unwrap_or(-1), &errors);
+        if early && !retried && ssh::pause_for_retry(limit.end) {
+            retried = true;
+            continue;
         }
-        if process::exited(pid)? || process::interrupted() != 0 || Instant::now() >= limit.stop {
-            break None;
-        }
-        thread::sleep(Duration::from_millis(50));
+        break (status, took, seen, errors, early && retried);
     };
-    let ladders = Duration::from_secs(first + second + 2 * LADDER + REMOTE_GRACE);
-    let backstop = login.map_or(limit.stop, |at| (at + ladders).max(limit.stop));
-    // At the backstop, or on a signal, ssh's whole group, a ProxyCommand with it.
-    let (end, status, _) = process::finish(&mut child, begin, backstop, Stop::Kill)?;
-    match end {
-        End::Exited => {}
-        End::TimedOut => return Err(stopped()),
-        End::Interrupted => bail!("interrupted"),
-    }
-    let took = login.map_or(Duration::ZERO, |at| at - begin);
-    out.read_to_end(&mut seen)?;
     let out = String::from_utf8_lossy(tail(&seen));
-    let mut errors = Vec::new();
-    err.read_to_end(&mut errors)?;
     let errors = String::from_utf8_lossy(tail(&errors));
     let Some(code) = status.code() else {
         bail!("{host}: ssh {}", signalled(status));
@@ -770,6 +781,9 @@ fn host_checks(
     let mark = |name: &str| lines.iter().position(|line| *line == name);
     let (at_version, at_role) = (mark("kit-version"), mark("kit-role"));
     let whole = lines.last().copied().unwrap_or("no output");
+    if code == 255 && twice {
+        bail!("{host}: ssh exited with 255: {}", ssh::REFUSED_TWICE);
+    }
     if code == 255 {
         bail!("{host}: ssh exited with 255: no connection or login: {whole}");
     }

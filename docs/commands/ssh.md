@@ -87,7 +87,7 @@ web read exit 0 after 0.6s: 122 lines, 2 KB in $CLAUDE_JOB_DIR/tmp/kit/ssh/web-2
   next kit call does not stop a `--write` ssh that a killed kit left.
 - The exit code is 0 when the script or program exits 0, else 1 with its code on stderr
   (`the script exited with N`, `the command exited with N`); ssh's 255 means no connection or
-  login, or a script that exited 255. `--json` prints `host`, `script` or `command` (the quoted
+  login, or a script that exited 255 (see "A refused connection" below). `--json` prints `host`, `script` or `command` (the quoted
   words of PROGRAM and ARGS), `dir` with `--dir`, `interpreter`, `write`, `sudo`, `exit`,
   `timed_out`, `seconds`, `output`, `lines`, `bytes` and the `shown` lines.
 - `--sudo` runs the script or program as root: the remote command becomes
@@ -462,3 +462,17 @@ $ kit ssh get box-root /srv/orbit/data
 box-root:/srv/orbit/data: directory, 31 files, 8.2 MB
 box-root:/srv/orbit/data/a.tsv -> runtime/kit/ssh/box-root/data/a.tsv: unchanged
 ```
+
+## A refused connection
+
+Every ssh call of `ssh run`, `read`, `put`, `diff` and `get`, `sessions --host`,
+`db query --host` (its first call), `wait --host`, the upload of `test --on` and the box step
+of `kit init` tries once more, after 1.5 s and within its `--timeout`, when ssh exits 255 and
+its output holds only ssh's own lines of a connection that failed before the login:
+`Connection refused` or `No route to host` on connect, a `kex_exchange_identification:` line
+(a reset or a closed connection), or a banner exchange that timed out. Any other line, output
+of the remote command among them, rules the retry out, so a write runs once at most; the log
+of `ssh run` starts anew for the retry. When the retry fails the same way, the error says
+`the host refused or dropped the connection twice, before the command started; such a refusal
+often passes within a minute`: run the same kit command again then, as plain ssh meets the
+same refusal. The exit code stays 1. `kit deploy` does not retry.

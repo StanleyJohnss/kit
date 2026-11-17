@@ -10,7 +10,6 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io::{self, Write};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -254,7 +253,7 @@ fn remote(
          exec kit {words}"
     );
     let script = format!("sh -c {}", shell::quote(&script));
-    let null = Stdio::null();
+    let null = ssh::Input::Null;
     let answer = ssh::call(&ssh, host, host, &script, null, false, true, timeout, "")?;
     // --field narrows the whole JSON of the other kit here, as print_json does a local one,
     // whatever it exited with; a failed kit that printed no JSON passes its output on as is.
@@ -277,6 +276,7 @@ fn remote(
     match answer.code {
         0 => Ok(()),
         127 => Err(missing(format!("{host}: kit is not installed there"))),
+        255 if answer.twice => bail!("{host}: ssh exited with 255: {}", ssh::REFUSED_TWICE),
         255 => bail!("{host}: ssh exited with 255: no connection or login"),
         2 => Err(usage(format!("{host}: kit sessions exited with 2"))),
         3 => Err(missing(format!("{host}: kit sessions exited with 3"))),
