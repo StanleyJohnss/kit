@@ -529,6 +529,7 @@ pub enum End {
 }
 
 /// How `finish` ends a process group.
+#[derive(Clone, Copy)]
 pub enum Stop {
     /// SIGKILL to the group at once on a timeout, a signal or an error. A leader that exits by
     /// itself is only reaped: what it left in its group goes on, as the ProxyCommand that ssh's

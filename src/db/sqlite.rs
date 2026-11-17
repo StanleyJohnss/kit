@@ -574,12 +574,19 @@ fn probe(
     timeout: u64,
     end: Instant,
 ) -> Result<(Reader, Duration)> {
-    let seconds = PROBE_SECONDS.min(seconds_left(end));
-    let words = host_words(os_user, seconds, ["sh", "-c", PROBE].map(str::to_owned).to_vec());
-    let script = format!("{CD}exec {}", super::line(&words));
     let begin = Instant::now();
-    let limit = end.saturating_duration_since(begin).max(Duration::from_secs(1));
-    let answer = ssh::sh(file, host, &[], script.as_bytes(), ssh::Pidfile::Skip, limit)?;
+    // A connection that failed before sh started: once more, its timeout from the time left then.
+    let (answer, refusal) = ssh::retry_refused(true, end, |_| {
+        let seconds = PROBE_SECONDS.min(seconds_left(end));
+        let words = host_words(os_user, seconds, ["sh", "-c", PROBE].map(str::to_owned).to_vec());
+        let script = format!("{CD}exec {}", super::line(&words));
+        let limit = end.saturating_duration_since(Instant::now()).max(Duration::from_secs(1));
+        let (pidfile, once) = (ssh::Pidfile::Skip, ssh::OnRefusal::Ignore);
+        let answer = ssh::sh(file, host, &[], script.as_bytes(), pidfile, once, limit)?;
+        let refused =
+            matches!(&answer, Some(Ok((code, text))) if ssh::refused(*code, text.as_bytes()));
+        Ok((answer, refused))
+    })?;
     let took = begin.elapsed();
     let Some(answer) = answer else {
         bail!("{label}: {host} did not answer within {timeout}s, before the SQL ran");
@@ -588,7 +595,7 @@ fn probe(
     let lines: Vec<&str> = text.lines().map(str::trim).filter(|line| !line.is_empty()).collect();
     let last = lines.last().copied().unwrap_or("no output");
     if code == 255 {
-        bail!("{host}: ssh exited with 255: no connection or login: {last}");
+        return Err(super::unreached(host, last, refusal));
     }
     if let Some(user) = os_user.filter(|_| ssh::sudo_refused(code, Some(last))) {
         bail!(

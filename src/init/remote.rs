@@ -133,7 +133,9 @@ impl OnBox {
         let OnBox::Mac { ssh, failed } = self else { return Ok(()) };
         // These ssh calls write no pidfile, so the ssh a killed kit left is stopped here, once.
         ssh::sweep()?;
-        let lines = match call(ssh, &format!("{}\n{CHECK_SCRIPT}", folder(name)), CHECK)? {
+        // The check only reads: a refused connection is tried once more.
+        let script = format!("{}\n{CHECK_SCRIPT}", folder(name));
+        let lines = match call(ssh, &script, ssh::OnRefusal::Retry, CHECK)? {
             Ok(lines) => lines,
             Err(why) => {
                 *failed = Some(why);
@@ -201,7 +203,8 @@ impl OnBox {
         };
         let shown = format!("box:~/dev/{name}");
         let script = format!("{}\nu={}\n{STEPS_SCRIPT}", folder(name), quote(url));
-        let lines = match call(&ssh, &script, CLONE)? {
+        // The steps clone and edit files on box: they run once, also after a refused connection.
+        let lines = match call(&ssh, &script, ssh::OnRefusal::Report, CLONE)? {
             Ok(lines) => lines,
             Err(why) => {
                 steps.add("failed", format!("{shown}: {why}"));
@@ -239,10 +242,15 @@ fn folder(name: &str) -> String {
 
 /// Runs `script` on box: Ok with the lines it printed, or Err with why it did not end: what ssh
 /// said when it could not connect or log in (exit 255), the deadline, a signal or another exit
-/// code.
-fn call(ssh: &Path, script: &str, limit: Duration) -> Result<Result<Vec<String>, String>> {
+/// code. `refusal`: what a refused connection gets (`ssh::sh`).
+fn call(
+    ssh: &Path,
+    script: &str,
+    refusal: ssh::OnRefusal,
+    limit: Duration,
+) -> Result<Result<Vec<String>, String>> {
     let options = ["-o".to_owned(), format!("ConnectTimeout={CONNECT}")];
-    Ok(match ssh::sh(ssh, HOST, &options, script.as_bytes(), ssh::Pidfile::Skip, limit)? {
+    Ok(match ssh::sh(ssh, HOST, &options, script.as_bytes(), ssh::Pidfile::Skip, refusal, limit)? {
         None => Err(format!("no answer from {HOST} in {}s", limit.as_secs())),
         Some(Err(killed)) => Err(killed),
         Some(Ok((0, output))) => Ok(output.lines().map(str::to_owned).collect()),

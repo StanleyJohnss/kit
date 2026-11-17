@@ -156,7 +156,8 @@ transcripts, as the Mac reads box's (box never needs the Mac):
 - All of its stdout prints here, with `--json` whole, and its stderr goes to stderr. kit exits
   with that kit's code: 0, 2 and 3 as they are, 1 for any other.
 - The kit there is the one on its PATH or in `~/.cargo/bin`; a host without kit exits 3, and
-  ssh that cannot connect or log in (its 255) exits 1.
+  ssh that cannot connect or log in (its 255) exits 1, after one retry of a connection refused
+  before the login (docs/commands/ssh.md, "A refused connection").
 
 `cmds` and `scripts` parse every line of the scope. On box, over all 2,500 files and 7.7 GB, each takes ~9 s
 in a debug build on 16 cores; `cmds --since 7d` takes 2 s and 105 MB of memory.

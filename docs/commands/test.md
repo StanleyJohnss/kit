@@ -323,7 +323,8 @@ e2e ok 95.4s runtime/kit/test/20261029-200418/e2e.log
   `kit shot` and `kit probe`.
 - `--on ALIAS` runs the stages on another host, an `~/.ssh/config` alias or `USER@HOST`. kit
   streams a git pack into a new repository `${TMPDIR:-/tmp}/kit-test-XXXXXX/tree` there and
-  checks HEAD out in it, all within `--timeout`, prints `uploaded HEAD <sha12> to
+  checks HEAD out in it, all within `--timeout` (an upload whose ssh was refused before the
+  login is tried once more, docs/commands/ssh.md, "A refused connection"), prints `uploaded HEAD <sha12> to
   ALIAS:<folder>`, and runs each stage over its own ssh in the project's folder of that tree,
   its output in the local log. Output of the host's shell startup files lands in the logs too
   and does not disturb the upload. Uncommitted and untracked changes stay here: before
