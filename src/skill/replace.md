@@ -4,13 +4,14 @@ All-or-nothing text replacement in files, in place of `sed -i`, `perl -i` and `p
 
 Flags:
 
-- `kit replace PATH...`: files, folders (their files under git) or quoted globs such as `'docs/**/*.md'`.
+- `kit replace PATH...`: files, folders (their files under git) or quoted globs such as `'docs/**/*.md'` or `'vite{,.studio}.config.ts'`.
 - `--old TEXT` and `--old-file F` on `kit replace`: the text to replace; repeatable, and the two forms mix.
 - `--new TEXT` and `--new-file F` on `kit replace`: the text to put in; the n-th new text goes with the n-th old text in command-line order, whichever form each one takes.
 - `--from TEXT` with `--until TEXT` or `--through TEXT` on `kit replace`: replace a span, from the start of the first `--from` match to the start of the first `--until` match after it (which stays), or to the end of the `--through` match (which goes). Repeat the group for several spans, each `--from` before its `--until` or `--through`; a span call takes no `--old`.
 - `--regex` on `kit replace`: the old texts, or the span anchors, are regexes; the new text may use `$1` except in a span, where it stays literal.
 - `--count N` on `kit replace`: matches (spans) in all files together; a plain call needs at least one match in each file, a span call at most one span in each file, and one in each file you named.
-- `--pairs F.toml` on `kit replace`: `[[pair]]` tables with `old`, or `from` with one of `until` or `through`, plus `new`, `count`, `regex`; a table may be an `old` pair or a span.
+- `--all` on `kit replace`: the default, every match replaced; it does not go with `--count`.
+- `--pairs F.toml` on `kit replace`: `[[pair]]` (or `[[pairs]]`) tables with `old`, or `from` with one of `until` or `through`, plus `new`, `count`, `regex`; a table may be an `old` pair or a span.
 - `--section '## Heading'` on `kit replace`: replace a Markdown section, heading included, with `--new-file F`.
 
 Invocations:

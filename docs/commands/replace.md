@@ -27,7 +27,10 @@ name, and box's worktree isolation refused `sed` with a computed value 76 times.
   command line, so `--old A --new-file n.txt --old-file o.txt --new B` pairs A with n.txt and
   o.txt with B.
   `--regex` and `--count N` on the command line bind to every pair: each pair is a regex, and
-  each must make N replacements in all files together.
+  each must make N replacements in all files together. `--all` spells out the default, every
+  match replaced, and exits 2 with `--count`.
+- **Files first.** An `--old-file`, `--new-file` or `--pairs` file that does not exist exits 2
+  naming its path before kit checks anything else of the call.
 - **`kit replace PATH... --pairs FILE [--count N] [--regex]`** reads the pairs from a TOML
   file, for multi-line text without shell quoting and for a count or regex per pair:
 
@@ -53,7 +56,8 @@ name, and box's worktree isolation refused `sed` with a computed value 76 times.
   so the pair above replaces the line with its newline. Literal `'...'` strings keep
   backslashes as they are. A file that is not valid TOML, or has a key that is unknown,
   missing or of the wrong type, exits 2 with the file and the line where the TOML parser
-  reports one; a file without `[[pair]]` exits 2 with the file. `--pairs` takes no `--old`, `--new` or their `-file`
+  reports one; a file without `[[pair]]` exits 2 with the file. `[[pairs]]` works as
+  `[[pair]]` does. `--pairs` takes no `--old`, `--new` or their `-file`
   forms. A table may also hold a span, `from` with `until` or `through` in place of `old` (see
   the next item); a table with both kinds of key, or with `from` alone, exits 2 with the file
   and the number of the table.
@@ -92,7 +96,9 @@ one `--new` or `--new-file`.
 A PATH is a file, a folder or a quoted glob that kit expands itself, since zsh fails on a glob
 without matches. A folder and a glob cover only regular files under git (`git ls-files`, so no
 build output, symlinks or submodules); a glob follows git's glob pathspec, where `*` stays
-within a folder and `**/` crosses folders. A folder name is taken literally, so `app/[id]`
+within a folder and `**/` crosses folders. A glob with braces, which git's pathspec lacks, is
+matched as kit.toml globs are: `'frontend/vite{,.studio}.config.ts'` covers
+`frontend/vite.config.ts` and `frontend/vite.studio.config.ts`. A folder name is taken literally, so `app/[id]`
 is that folder only, and so is a leading part of a glob that names an existing folder:
 `app/[id]/*.ts` covers `app/[id]/` and not `app/i/`. git runs in the folder, or for a glob in
 the folder before its first part with a wildcard, so a path into another repository or
