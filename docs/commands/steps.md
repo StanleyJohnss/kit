@@ -305,7 +305,10 @@ The actions:
 
 A step waits up to `--timeout` for its element to be visible; `dispatch` and `upload` only for
 it to exist. `timeout = MS` in a step that waits for an element (`press` only with `on`, `shot`
-only with `selector`), in a `wait-response` or in a check, sets its own limit. A mistake in the file exits with 2 before the browser starts and names the
+only with `selector`), in a `wait-response` or in a check, sets its own limit. Whatever it
+waits for, a step still running 3 seconds past its limit (a `wait = MS` pause's length on top)
+fails, `step 2 (wait ".pay"): not done after 20 s`. A last `[[steps]]` table with no keys is
+ignored; one between steps exits with 2, `a.toml: step 4 is empty`. A mistake in the file exits with 2 before the browser starts and names the
 step, `miniapp.toml: step 4: one action per step, not click and shot`, or for a key TOML does
 not know its line; so do a key or combo `press` does not know, a blank `click-text` or
 `expect-text`, a `clock` that is not such a date or time, a `timeout` on `open`, `wait = MS`,
@@ -488,7 +491,11 @@ expect-focus = "[aria-controls=menu-product]"
 ```
 
 The lines come in the order of the run, captures among them; page errors and console errors
-of a view follow its lines once each as `warning 1440px: page error: ...`. The last line counts
+of a view follow its lines once each as `warning 1440px: page error: ...`. With one view at a
+time and no `--json`, as `--steps` runs by default, each step's lines print as the step ends, so
+a later failure or an outer kill leaves those of the steps before it; a reload that makes kit
+run the view again voids them with `warning 1440px: the page reloaded, so the 2 lines above from
+it do not count`. The last line counts
 the checks, `4 OK, 1 FAIL`, and any FAIL makes kit exit with 1, after every view ran unless a failed step stopped the views after it. `--json`
 prints the captures and a `{result, view, step, action, text}` object per line, with `result`
 `ok`, `fail`, `value`, `warning`, `skipped` or `saved` (a `save-auth` line), and `view` null for the unused-route warnings, which

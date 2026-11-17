@@ -510,7 +510,18 @@ pub fn read(source: &Source, target: &str, slice: bool, mobile: bool) -> Result<
     let mut selectors = Vec::new();
     let (mut clipboard, mut serial) = (false, false);
     let dir = path.parent().unwrap_or(Path::new("."));
-    for (index, mut fields) in file.steps.into_iter().enumerate() {
+    // A last `[[steps]]` with no keys, left from an edit, is ignored; one between steps is a
+    // step kit cannot guess.
+    let mut empty = empty_steps(text);
+    let mut listed = file.steps;
+    if empty.last().is_some_and(|&last| last + 1 == listed.len()) {
+        empty.pop();
+        listed.pop();
+    }
+    if let Some(&index) = empty.first() {
+        return Err(output::usage_steps(format!("{file_name}: step {} is empty", index + 1)));
+    }
+    for (index, mut fields) in listed.into_iter().enumerate() {
         let number = index + 1;
         let fail =
             |message: String| output::usage_steps(format!("{file_name}: step {number}: {message}"));
@@ -664,6 +675,15 @@ pub fn read(source: &Source, target: &str, slice: bool, mobile: bool) -> Result<
         saves_auth,
         selectors,
     })
+}
+
+/// The places of the `[[steps]]` (or `[[step]]`) tables with no keys in a file that parsed.
+fn empty_steps(text: &str) -> Vec<usize> {
+    let Ok(table) = text.parse::<toml::Table>() else { return Vec::new() };
+    let steps = table.get("steps").or_else(|| table.get("step"));
+    let Some(toml::Value::Array(steps)) = steps else { return Vec::new() };
+    let empty = |step: &toml::Value| step.as_table().is_some_and(toml::Table::is_empty);
+    steps.iter().enumerate().filter(|(_, step)| empty(step)).map(|(at, _)| at).collect()
 }
 
 /// Whether a script may reach the clipboard: it names `clipboard`, as `navigator.clipboard`
@@ -1201,7 +1221,12 @@ fn checks(entries: &[Entry], result: &str) -> usize {
 
 /// Prints the run's lines in its order, then the count of checks.
 pub fn print_lines(entries: &[Entry]) {
-    let (ok, failed) = (checks(entries, "ok"), checks(entries, "fail"));
+    print_entries(entries);
+    print_count(entries);
+}
+
+/// Prints the lines in their order.
+fn print_entries(entries: &[Entry]) {
     // The views left unrun share one line, which the JSON gives a line each.
     // A line of another text, as another engine's, starts a line of its own.
     let mut skipped: Vec<(&str, &str)> = Vec::new();
@@ -1231,6 +1256,11 @@ pub fn print_lines(entries: &[Entry]) {
         }
     }
     flush(&mut skipped);
+}
+
+/// Prints the count of checks, if the run had any.
+pub fn print_count(entries: &[Entry]) {
+    let (ok, failed) = (checks(entries, "ok"), checks(entries, "fail"));
     if ok + failed > 0 {
         println!("{ok} OK, {failed} FAIL");
     }
@@ -1289,6 +1319,8 @@ struct Run<'a> {
     /// The id of the script of the last `clock` step in the tab, which the next one replaces,
     /// and its moment.
     clock: RefCell<Option<(String, page::clock::Clock)>>,
+    /// How many of `out`'s lines `stream` printed.
+    printed: Cell<usize>,
 }
 
 /// How many navigations in a row kit follows during one step or wait before it gives up.
@@ -1422,6 +1454,7 @@ pub async fn run(
             swapped: Cell::new(false),
             navigated: RefCell::new(None),
             clock: RefCell::new(None),
+            printed: Cell::new(0),
         };
         // The views that start at once each check the selectors before their first step, so a
         // bad one stops all of them before a capture is written; a view after them starts once
@@ -1479,6 +1512,8 @@ pub async fn run(
         errors.extend(joined(failures));
         return (out, Err(errors));
     }
+    // The views printed their lines as they ran; the run's own lines follow.
+    let viewed = out.len();
     let stopped = ran < plan.views.len();
     if stopped {
         let text = format!(
@@ -1511,6 +1546,9 @@ pub async fn run(
                 },
             }));
         }
+    }
+    if plan.live {
+        print_entries(&out[viewed..]);
     }
     (out, Ok(joined(failures)))
 }
@@ -1792,6 +1830,7 @@ async fn run_view(
     let mut failures = failures.into_inner();
     failures.extend(result.err());
     run.write_saved(start, &mut failures);
+    run.stream();
     Ok(failures)
 }
 
@@ -1806,6 +1845,13 @@ impl Run<'_> {
     /// Drops the lines from `from` on and deletes the files of their captures, which show a
     /// document that a reload replaced.
     fn forget(&self, from: usize) {
+        if self.plan.live && from < self.printed.get() {
+            let lines = self.printed.replace(from) - from;
+            let name = &self.name;
+            println!(
+                "warning {name}: the page reloaded, so the {lines} lines above from it do not count"
+            );
+        }
         for entry in self.out.borrow_mut().drain(from..) {
             if let Entry::File(file) = entry {
                 remove(&file.path);
@@ -1840,6 +1886,15 @@ impl Run<'_> {
             self.line("warning", None, format!("save-auth wrote nothing: {why}"));
         }
         finish_saves(saved, unwritten, &mut self.out.borrow_mut(), failures);
+    }
+
+    /// Prints the view's lines since the last call, with `live`.
+    fn stream(&self) {
+        if self.plan.live {
+            let out = self.out.borrow();
+            print_entries(&out[self.printed.get().min(out.len())..]);
+            self.printed.set(out.len());
+        }
     }
 
     /// Adds a line of the view, for a step or of the whole view.
@@ -1881,7 +1936,9 @@ impl Run<'_> {
             }
             // A wait-response step looks at the responses from the step before it on.
             let since = started.replace(Instant::now());
-            let followed = match self.step(page, watch, step, since).await? {
+            let stepped = self.step(page, watch, step, since).await;
+            self.stream();
+            let followed = match stepped? {
                 Ok(followed) => followed,
                 Err(error) => return Ok(Err(anyhow!(self.noted(format!("{error:#}"))))),
             };
@@ -2061,8 +2118,35 @@ impl Run<'_> {
         } else {
             self.plan.load.timeout
         };
-        let deadline = Instant::now() + step.timeout.unwrap_or(default);
+        let limit = step.timeout.unwrap_or(default);
+        let deadline = Instant::now() + limit;
         page.bound(deadline, self.plan.load.timeout);
+        // The step ends by its limit, a pause's length on top, and the time a page call that
+        // ran out gets to tell a slow page from a hung one, whatever it waits for.
+        let pause = match step.action {
+            Action::Pause(pause) => pause,
+            _ => Duration::ZERO,
+        };
+        let end = deadline + pause + OVERRUN;
+        let acted = self.act_by(page, watch, step, deadline, since);
+        match tokio::time::timeout_at(end.into(), acted).await {
+            Ok(result) => result,
+            Err(_) => {
+                let seconds = (limit + pause).as_secs_f64();
+                Err(Stop::Failed(anyhow!("not done after {seconds:.0} s")))
+            }
+        }
+    }
+
+    /// `act` until `deadline`, the step's limit.
+    async fn act_by(
+        &self,
+        page: &Page,
+        watch: &Watch,
+        step: &Step,
+        deadline: Instant,
+        since: Option<Instant>,
+    ) -> Result<(), Stop> {
         if step.frame.is_empty() {
             return self.act_in(page, watch, step, deadline, since).await;
         }
@@ -2746,6 +2830,11 @@ async fn find<T: DeserializeOwned>(
 /// How long a check waits for its condition unless its `timeout` says otherwise.
 const CHECK_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// The time past its limit after which a step fails whatever it waits for: a page call that
+/// ran out at the limit gets 1 s more and 1 s for the ping that says whether the page hung
+/// (`page::bound`), which then decides the error.
+const OVERRUN: Duration = Duration::from_secs(3);
+
 /// Evaluates a check every 100 ms until it holds or the deadline passes, and returns whether
 /// it held and what kit saw the last time. It stops once a navigation starts, as `find` does.
 async fn expect(
@@ -3227,5 +3316,19 @@ mod tests {
         };
         let error = steps.view_deadline(timeout).unwrap_err();
         assert!(output::is_usage(&error));
+    }
+
+    #[test]
+    fn a_last_empty_step_is_ignored_and_one_between_steps_is_refused() {
+        let read_text = |text: &str| {
+            let (path, flag, saves) = (PathBuf::from("a.toml"), String::new(), Default::default());
+            let source = Source { path, flag, text: text.into(), saves };
+            read(&source, "http://localhost/", false, false)
+        };
+        let steps = read_text("[[steps]]\nwait = 10\n[[steps]]\n").unwrap();
+        assert_eq!(steps.stages.iter().map(|stage| stage.steps.len()).sum::<usize>(), 1);
+        let error = read_text("[[steps]]\n[[steps]]\nwait = 10\n").err().unwrap();
+        assert!(output::is_usage(&error));
+        assert!(format!("{error:#}").contains("a.toml: step 1 is empty"), "{error:#}");
     }
 }
