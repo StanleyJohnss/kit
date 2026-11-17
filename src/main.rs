@@ -284,6 +284,22 @@ fn quiet_broken_pipe() {
     }));
 }
 
+/// kit's arguments, a `kit probe` call's with a bare `--scheme` or `--contrast` before its
+/// target made explicit (see `probe::bare_flags`).
+fn probe_args() -> Vec<OsString> {
+    let args: Vec<OsString> = std::env::args_os().collect();
+    let Some((at, "probe")) = skill::command_at(args.iter().cloned()) else {
+        return args;
+    };
+    let Some(mut words) =
+        args.iter().map(|arg| arg.to_str().map(str::to_owned)).collect::<Option<Vec<String>>>()
+    else {
+        return args;
+    };
+    probe::bare_flags(&mut words[at + 1..]);
+    words.into_iter().map(OsString::from).collect()
+}
+
 /// A call clap refused that is in a form agents type for another, parsed again in that form:
 /// `kit docs REF…` as `kit docs show REF…`, and `kit replace FILE OLD NEW` or `OLD NEW PATH…`
 /// with --old and --new (see `replace::positional`); or the usage error that gives the command
@@ -443,7 +459,7 @@ fn kit_main() -> ExitCode {
     // A usage error about the arguments, clap's or a command's, ends with a pointer to the
     // command's sheet; one about the project or kit.toml does not.
     let sheet = skill::command_of(std::env::args_os());
-    let mut cli = match Cli::try_parse() {
+    let mut cli = match Cli::try_parse_from(probe_args()) {
         Ok(cli) => cli,
         Err(error) => match reform(error) {
             Ok(cli) => cli,

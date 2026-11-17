@@ -14,7 +14,8 @@ Flags:
   `--reduced-motion`, `--clock`, `--timezone`, `--locale` and `--auth FILE` work as in
   `kit shot`.
 - `--scheme light,dark`: the color schemes, comma-separated, each measured at every width; the
-  default is light, and `--scheme` alone is dark. A run with a scheme other than a single light
+  default is light, and `--scheme` alone is dark, also before the target
+  (`--scheme https://…`). A run with a scheme other than a single light
   one names it after the width on each line (`390 dark contrast: …`), in `scheme` in the JSON
   and in the crops' names (`pricing-390-dark-1.png`).
 - `--engine chromium,webkit`, comma-separated or repeated: the browser engines, as in `kit shot`.
@@ -39,7 +40,8 @@ Flags:
 - `--select CSS`, repeated for more selectors: the box of every element that matches, in page
   pixels, and with `--style font-size,padding` its computed styles.
 - `--contrast CSS`, repeated for more selectors, or `--contrast` alone for `body`, all the
-  page's text: the contrast of the shown text inside the elements that match, in open shadow roots too, text inside `[role=img]` included, which axe
+  page's text (before the target too: `--contrast https://…`, `--contrast /pricing` or
+  `--contrast page.html` takes the target as the target, not as a selector): the contrast of the shown text inside the elements that match, in open shadow roots too, text inside `[role=img]` included, which axe
   skips: mockups drawn in HTML. Each box's text colour (an SVG text's `fill` and
   `fill-opacity`) is measured against its background: the background colours of the box and
   the boxes around it painted over the canvas colour, which is white, or dark under
@@ -236,7 +238,8 @@ padded `<caption>`), or by a `clip-path: inset(...)` of 50% or more. `<html>` an
 never are, as an app shell's of no height with `overflow: hidden`. A width without problems
 prints `no problems`, and a warning about the page (page and console errors, a busy network) prints
 once, on one line that names every width that has it (`360,390 warning: …`; with two
-engines, `360,390 webkit warning: …` for one raised by one engine alone). The text output shows 10 findings of a kind per width;
+engines, `360,390 webkit warning: …` for one raised by one engine alone; with schemes,
+`360 dark, 390 dark warning: …`). The text output shows 10 findings of a kind per width;
 `--json` prints all of them, as an array with one object per width, scheme and engine:
 `width`, with `--scheme` other than a single light one `scheme`, `engine` (`chromium` or `webkit`), with two engines on WebKit's objects `differs`, the text of
 the width's `differs:` lines after the width, `overflow`,
