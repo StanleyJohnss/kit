@@ -657,21 +657,35 @@ fn interrupted(signal: Interrupt, line: &str, error: Option<&str>, log: &Path) -
     std::process::exit(128 + signal.0);
 }
 
-/// What `check_head` found in the working tree.
-#[derive(Debug, Default)]
+/// The commit `check_head` checked and what it found in the working tree.
+#[derive(Debug)]
 struct Head {
+    /// The full SHA HEAD named before the lock: the archive packs it and the release is named
+    /// after it, so a commit or checkout during the lock wait or the build changes neither.
+    sha: String,
+    /// Its short form, for the release's name.
+    short: String,
     /// Changes or untracked files under `paths`, which the deploy leaves out.
     uncommitted: bool,
     /// About changes outside a sub-project's folder that a build may read.
     warning: Option<String>,
 }
 
-/// Checks that HEAD has the plain `paths` and returns whether the working tree has changes or
-/// untracked files under them, which the deploy leaves out. With a `build` the working tree
-/// must be clean, and a build with a `publish` directory gets a warning about changes outside a
-/// sub-project's folder; a `publish` directory leaves nothing out. `limit` bounds the archive
-/// that checks the selection holds a file.
+/// Resolves HEAD once into the commit the deploy ships, checks that it has the plain `paths`
+/// and returns whether the working tree has changes or untracked files under them, which the
+/// deploy leaves out. With a `build` the working tree must be clean, and a build with a
+/// `publish` directory gets a warning about changes outside a sub-project's folder; a `publish`
+/// directory leaves nothing out, and without a `build` it is checked here. `limit` bounds the
+/// archive that checks the selection holds a file.
 fn check_head(root: &Path, target: &Target, say: &dyn Fn(String), limit: Duration) -> Result<Head> {
+    let sha = git(root, &["rev-parse", "--verify", "HEAD^{commit}"])?;
+    let short = git(root, &["rev-parse", "--short", &sha])?;
+    let head = |uncommitted, warning| Head {
+        sha: sha.clone(),
+        short: short.clone(),
+        uncommitted,
+        warning,
+    };
     // In a sub-project git runs in its folder, `prefix` below the toplevel. Before 2.41 git
     // archive run there applied .gitattributes and paths outside it wrongly. An untracked
     // folder would go up as an empty release; a publish directory is packed from disk.
@@ -685,7 +699,8 @@ fn check_head(root: &Path, target: &Target, say: &dyn Fn(String), limit: Duratio
                  .gitattributes and paths in a subdirectory correctly",
             ));
         }
-        if target.publish.is_none() && git(root, &["cat-file", "-e", "HEAD:./"]).is_err() {
+        let tree = format!("{sha}:./");
+        if target.publish.is_none() && git(root, &["cat-file", "-e", &tree]).is_err() {
             return Err(usage(format!("{prefix} is not in HEAD: commit the sub-project first")));
         }
     }
@@ -704,14 +719,14 @@ fn check_head(root: &Path, target: &Target, say: &dyn Fn(String), limit: Duratio
     // paths before it reaches the host.
     let plain = |path: &&String| !path.starts_with(':') && !path.contains(['*', '?', '[']);
     for path in target.paths.iter().filter(plain) {
-        let object = format!("HEAD:./{}", path.trim_end_matches('/'));
+        let object = format!("{sha}:./{}", path.trim_end_matches('/'));
         if git(root, &["cat-file", "-e", &object]).is_err() {
             return Err(usage(format!("kit.toml: [deploy] paths: {path} is not in HEAD")));
         }
     }
     // git archive takes each pathspec alone, so `app` with `:!app`, or a folder whose files are
     // all export-ignore, passes it and packs an empty release.
-    if target.publish.is_none() && !archive_has_file(root, &target.paths, limit)? {
+    if target.publish.is_none() && !archive_has_file(root, &sha, &target.paths, limit)? {
         return Err(usage(if target.paths.is_empty() {
             "the release would be empty: the archive of HEAD here holds no file (all of them \
              export-ignore, submodules only, or an empty tree)"
@@ -720,6 +735,13 @@ fn check_head(root: &Path, target: &Target, say: &dyn Fn(String), limit: Duratio
             let paths = target.paths.join(" ");
             format!("kit.toml: [deploy] paths: {paths} select no file of HEAD")
         }));
+    }
+    // Without a build the directory ships as it is now, so it is checked before the host, as
+    // `paths` are.
+    if let Some(publish) = target.publish.as_ref().filter(|_| target.build.is_empty())
+        && let Err(why) = published(root, target, publish)?
+    {
+        return Err(usage(why));
     }
     // The build reads the working tree, so the release would hold changes HEAD lacks. `.` is
     // the project's folder, a sub-project's alone.
@@ -752,10 +774,10 @@ fn check_head(root: &Path, target: &Target, say: &dyn Fn(String), limit: Duratio
                  them into the release"
             ));
         }
-        return Ok(Head { uncommitted: false, warning });
+        return Ok(head(false, warning));
     }
     if target.publish.is_some() {
-        return Ok(Head::default());
+        return Ok(head(false, None));
     }
     // Untracked files count too, whatever status.showUntrackedFiles says: a build directory
     // git does not ignore stays out as well. Only the deployed paths matter.
@@ -776,7 +798,7 @@ fn check_head(root: &Path, target: &Target, say: &dyn Fn(String), limit: Duratio
     if uncommitted {
         say("uncommitted changes and untracked files stay out: kit deploys HEAD".into());
     }
-    Ok(Head { uncommitted, warning: None })
+    Ok(head(uncommitted, None))
 }
 
 /// Splits `git status --porcelain -z`, whose paths are relative to the toplevel, by the folder
@@ -811,15 +833,15 @@ fn few(paths: &[&str]) -> Option<String> {
     }
 }
 
-/// Whether the archive of HEAD with `paths`, as `build_and_ship` packs it, holds an entry other
+/// Whether the archive of `sha` with `paths`, as `build_and_ship` packs it, holds an entry other
 /// than a directory: git archive keeps the directory of files it leaves out as export-ignore.
 /// kit reads the tar's headers up to the first such entry and stops git's group there. git runs
 /// under `limit`, as it may fetch blobs in a partial clone, never prompts, and its messages are
 /// in English, so kit can tell a refused pathspec. A signal ends it with an error that
 /// `output::exit` reports as interrupted.
-fn archive_has_file(root: &Path, paths: &[String], limit: Duration) -> Result<bool> {
+fn archive_has_file(root: &Path, sha: &str, paths: &[String], limit: Duration) -> Result<bool> {
     let mut archive = Process::new("git");
-    archive.arg("-C").arg(root).args(["archive", "--format=tar", "HEAD", "--"]).args(paths);
+    archive.arg("-C").arg(root).args(["archive", "--format=tar", sha, "--"]).args(paths);
     archive.env("LC_ALL", "C").env("GIT_TERMINAL_PROMPT", "0");
     if let Some(ssh) = batch_ssh(root) {
         archive.env("GIT_SSH_COMMAND", ssh);
@@ -912,7 +934,7 @@ fn git_since(root: &Path, wanted: (u32, u32)) -> Result<bool> {
     }
 }
 
-/// Uploads HEAD as a new release and switches to it in a transaction on the host. Returns the
+/// Uploads `head` as a new release and switches to it in a transaction on the host. Returns the
 /// failure and the signal in the outcome rather than as an error, so the caller can print the
 /// outcome first; only bad settings and a missing program are errors.
 fn deploy(
@@ -923,11 +945,8 @@ fn deploy(
     say: &dyn Fn(String),
 ) -> Result<Outcome> {
     let owner = owner();
-    let mut outcome = Outcome {
-        uncommitted: head.uncommitted,
-        warning: head.warning,
-        ..Outcome::new(remote.target, remote.log)
-    };
+    let Head { sha, short, uncommitted, warning } = head;
+    let mut outcome = Outcome { uncommitted, warning, ..Outcome::new(remote.target, remote.log) };
     // The lock comes before the build, so a second deploy cannot rewrite what this one packs.
     let (live, locked) = remote.lock(&owner);
     if let Err(error) = locked {
@@ -938,7 +957,8 @@ fn deploy(
         lock_failed(&mut outcome, live, &error, remote);
         return Ok(outcome);
     }
-    let shipped = build_and_ship(remote, root, &owner, timeout, &mut outcome, say);
+    let commit = (sha.as_str(), short.as_str());
+    let shipped = build_and_ship(remote, root, commit, &owner, timeout, &mut outcome, say);
     // Once the transaction started, it lets the lock go.
     if !matches!(shipped, Ok(true)) {
         remote.let_go(&owner, &mut outcome);
@@ -996,11 +1016,13 @@ fn stopped_before(
     Ok(())
 }
 
-/// Runs the build, packs the release, ships it and starts the transaction; the caller holds the
-/// host's lock. Returns whether the transaction started, which then lets the lock go.
+/// Runs the build, packs the release of `commit` (its full and short SHA), ships it and starts
+/// the transaction; the caller holds the host's lock. Returns whether the transaction started,
+/// which then lets the lock go.
 fn build_and_ship(
     remote: &Remote,
     root: &Path,
+    (sha, short): (&str, &str),
     owner: &str,
     timeout: Duration,
     outcome: &mut Outcome,
@@ -1040,24 +1062,12 @@ fn build_and_ship(
     archive.arg("-C").arg(root).args(["archive", "--format=tar.gz"]);
     match &target.publish {
         None => {
-            archive.args(["HEAD", "--"]).args(&target.paths);
+            archive.args([sha, "--"]).args(&target.paths);
         }
         Some(publish) => {
-            let dir = root.join(publish);
-            if !dir.is_dir() {
-                let shown = dir.display();
-                return Err(usage(format!(
-                    "kit.toml: [deploy] publish: {shown} is not a directory"
-                )));
-            }
-            let mut files = Vec::new();
-            walk(&dir, Path::new(""), &mut files)?;
-            // git archive would pack the empty tree alone, and the switch would put an empty
-            // release live.
-            if files.is_empty() {
-                let built = if target.build.is_empty() { "" } else { " after the build" };
-                bail!("the release would be empty: {publish}/ holds no file{built}");
-            }
+            // Under the lock a stop fails the deploy with its log and outcome, as a failed build
+            // does.
+            let files = published(root, target, publish)?.map_err(|why| anyhow!(why))?;
             // A file goes in under the last --prefix before it and its own name.
             let mut prefix = None;
             for (parent, file) in files {
@@ -1078,9 +1088,30 @@ fn build_and_ship(
             archive.arg(git(root, &["hash-object", "-t", "tree", "/dev/null"])?);
         }
     }
-    let head = git(root, &["rev-parse", "--short", "HEAD"])?;
-    outcome.release = Some(format!("{}-{head}", stamp(true)));
+    outcome.release = Some(format!("{}-{short}", stamp(true)));
     ship(remote, &mut archive, owner, timeout, outcome, say)
+}
+
+/// The files of the `publish` directory, as `walk` lists them, or why they make no release: a
+/// `publish` that is not a directory, or one that holds no file, of which git archive would
+/// pack the empty tree alone and the switch would put an empty release live.
+fn published(
+    root: &Path,
+    target: &Target,
+    publish: &str,
+) -> Result<Result<Vec<(PathBuf, PathBuf)>, String>> {
+    let dir = root.join(publish);
+    let built = if target.build.is_empty() { "" } else { " after the build" };
+    if !dir.is_dir() {
+        let shown = dir.display();
+        return Ok(Err(format!("kit.toml: [deploy] publish: {shown} is not a directory{built}")));
+    }
+    let mut files = Vec::new();
+    walk(&dir, Path::new(""), &mut files)?;
+    if files.is_empty() {
+        return Ok(Err(format!("the release would be empty: {publish}/ holds no file{built}")));
+    }
+    Ok(Ok(files))
 }
 
 /// The files below `dir` with their parents relative to it. A link is a file to it: git
@@ -3249,6 +3280,18 @@ exit "$code"
         assert!(fs::read_link(host.join("current")).unwrap().ends_with(second.name()));
         assert_eq!(bench.releases(), vec![second.name()]);
         assert!(!bench.locked());
+        // Without a build that folder is a bad setting, which exits 2 before the host.
+        let unbuilt = Target { build: String::new(), ..hollow };
+        let error = check_head(&bench.dir.join("repo"), &unbuilt, &|_| {}, LIMIT).unwrap_err();
+        assert!(crate::output::is_usage(&error), "{error:#}");
+        assert_eq!(error.to_string(), "the release would be empty: dist/ holds no file");
+        // A build that removes the folder fails the deploy under the lock the same way, with
+        // the outcome and the log.
+        let gone = Target { build: "rm -rf dist".into(), ..unbuilt };
+        let removed = bench.deploy(&gone, "gone").failure.unwrap();
+        assert!(removed.ends_with("/dist is not a directory after the build"), "{removed}");
+        assert!(fs::read_link(host.join("current")).unwrap().ends_with(second.name()));
+        assert!(!bench.locked());
         // A refused lock leaves the outcome unsettled, as whoever holds it may switch, and names
         // what was live when kit asked; nothing goes up.
         fs::create_dir_all(host.join("deploy.lock")).unwrap();
@@ -3266,8 +3309,8 @@ exit "$code"
         fs::write(host.join("runs/switch.beat"), now.as_secs().to_string()).unwrap();
         let remote = bench.remote(&broken, &calm);
         let repo = bench.dir.join("repo");
-        let busy =
-            deploy(&remote, &repo, Head::default(), Duration::from_secs(1), &|_| {}).unwrap();
+        let head = check_head(&repo, &broken, &|_| {}, LIMIT).unwrap();
+        let busy = deploy(&remote, &repo, head, Duration::from_secs(1), &|_| {}).unwrap();
         assert!(busy.failure.as_deref().unwrap().contains("is locked by the switch"));
         assert!(!busy.settled && busy.live.is_none());
         assert_eq!(busy.previous.as_deref(), Some(second.name().as_str()));
@@ -3315,15 +3358,15 @@ exit "$code"
         // The release holds the folder alone, and its paths are relative to it.
         let all = plain();
         let remote = bench.remote(&all, &calm);
-        let whole =
-            deploy(&remote, &sub, Head::default(), Duration::from_secs(1), &|_| {}).unwrap();
+        let head = check_head(&sub, &all, &|_| {}, LIMIT).unwrap();
+        let whole = deploy(&remote, &sub, head, Duration::from_secs(1), &|_| {}).unwrap();
         let release = bench.dir.join("host/releases").join(whole.name());
         assert!(release.join("version").exists() && !release.join("top").exists());
         thread::sleep(Duration::from_millis(1100));
         let target = paths(&["app"]);
         let remote = bench.remote(&target, &calm);
-        let outcome =
-            deploy(&remote, &sub, Head::default(), Duration::from_secs(1), &|_| {}).unwrap();
+        let head = check_head(&sub, &target, &|_| {}, LIMIT).unwrap();
+        let outcome = deploy(&remote, &sub, head, Duration::from_secs(1), &|_| {}).unwrap();
         assert!(outcome.switched, "{:?}", outcome.failure);
         let release = bench.dir.join("host/releases").join(outcome.name());
         assert_eq!(fs::read_to_string(release.join("app/page")).unwrap(), "page");
@@ -3364,6 +3407,22 @@ exit "$code"
             assert!(crate::output::is_usage(&error), "{error:#}");
             assert!(error.to_string().ends_with("select no file of HEAD"), "{error:#}");
         }
+        fs::remove_dir_all(&bench.dir).unwrap();
+    }
+
+    #[test]
+    fn commit_during_the_build_ships_the_checked_one() {
+        let bench = Bench::new("moved");
+        let commit = "git -c user.name=kit -c user.email=kit@example.com commit -qam moved";
+        let build = format!("echo moved > version && {commit}");
+        let target = Target { build, ..bench.target(None) };
+        let outcome = bench.deploy(&target, "checked");
+        assert!(outcome.switched, "{:?}", outcome.failure);
+        // HEAD moved under the lock; the release is the commit kit checked, by content and name.
+        let repo = bench.dir.join("repo");
+        let checked = git(&repo, &["rev-parse", "--short", "HEAD~1"]).unwrap();
+        assert!(outcome.name().ends_with(&format!("-{checked}")), "{}", outcome.name());
+        assert_eq!(bench.live().1, "checked");
         fs::remove_dir_all(&bench.dir).unwrap();
     }
 
