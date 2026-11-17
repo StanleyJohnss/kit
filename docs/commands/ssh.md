@@ -390,7 +390,9 @@ files from a host to here and writes nothing on the host, so auto mode can take 
   or a directory found a `warning:` line (`skipped, it changed while copied`), as for one that
   vanished between the listing and its frame. A file REMOTE names that is gone, that is no
   regular file any more (`not a regular file now`), or that the user may not read, fails the
-  run at its end (exit 1); a planned file the stream ended without a frame for is handled as
+  run at its end (exit 1), and so does any file the host has and cannot read, also one a glob
+  or a directory found (an I/O error, a security module: `the host has it and could not read
+  it`); a planned file the stream ended without a frame for is handled as
   gone; the other files still arrive and land.
   A stream cut short (the connection closed, or the timeout) fails with `the stream was cut
   short in …`; the temporary file goes, also on a signal, and the files that already landed
@@ -442,7 +444,8 @@ files from a host to here and writes nothing on the host, so auto mode can take 
   `sha256` and `seconds`, with the files done before a failure, and an entry of `host`,
   `remote`, `local` (absolute, left out when no place is known), `result` `failed` and `errors`
   (ssh's lines after a 255, or the reason for one file) for a failure; each planned file a
-  failed call left unwritten gets such an entry with the call's error, and every failure of a
+  failed call left unwritten gets such an entry with the call's error, one queued for the second
+  call with `changed here meanwhile and was not fetched again`, and every failure of a
   file prints on stderr before the call's error. `--timeout` (60)
   bounds the whole run, the transfer included, as `put` bounds its call: on a timeout kit
   kills ssh's group, prints the files that landed, and exits 1 with `raise --timeout for a

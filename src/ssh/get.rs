@@ -118,10 +118,12 @@ enum Entry {
 /// is the SHA-256 of kit's copy, or `-` when kit has none. `SEND`, run by `xargs`, prints one
 /// frame per file: the line `f PATHLEN SIZE MODE`, the PATHLEN bytes of the path, exactly SIZE
 /// bytes of content (padded with zeros or cut when the file changed size meanwhile, so the
-/// framing never slips), and a line with the file's SHA-256, or `gone` when it cannot be read.
+/// framing never slips), and a line with the file's SHA-256, or, when it cannot be read, `gone`
+/// once it is gone and `unread` while it is there (an I/O error, a security module).
 /// The hash is taken before sending when kit gave one, and a match sends `u PATHLEN 0 0` and
 /// the path instead of the content; without one it is taken after. `x`, `n` and `e` with
-/// `PATHLEN 0 0` and the path say the file is gone, is no regular file now, or cannot be read.
+/// `PATHLEN 0 0` and the path say the file is gone, is no regular file now, or cannot be read
+/// by the ssh user; `r` that it is there and its size cannot be read.
 /// `z 0 0 0` ends the stream. kit hashes what it received, so a file that changed while sent
 /// fails there. `LC_ALL=C` makes `${#}` count bytes.
 ///
@@ -129,7 +131,7 @@ enum Entry {
 /// first: `lacks` prints `LACKS_LINE` and the tool and exits `LACKS`, which `script` puts in
 /// for `@LACKS_LINE@` and `@LACKS@`. `stat` is GNU and BusyBox's `-c` or macOS's `-f`; on a host
 /// with neither the size comes from `wc -c`, in the listing too, and the mode is 644; a file
-/// `wc` cannot read is listed with size 0, so its `e` frame fails it alone.
+/// `wc` cannot read is listed with size 0, so its `r` frame fails it alone.
 const SCRIPT: &str = r#"h=$1; shift
 lacks() { printf '@LACKS_LINE@%s\n' "$1" >&2; exit @LACKS@; }
 if command -v sha256sum >/dev/null 2>&1; then SHA=sha256sum
@@ -145,16 +147,17 @@ for a; do
   [ -f "$kf" ] || { rec n "$kf"; continue; }
   [ -r "$kf" ] || { rec e "$kf"; continue; }
   st=$(stat -L -c "%s %a" -- "$kf" 2>/dev/null || stat -L -f "%z %Lp" -- "$kf" 2>/dev/null ||
-    { ks=$(wc -c 2>/dev/null <"$kf") && echo "$((ks)) 644"; }) || { rec x "$kf"; continue; }
+    { ks=$(wc -c 2>/dev/null <"$kf") && echo "$((ks)) 644"; }) ||
+    { if [ -e "$kf" ]; then rec r "$kf"; else rec x "$kf"; fi; continue; }
   ks=${st% *}; ko=
   if [ "$kh" != - ]; then
-    ko=$($SHA < "$kf" 2>/dev/null) && ko=${ko%% *} || ko=gone
+    ko=$($SHA < "$kf" 2>/dev/null) && ko=${ko%% *} || { [ -e "$kf" ] && ko=unread || ko=gone; }
     [ "$ko" != "$kh" ] || { rec u "$kf"; continue; }
   fi
   printf "f %s %s %s\n" "${#kf}" "$ks" "${st#* }"
   printf %s "$kf"
   { head -c "$ks" "$kf" 2>/dev/null; head -c "$ks" /dev/zero; } | head -c "$ks"
-  [ -n "$ko" ] || { ko=$($SHA < "$kf" 2>/dev/null) && ko=${ko%% *} || ko=gone; }
+  [ -n "$ko" ] || { ko=$($SHA < "$kf" 2>/dev/null) && ko=${ko%% *} || { [ -e "$kf" ] && ko=unread || ko=gone; }; }
   printf "%s\n" "$ko"
 done'
 list() {
@@ -858,7 +861,7 @@ impl Receiver<'_> {
                 text.parse().map_err(|_| anyhow::anyhow!("{at}: the host sent {header:?}"))
             };
             let length = number(length)?;
-            if length > 1 << 16 || !matches!(kind, "f" | "u" | "x" | "n" | "e") {
+            if length > 1 << 16 || !matches!(kind, "f" | "u" | "x" | "n" | "e" | "r") {
                 bail!("{at}: the host sent {header:?}");
             }
             let mut path = vec![0; length as usize];
@@ -894,6 +897,7 @@ impl Receiver<'_> {
                 "n" => targets.iter().for_each(|item| {
                     self.missed(item, "it is no regular file now", "not a regular file now")
                 }),
+                "r" => targets.into_iter().for_each(|item| self.unread(item)),
                 _ => {
                     for item in targets {
                         let at = label(host, &item.path);
@@ -946,7 +950,9 @@ impl Receiver<'_> {
             }
         };
         for (item, error) in unplaced {
-            if trailer == "gone" && item.skip {
+            if trailer == "unread" {
+                self.unread(item);
+            } else if trailer == "gone" && item.skip {
                 self.missed(item, "it vanished", "No such file or directory");
             } else {
                 self.fail(item, error);
@@ -956,7 +962,9 @@ impl Receiver<'_> {
         drop(file);
         let mut landing = Vec::new();
         for item in places {
-            if trailer == "gone" {
+            if trailer == "unread" {
+                self.unread(item);
+            } else if trailer == "gone" {
                 self.missed(item, "it vanished", "No such file or directory");
             } else if trailer != hash {
                 let at = label(&self.args.alias, &item.path);
@@ -1050,6 +1058,13 @@ impl Receiver<'_> {
         } else {
             self.fail(item, anyhow::anyhow!("{at}: {error}"));
         }
+    }
+
+    /// A file the host has and could not read, as an I/O error or a security module refuses it:
+    /// a failure, also below a directory.
+    fn unread(&mut self, item: &Item) {
+        let at = label(&self.args.alias, &item.path);
+        self.fail(item, anyhow::anyhow!("{at}: the host has it and could not read it"));
     }
 
     fn fail(&mut self, item: &Item, error: anyhow::Error) {
@@ -1359,6 +1374,56 @@ mod tests {
         transfer(&ctx, &args, &ssh, &mut entries).unwrap();
         let [Entry::Got(got)] = &entries[..] else { panic!("one file") };
         assert_eq!(got.result, "unchanged");
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A file below a directory that the host has and cannot read fails the run; it was skipped
+    /// as vanished with exit 0. The stub ssh runs the script locally with `stat` and `wc` that
+    /// fail, as on a host without `stat` whose `wc` meets an I/O error. The first call is
+    /// refused before the script starts, as ssh says, and kit tries once more.
+    #[test]
+    fn unreadable_file_fails_after_a_refused_connection() {
+        let mut check = Process::new("sh");
+        check.args(["-c", "sha256sum </dev/null && find . -maxdepth 0 -printf ''"]);
+        if !check.stdout(Stdio::null()).stderr(Stdio::null()).status().unwrap().success() {
+            eprintln!("skipped: needs sha256sum and find -printf");
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("kit-get-unread-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        for sub in ["bin", "local", "remote"] {
+            fs::create_dir_all(dir.join(sub)).unwrap();
+        }
+        let script = |path: &Path, text: &str| {
+            fs::write(path, text).unwrap();
+            fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+        };
+        for program in ["stat", "wc"] {
+            script(&dir.join("bin").join(program), "#!/bin/sh\nexit 1\n");
+        }
+        let (bin, tried) = (dir.join("bin"), dir.join("tried"));
+        let stub = format!(
+            "#!/bin/sh\nfor a; do last=$a; done\nif [ ! -e '{}' ]; then : > '{0}'; echo 'kex_exchange_identification: read: Connection reset by peer' >&2; echo 'Connection reset by 10.0.0.1 port 22' >&2; exit 255; fi\nPATH='{}':$PATH exec sh -c \"$last\"\n",
+            tried.display(),
+            bin.display()
+        );
+        script(&dir.join("ssh"), &stub);
+        fs::write(dir.join("remote/broken"), "x\n").unwrap();
+        let ctx = Ctx { json: false, project: None, start: PathBuf::from(".") };
+        let args = GetArgs {
+            alias: "stub".into(),
+            remote: vec![dir.join("remote").to_str().unwrap().to_string()],
+            out: Some(dir.join("local")),
+            sudo: false,
+            max_mb: 100,
+            timeout: 20,
+        };
+
+        let mut entries = Vec::new();
+        let error = transfer(&ctx, &args, &dir.join("ssh"), &mut entries).unwrap_err();
+        assert!(tried.exists());
+        assert!(format!("{error:#}").contains("could not read it"), "{error:#}");
+        assert!(matches!(&entries[..], [Entry::Failed(_)]));
         fs::remove_dir_all(&dir).unwrap();
     }
 }
