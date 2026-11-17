@@ -992,9 +992,9 @@ fn stop(ctx: &Ctx, args: StopArgs) -> Result<()> {
         Ok(())
     };
     // A name with no lock file and no container, such as a mistyped one, has no base: this stop
-    // says so and makes no lock file.
+    // sweeps, says so and makes no lock file.
     if !state()?.join(&file).exists() {
-        let bases = list(&docker)?;
+        let bases = sweep(&docker)?;
         if !bases.iter().any(|base| base.name == name && same_dir(&base.worktree, &root)) {
             forget(&docker, &root, &[]);
             return none();
