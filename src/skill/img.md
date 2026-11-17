@@ -1,7 +1,7 @@
 # kit img
 
 - `kit img info FILE...`: width×height and size, for PNG, JPEG, WebP and SVG.
-- `kit img crop FILE... --box X,Y,W,H | --frac X,Y,W,H [--zoom N] [--filter nearest|smooth] [--bg COLOR] [--sheet]`: boxes out of images; repeat `--box`/`--frac` for several regions per file, `--zoom` to enlarge them, `--sheet` for a row per file.
+- `kit img crop FILE... --box X,Y,W,H | --frac X,Y,W,H [--zoom N] [--filter nearest|smooth] [--bg COLOR] [--sheet]`: boxes out of images; repeat `--box`/`--frac` for several regions per file, `--zoom` to enlarge them, `--sheet` for a row per file; with several crops a `--out F.png` names the sheet and the crops go beside it.
 - `kit img zoom FILE... --scale N | --width W [--filter nearest|smooth] [--bg COLOR]`: enlarge icons pixel by pixel, scale others smoothly.
 - `kit img slice FILE... --height 2400 [--overlap N] [--scale 0.5]`: tall captures into strips you can read.
 - `kit img diff A B | DIR_A DIR_B [--threshold 24]`: where two images or two folders differ, with a sheet of the changed pairs; exits 1 on differences.

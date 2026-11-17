@@ -350,11 +350,26 @@ fn crop(ctx: &Ctx, args: CropArgs) -> Result<()> {
     let specs: Vec<Area> = (args.area.iter().map(|&area| Area::Pixels(area)))
         .chain(args.frac.iter().map(|&frac| Area::Fraction(frac)))
         .collect();
-    let out = args.out.as_deref();
-    let (mut jobs, exact) = name_results(ctx, &args.files, out, "-crop", None, None)?;
-    if exact && specs.len() > 1 {
-        return Err(usage("with several boxes, --out must be a directory"));
+    // A file `--out` for several crops names their sheet with `--sheet`, and the crops go
+    // beside it; without `--sheet` it is refused with the directory form.
+    let mut sheet = None;
+    let mut out = args.out.clone();
+    if let Some(file) = args.out.as_deref()
+        && (args.files.len() > 1 || specs.len() > 1)
+        && let Some(format) = Format::of_path(file)?
+    {
+        if !args.sheet {
+            let shown = file.display();
+            return Err(usage(format!(
+                "several crops go to a directory: {}\nor add --sheet to lay them out on {shown}",
+                out_dir_form(file)
+            )));
+        }
+        sheet = Some((shown(file)?, format));
+        out = Some(parent(file));
     }
+    let out = out.as_deref();
+    let (mut jobs, exact) = name_results(ctx, &args.files, out, "-crop", None, None)?;
     let names = distinct_names(&args.files)?;
     if jobs.len() > 1 {
         for (job, name) in jobs.iter_mut().zip(&names) {
@@ -399,7 +414,8 @@ fn crop(ctx: &Ctx, args: CropArgs) -> Result<()> {
         }
     }
     check_paths(&crops, &[], exact)?;
-    let sheet = parent(&crops[0].path).join("crop-sheet.png");
+    let (sheet, sheet_format) =
+        sheet.unwrap_or_else(|| (parent(&crops[0].path).join("crop-sheet.png"), Format::Png));
     let key = |path: &Path| {
         let name = path.to_string_lossy();
         if cfg!(target_os = "macos") { name.to_lowercase() } else { name.into_owned() }
@@ -458,7 +474,7 @@ fn crop(ctx: &Ctx, args: CropArgs) -> Result<()> {
     if let Some((sizes, layout)) = layout.filter(|_| failure.is_none()) {
         let inputs = files.iter().map(|file| Input::open(&file.path)).collect::<Result<_>>();
         let drawn = inputs.and_then(|inputs| {
-            sheet::draw(inputs, &labels, &sizes, None, &layout, false, &sheet, Format::Png)
+            sheet::draw(inputs, &labels, &sizes, None, &layout, false, &sheet, sheet_format)
         });
         match drawn {
             Ok(file) => files.push(file),
@@ -604,7 +620,10 @@ fn sized_jobs(
 ) -> Result<Sized> {
     let (bases, exact) = name_results(ctx, files, out, "", asked, None)?;
     if exact && sizes.len() > 1 {
-        return Err(usage("with several widths, --out must be a directory"));
+        return Err(usage(format!(
+            "several widths go to a directory: {}",
+            out_dir_form(out.expect("a named --out"))
+        )));
     }
     let (mut jobs, mut skipped, mut warnings) = (Vec::new(), Vec::new(), Vec::new());
     for (base, file) in bases.into_iter().zip(files) {
@@ -1264,7 +1283,8 @@ fn name_results(
     };
     let dir = match (out, named) {
         (Some(_), Some(_)) if files.len() > 1 => {
-            return Err(usage("with several images, --out must be a directory"));
+            let form = out_dir_form(out.expect("a named --out"));
+            return Err(usage(format!("several images go to a directory: {form}")));
         }
         (Some(file), Some(_)) => parent(file),
         (Some(dir), None) => dir.to_path_buf(),
@@ -1284,6 +1304,25 @@ fn name_results(
         jobs.push(Job::new(input, path, format));
     }
     Ok((jobs, named.is_some()))
+}
+
+/// The command as typed, with its file `--out` replaced by the directory of the same name
+/// without the extension: the ready form when a file `--out` would get several results.
+fn out_dir_form(out: &Path) -> String {
+    let dir = crate::shell::word(&out.with_extension("").to_string_lossy());
+    let mut words = vec!["kit".to_owned()];
+    let mut args = std::env::args_os().skip(1).map(|arg| arg.to_string_lossy().into_owned());
+    while let Some(arg) = args.next() {
+        if arg == "--out" || arg.starts_with("--out=") {
+            if arg == "--out" {
+                args.next();
+            }
+            words.push(format!("--out {dir}"));
+        } else {
+            words.push(crate::shell::word(&arg));
+        }
+    }
+    words.join(" ")
 }
 
 /// Refuses an `--out` directory that is a file or lies under one, before anything is written.

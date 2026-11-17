@@ -11,8 +11,7 @@ transcripts hold 957 more inline Pillow snippets.
   the same box out of every file into `NAME-crop`. Files of the same name in different folders
   take as many of their folders as tell them apart: `before/home.png` and `after/home.png` give
   `before-home-crop.png` and `after-home-crop.png`. `--box` and `--frac` repeat, `--box` ones
-  first, to cut several regions out of each file: `NAME-crop-1`, `NAME-crop-2`…, and then
-  `--out` must be a directory; a run warns of numbered crops an earlier run left past its last
+  first, to cut several regions out of each file: `NAME-crop-1`, `NAME-crop-2`…; a run warns of numbered crops an earlier run left past its last
   one, of `NAME-crop-1` left when it writes the single `NAME-crop`, and of that `NAME-crop` left
   when it writes numbered ones. `--zoom N` enlarges each crop N times (above 0) with `zoom`'s
   filter rule, so nearest-neighbour for a crop of up to 64 px and Lanczos otherwise, and
@@ -20,8 +19,11 @@ transcripts hold 957 more inline Pillow snippets.
   drawn at the zoomed size, so the crop stays sharp; with `--filter` its pixels are enlarged.
   `--bg COLOR` flattens transparent frames as in `zoom`.
   A box outside any of the images exits with 2 before anything is written, and so does an `--out`
-  with an image extension for several files. `--sheet` also lays the crops out on
-  `crop-sheet.png` beside them, each under its name (`home`, or `before/home`; with several boxes
+  with an image extension for several crops (several files or several boxes) without
+  `--sheet`: the message is the same command with `--out` naming the directory of that name
+  without the extension. `--sheet` also lays the crops out on `crop-sheet.png` beside them, or,
+  for several crops and an `--out` with an image extension, on that file in its format with the
+  crops beside it in its folder, each under its name (`home`, or `before/home`; with several boxes
   `home #1`, `home #2`), four across, or with several boxes a row for each file. A crop is at
   most 720 px wide on it and narrower until the sheet fits the pixel limit, as on the sheet of
   `diff DIR_A DIR_B`; a sheet that does not fit at 16 px is not written, with a warning on
@@ -149,7 +151,10 @@ Results go to `img/` in the output directory, named after the input with a suffi
 `-x8` or `-w720`, `-part1`, `-part2`…, `-diff`, `-sheet` after the first image, `-level`, and
 for `convert` none, or `-960` with `--width`. A `--out` with an image
 extension is the file for a single input and a single width (for `slice`, the name the strips start with), and
-its extension sets the format; any other `--out` is a directory. The picture of `diff` and
+its extension sets the format; any other `--out` is a directory. Such an `--out` for several
+results exits with 2, and the message is the command to run instead: the same flags with
+`--out` naming the directory of that name without the extension (`--out crops.png` becomes
+`--out crops`), except for `crop --sheet` above. The picture of `diff` and
 the sheet are PNG unless `--out` names another format, and `--out` may name none of their
 inputs. Without such
 an `--out` a result keeps the input's format, and a JPEG input is written at quality 90. JPEG
