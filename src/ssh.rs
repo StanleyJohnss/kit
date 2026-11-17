@@ -348,7 +348,8 @@ pub enum OnRefusal {
     Retry,
     /// Runs once, as a call that may write, and says so in the output.
     Report,
-    /// Runs once and adds nothing, as a poll of `kit wait --host`, which polls again.
+    /// Runs once and adds nothing, as a poll of `kit wait --host`, which polls again, or a
+    /// call that runs its own `retry_refused`.
     Ignore,
 }
 
@@ -370,28 +371,35 @@ pub(crate) const RETRY_PAUSE: Duration =
 pub(crate) enum Refusal {
     /// It did not, or kit's retry got past the login.
     No,
-    /// It did, and kit did not retry: a call that may write, or no time left for a retry.
+    /// It did, on a read with no time left for kit's retry.
     Once,
     /// It did, also on kit's retry.
     Twice,
+    /// It seemed to, on a call that may write, which kit does not retry: its program's own
+    /// output may look like ssh's lines.
+    Write,
 }
 
 impl Refusal {
     /// What an error says after ssh's 255 for this refusal; None for `No`.
-    pub(crate) fn text(self) -> Option<&'static str> {
-        match self {
-            Refusal::No => None,
-            Refusal::Once => Some(
-                "the host refused or dropped the connection before the command started; such a \
-                 refusal often passes within a minute: run the same kit command again then, as \
-                 plain ssh meets the same refusal",
+    pub(crate) fn text(self) -> Option<String> {
+        let (what, then) = match self {
+            Refusal::No => return None,
+            Refusal::Once => (
+                "the host refused or dropped the connection before the command started",
+                "run the same kit command again then, as plain ssh meets the same refusal",
             ),
-            Refusal::Twice => Some(
-                "the host refused or dropped the connection twice, before the command started; \
-                 such a refusal often passes within a minute: run the same kit command again \
-                 then, as plain ssh meets the same refusal",
+            Refusal::Twice => (
+                "the host refused or dropped the connection twice, before the command started",
+                "run the same kit command again then, as plain ssh meets the same refusal",
             ),
-        }
+            Refusal::Write => (
+                "the connection failed with a message like a refusal, yet the command may have \
+                 run on the host",
+                "check the host's state (with kit ssh read, for one) before running it again",
+            ),
+        };
+        Some(format!("{what}; such a refusal often passes within a minute: {then}"))
     }
 
     /// The error `AT: ssh exited with 255: …` for this refusal; None for `No`.
@@ -413,7 +421,10 @@ pub(crate) fn retry_refused<T>(
     if !refused {
         return Ok((value, Refusal::No));
     }
-    if !retry || !pause_for_retry(deadline) {
+    if !retry {
+        return Ok((value, Refusal::Write));
+    }
+    if !pause_for_retry(deadline) {
         return Ok((value, Refusal::Once));
     }
     let (value, refused) = attempt(true)?;
@@ -1329,9 +1340,12 @@ pub(crate) struct Answer {
 
 impl Answer {
     /// The connection failed before the remote command started (see `refused`): judged by
-    /// ssh's stderr alone, or by the merged output.
+    /// the merged output, or by ssh's stderr when nothing came on stdout.
     fn refused(&self) -> bool {
-        refused(self.code, if self.merged { &self.stdout } else { &self.stderr })
+        match self.merged {
+            true => refused(self.code, &self.stdout),
+            false => self.stdout.is_empty() && refused(self.code, &self.stderr),
+        }
     }
 }
 

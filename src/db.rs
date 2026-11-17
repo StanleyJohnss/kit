@@ -569,6 +569,18 @@ fn stem(text: &str, fallback: &str) -> String {
     Some(words(text)).filter(|stem| !stem.is_empty()).unwrap_or(fallback.into())
 }
 
+/// The error for an ssh that exited 255 with `last`, ssh's last line: after a refusal on kit's
+/// retry too, `refusal`'s text alone; after one without a retry, the line and the advice.
+fn unreached(host: &str, last: &str, refusal: ssh::Refusal) -> anyhow::Error {
+    match (refusal, refusal.text()) {
+        (ssh::Refusal::Twice, Some(text)) => anyhow::anyhow!("{host}: ssh exited with 255: {text}"),
+        (_, Some(text)) => {
+            anyhow::anyhow!("{host}: ssh exited with 255: no connection or login: {last}; {text}")
+        }
+        (_, None) => anyhow::anyhow!("{host}: ssh exited with 255: no connection or login: {last}"),
+    }
+}
+
 /// The whole seconds until `end`, at least 1: what is left of `--timeout`.
 fn seconds_left(end: Instant) -> u64 {
     let left = end.saturating_duration_since(Instant::now());
@@ -777,11 +789,8 @@ fn host_checks(
     let mark = |name: &str| lines.iter().position(|line| *line == name);
     let (at_version, at_role) = (mark("kit-version"), mark("kit-role"));
     let whole = lines.last().copied().unwrap_or("no output");
-    if let Some(error) = refusal.error(host).filter(|_| code == 255) {
-        return Err(error);
-    }
     if code == 255 {
-        bail!("{host}: ssh exited with 255: no connection or login: {whole}");
+        return Err(unreached(host, whole, refusal));
     }
     // A failure at the end of `--timeout` is `timeout`'s stop on the host.
     if code != 0 && Instant::now() >= limit.end {

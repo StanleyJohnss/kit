@@ -1386,9 +1386,10 @@ mod tests {
 
     /// A file below a directory that the host has and cannot read fails the run; it was skipped
     /// as vanished with exit 0. The stub ssh runs the script locally with `stat` and `wc` that
-    /// fail, as on a host without `stat` whose `wc` meets an I/O error.
+    /// fail, as on a host without `stat` whose `wc` meets an I/O error. The first call is
+    /// refused before the script starts, as ssh says, and kit tries once more.
     #[test]
-    fn unreadable_file_fails() {
+    fn unreadable_file_fails_after_a_refused_connection() {
         let mut check = Process::new("sh");
         check.args(["-c", "sha256sum </dev/null && find . -maxdepth 0 -printf ''"]);
         if !check.stdout(Stdio::null()).stderr(Stdio::null()).status().unwrap().success() {
@@ -1407,9 +1408,11 @@ mod tests {
         for program in ["stat", "wc"] {
             script(&dir.join("bin").join(program), "#!/bin/sh\nexit 1\n");
         }
+        let (bin, tried) = (dir.join("bin"), dir.join("tried"));
         let stub = format!(
-            "#!/bin/sh\nfor a; do last=$a; done\nPATH='{}':$PATH exec sh -c \"$last\"\n",
-            dir.join("bin").display()
+            "#!/bin/sh\nfor a; do last=$a; done\nif [ ! -e '{}' ]; then : > '{0}'; echo 'kex_exchange_identification: read: Connection reset by peer' >&2; echo 'Connection reset by 10.0.0.1 port 22' >&2; exit 255; fi\nPATH='{}':$PATH exec sh -c \"$last\"\n",
+            tried.display(),
+            bin.display()
         );
         script(&dir.join("ssh"), &stub);
         fs::write(dir.join("remote/broken"), "x\n").unwrap();
@@ -1425,6 +1428,7 @@ mod tests {
 
         let mut entries = Vec::new();
         let error = transfer(&ctx, &args, &dir.join("ssh"), &mut entries).unwrap_err();
+        assert!(tried.exists());
         assert!(format!("{error:#}").contains("could not read it"), "{error:#}");
         assert!(matches!(&entries[..], [Entry::Failed(_)]));
         fs::remove_dir_all(&dir).unwrap();

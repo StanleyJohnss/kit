@@ -264,7 +264,7 @@ pub(super) struct Unreached {
 
 impl std::fmt::Display for Unreached {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-        let text = self.refusal.text().unwrap_or("no connection or login");
+        let text = self.refusal.text().unwrap_or_else(|| "no connection or login".into());
         write!(f, "{}: ssh exited with 255: {text}", self.at)
     }
 }

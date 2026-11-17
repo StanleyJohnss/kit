@@ -48,8 +48,8 @@ its first and last lines, as `kit run` does. `--sqlite PATH` reads a SQLite file
   reads the answers from stdout, and what went wrong from the last line of that step's own
   stderr, which sh marks, the last MiB kept: an ssh that cannot connect or log in exits 1 with
   `H: ssh exited with 255: no connection or login: ` and ssh's last line (a connection refused
-  before the login is tried once more, as `kit ssh` does: docs/commands/ssh.md, "A refused
-  connection"); a missing psql,
+  before the login is tried once more, as `kit ssh` does, with the same advice when that fails:
+  docs/commands/ssh.md, "A refused connection"); a missing psql,
   `timeout` or sudo exits 3 with `psql not found on H: ` (or `timeout`, `sudo`) and the host's
   message, in the query's run too; a role session that fails exits 1 with psql's error, such
   as `app: psql could not connect or read the role: psql: error: ... FATAL:  database "app"
