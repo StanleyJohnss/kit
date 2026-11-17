@@ -932,17 +932,18 @@ fn expand(paths: &[String]) -> Result<Vec<Target>> {
                 let glob = parts[fixed..].join("/");
                 let globs = match glob.contains('{') {
                     true => alternates(&glob).map_err(|error| usage(format!("{path}: {error}")))?,
-                    false => vec![glob],
+                    false => vec![glob.clone()],
                 };
+                let globs: Vec<String> = globs.iter().map(|glob| tidy(glob)).collect();
+                if globs.iter().any(|glob| glob.is_empty() || glob.starts_with('/')) {
+                    return Err(usage(rooted(path, &parts[..fixed].join("/"), &glob, &globs)));
+                }
                 let mut specs: Vec<String> = Vec::new();
                 for glob in globs {
-                    let spec = format!(":(glob){}", tidy(&glob));
-                    if spec != ":(glob)" && !specs.contains(&spec) {
+                    let spec = format!(":(glob){glob}");
+                    if !specs.contains(&spec) {
                         specs.push(spec);
                     }
-                }
-                if specs.is_empty() {
-                    return Err(usage(format!("{path}: no files under git")));
                 }
                 (tracked(path, Path::new(&dir), &specs)?, false)
             }
@@ -975,16 +976,40 @@ fn alternates(glob: &str) -> Result<Vec<String>, String> {
     sequence(&chars, &mut 0, false)
 }
 
-/// An alternate as a path under the glob's folder: repeated `/` collapsed and a leading one
-/// dropped, so `{,src}/*.ts` gives `*.ts` and `src/*.ts`.
+/// An alternate with repeated `/` collapsed into one.
 fn tidy(glob: &str) -> String {
     let mut tidy = String::with_capacity(glob.len());
     for c in glob.chars() {
-        if c != '/' || !(tidy.is_empty() || tidy.ends_with('/')) {
+        if c != '/' || !tidy.ends_with('/') {
             tidy.push(c);
         }
     }
     tidy
+}
+
+/// The usage error for a brace glob with an alternate that is empty or starts with `/`. When
+/// the `/` comes only from empty alternates, as in `{,src}/*.ts`, it names the form that
+/// means the same files: `{*.ts,src/*.ts}`.
+fn rooted(path: &str, dir: &str, glob: &str, globs: &[String]) -> String {
+    let error = format!("{path}: brace alternates must be relative paths");
+    let written_rooted = glob.contains("{/") || glob.contains(",/");
+    let odd = |glob: &String| glob.is_empty() || glob.contains([',', '{', '}', '\\']);
+    if written_rooted || globs.iter().any(odd) {
+        return error;
+    }
+    let mut relative: Vec<&str> = Vec::new();
+    for glob in globs {
+        let glob = glob.trim_start_matches('/');
+        if !glob.is_empty() && !relative.contains(&glob) {
+            relative.push(glob);
+        }
+    }
+    let braces = format!("{{{}}}", relative.join(","));
+    let form = match dir {
+        "" => braces,
+        dir => format!("{dir}/{braces}"),
+    };
+    format!("{error}; use '{form}'")
 }
 
 /// The expansions of `chars` from `at` to the end, or inside braces (`nested`) to the `,` or
@@ -1303,8 +1328,9 @@ mod tests {
         fs::remove_dir_all(&dir).unwrap();
     }
 
-    /// A PATH glob with braces, an empty alternate included, edits the files under git it
-    /// matches and no other; an empty alternate next to a `/` stays inside the folder.
+    /// A PATH glob with braces, an empty alternate inside a name included, edits the files under
+    /// git it matches and no other; an alternate that would start with `/` exits 2 with the
+    /// relative form, a `{` left open exits 2 and a lone `}` is a literal.
     #[test]
     fn brace_glob_edits_matching_files() {
         /// Removes the fixture folder when the test ends, passed or failed.
@@ -1344,10 +1370,18 @@ mod tests {
         assert_eq!([text(names[0]), text(names[1]), text(names[2])], ["c\n", "c\n", "b\n"]);
 
         let glob = dir.join("{,src}/*.ts").display().to_string();
-        let targets = expand(&[glob]).unwrap();
-        let (_, written, failure) = replace(&targets, &[pair("b", "c", None)]).unwrap();
-        assert!(failure.is_none() && written == Written::All);
+        let error = expand(&[glob]).err().unwrap().to_string();
+        let form = dir.join("{*.ts,src/*.ts}").display().to_string();
+        assert!(error.contains(&format!("use '{form}'")), "{error}");
         let text = |name: &str| fs::read_to_string(dir.join(name)).unwrap();
-        assert_eq!([text("x.ts"), text("src/x.ts"), text("lib/x.ts")], ["c\n", "c\n", "b\n"]);
+        assert_eq!([text("x.ts"), text("src/x.ts"), text("lib/x.ts")], ["b\n", "b\n", "b\n"]);
+
+        let glob = dir.join("{src,lib/*.ts").display().to_string();
+        assert!(expand(&[glob]).is_err());
+        fs::write(dir.join("src").join("a}.ts"), "b\n").unwrap();
+        git(&["add", "."]);
+        let glob = dir.join("{src,lib}/a}.ts").display().to_string();
+        let targets = expand(&[glob]).unwrap();
+        assert_eq!(targets.len(), 1);
     }
 }

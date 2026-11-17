@@ -101,8 +101,10 @@ build output, symlinks or submodules); a glob follows git's glob pathspec, where
 within a folder and `**/` crosses folders. Braces in a glob are alternates, an empty one
 included: kit expands them into one glob pathspec per alternate for one `git ls-files` and lets
 git judge each, so `'frontend/vite{,.studio}.config.ts'` covers `frontend/vite.config.ts` and
-`frontend/vite.studio.config.ts`, `'{src,docs}'` covers both folders' files and
-`'{,src}/*.ts'` covers `*.ts` and `src/*.ts`. Braces nest, a `[...]` class and a backslash keep
+`frontend/vite.studio.config.ts` and `'{src,docs}'` covers both folders' files. Each alternate
+must be a relative path: one that comes out empty or starting with `/`, as in `'{,src}/*.ts'`
+or `'{/etc,src}/*.conf'`, exits 2, and for the first kind the error names the form that means
+it, `'{*.ts,src/*.ts}'`. Braces nest, a `[...]` class and a backslash keep
 what they hold, a `}` without a `{` is a literal, as in git, and a `{` without its `}` exits
 2. A PATH that exists as a file is that file, braces or not. A folder name is taken literally,
 so `app/[id]` is that folder only, and so is a leading part of a glob that names an existing
