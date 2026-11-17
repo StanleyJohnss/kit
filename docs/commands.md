@@ -35,7 +35,6 @@ transcript study AGENTS.md describes.
 | `kit ssh run`, `read`, `put`, `diff`, `get`: servers | [ssh.md](commands/ssh.md) |
 | `kit deploy`: releases on a host | [deploy.md](commands/deploy.md) |
 | `kit db query`, `kit db scratch`: read-only SQL, throwaway PostgreSQL | [db.md](commands/db.md) |
-| `kit hook`: the PreToolUse hook on Bash | [hook.md](commands/hook.md) |
 
 ## Common flags and files
 
@@ -222,7 +221,6 @@ transcript study AGENTS.md describes.
   - `[docs]`: `paths`, the files and folders that hold the project's docs, `exclude`, the
     globs `kit docs` leaves out, `max_file` and `max_section`, the limits `kit docs check`
     holds them to, and `[[docs.rule]]`, the sections `kit docs for` ties to path globs;
-  - `[hook]`: the mode of each class of `kit hook`, `deny`, `hint` or `off`;
   - `[slots]`: `locks`, the lock files of the project's own scripts that `kit slots` lists,
     relative to the project root; a glob such as `runtime/locks/*.lock` matches files, and
     skips `.git`, `node_modules` and `target` directories its wildcards would enter.
@@ -257,10 +255,17 @@ transcript study AGENTS.md describes.
   `x.app.localhost`. An IP address, `localhost`, a public suffix and a name with an empty
   label stand alone. Trailing dots are set aside to find the family, but the browser keeps
   `app.example.com.` apart from `app.example.com`, so a host joins only with the same
-  trailing dots. A cookie
-  goes in when its domain, without the leading dot, is in that set, an origin's localStorage
-  when its host is; kit leaves out the others with one warning that counts them. Each
-  tab gets the cookies once, before its first page, so a cookie the site renews stays
+  trailing dots. A cookie goes in when its domain, without the leading dot, is in that set.
+  A Domain cookie (one whose domain has a leading dot) of a parent domain of a session host
+  goes in too when both have one registrable domain, as an SSO sets on `example.com` for
+  `a.b.example.com`: kit keeps it because the browser sends it to the session host, and the
+  browser then sends it to every host under that domain, as it would in a real session. A
+  host-only cookie of a host above the family, as one of `example.com` for
+  `a.b.example.com`, stays out, and so does a cookie of a public suffix. An origin's
+  localStorage goes in when its host is in the set. kit leaves out the other stored cookies
+  and localStorage origins with one warning that counts them.
+
+  Each tab gets the cookies once, before its first page, so a cookie the site renews stays
   renewed in that tab. Within one call every new tab starts again from the file, so a site
   that rotates refresh tokens (each refresh replaces the token and revokes the old one) may
   sign the session out once the first tab refreshes it, and the later tabs fail; running

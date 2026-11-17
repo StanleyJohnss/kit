@@ -33,7 +33,6 @@ mod field;
 mod film;
 mod gallery;
 mod gitea;
-mod hook;
 mod img;
 mod init;
 mod issue;
@@ -191,8 +190,6 @@ enum Command {
     /// Print numbered line ranges of source files, at a revision or in another checkout.
     #[command(subcommand)]
     Code(code::Command),
-    /// Claude Code's PreToolUse hook on Bash: denies or hints manual work kit covers.
-    Hook(hook::Args),
     /// Not a command: steps files run through `kit shot URL --steps FILE`.
     #[command(hide = true, disable_help_flag = true)]
     Steps {
@@ -203,6 +200,12 @@ enum Command {
     #[command(name = "shot-steps", hide = true, disable_help_flag = true)]
     ShotSteps {
         #[arg(num_args = 0.., allow_hyphen_values = true)]
+        rest: Vec<String>,
+    },
+    /// Not a command: the silent stub of the removed `kit hook` (see `old_hook`).
+    #[command(hide = true, disable_help_flag = true)]
+    Hook {
+        #[arg(num_args = 0.., allow_hyphen_values = true, trailing_var_arg = true)]
         rest: Vec<String>,
     },
 }
@@ -243,6 +246,16 @@ fn main() -> ExitCode {
             std::panic::resume_unwind(panic)
         }
     }
+}
+
+/// `kit hook`, dropped with no replacement. Claude Code sessions started while it was their
+/// PreToolUse hook on Bash still call it until they restart, and a hook that exits 2 blocks the
+/// call; so it takes any arguments, reads its input, prints and writes nothing and exits 0,
+/// right after clap parses the call, before kit looks at the project or kit.toml or starts the
+/// journal. Delete it after 2026-12-01 (#384).
+fn old_hook() -> ExitCode {
+    let _ = std::io::copy(&mut std::io::stdin().lock(), &mut std::io::sink());
+    ExitCode::SUCCESS
 }
 
 /// Set when `println!` panicked because stdout's reader is gone.
@@ -432,21 +445,14 @@ fn kit_main() -> ExitCode {
     let sheet = skill::command_of(std::env::args_os());
     let mut cli = match Cli::try_parse() {
         Ok(cli) => cli,
-        // Exit 2 from a PreToolUse hook blocks the call, so the hook's bad arguments exit 1,
-        // which lets the call run.
-        Err(error) if sheet == Some("hook") && error.use_stderr() => {
-            let _ = output::clap_exit(error, sheet);
-            return std::process::ExitCode::FAILURE;
-        }
         Err(error) => match reform(error) {
             Ok(cli) => cli,
             Err(Refused::Usage(problem)) => return output::exit(Err(problem), sheet),
             Err(Refused::Clap(error)) => return refused(error, sheet),
         },
     };
-    // The hook answers before kit looks for a project, and stays out of the journal.
-    if let Command::Hook(hook::Args { check: None }) = &cli.command {
-        return hook::serve();
+    if let Command::Hook { .. } = cli.command {
+        return old_hook();
     }
     // --field picks from the JSON, so the command prints JSON and print_json narrows it.
     if !cli.field.is_empty() {
@@ -466,7 +472,6 @@ fn kit_main() -> ExitCode {
     if !matches!(
         cli.command,
         Command::Issue(issue::Command::File(_))
-            | Command::Hook(_)
             | Command::BrowserKeeper(_)
             | Command::Dev(dev::Command::Keep(_))
     ) {
@@ -501,8 +506,9 @@ fn kit_main() -> ExitCode {
         Command::Docs(command) => docs::run(&ctx, command),
         Command::Code(command) => code::run(&ctx, command),
         Command::Json(args) => json::run(&ctx, args),
-        Command::Hook(args) => hook::check(&ctx, args.check.as_deref().unwrap_or_default()),
-        Command::Steps { .. } | Command::ShotSteps { .. } => unreachable!("answered above"),
+        Command::Steps { .. } | Command::ShotSteps { .. } | Command::Hook { .. } => {
+            unreachable!("answered above")
+        }
     });
     output::exit(output::check_fields(result), sheet)
 }

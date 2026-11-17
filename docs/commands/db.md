@@ -377,8 +377,9 @@ wait for the server and the read.
 `goes: expired` in place of the time for one whose time is up, `(not running)` after one whose
 container stopped, or `no scratch dbs`. **`db scratch stop [NAME] [--timeout 60]`** removes the
 worktree's base, its container and its data, `removed scratch db NAME`; a NAME with no base
-prints `no scratch db NAME in WORKTREE` and exits 0, and when no lock file of the base is there
-either, as for a mistyped NAME, takes no lock of the base and leaves none.
+prints `no scratch db NAME in WORKTREE` and exits 0, after it removes the expired bases, and
+when no lock file of the base is there either, as for a mistyped NAME, takes no lock of the
+named base and leaves none.
 `--timeout` bounds the wait for another command that holds the base.
 
 - kit marks each container with the labels `kit.scratch=NAME`, `kit.worktree=PATH`,

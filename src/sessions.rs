@@ -22,11 +22,11 @@ use serde_json::{Value, json};
 use crate::output::{cut, missing, print_json, usage};
 use crate::project::{absolute, home};
 use crate::transcripts::{self, Item, Only, Role};
-use crate::{Ctx, hook, output, shell, ssh, tools};
+use crate::{Ctx, output, shell, ssh, tools};
 
 mod chains;
 mod cost;
-pub(crate) mod gaps;
+mod gaps;
 
 #[derive(clap::Subcommand)]
 pub enum Command {
@@ -78,7 +78,7 @@ pub struct ShowArgs {
     #[arg(long, value_name = "N", value_parser = clap::value_parser!(u64).range(1..),
         conflicts_with = "tail")]
     entry: Option<u64>,
-    /// Print only these parts [default: all but hooks].
+    /// Print only these parts [default: all].
     #[arg(long = "in", value_enum, value_delimiter = ',', value_name = "PART")]
     parts: Vec<Role>,
     /// List the session's subagents instead of its entries.
@@ -132,7 +132,7 @@ pub struct GrepArgs {
     /// Only the last N days (14d) or hours (12h), or since a UTC date (2026-10-20).
     #[arg(long, value_name = "WHEN", value_parser = since)]
     since: Option<Since>,
-    /// Search only these parts [default: all but hooks].
+    /// Search only these parts [default: all].
     #[arg(long = "in", value_enum, value_delimiter = ',', value_name = "PART")]
     parts: Vec<Role>,
     /// How many matches to print.
@@ -160,9 +160,6 @@ struct Match<'a> {
     file: &'a Path,
     #[serde(skip)]
     key: String,
-    /// The part whose entry gives the number: a hint takes its call's.
-    #[serde(skip)]
-    numbered: Role,
 }
 
 /// Where a copy of an entry stands among the matches: newest first, then by file, part and key,
@@ -1587,18 +1584,8 @@ fn grep(ctx: &Ctx, args: GrepArgs, scope: &Scope) -> Result<()> {
     let sources = sources(since)?;
     let limit = usize::try_from(args.limit).unwrap_or(usize::MAX);
     let found = Mutex::new(Kept { best: HashMap::new(), top: BTreeMap::new() });
-    let hooks = args.parts.contains(&Role::Hook);
     let needle = Some(args.pattern.as_str());
-    transcripts::scan_hooked(&sources, needle, scope.only(), hooks, |source, mut item| {
-        // With `--in hooks`, a denial of `kit hook` counts in that part, under its output's number.
-        let numbered = match item.role {
-            Role::Hook => Role::Command,
-            role => role,
-        };
-        if hooks && item.role == Role::Output && item.error && hook::own(&item.text, true).is_some()
-        {
-            item.role = Role::Hook;
-        }
+    transcripts::scan(&sources, needle, scope.only(), |source, item| {
         if !args.parts.is_empty() && !args.parts.contains(&item.role)
             || !wanted(&item, scope, since)
         {
@@ -1634,7 +1621,6 @@ fn grep(ctx: &Ctx, args: GrepArgs, scope: &Scope) -> Result<()> {
             tool: item.tool,
             file: copy.1,
             key: order.3.clone(),
-            numbered,
         };
         top.insert(order, found);
         if top.len() > limit {
@@ -1646,9 +1632,9 @@ fn grep(ctx: &Ctx, args: GrepArgs, scope: &Scope) -> Result<()> {
     let rest = best.len() - top.len();
     let mut matches = top.into_values().collect::<Vec<_>>();
     let numbers =
-        numbers(&sources, matches.iter().map(|found| (found.file, found.numbered, &found.key)));
+        numbers(&sources, matches.iter().map(|found| (found.file, found.role, &found.key)));
     for found in &mut matches {
-        let id = (found.file.to_owned(), found.numbered, found.key.clone());
+        let id = (found.file.to_owned(), found.role, found.key.clone());
         found.entry = numbers.get(&id).copied();
     }
     if ctx.json {
@@ -1711,24 +1697,8 @@ fn show(ctx: &Ctx, args: ShowArgs) -> Result<()> {
     let (mut session, mut project) = (String::new(), String::new());
     let mut entries = Vec::new();
     let mut total = 0;
-    // With `--in hooks`, a hint takes its call's number and a denial is its output's entry.
-    let hooks = args.parts.contains(&Role::Hook);
-    let mut calls = HashMap::new();
-    let read = transcripts::each(&source, hooks, &mut |mut item| {
-        if item.role == Role::Hook {
-            let n = calls.get(&item.key).copied().unwrap_or(total);
-            let Item { time, tool, key, error, text, .. } = item;
-            entries.push(Entry { n, time, role: Role::Hook, tool, key, error, text });
-            return;
-        }
+    let read = transcripts::each(&source, &mut |item| {
         total += 1;
-        if hooks && item.role == Role::Command {
-            calls.insert(item.key.clone(), total);
-        }
-        if hooks && item.role == Role::Output && item.error && hook::own(&item.text, true).is_some()
-        {
-            item.role = Role::Hook;
-        }
         if total == 1 {
             (session, project) = (item.session.clone(), item.project.clone());
         }
@@ -1746,8 +1716,6 @@ fn show(ctx: &Ctx, args: ShowArgs) -> Result<()> {
         }
     });
     read.with_context(|| format!("reading {}", source.path.display()))?;
-    // A hint after its call, before the calls issued with it.
-    entries.sort_by_key(|entry| entry.n);
     if let Some(own) = source.session.as_ref().filter(|_| session.is_empty()) {
         session = own.root().to_owned();
     }
@@ -1785,13 +1753,13 @@ fn show(ctx: &Ctx, args: ShowArgs) -> Result<()> {
     }
     // `--entry N` picks one entry, which `--in` keeps or leaves out, naming the part it is of.
     if let Some(n) = args.entry {
-        let numbered = entries.iter().filter(|entry| entry.n == n).collect::<Vec<_>>();
-        let Some(entry) = numbered.first() else {
-            return Err(usage(format!("--entry {n}: the session has {total} entries")));
-        };
-        let kept = |entry: &&&Entry| args.parts.is_empty() || args.parts.contains(&entry.role);
-        let shown = numbered.iter().filter(kept).copied().collect::<Vec<_>>();
-        let filtered = shown.is_empty().then(|| part_name(&entry.role));
+        let at = usize::try_from(n - 1).unwrap_or(usize::MAX);
+        let entry = entries
+            .get(at)
+            .ok_or_else(|| usage(format!("--entry {n}: the session has {total} entries")))?;
+        let kept = args.parts.is_empty() || args.parts.contains(&entry.role);
+        let shown = if kept { vec![entry] } else { vec![] };
+        let filtered = (!kept).then(|| part_name(&entry.role));
         if ctx.json {
             return print_json(&json!({
                 "session": session, "agent": agent, "project": project, "file": source.path,
@@ -1805,7 +1773,7 @@ fn show(ctx: &Ctx, args: ShowArgs) -> Result<()> {
                 let names = args.parts.iter().map(part_name).collect::<Vec<_>>();
                 println!("entry {n} is of part {part}, not of --in {}", names.join(","));
             }
-            None => shown.iter().for_each(|entry| print_entry(entry, true)),
+            None => print_entry(entry, true),
         }
         return Ok(());
     }
@@ -1824,16 +1792,6 @@ fn show(ctx: &Ctx, args: ShowArgs) -> Result<()> {
             (start, start.saturating_add(tail).min(picked.len()))
         }
     };
-    // A hook item carries its call's entry number, so a page keeps a call and its hints
-    // together: `--from N` starts at the call, and the page must end past them all to advance.
-    let same = |at: usize| at > 0 && at < picked.len() && picked[at].n == picked[at - 1].n;
-    let (mut start, mut end) = (start, end);
-    while same(start) {
-        start -= 1;
-    }
-    while end > start && same(end) {
-        end += 1;
-    }
     let shown = &picked[start..end];
     let (earlier, later) = (start, picked.len() - end);
     if ctx.json {
@@ -1847,20 +1805,7 @@ fn show(ctx: &Ctx, args: ShowArgs) -> Result<()> {
         print_entry(entry, false);
     }
     if earlier > 0 {
-        // `--from` opens a page at a call's first item. Step past a call that `start - tail`
-        // cuts, so the earlier page reaches this one; when that lands on this page, step back
-        // to the call instead, whose page then ends here.
-        let mut back = start.saturating_sub(tail);
-        while same(back) {
-            back += 1;
-        }
-        if back == start {
-            back = start.saturating_sub(tail);
-            while same(back) {
-                back -= 1;
-            }
-        }
-        println!("{earlier} earlier entries: --from {}", picked[back].n);
+        println!("{earlier} earlier entries: --from {}", picked[start.saturating_sub(tail)].n);
     }
     if later > 0 {
         println!("{later} later entries: --from {}", picked[end].n);
@@ -1873,9 +1818,7 @@ fn show(ctx: &Ctx, args: ShowArgs) -> Result<()> {
 /// last 10 lines and any other entry its first 40, each line its first 300 characters.
 fn print_entry(entry: &Entry, whole: bool) {
     let time = entry.time.get(..19).unwrap_or(&entry.time).replacen('T', " ", 1);
-    // A denial of `kit hook` under `--in hooks` prints as `hook`.
-    let error = entry.error && entry.role != Role::Hook;
-    let role = if error { "error" } else { role_name(entry.role) };
+    let role = if entry.error { "error" } else { role_name(entry.role) };
     match &entry.tool {
         Some(tool) => println!("#{} {time} {role}/{tool}", entry.n),
         None => println!("#{} {time} {role}", entry.n),
@@ -2144,7 +2087,6 @@ fn role_name(role: Role) -> &'static str {
         Role::Reply => "reply",
         Role::Command => "command",
         Role::Output => "output",
-        Role::Hook => "hook",
     }
 }
 
