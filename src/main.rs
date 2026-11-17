@@ -202,6 +202,12 @@ enum Command {
         #[arg(num_args = 0.., allow_hyphen_values = true)]
         rest: Vec<String>,
     },
+    /// Not a command: the silent stub of the removed `kit hook` (see `old_hook`).
+    #[command(hide = true, disable_help_flag = true)]
+    Hook {
+        #[arg(num_args = 0.., allow_hyphen_values = true, trailing_var_arg = true)]
+        rest: Vec<String>,
+    },
 }
 
 /// What every command gets: the output mode and the project around the starting directory.
@@ -213,9 +219,6 @@ pub struct Ctx {
 }
 
 fn main() -> ExitCode {
-    if skill::command_word(std::env::args_os()).is_some_and(|(_, word)| word == "hook") {
-        return old_hook();
-    }
     detach::adopt();
     quiet_broken_pipe();
     match std::panic::catch_unwind(kit_main) {
@@ -248,8 +251,8 @@ fn main() -> ExitCode {
 /// `kit hook`, dropped with no replacement. Claude Code sessions started while it was their
 /// PreToolUse hook on Bash still call it until they restart, and a hook that exits 2 blocks the
 /// call; so it takes any arguments, reads its input, prints and writes nothing and exits 0,
-/// before kit looks at the arguments, the project or kit.toml. Delete it after 2026-12-01
-/// (#384).
+/// right after clap parses the call, before kit looks at the project or kit.toml or starts the
+/// journal. Delete it after 2026-12-01 (#384).
 fn old_hook() -> ExitCode {
     let _ = std::io::copy(&mut std::io::stdin().lock(), &mut std::io::sink());
     ExitCode::SUCCESS
@@ -448,6 +451,9 @@ fn kit_main() -> ExitCode {
             Err(Refused::Clap(error)) => return refused(error, sheet),
         },
     };
+    if let Command::Hook { .. } = cli.command {
+        return old_hook();
+    }
     // --field picks from the JSON, so the command prints JSON and print_json narrows it.
     if !cli.field.is_empty() {
         if let Err(error) = output::set_fields(&cli.field) {
@@ -500,7 +506,9 @@ fn kit_main() -> ExitCode {
         Command::Docs(command) => docs::run(&ctx, command),
         Command::Code(command) => code::run(&ctx, command),
         Command::Json(args) => json::run(&ctx, args),
-        Command::Steps { .. } | Command::ShotSteps { .. } => unreachable!("answered above"),
+        Command::Steps { .. } | Command::ShotSteps { .. } | Command::Hook { .. } => {
+            unreachable!("answered above")
+        }
     });
     output::exit(output::check_fields(result), sheet)
 }

@@ -119,7 +119,13 @@ fn the_old_hook_lets_every_call_run_and_its_table_still_loads() {
     std::fs::write(project.0.join("kit.toml"), "[hook]\nsleep = \"deny\"\n").unwrap();
     let input =
         r#"{"hook_event_name":"PreToolUse","tool_name":"Bash","tool_input":{"command":"sleep 5"}}"#;
-    for args in [&["hook"][..], &["hook", "--check", "sleep 5"]] {
+    let dir = project.0.to_str().unwrap();
+    for args in [
+        &["hook"][..],
+        &["hook", "--check", "sleep 5"],
+        &["--json", "hook"],
+        &["--project", dir, "hook"],
+    ] {
         let mut child = Command::new(env!("CARGO_BIN_EXE_kit"))
             .args(args)
             .env("XDG_STATE_HOME", project.0.join("state"))

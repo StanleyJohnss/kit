@@ -32,6 +32,8 @@ const ARGS: usize = 100;
 /// The newest entries the journal keeps, within this many bytes.
 const ENTRIES: usize = 100;
 const BYTES: usize = 256 * 1024;
+/// How long a write waits for the journal's lock: past it the entry is lost, not the call's time.
+const LOCK_WAIT: Duration = Duration::from_secs(2);
 
 /// The last lines kit wrote to stderr.
 static TAIL: Mutex<VecDeque<String>> = Mutex::new(VecDeque::new());
@@ -197,7 +199,7 @@ fn write(entry: &Entry) -> io::Result<()> {
     let lock = private().create(true).append(true).open(dir.join("journal.lock"))?;
     // Another kit holds the lock only while it writes; one that stalls costs this entry, not
     // the call's time.
-    let deadline = Instant::now() + Duration::from_secs(2);
+    let deadline = Instant::now() + LOCK_WAIT;
     loop {
         match lock.try_lock() {
             Ok(()) => break,
@@ -236,6 +238,7 @@ fn write(entry: &Entry) -> io::Result<()> {
 /// The calls in `project` that exited with a code other than 0, newest first.
 pub fn failures(project: &Project) -> io::Result<Vec<Entry>> {
     let text = read()?;
+    // One file, appended in order, so its lines reversed are newest first.
     // A line cut short by a write in progress fails to parse and is skipped.
     Ok(text
         .lines()
