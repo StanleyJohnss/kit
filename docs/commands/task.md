@@ -253,16 +253,21 @@ recently updated one in any state, and
   inside the task's worktree (a harness may refuse `cd` there): it changes its own directory
   before anything else, so nothing depends on the folder it removes, though the calling shell
   stays in it, and its last line is `removed the current directory DIR: work from the main
-  checkout ROOT` once that folder has gone; NAME is still required there;
+  checkout ROOT` once that folder has gone (`--json`: `cwd_removed` and `work_from`); NAME is
+  still required there;
 - refuses with exit 2 when the branch is origin's default branch or the one the main checkout
-  is on, and with exit 1, deleting nothing, when the PR is not merged or when the task's
-  worktree is locked (`git worktree lock`), which kit never unlocks or forces. The message
-  quotes the lock's reason; for Claude Code's `claude agent NAME (pid N start S)` it says that
-  a live agent holds it while pid N runs, that an agent of the calling session holds it (pid N
-  is kit's ancestor), whose harness removes the worktree when that agent ends, or that pid N
-  no longer runs or, on Linux, where S is the start in clock ticks since boot, is another
-  process now, and `git worktree unlock` frees it; any other lock says `kit leaves locked
-  worktrees alone`;
+  is on, and with exit 1, deleting nothing, when the PR is not merged or, after the checks
+  that exit 2, when the task's worktree is locked (`git worktree lock`), which kit never
+  unlocks or forces. Claude Code locks an agent's worktree with `claude agent NAME (pid N
+  start S)`, where N is the session's process, shared by all its agents, and keeps a worktree
+  with commits locked for the session's life. When pid N is kit's ancestor the message says
+  the calling session holds it for agent NAME and kit cannot tell whether that agent still
+  works there: once it has finished, `git worktree unlock PATH` and land again; while pid N
+  runs elsewhere, to land it from that session or once it ends; when pid N no longer runs or,
+  on Linux, where S is the start in clock ticks since boot, is another process now, that the
+  session has ended and `git worktree unlock PATH` frees it. A start kit cannot read (hidepid,
+  another user's process) counts as the session's. Any other lock quotes its reason and says
+  `kit leaves locked worktrees alone`;
 - lands a branch with no PR (a checkout made only to deploy or check a commit, `kit task start
   deploy-SHA --from origin/main`) when its tip, or without a local branch its worktree's HEAD,
   is in origin's default branch once fetched: then that branch stands in for the PR's head and
@@ -321,7 +326,9 @@ recently updated one in any state, and
   it or `runtime/` is a symbolic link, and never deletes `runtime/kit/`, kit's own output
   directory, which a task named `kit` keeps (on macOS, which ignores case, `KIT` too);
 - prints one line per item, `deleted`, `stopped`, `skipped` (nothing there), `stays` (a scratch
-  db) or `kept` with the reason, and exits 1 when something was kept:
+  db) or `kept` with the reason, and exits 1 when something was kept; `--json` prints
+  `{steps, cwd_removed, work_from}`, each step `{action, what, reason}`, the last two fields
+  only when it removed the current directory:
 
 ```
 skipped origin/kit-pr: not on origin
