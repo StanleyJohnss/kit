@@ -100,6 +100,13 @@ pub struct TaskConfig {
     base: Option<String>,
 }
 
+impl TaskConfig {
+    /// The `[task] bootstrap` commands, run in each new worktree.
+    pub fn bootstrap(&self) -> &[String] {
+        &self.bootstrap
+    }
+}
+
 /// The project's folder `dir` in a new worktree, where a sub-project's bootstrap runs and its
 /// server serves; `of` names the commit in an error, and `hint` says what to do when the commit
 /// lacks the folder.

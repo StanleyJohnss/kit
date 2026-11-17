@@ -9,7 +9,7 @@ use anyhow::{Context, Result};
 
 use crate::Ctx;
 use crate::gitea::git;
-use crate::output::{usage, usage_project};
+use crate::output::{Fail, usage, usage_project};
 use crate::project::{absolute, folder, out_dir, words};
 use crate::{dev, img, process, task};
 
@@ -89,8 +89,35 @@ impl Compare {
         let worktree = task::temporary(root, dir, &self.commit, &self.reference, config)?;
         let at = Some(self.reference.as_str());
         // A sub-project serves from its own folder of the worktree.
-        let server = dev::serve_in(project, &folder(&worktree.path, &project.dir), name, "/", at)?;
+        let server = dev::serve_in(project, &folder(&worktree.path, &project.dir), name, "/", at);
+        let server = server.map_err(|error| self.not_served(error, config.bootstrap()))?;
         Ok(Other { url: server.url.clone(), _server: server, _worktree: worktree })
+    }
+
+    /// The error of a server that did not start in REF's worktree, which names the bootstrap
+    /// that prepared the worktree, or says that none did: such a worktree has no dependencies,
+    /// the usual reason. A usage error or an interruption stays as it is.
+    fn not_served(&self, error: anyhow::Error, bootstrap: &[String]) -> anyhow::Error {
+        if error.is::<Fail>() || process::interrupted() != 0 {
+            return error;
+        }
+        let reference = &self.reference;
+        let cause = match bootstrap {
+            [] => format!(
+                "kit.toml has no [task] bootstrap, so the worktree of {reference} has no \
+                 dependencies: set the commands that install them, such as \
+                 [task] bootstrap = [\"pnpm install\"]"
+            ),
+            commands => {
+                let commands: Vec<_> =
+                    commands.iter().map(|command| format!("`{command}`")).collect();
+                format!(
+                    "kit ran [task] bootstrap {} in the worktree of {reference}",
+                    commands.join(", ")
+                )
+            }
+        };
+        error.context(format!("--compare {reference}: the dev server did not start ({cause})"))
     }
 
     /// Compares the two folders: a line per pair, the sheet of the pages that differ, exit 1
