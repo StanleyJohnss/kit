@@ -73,8 +73,8 @@ pub struct ProbeArgs {
 #[derive(clap::Args)]
 #[command(group(clap::ArgGroup::new("shape").required(true).args(["profile", "size"])))]
 pub struct WebArgs {
-    /// An MP4, or the PNG frames of one: a folder, played in name order with numbers counted,
-    /// or a printf pattern such as frames/%04d.png from any start number.
+    /// An MP4, or the PNG or JPEG frames of one: a folder, played in name order with numbers
+    /// counted, or a printf pattern such as frames/%04d.png or %06d.jpg from any start number.
     #[arg(value_name = "MP4|FRAMES")]
     input: PathBuf,
     /// 16x9 (1920x1080, crf 26), 9x16 (1080x1920, crf 24) or clip (720x1280, crf 26).
@@ -93,8 +93,8 @@ pub struct WebArgs {
     /// Frames per second of the frames [default: 30]. Frames only.
     #[arg(long, value_parser = frame_rate)]
     fps: Option<f64>,
-    /// Flatten transparent frames onto this colour, since an MP4 carries no alpha: #rrggbb,
-    /// white or black. Frames only.
+    /// Flatten transparent PNG frames onto this colour, since an MP4 carries no alpha: #rrggbb,
+    /// white or black. Frames only; JPEG frames have no alpha.
     #[arg(long, value_name = "COLOR", value_parser = img::color)]
     bg: Option<image::Rgba<u8>>,
     /// The frames are a loop: exit 1 when the last frame repeats the first or the step from it
@@ -380,6 +380,19 @@ enum Source {
 }
 
 pub fn web(ctx: &Ctx, args: WebArgs) -> Result<()> {
+    // The note of skipped frames, until the result's warnings carry it: a failure before then
+    // says it in its own message.
+    let mut skipped = None;
+    let result = encode_web(ctx, args, &mut skipped);
+    match (result, skipped) {
+        (Err(error), Some(note)) => {
+            Err(crate::output::reworded(&error, format!("{error:#} ({note})")))
+        }
+        (result, _) => result,
+    }
+}
+
+fn encode_web(ctx: &Ctx, args: WebArgs, skipped_note: &mut Option<String>) -> Result<()> {
     let ffmpeg = program("ffmpeg")?;
     let is_frames = frames::is_frames(&args.input);
     let given =
@@ -389,8 +402,17 @@ pub fn web(ctx: &Ctx, args: WebArgs) -> Result<()> {
     }
     // An MP4 carries no alpha: the colour is opaque.
     let bg = args.bg.map(|bg| image::Rgba([bg[0], bg[1], bg[2], 255]));
+    let mut warnings = Vec::new();
     let (name_of, source) = if is_frames {
-        let (paths, label) = frames::resolve(&args.input)?;
+        let frames::Sequence { paths, label, kind, skipped } = frames::resolve(&args.input)?;
+        skipped_note.clone_from(&skipped);
+        warnings.extend(skipped);
+        if args.bg.is_some() && kind == frames::Kind::Jpeg {
+            warnings.push(
+                "--bg does nothing here: it flattens transparent PNG frames, and JPEG has no alpha"
+                    .into(),
+            );
+        }
         if args.looped && paths.len() < 2 {
             return Err(usage("--loop needs at least two frames"));
         }
@@ -441,7 +463,8 @@ pub fn web(ctx: &Ctx, args: WebArgs) -> Result<()> {
     // which ffmpeg 9 does not do by itself for a full-range source, and to the BT.709 matrix
     // players assume for HD. An untagged video is taken as BT.709 already, so it only gets the
     // tags. A BT.2020 or HDR video keeps its own matrix and tags: relabelling them BT.709
-    // without tone mapping would wash its colours out. Frames are RGB, which only needs the
+    // without tone mapping would wash its colours out. PNG frames are RGB and JPEG frames
+    // full-range BT.601, which ffmpeg reads from their pixel format, so frames only need the
     // conversion.
     let scale = format!("scale={width}:{height}:flags=lanczos");
     let color = match &source {
@@ -512,7 +535,6 @@ pub fn web(ctx: &Ctx, args: WebArgs) -> Result<()> {
         let bytes = fs::metadata(staged.temp())?.len();
         Ok((staged, bytes))
     };
-    let mut warnings = Vec::new();
     let mut problems = Vec::new();
     let staged_out = match args.max_kb {
         None => encode(start)?.0,
@@ -572,6 +594,7 @@ pub fn web(ctx: &Ctx, args: WebArgs) -> Result<()> {
         let bytes = staged.commit()?;
         files.push(FileResult { path, width, height, bytes, warnings: Vec::new(), timings: None });
     }
+    skipped_note.take();
     print_files(ctx.json, &files)?;
     if !problems.is_empty() {
         bail!("{}", problems.join("; "));
