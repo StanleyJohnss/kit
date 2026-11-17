@@ -15,7 +15,7 @@ use anyhow::{Context, Result, bail};
 use serde::Serialize;
 
 use super::put::sha256;
-use super::{Input, LOCALE, REFUSED_TWICE, call, host_name, remote_path};
+use super::{Input, LOCALE, call, host_name, remote_path};
 use crate::Ctx;
 use crate::gitea::git;
 use crate::output::{deadline, missing, print_json, usage, usage_project};
@@ -221,8 +221,8 @@ pub fn run(ctx: &Ctx, args: DiffArgs) -> Result<()> {
             for line in errors.iter().take(20) {
                 let _ = writeln!(std::io::stderr(), "{line}");
             }
-            if answer.twice {
-                bail!("{at}: ssh exited with 255: {REFUSED_TWICE}");
+            if let Some(error) = answer.refusal.error(&at) {
+                return Err(error);
             }
             bail!("{at}: ssh exited with 255: no connection or login");
         }

@@ -711,15 +711,6 @@ fn host_checks(
     label: &str,
     limit: &Limit,
 ) -> Result<HostChecks> {
-    let left = seconds_left(limit.end);
-    let first = (left / 2).clamp(1, VERSION_SECONDS);
-    let second = left.saturating_sub(first + LADDER).max(1);
-    let version = line(&host_words(os_user, first, version_words()));
-    let role = line(&host_words(os_user, second, role_words(conninfo)));
-    let script = format!(
-        "{CD}{SIZES}echo kit-version >&2\n{version} || exit $?\necho kit-role\necho kit-role >&2\n\
-         exec {role}"
-    );
     let stopped = || anyhow::anyhow!("psql stopped after {}s, before the SQL ran", limit.seconds);
     // Files rather than pipes: a ControlMaster ssh starts keeps them open.
     let stream = || -> Result<(fs::File, fs::File)> {
@@ -728,8 +719,18 @@ fn host_checks(
         fs::remove_file(&path)?;
         Ok((reader.with_context(|| format!("reading {}", path.display()))?, file))
     };
-    let mut retried = false;
-    let (status, took, seen, errors, twice) = loop {
+    // A connection that failed before sh started: once more, from the start, its timeouts from
+    // the time left then.
+    let ((status, took, seen, errors), refusal) = ssh::retry_refused(true, limit.end, |_| {
+        let left = seconds_left(limit.end);
+        let first = (left / 2).clamp(1, VERSION_SECONDS);
+        let second = left.saturating_sub(first + LADDER).max(1);
+        let version = line(&host_words(os_user, first, version_words()));
+        let role = line(&host_words(os_user, second, role_words(conninfo)));
+        let script = format!(
+            "{CD}{SIZES}echo kit-version >&2\n{version} || exit $?\necho kit-role\n\
+             echo kit-role >&2\nexec {role}"
+        );
         let ((mut out, out_file), (mut err, err_file)) = (stream()?, stream()?);
         let mut command = Process::new(file);
         command.args(ssh::ssh_args(&[], host, "sh -s"));
@@ -764,14 +765,9 @@ fn host_checks(
         out.read_to_end(&mut seen)?;
         let mut errors = Vec::new();
         err.read_to_end(&mut errors)?;
-        // A connection that failed before sh started: once more, from the start.
         let early = seen.is_empty() && ssh::refused(status.code().unwrap_or(-1), &errors);
-        if early && !retried && ssh::pause_for_retry(limit.end) {
-            retried = true;
-            continue;
-        }
-        break (status, took, seen, errors, early && retried);
-    };
+        Ok(((status, took, seen, errors), early))
+    })?;
     let out = String::from_utf8_lossy(tail(&seen));
     let errors = String::from_utf8_lossy(tail(&errors));
     let Some(code) = status.code() else {
@@ -781,8 +777,8 @@ fn host_checks(
     let mark = |name: &str| lines.iter().position(|line| *line == name);
     let (at_version, at_role) = (mark("kit-version"), mark("kit-role"));
     let whole = lines.last().copied().unwrap_or("no output");
-    if code == 255 && twice {
-        bail!("{host}: ssh exited with 255: {}", ssh::REFUSED_TWICE);
+    if let Some(error) = refusal.error(host).filter(|_| code == 255) {
+        return Err(error);
     }
     if code == 255 {
         bail!("{host}: ssh exited with 255: no connection or login: {whole}");

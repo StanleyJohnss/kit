@@ -247,8 +247,10 @@ impl Remote {
         // A read gets a pidfile, so the next kit stops an ssh this one left when killed; the
         // program of --until may write, so no later kit stops it.
         let pidfile = if until { ssh::Pidfile::Skip } else { ssh::Pidfile::Write };
-        let result =
-            ssh::sh(&self.ssh, &self.host, &options, &script, pidfile, limit).and_then(|answer| {
+        // A refused connection is one failed poll: the wait polls again, until its deadline.
+        let refusal = ssh::OnRefusal::Ignore;
+        let result = ssh::sh(&self.ssh, &self.host, &options, &script, pidfile, refusal, limit)
+            .and_then(|answer| {
                 answer
                     .map(|answer| match answer {
                         Ok((code, output)) => self.read(&mut seen, code, &output),

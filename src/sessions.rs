@@ -273,8 +273,9 @@ fn remote(
     match answer.code {
         0 => Ok(()),
         127 => Err(missing(format!("{host}: kit is not installed there"))),
-        255 if answer.twice => bail!("{host}: ssh exited with 255: {}", ssh::REFUSED_TWICE),
-        255 => bail!("{host}: ssh exited with 255: no connection or login"),
+        255 => Err(answer.refusal.error(host).unwrap_or_else(|| {
+            anyhow::anyhow!("{host}: ssh exited with 255: no connection or login")
+        })),
         2 => Err(usage(format!("{host}: kit sessions exited with 2"))),
         3 => Err(missing(format!("{host}: kit sessions exited with 3"))),
         code => bail!("{host}: kit sessions exited with {code}"),

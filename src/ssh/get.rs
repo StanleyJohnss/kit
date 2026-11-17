@@ -20,7 +20,7 @@ use anyhow::{Context, Result, bail};
 use serde::Serialize;
 
 use super::put::{Failed, Unreached, failure, hex, sha256};
-use super::{LOCALE, SUDO, host_name, spawn_ssh, ssh_args};
+use super::{LOCALE, Refusal, SUDO, host_name, spawn_ssh, ssh_args};
 use crate::Ctx;
 use crate::capture::signalled;
 use crate::img::{temp_file, temp_file_mode};
@@ -551,28 +551,37 @@ fn round(
     again: Option<Vec<Item>>,
     deadline: Instant,
 ) -> Result<()> {
-    match round_once(ctx, args, ssh, tally, again.clone(), deadline, false) {
-        Err(error) if error.is::<Retry>() => {
-            round_once(ctx, args, ssh, tally, again, deadline, true)
+    let at = format!("{}:{}", args.alias, args.remote.join(" "));
+    let (result, refusal) = super::retry_refused(true, deadline, |_| {
+        match round_once(ctx, args, ssh, tally, again.clone(), deadline) {
+            Err(error) if error.is::<Early>() => Ok((Err(error), true)),
+            result => Ok((result, false)),
         }
-        result => result,
+    })?;
+    match result.map_err(|error| error.downcast::<Early>()) {
+        Err(Ok(Early(lines))) => {
+            let lines: Vec<&str> = lines.iter().map(String::as_str).collect();
+            Err(failure(&args.alias, args.sudo, &at, 255, &lines, refusal, |_| ""))
+        }
+        Err(Err(error)) => Err(error),
+        Ok(()) => Ok(()),
     }
 }
 
-/// What `round_once` returns, after the pause, for a connection that failed before the script
-/// started: try again.
+/// What `round_once` returns for a connection that failed before the script started: ssh's
+/// lines.
 #[derive(Debug)]
-struct Retry;
+struct Early(Vec<String>);
 
-impl std::fmt::Display for Retry {
+impl std::fmt::Display for Early {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
         write!(f, "ssh failed before the script started")
     }
 }
 
-impl std::error::Error for Retry {}
+impl std::error::Error for Early {}
 
-/// One try of `round`; `retried` when it is the retry.
+/// One try of `round`.
 fn round_once(
     ctx: &Ctx,
     args: &GetArgs,
@@ -580,7 +589,6 @@ fn round_once(
     tally: &mut Tally,
     again: Option<Vec<Item>>,
     deadline: Instant,
-    retried: bool,
 ) -> Result<()> {
     let at = format!("{}:{}", args.alias, args.remote.join(" "));
     let sudo = if args.sudo { SUDO } else { "" };
@@ -674,11 +682,10 @@ fn round_once(
     if status.code() == Some(255) && !receiver_error {
         // Nothing came from the host: the call left the tally as it was.
         let early = super::refused(255, stderr.as_bytes()) && counts(tally) == before;
-        if early && !retried && super::pause_for_retry(deadline) {
-            return Err(Retry.into());
+        if early {
+            return Err(Early(lines.iter().map(|line| line.to_string()).collect()).into());
         }
-        let twice = early && retried;
-        return Err(failure(&args.alias, args.sudo, &at, 255, &lines, twice, |_| ""));
+        return Err(failure(&args.alias, args.sudo, &at, 255, &lines, Refusal::No, |_| ""));
     }
     if waited == Waited::TimedOut || (matches!(end, End::TimedOut) && !receiver_error) {
         bail!(
@@ -698,7 +705,7 @@ fn round_once(
     match status.code() {
         Some(0) => {}
         Some(code) => {
-            return Err(failure(&args.alias, args.sudo, &at, code, &lines, false, |error| {
+            return Err(failure(&args.alias, args.sudo, &at, code, &lines, Refusal::No, |error| {
                 if !args.sudo && error.ends_with("Permission denied") {
                     "; use --sudo to read it as root"
                 } else {
@@ -1379,10 +1386,9 @@ mod tests {
 
     /// A file below a directory that the host has and cannot read fails the run; it was skipped
     /// as vanished with exit 0. The stub ssh runs the script locally with `stat` and `wc` that
-    /// fail, as on a host without `stat` whose `wc` meets an I/O error. The first call is
-    /// refused before the script starts, as ssh says, and kit tries once more.
+    /// fail, as on a host without `stat` whose `wc` meets an I/O error.
     #[test]
-    fn unreadable_file_fails_after_a_refused_connection() {
+    fn unreadable_file_fails() {
         let mut check = Process::new("sh");
         check.args(["-c", "sha256sum </dev/null && find . -maxdepth 0 -printf ''"]);
         if !check.stdout(Stdio::null()).stderr(Stdio::null()).status().unwrap().success() {
@@ -1401,11 +1407,9 @@ mod tests {
         for program in ["stat", "wc"] {
             script(&dir.join("bin").join(program), "#!/bin/sh\nexit 1\n");
         }
-        let (bin, tried) = (dir.join("bin"), dir.join("tried"));
         let stub = format!(
-            "#!/bin/sh\nfor a; do last=$a; done\nif [ ! -e '{}' ]; then : > '{0}'; echo 'kex_exchange_identification: read: Connection reset by peer' >&2; echo 'Connection reset by 10.0.0.1 port 22' >&2; exit 255; fi\nPATH='{}':$PATH exec sh -c \"$last\"\n",
-            tried.display(),
-            bin.display()
+            "#!/bin/sh\nfor a; do last=$a; done\nPATH='{}':$PATH exec sh -c \"$last\"\n",
+            dir.join("bin").display()
         );
         script(&dir.join("ssh"), &stub);
         fs::write(dir.join("remote/broken"), "x\n").unwrap();
@@ -1421,7 +1425,6 @@ mod tests {
 
         let mut entries = Vec::new();
         let error = transfer(&ctx, &args, &dir.join("ssh"), &mut entries).unwrap_err();
-        assert!(tried.exists());
         assert!(format!("{error:#}").contains("could not read it"), "{error:#}");
         assert!(matches!(&entries[..], [Entry::Failed(_)]));
         fs::remove_dir_all(&dir).unwrap();

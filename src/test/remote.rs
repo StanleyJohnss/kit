@@ -272,33 +272,31 @@ impl Host {
         timeout: Duration,
     ) -> Result<Upload<'_>> {
         let deadline = Instant::now() + timeout;
-        match self.upload_once(repo, project, head, bases, timeout) {
-            Err(error) if error.is::<Refused>() && ssh::pause_for_retry(deadline) => {
-                let left = deadline.saturating_duration_since(Instant::now());
-                self.upload_once(repo, project, head, bases, left).map_err(|error| {
-                    match error.is::<Refused>() {
-                        true => {
-                            anyhow::anyhow!("uploading to {}: {}", self.alias, ssh::REFUSED_TWICE)
-                        }
-                        false => error,
-                    }
-                })
+        let (result, refusal) = ssh::retry_refused(true, deadline, |_| {
+            let left = deadline.saturating_duration_since(Instant::now());
+            match self.upload_once(repo, project, head, bases, left, timeout) {
+                Err(error) if error.is::<Refused>() => Ok((Err(error), true)),
+                result => Ok((result, false)),
             }
-            result => result,
-        }
+        })?;
+        let at = format!("uploading to {}", self.alias);
+        result
+            .map_err(|error| refusal.error(&at).filter(|_| error.is::<Refused>()).unwrap_or(error))
     }
 
-    /// One try of `upload`.
+    /// One try of `upload`, within `limit`; `timeout` is the whole upload's, which its error
+    /// names.
     fn upload_once(
         &self,
         repo: &Path,
         project: &Path,
         head: &Head,
         bases: &[Base],
+        limit: Duration,
         timeout: Duration,
     ) -> Result<Upload<'_>> {
         let started = Instant::now();
-        let deadline = started + timeout;
+        let deadline = started + limit;
         let copy = Copy::of(repo, head, bases)?;
         let head = head.sha.clone();
         // rev-list reads the whole list before it writes, so the list goes in before the pack.

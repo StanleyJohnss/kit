@@ -468,14 +468,19 @@ box-root:/srv/orbit/data/a.tsv -> runtime/kit/ssh/box-root/data/a.tsv: unchanged
 
 ## A refused connection
 
-Every ssh call of `ssh run`, `read`, `put`, `diff` and `get`, `sessions --host`,
-`db query --host` (its first call), `wait --host`, the upload of `test --on` and the box step
-of `kit init` tries once more, after 1.5 s and within its `--timeout`, when ssh exits 255 and
-its output holds only ssh's own lines of a connection that failed before the login:
-`Connection refused` or `No route to host` on connect, a `kex_exchange_identification:` line
-(a reset or a closed connection), or a banner exchange that timed out. Any other line, output
-of the remote command among them, rules the retry out, so a write runs once at most; the log
-of `ssh run` starts anew for the retry. When the retry fails the same way, the error says
-`the host refused or dropped the connection twice, before the command started; such a refusal
-often passes within a minute`: run the same kit command again then, as plain ssh meets the
-same refusal. The exit code stays 1. `kit deploy` does not retry.
+A read tries its ssh call once more, after 1.5 s and within its `--timeout`, when ssh exits 255
+and ssh's stderr (the log of `ssh run`, where the two are one) holds only lines of a connection
+that failed before the login: `Connection refused` or `No route to host` on connect, nc's
+`connection failed, SOCKSv5 error:` through box's proxy, a `kex_exchange_identification:` line
+(a reset or a closed connection), or a banner exchange that timed out. The reads are `ssh run`
+without `--write`, `read`, `diff` and `get`, `sessions --host`, `db query --host` (its first
+call) and the upload of `test --on`. Any other line rules the retry out; the log of `ssh run`
+starts anew for the retry. When the retry fails the same way, the error says `the host refused
+or dropped the connection twice, before the command started; such a refusal often passes within
+a minute`: run the same kit command again then, as plain ssh meets the same refusal.
+
+A call that may write runs once, as its program's own output may look like ssh's lines: `ssh run
+--write`, `ssh put`, the box step of `kit init`, the stages of `test --on` and `kit deploy`. Such
+a refusal ends it with the same advice, without `twice`. `wait --host` neither retries nor adds
+the advice: a refused poll is one failed poll, and the wait polls again until its deadline. The
+exit code stays 1.
