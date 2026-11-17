@@ -81,7 +81,8 @@ when a build has pushed the files out of the cache.
 The counting views `cmds`, `scripts` and `gaps` are in [sessions-counts.md](sessions-counts.md).
 
 ```
-$ kit sessions show 8d41f0a7 --from 763 --tail 3
+$ kit sessions show 8d41f0a7 --from 763 --limit 3
+771 of 774 entries not shown: --from 1 --limit 774
 session 8d41f0a7-5e3b-4c26-9a1d-6f20b7c4e913, project toolkit, 774 entries: /Users/me/.claude/projects/-Users-me-dev-toolkit--claude-worktrees-orchestrator/8d41f0a7-5e3b-4c26-9a1d-6f20b7c4e913.jsonl
 #763 2026-10-30 15:42:57 command/Bash
   git merge-base origin/main origin/ssh-run-04
@@ -93,7 +94,7 @@ session 8d41f0a7-5e3b-4c26-9a1d-6f20b7c4e913, project toolkit, 774 entries: /Use
 9 later entries: --from 766
 ```
 
-**`sessions show SESSION ([--tail 50 | --from N|TIME | --entry N] [--in PART,...] | --subagents) [--host ALIAS]`**
+**`sessions show SESSION ([--limit 50 | --from N|TIME | --entry N] [--in PART,...] | --subagents [--final [--max-bytes 2000]]) [--host ALIAS]`**
 prints one transcript's entries in file order, so an agent reads a session without a parser of
 its own:
 
@@ -114,14 +115,19 @@ its own:
   last 10 lines, any other entry its first 40, and a line such as `… 340 lines cut: --entry 57`
   stands for the rest. A line longer than 300 characters is cut with `…`, and `… lines cut at
   300 characters: --entry 57` follows when no lines were cut.
-- The first line names the session, a subagent's `agent-<id>` or an OpenCode child session's
+- The header line names the session, a subagent's `agent-<id>` or an OpenCode child session's
   id after its top session, the
   project, the entries and the file. By default the last
-  50 entries print, `--tail N` sets how many. `--from` starts at an entry's number or at a UTC
+  50 entries print, `--limit N` sets how many (`--tail N` is the same flag, its older name).
+  `--from` starts at an entry's number or at a UTC
   time as `grep` prints it (`2026-10-29 11:37`, with a space or `T`, to the hour, minute or
-  second) and prints `--tail` entries from there. `--in` keeps only some parts, numbered as
-  before. The last lines count the entries left out before and after, with the `--from` that
-  shows them. `--entry N` prints one entry whole and takes no `--tail` or `--from`; with
+  second) and prints `--limit` entries from there. `--in` keeps only some parts, numbered as
+  before. When the limit leaves entries out, the line before the header counts them against
+  the entries of the `--in` parts and gives the flags that print them all:
+  `120 of 170 prompts,replies entries not shown: --from 3 --limit 170 --in prompts,replies`,
+  `--from` the first entry of those parts. The last lines count
+  the entries left out before and after, with the `--from` that shows them. `--entry N`
+  prints one entry whole and takes no `--limit` or `--from`; with
   `--in` it prints the entry when it is of one of those parts, else the line `entry 161 is of
   part commands, not of --in prompts`, and exits 0 either way; its `--json` adds `filtered`,
   the entry's part when `--in` left it out, else null.
@@ -131,11 +137,19 @@ its own:
   prompt, ~100 characters each. An OpenCode session's subagents are its child sessions and
   theirs, with the session's `agent` as the type and its `title` as the description. A Codex
   session has none.
+- `--subagents --final` prints under each subagent's line its last reply, what it returned to
+  the session that started it, in one call instead of one `show agent-ID --limit 1 --in
+  replies` per agent. A workflow's subagent answers with a `StructuredOutput` call, which
+  counts as a reply here. The text is indented two spaces and stops at `--max-bytes` (2000 by
+  default, 0 for all) at a line end, followed by `… 9486 bytes cut: kit sessions show
+  agent-acb27b10eaa2a4ae2 --entry 59` (with `--host ALIAS` when the listing ran through it); an
+  agent without a reply gets `(no reply)`. A `StructuredOutput` answer stays the last reply
+  when text replies follow it (a closing "Done.").
 - `--json` prints `session`, `agent` (`null` for a session), `project`, `file`, `total` and
   `entries` (`n`, `time`, `role`,
   `tool`, `key`, `error` and the whole `text`), with `earlier` and `later`; with `--subagents`,
-  `subagents` (`id`, `type`, `description`, `entries`, `prompt`, `file`) in place of the
-  entries.
+  `subagents` (`id`, `type`, `description`, `entries`, `prompt`, `file`, and with `--final`
+  `final`: the reply's `n` and whole `text`, or `null`) in place of the entries.
 
 ```
 $ kit sessions grep 'kit task land' --since 3d --host box --limit 1
@@ -183,7 +197,8 @@ it also holds the project's name, which its `cwd` does when it is the project's:
 `cwd` is read until an entry of the project is found, and its other fields only when the
 pattern is there too. A Codex file is read to its `session_meta` line, and further only when
 that names the project, and an OpenCode session of another project is not parsed. The Mac holds
-9.6 GB of Claude transcripts and 1 GB of Codex, box 7.5 GB and 153 MB. Token usage is `cost`'s,
+9.6 GB of Claude transcripts and 1 GB of Codex, box 12.8 GB in 6,750 files and 234 MB
+(box measured 2026-11-17). Token usage is `cost`'s,
 in [sessions-cost.md](sessions-cost.md): box's `claude-usage` (and `box-info`) keeps dollars
 per project for the launcher, while `cost` splits each tool's turns by what agents did.
 

@@ -440,6 +440,46 @@ impl Done {
     }
 }
 
+/// The names of the Gitea servers kit reaches, lowercase and without ports: the URL and SSH
+/// hosts of tea's logins (`tea login list`, which prints no token), and the host of the
+/// project's origin, an ssh alias's as well, when it or what `ssh -G` resolves it to is one of
+/// them. Empty without tea's logins.
+pub fn hosts(ctx: &Ctx) -> Vec<String> {
+    let tea = tools::on_path("tea").and_then(|tea| {
+        let mut list = Command::new(tea);
+        list.args(["login", "list", "--output", "simple"]);
+        list.stdin(Stdio::null()).stderr(Stdio::null()).output().ok()
+    });
+    let listed = tea.map(|out| String::from_utf8_lossy(&out.stdout).into_owned());
+    let mut hosts = login_hosts(listed.as_deref().unwrap_or_default());
+    let root = ctx.project.as_ref().map(|project| project.repo_root());
+    let origin = root.and_then(|root| git(root, &["remote", "get-url", "origin"]).ok());
+    let origin = origin.as_deref().map(crate::init::origin_hosts).unwrap_or_default();
+    if origin.iter().any(|host| hosts.contains(host)) {
+        hosts.extend(origin);
+    }
+    hosts.sort();
+    hosts.dedup();
+    hosts
+}
+
+/// The hosts of `tea login list --output simple`'s lines, `NAME URL SSHHOST USER DEFAULT`: the
+/// URL's and the SSH host's (`host:2222`, `host`, empty), lowercase and without ports.
+fn login_hosts(listed: &str) -> Vec<String> {
+    let mut hosts = Vec::new();
+    for line in listed.lines() {
+        let mut columns = line.split(' ').skip(1);
+        let (url, ssh) = (columns.next().unwrap_or_default(), columns.next().unwrap_or_default());
+        hosts.extend(url.contains("://").then(|| crate::init::url_host(url)).flatten());
+        let ssh = match ssh.contains("://") {
+            true => ssh.to_owned(),
+            false => format!("ssh://{ssh}"),
+        };
+        hosts.extend(crate::init::url_host(&ssh));
+    }
+    hosts
+}
+
 /// A Gitea time, `2026-10-29T20:13:49+03:00`, as `2026-10-29 20:13` in the server's zone.
 pub fn minute(time: &str) -> String {
     time.get(..16).unwrap_or(time).replacen('T', " ", 1)
