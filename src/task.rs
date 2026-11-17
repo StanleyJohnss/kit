@@ -1403,12 +1403,11 @@ fn resolved(path: &Path) -> PathBuf {
 }
 
 /// The task's own worktree and the paths of the other worktrees with its branch checked out,
-/// after the checks `land` and `--drop` make before anything else: exit 2 when `cwd` is inside
-/// the task's worktree, or when the branch is the main checkout's or the `base` branch, origin's
-/// default branch or the local one (a drop without an origin may know none), and exit 1 when
-/// the task's worktree is locked, which kit never unlocks or forces, so neither the PR, the
-/// branches nor the worktree change.
-fn guard(task: &Task, cwd: &Path, base: &Base) -> Result<(Option<Worktree>, Vec<PathBuf>)> {
+/// after the checks `land` and `--drop` make before anything else: exit 2 when the branch is
+/// the main checkout's or the `base` branch, origin's default branch or the local one (a drop
+/// without an origin may know none), and exit 1 when the task's worktree is locked, which kit
+/// never unlocks or forces, so neither the PR, the branches nor the worktree change.
+fn guard(task: &Task, base: &Base) -> Result<(Option<Worktree>, Vec<PathBuf>)> {
     let (root, branch) = (&task.root, task.branch.as_str());
     let home = task.home();
     // Only the linked worktree at the task's path is removed, even on a detached HEAD; another
@@ -1421,15 +1420,6 @@ fn guard(task: &Task, cwd: &Path, base: &Base) -> Result<(Option<Worktree>, Vec<
         .filter(|worktree| worktree.branch.as_deref() == Some(branch))
         .map(|worktree| worktree.path)
         .collect();
-    if let Some(Worktree { path, .. }) = &own
-        && resolved(cwd).starts_with(resolved(path))
-    {
-        return Err(usage(format!(
-            "the current directory is inside {}: run kit task land from {}",
-            path.display(),
-            root.display()
-        )));
-    }
     // Landing the base branch or the main checkout's would delete it. Other long-lived branches
     // are not detected.
     let checked_out = worktrees(root)?.into_iter().next().and_then(|main| main.branch);
@@ -1516,7 +1506,7 @@ fn land(
 ) -> Result<Vec<Step>> {
     let (root, branch) = (&task.root, task.branch.as_str());
     let home = task.home();
-    let (own, others) = guard(task, cwd, base)?;
+    let (own, others) = guard(task, base)?;
     let reference = format!("refs/heads/{branch}");
     let evidence = match base {
         Base::Origin => match lookup(branch)? {
@@ -1642,7 +1632,7 @@ fn discard(
     close: impl FnOnce(&str) -> Result<Option<Done>>,
 ) -> Result<Vec<Step>> {
     let (root, branch) = (&task.root, task.branch.as_str());
-    let (own, others) = guard(task, cwd, base)?;
+    let (own, others) = guard(task, base)?;
     let started = git(root, &["config", "--get", &format!("branch.{branch}.kitStart")]).is_ok();
     if matches!(base, Base::Local(None)) && !started {
         return Err(usage(format!(
@@ -2931,15 +2921,6 @@ pub(crate) mod tests {
         let (local, remote) = fixture.branches();
         assert!(!local.is_empty() && remote.contains("refs/heads/t1"));
         assert!(fixture.worktree.exists() && fixture.task.root.join("runtime/t1/log").exists());
-    }
-
-    #[test]
-    fn cwd_inside_the_worktree_refuses() {
-        let fixture = fixture("inside", true);
-        let inside = fixture.worktree.join(".");
-        let result = land(&fixture.task, &inside, &Base::Origin, |_| panic!("looked up the PR"));
-        assert!(result.is_err());
-        assert!(fixture.worktree.exists() && fixture.branches().1.contains("refs/heads/t1"));
     }
 
     /// The task `t1` one commit behind origin's main, which wrote `file`; the clone's config
