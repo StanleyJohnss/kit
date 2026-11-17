@@ -350,24 +350,25 @@ fn crop(ctx: &Ctx, args: CropArgs) -> Result<()> {
     let specs: Vec<Area> = (args.area.iter().map(|&area| Area::Pixels(area)))
         .chain(args.frac.iter().map(|&frac| Area::Fraction(frac)))
         .collect();
-    // A file `--out` for several crops names their sheet with `--sheet`, and the crops go
-    // beside it; without `--sheet` it is refused with the directory form.
+    // With `--sheet` a file `--out` names the sheet, and the crops go beside it; without it a
+    // file `--out` for several crops is refused with the directory form.
     let mut sheet = None;
     let mut out = args.out.clone();
     if let Some(file) = args.out.as_deref()
-        && (args.files.len() > 1 || specs.len() > 1)
         && let Some(format) = Format::of_path(file)?
     {
-        if !args.sheet {
+        if args.sheet {
+            sheet = Some((shown(file)?, format));
+            out = Some(parent(file));
+        } else if args.files.len() > 1 || specs.len() > 1 {
             let shown = file.display();
             return Err(usage(format!(
                 "several crops go to a directory: {}\nor add --sheet to lay them out on {shown}",
                 out_dir_form(file)
             )));
         }
-        sheet = Some((shown(file)?, format));
-        out = Some(parent(file));
     }
+    let named_sheet = sheet.is_some();
     let out = out.as_deref();
     let (mut jobs, exact) = name_results(ctx, &args.files, out, "-crop", None, None)?;
     let names = distinct_names(&args.files)?;
@@ -426,7 +427,10 @@ fn crop(ctx: &Ctx, args: CropArgs) -> Result<()> {
         let path = path.display();
         return Err(usage(format!("{path}: the sheet would replace it; pass another --out")));
     }
-    let layout = args.sheet.then(|| crop_layout(&crops, specs.len(), &sheet)).flatten();
+    let layout = match args.sheet {
+        true => crop_layout(&crops, specs.len(), &sheet, sheet_format, named_sheet)?,
+        false => None,
+    };
     let (filter, bg) = (args.filter, args.bg);
     // The SVG whose boxes are being drawn, parsed once for them.
     let mut tree: Option<(PathBuf, resvg::usvg::Tree)> = None;
@@ -489,15 +493,21 @@ fn numbered(path: &Path, number: usize, format: Format) -> PathBuf {
     parent(path).join(format!("{}-{number}.{}", stem(path), format.extension()))
 }
 
+/// The sizes of the crops on a sheet and its layout.
+type CropLayout = (Vec<(u32, u32)>, sheet::Layout);
+
 /// The sizes of the crops of `jobs` on the sheet at `path` and its layout: a row for each file
 /// of `per_file` crops, or four across when each file has one. Crops wider than
 /// `CROP_SHEET_WIDTH` are scaled down to it, and all narrower until the sheet fits the pixel
-/// limit, as on the sheet of `diff DIR_A DIR_B`. `None`, with a warning, when it fits at no width.
+/// limit, as on the sheet of `diff DIR_A DIR_B`, and checked against `format`. When it fits at
+/// no width: an exit with 2 for a sheet `--out` names, else `None` with a warning.
 fn crop_layout(
     jobs: &[Job],
     per_file: usize,
     path: &Path,
-) -> Option<(Vec<(u32, u32)>, sheet::Layout)> {
+    format: Format,
+    named: bool,
+) -> Result<Option<CropLayout>> {
     let mut widest = CROP_SHEET_WIDTH;
     let cols = if per_file > 1 { per_file as u32 } else { 4 };
     loop {
@@ -508,11 +518,14 @@ fn crop_layout(
         let sizes: Vec<_> = jobs.iter().map(|job| size(&job.to)).collect();
         let layout = sheet::Layout::new(&sizes, cols);
         if !too_many_pixels(layout.width, layout.height) || widest <= 16 {
-            if let Err(error) = check_size(layout.width, layout.height, Format::Png) {
+            if let Err(error) = check_size(layout.width, layout.height, format) {
+                if named {
+                    return Err(usage(format!("{}: {error:#}", path.display())));
+                }
                 eprintln!("kit: {} is not written: {error}", path.display());
-                return None;
+                return Ok(None);
             }
-            return Some((sizes, layout));
+            return Ok(Some((sizes, layout)));
         }
         widest = widest * 3 / 4;
     }
@@ -1307,11 +1320,17 @@ fn name_results(
 }
 
 /// The command as typed, with its file `--out` replaced by the directory of the same name
-/// without the extension: the ready form when a file `--out` would get several results.
+/// without the extension: the ready form when a file `--out` would get several results. A
+/// directory sets no format, so without `--format` a second line says the results keep their
+/// inputs' formats.
 fn out_dir_form(out: &Path) -> String {
     let dir = crate::shell::word(&out.with_extension("").to_string_lossy());
     let mut words = vec!["kit".to_owned()];
-    let mut args = std::env::args_os().skip(1).map(|arg| arg.to_string_lossy().into_owned());
+    let typed: Vec<String> =
+        std::env::args_os().skip(1).map(|arg| arg.to_string_lossy().into_owned()).collect();
+    let format = Format::of_path(out).ok().flatten();
+    let asked = typed.iter().any(|arg| arg == "--format" || arg.starts_with("--format="));
+    let mut args = typed.into_iter();
     while let Some(arg) = args.next() {
         if arg == "--out" || arg.starts_with("--out=") {
             if arg == "--out" {
@@ -1322,7 +1341,14 @@ fn out_dir_form(out: &Path) -> String {
             words.push(crate::shell::word(&arg));
         }
     }
-    words.join(" ")
+    let mut form = words.join(" ");
+    if let Some(format) = format.filter(|_| !asked) {
+        let name = format.name();
+        form.push_str(&format!(
+            "\nthere the results keep their inputs' formats; `kit img convert` makes them {name}"
+        ));
+    }
+    form
 }
 
 /// Refuses an `--out` directory that is a file or lies under one, before anything is written.

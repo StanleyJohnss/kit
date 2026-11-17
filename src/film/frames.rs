@@ -3,6 +3,7 @@
 //! and the loop seam. The agents' loop.py and seam.py did these by hand in acme-mascot.
 
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::thread;
 
@@ -42,45 +43,64 @@ pub fn is_frames(input: &Path) -> bool {
         })
 }
 
-/// The frame files in playing order and the name the default output takes. A folder's frames
-/// are its PNG files or its JPEG files: a folder with both exits with 2, as ffmpeg's concat
-/// demuxer reads one codec.
-pub fn resolve(input: &Path) -> Result<(Vec<PathBuf>, String)> {
-    if input.is_dir() {
-        let (mut names, mut kinds) = (Vec::new(), Vec::new());
-        let bad = |e: std::io::Error| usage(format!("{}: {e}", input.display()));
-        for entry in fs::read_dir(input).map_err(bad)? {
-            let entry = entry.map_err(bad)?;
-            let name = entry.file_name().to_string_lossy().into_owned();
-            let found = kind(&name).filter(|_| !name.starts_with('.') && entry.path().is_file());
-            if let Some(found) = found {
-                names.push(name);
-                kinds.push(found);
-            }
-        }
-        if names.is_empty() {
-            let shown = input.display();
-            return Err(usage(format!("{shown}: no PNG or JPEG frames in the folder")));
-        }
-        if kinds.iter().any(|&found| found != kinds[0]) {
-            let shown = input.display();
-            return Err(usage(format!(
-                "{shown}: PNG and JPEG frames in one folder; keep one kind"
-            )));
-        }
-        names.sort_by(|a, b| natural(a, b));
-        let paths = names.iter().map(|name| input.join(name)).collect();
-        return Ok((paths, folder_name(input)));
-    }
-    pattern(input)
+/// The frames `resolve` found: the files in playing order, the name the default output takes,
+/// their kind and a warning about files it skipped.
+pub struct Sequence {
+    pub paths: Vec<PathBuf>,
+    pub label: String,
+    pub kind: Kind,
+    pub skipped: Option<String>,
 }
 
-/// `dir/name%04d.png` or `.jpg`: every file the pattern matches, counted from the lowest number, which
-/// may be any; a number missing between the first and the last exits with 2.
-fn pattern(input: &Path) -> Result<(Vec<PathBuf>, String)> {
+/// The frames of a folder or a pattern. A folder's frames are its PNG files or its JPEG files,
+/// as ffmpeg's concat demuxer reads one codec: the kind with more files plays and the others
+/// are skipped with a warning; as many of each exits with 2.
+pub fn resolve(input: &Path) -> Result<Sequence> {
+    if !input.is_dir() {
+        return pattern(input);
+    }
+    let (mut pngs, mut jpegs) = (Vec::new(), Vec::new());
+    let bad = |e: std::io::Error| usage(format!("{}: {e}", input.display()));
+    for entry in fs::read_dir(input).map_err(bad)? {
+        let entry = entry.map_err(bad)?;
+        let name = entry.file_name().to_string_lossy().into_owned();
+        match kind(&name).filter(|_| !name.starts_with('.') && entry.path().is_file()) {
+            Some(Kind::Png) => pngs.push(name),
+            Some(Kind::Jpeg) => jpegs.push(name),
+            None => {}
+        }
+    }
+    let shown = input.display();
+    let (mut names, kind, others) = match (pngs.len(), jpegs.len()) {
+        (0, 0) => return Err(usage(format!("{shown}: no PNG or JPEG frames in the folder"))),
+        (png, jpeg) if png == jpeg => {
+            return Err(usage(format!(
+                "{shown}: {png} PNG and {jpeg} JPEG frames in one folder; keep one kind"
+            )));
+        }
+        (png, jpeg) if png > jpeg => (pngs, Kind::Png, jpeg),
+        (png, _) => (jpegs, Kind::Jpeg, png),
+    };
+    let skipped = (others > 0).then(|| {
+        let (used, other) = match kind {
+            Kind::Png => ("PNG", "JPEG"),
+            Kind::Jpeg => ("JPEG", "PNG"),
+        };
+        let files = if others == 1 { "file" } else { "files" };
+        format!("{others} {other} {files} skipped: the frames are the {} {used} files", names.len())
+    });
+    names.sort_by(|a, b| natural(a, b));
+    let paths = names.iter().map(|name| input.join(name)).collect();
+    Ok(Sequence { paths, label: folder_name(input), kind, skipped })
+}
+
+/// `dir/name%04d.png` or `.jpg`: every file the pattern matches, counted from the lowest number,
+/// which may be any; a number missing between the first and the last exits with 2.
+fn pattern(input: &Path) -> Result<Sequence> {
     let shown = input.display();
     let file = input.file_name().map(|name| name.to_string_lossy().into_owned());
-    let Some(file) = file.filter(|file| kind(file).is_some()) else {
+    let found = file.as_deref().and_then(kind);
+    let (Some(file), Some(kind)) = (file, found) else {
         return Err(usage(format!("{shown}: a pattern of frames ends in .png, .jpg or .jpeg")));
     };
     let caps = spec().captures(&file).filter(|_| file.matches('%').count() == 1);
@@ -129,7 +149,7 @@ fn pattern(input: &Path) -> Result<(Vec<PathBuf>, String)> {
         true => folder_name(&dir),
         false => stem.to_owned(),
     };
-    Ok((paths, label))
+    Ok(Sequence { paths, label, kind, skipped: None })
 }
 
 fn folder_name(dir: &Path) -> String {
@@ -282,14 +302,68 @@ struct Frame {
 
 /// The size of a frame, from its header.
 pub fn dimensions(path: &Path) -> Result<(u32, u32)> {
-    Ok(decoder(path)?.dimensions())
+    match is_jpeg(path) {
+        true => jpeg_size(path),
+        false => Ok(decoder(path)?.dimensions()),
+    }
+}
+
+fn is_jpeg(path: &Path) -> bool {
+    let name = path.file_name().map(|name| name.to_string_lossy()).unwrap_or_default();
+    kind(&name) == Some(Kind::Jpeg)
+}
+
+/// A JPEG's size from its frame header (SOF), read without the rest of the file: the image
+/// crate's JPEG decoder reads the whole file before it gives the size.
+fn jpeg_size(path: &Path) -> Result<(u32, u32)> {
+    let bad =
+        |e: &dyn std::fmt::Display| usage(format!("{}: not a JPEG frame: {e}", path.display()));
+    let file = fs::File::open(path).map_err(|e| usage(format!("{}: {e}", path.display())))?;
+    let mut reader = std::io::BufReader::new(file);
+    let byte = |reader: &mut std::io::BufReader<fs::File>| -> Result<u8> {
+        let mut one = [0u8];
+        reader.read_exact(&mut one).map_err(|e| bad(&e))?;
+        Ok(one[0])
+    };
+    if (byte(&mut reader)?, byte(&mut reader)?) != (0xFF, 0xD8) {
+        return Err(bad(&"no start of image"));
+    }
+    loop {
+        if byte(&mut reader)? != 0xFF {
+            return Err(bad(&"no marker where one is due"));
+        }
+        let mut marker = byte(&mut reader)?;
+        while marker == 0xFF {
+            marker = byte(&mut reader)?;
+        }
+        // Markers without a length: TEM, the restart markers and a second start of image.
+        if matches!(marker, 0x01 | 0xD0..=0xD8) {
+            continue;
+        }
+        if marker == 0xD9 {
+            return Err(bad(&"no frame header"));
+        }
+        let length = u16::from_be_bytes([byte(&mut reader)?, byte(&mut reader)?]);
+        // Start of frame, baseline to lossless; C4 (DHT), C8 (JPG) and CC (DAC) are not.
+        if matches!(marker, 0xC0..=0xCF) && !matches!(marker, 0xC4 | 0xC8 | 0xCC) {
+            let mut header = [0u8; 5];
+            reader.read_exact(&mut header).map_err(|e| bad(&e))?;
+            let height = u32::from(u16::from_be_bytes([header[1], header[2]]));
+            let width = u32::from(u16::from_be_bytes([header[3], header[4]]));
+            if width == 0 || height == 0 {
+                return Err(bad(&format!("{width}x{height} in the frame header")));
+            }
+            return Ok((width, height));
+        }
+        let skip = i64::from(length.checked_sub(2).ok_or_else(|| bad(&"a segment too short"))?);
+        reader.seek_relative(skip).map_err(|e| bad(&e))?;
+    }
 }
 
 /// A frame is what its name says, a PNG or a JPEG: a JPEG named .png exits 2, as ffmpeg would
 /// read it by its extension too.
 fn decoder(path: &Path) -> Result<Box<dyn ImageDecoder>> {
-    let name = path.file_name().map(|name| name.to_string_lossy()).unwrap_or_default();
-    let is_jpeg = kind(&name) == Some(Kind::Jpeg);
+    let is_jpeg = is_jpeg(path);
     let what = if is_jpeg { "JPEG" } else { "PNG" };
     let bad =
         |e: &dyn std::fmt::Display| usage(format!("{}: not a {what} frame: {e}", path.display()));
@@ -318,21 +392,27 @@ fn decoder(path: &Path) -> Result<Box<dyn ImageDecoder>> {
     Ok(decoder)
 }
 
-/// Reads one frame. A JPEG, or a PNG without an alpha channel, is opaque and, unless the pixels are wanted,
-/// is not decoded; one with a channel is checked for a pixel that is not opaque.
+/// Reads one frame. A JPEG, or a PNG without an alpha channel, is opaque and, unless the pixels
+/// are wanted, is not decoded (a JPEG's header alone is read); a PNG with a channel is checked
+/// for a pixel that is not opaque.
 fn load(path: &Path, size: (u32, u32), bg: Option<Rgba<u8>>, pixels: bool) -> Result<Frame> {
-    let decoder = decoder(path)?;
-    let found = decoder.dimensions();
-    if found != size {
-        return Err(usage(format!(
+    let check = |found: (u32, u32)| match found == size {
+        true => Ok(()),
+        false => Err(usage(format!(
             "{}: {}x{}, but the first frame is {}x{}",
             path.display(),
             found.0,
             found.1,
             size.0,
             size.1
-        )));
+        ))),
+    };
+    if is_jpeg(path) && !pixels {
+        check(jpeg_size(path)?)?;
+        return Ok(Frame { transparent: false, pixels: None });
     }
+    let decoder = decoder(path)?;
+    check(decoder.dimensions())?;
     let alpha = decoder.color_type().has_alpha();
     if !alpha && !pixels {
         return Ok(Frame { transparent: false, pixels: None });
@@ -377,7 +457,7 @@ fn difference(a: &[u8], b: &[u8]) -> f64 {
 /// The concat demuxer's list for ffmpeg's stdin: each frame shown for one step of `fps`. The
 /// `file:` makes a path ffmpeg's own, since a list read from a pipe would otherwise open the
 /// frames as pipes. Single quotes in a name are escaped for the list's quoting; a name with a
-/// newline would add directives and exits with 2. Each PNG would keep the image demuxer's
+/// newline would add directives and exits with 2. Each frame would keep the image demuxer's
 /// 1/25 s time base, which rounds frame times to 40 ms and makes the fps filter drop and repeat
 /// frames above 25 fps, so `option framerate` gives it the frame rate. `option pattern_type none`
 /// keeps a `%d` in the folder's path from being read as a sequence pattern. The demuxer ignores the

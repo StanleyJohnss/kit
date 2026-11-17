@@ -389,12 +389,14 @@ pub fn web(ctx: &Ctx, args: WebArgs) -> Result<()> {
     }
     // An MP4 carries no alpha: the colour is opaque.
     let bg = args.bg.map(|bg| image::Rgba([bg[0], bg[1], bg[2], 255]));
+    let mut warnings = Vec::new();
     let (name_of, source) = if is_frames {
-        let (paths, label) = frames::resolve(&args.input)?;
-        let name = paths[0].file_name().map(|name| name.to_string_lossy()).unwrap_or_default();
-        if args.bg.is_some() && frames::kind(&name) == Some(frames::Kind::Jpeg) {
-            eprintln!(
-                "kit: --bg does nothing here: it flattens transparent PNG frames, and JPEG has no alpha"
+        let frames::Sequence { paths, label, kind, skipped } = frames::resolve(&args.input)?;
+        warnings.extend(skipped);
+        if args.bg.is_some() && kind == frames::Kind::Jpeg {
+            warnings.push(
+                "--bg does nothing here: it flattens transparent PNG frames, and JPEG has no alpha"
+                    .into(),
             );
         }
         if args.looped && paths.len() < 2 {
@@ -447,7 +449,8 @@ pub fn web(ctx: &Ctx, args: WebArgs) -> Result<()> {
     // which ffmpeg 9 does not do by itself for a full-range source, and to the BT.709 matrix
     // players assume for HD. An untagged video is taken as BT.709 already, so it only gets the
     // tags. A BT.2020 or HDR video keeps its own matrix and tags: relabelling them BT.709
-    // without tone mapping would wash its colours out. Frames are RGB, which only needs the
+    // without tone mapping would wash its colours out. PNG frames are RGB and JPEG frames
+    // full-range BT.601, which ffmpeg reads from their pixel format, so frames only need the
     // conversion.
     let scale = format!("scale={width}:{height}:flags=lanczos");
     let color = match &source {
@@ -518,7 +521,6 @@ pub fn web(ctx: &Ctx, args: WebArgs) -> Result<()> {
         let bytes = fs::metadata(staged.temp())?.len();
         Ok((staged, bytes))
     };
-    let mut warnings = Vec::new();
     let mut problems = Vec::new();
     let staged_out = match args.max_kb {
         None => encode(start)?.0,

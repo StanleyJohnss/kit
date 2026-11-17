@@ -22,12 +22,14 @@ transcripts hold 957 more inline Pillow snippets.
   with an image extension for several crops (several files or several boxes) without
   `--sheet`: the message is the same command with `--out` naming the directory of that name
   without the extension. `--sheet` also lays the crops out on `crop-sheet.png` beside them, or,
-  for several crops and an `--out` with an image extension, on that file in its format with the
-  crops beside it in its folder, each under its name (`home`, or `before/home`; with several boxes
-  `home #1`, `home #2`), four across, or with several boxes a row for each file. A crop is at
-  most 720 px wide on it and narrower until the sheet fits the pixel limit, as on the sheet of
-  `diff DIR_A DIR_B`; a sheet that does not fit at 16 px is not written, with a warning on
-  stderr. A sheet that would replace an input or a crop exits with 2 before anything is written.
+  with an `--out` that has an image extension, on that file in its format with the crops beside
+  it in its folder (one file with one box too), each under its name (`home`, or `before/home`;
+  with several boxes `home #1`, `home #2`), four across, or with several boxes a row for each
+  file. A crop is at most 720 px wide on it and narrower until the sheet fits the pixel limit, as
+  on the sheet of `diff DIR_A DIR_B`, and the sheet must fit its format's side (JPEG 65,535 px,
+  WebP 16,383). A `crop-sheet.png` that does not fit at 16 px is not written, with a warning on
+  stderr; a sheet `--out` names exits with 2 instead, before anything is written. A sheet that
+  would replace an input or a crop exits with 2 before anything is written.
 - `zoom FILE... --scale N` or `--width W[,W...]`: nearest-neighbour when it enlarges an image
   of up to 64 px, such as an icon of 16–48 px, and Lanczos otherwise; `--filter
   nearest|smooth` picks one. Lanczos works on colours premultiplied by alpha, so transparent
@@ -154,7 +156,8 @@ extension is the file for a single input and a single width (for `slice`, the na
 its extension sets the format; any other `--out` is a directory. Such an `--out` for several
 results exits with 2, and the message is the command to run instead: the same flags with
 `--out` naming the directory of that name without the extension (`--out crops.png` becomes
-`--out crops`), except for `crop --sheet` above. The picture of `diff` and
+`--out crops`), except for `crop --sheet` above. Without `--format` a second line says the
+results there keep their inputs' formats, since a directory names none. The picture of `diff` and
 the sheet are PNG unless `--out` names another format, and `--out` may name none of their
 inputs. Without such
 an `--out` a result keeps the input's format, and a JPEG input is written at quality 90. JPEG

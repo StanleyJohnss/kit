@@ -275,7 +275,8 @@ $ kit film web avatar/%04d.png --size 800x800 --fps 24 --max-kb 2048 --loop
   takes a profile video up to 2 MB, `--max-kb 2048`;
 - FRAMES is a folder of PNG frames or of JPEG frames (`.jpg`, `.jpeg`), played in name order
   with the numbers counted (`frame2.png` before `frame10.png`; hidden files and other
-  extensions are skipped, and a folder with both PNG and JPEG frames exits 2), or a printf
+  extensions are skipped; in a folder with both, the kind with more files plays and the
+  others are skipped with a warning naming how many, and as many of each exits 2), or a printf
   pattern, a file name ending in `.png`, `.jpg` or `.jpeg` with one `%d` or `%0Nd`
   (`frames/%04d.png`, `frames/f%d.png`, `screencast/%06d.jpg`; `%4d` and a name with another
   extension exit 2) and any start number, 0 or 1 among them. ffmpeg reads JPEG frames as
@@ -295,7 +296,7 @@ $ kit film web avatar/%04d.png --size 800x800 --fps 24 --max-kb 2048 --loop
   with 2 naming the flag and the frame. kit reads the alpha from the PNG, palette
   transparency included, and opens only the frames that have an alpha channel unless
   `--loop` reads them all. JPEG has no alpha: `--bg` with JPEG frames does nothing and says
-  so on stderr;
+  so in the result's warnings. kit reads only a JPEG frame's header unless `--loop` reads them all;
 - `--loop` says the frames are a loop. kit takes the mean absolute RGB difference of
   consecutive frames (after flattening), the last to the first included, and exits with 1
   after writing the video when the last frame repeats the first (a difference under 0.01 of
