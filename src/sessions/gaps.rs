@@ -71,7 +71,7 @@ const FFMPEG: usize = 4;
 const TRANSCRIPTS: usize = 5;
 
 /// What a script's text must hold to fall in a class by content. `REWRITE` is `rewrites`; `API`
-/// also takes `/api/v1/` with the name of a Gitea host (see `Patterns::gitea_api`).
+/// also takes `/api/v1/` right after a Gitea host and port (see `Patterns::gitea_api`).
 const CONTENT: [&str; 6] = [
     r"(?i)playwright|puppeteer|chromium\.launch|webkit\.launch|addCookies|selenium",
     r"\b(from|import) PIL\b|\bImage\.open\(|\bimport cv2\b|require\(.sharp.\)|from .sharp.",
@@ -324,8 +324,8 @@ struct Patterns {
     /// The index in `set` of each class's kit command.
     cover: Vec<usize>,
     content: Vec<Regex>,
-    /// The Gitea hosts (`gitea::hosts`) as whole names; None without any, so no `/api/v1/`
-    /// call is Gitea's.
+    /// A Gitea host (`gitea::hosts`) as a whole name, an optional port, then `/api/v1/`; None
+    /// without any host, so no `/api/v1/` call is Gitea's.
     gitea: Option<Regex>,
     writes: Regex,
     stdio: Regex,
@@ -368,7 +368,7 @@ impl Patterns {
             content: CONTENT.iter().map(|pattern| compile(pattern)).collect(),
             gitea: (!hosts.is_empty()).then(|| {
                 let names = hosts.iter().map(|host| regex::escape(host)).collect::<Vec<_>>();
-                compile(&format!(r"(?i)(^|[^\w.-])({})([^\w.-]|$)", names.join("|")))
+                compile(&format!(r"(?i)(^|[^\w.-])\[?({})\]?(:\d+)?/api/v1/", names.join("|")))
             }),
             writes: compile(WRITES),
             stdio: compile(STDIO),
@@ -461,7 +461,7 @@ impl Patterns {
     /// Whether a text calls `/api/v1/` of a Gitea host: crates.io's or a project's own API is
     /// not Gitea's.
     fn gitea_api(&self, text: &str) -> bool {
-        text.contains("/api/v1/") && self.gitea.as_ref().is_some_and(|hosts| hosts.is_match(text))
+        self.gitea.as_ref().is_some_and(|api| api.is_match(text))
     }
 
     /// Whether a script reads a file, replaces text in it and writes back a path it read, or one

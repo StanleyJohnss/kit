@@ -124,7 +124,8 @@ its own:
   second) and prints `--limit` entries from there. `--in` keeps only some parts, numbered as
   before. When the limit leaves entries out, the line before the header counts them against
   the entries of the `--in` parts and gives the flags that print them all:
-  `120 of 170 prompts,replies entries not shown: --from 1 --limit 170`. The last lines count
+  `120 of 170 prompts,replies entries not shown: --from 3 --limit 170 --in prompts,replies`,
+  `--from` the first entry of those parts. The last lines count
   the entries left out before and after, with the `--from` that shows them. `--entry N`
   prints one entry whole and takes no `--limit` or `--from`; with
   `--in` it prints the entry when it is of one of those parts, else the line `entry 161 is of
@@ -141,7 +142,9 @@ its own:
   replies` per agent. A workflow's subagent answers with a `StructuredOutput` call, which
   counts as a reply here. The text is indented two spaces and stops at `--max-bytes` (2000 by
   default, 0 for all) at a line end, followed by `… 9486 bytes cut: kit sessions show
-  agent-acb27b10eaa2a4ae2 --entry 59`; an agent without a reply gets `(no reply)`.
+  agent-acb27b10eaa2a4ae2 --entry 59` (with `--host ALIAS` when the listing ran through it); an
+  agent without a reply gets `(no reply)`. A `StructuredOutput` answer stays the last reply
+  when text replies follow it (a closing "Done.").
 - `--json` prints `session`, `agent` (`null` for a session), `project`, `file`, `total` and
   `entries` (`n`, `time`, `role`,
   `tool`, `key`, `error` and the whole `text`), with `earlier` and `later`; with `--subagents`,

@@ -440,41 +440,44 @@ impl Done {
     }
 }
 
-/// The names of the Gitea servers kit reaches, lowercase and without ports: the host of the
-/// project's origin, and the URL and SSH hosts of tea's logins (`tea login list`, which prints
-/// no token). Empty when neither is known.
+/// The names of the Gitea servers kit reaches, lowercase and without ports: the URL and SSH
+/// hosts of tea's logins (`tea login list`, which prints no token), and the host of the
+/// project's origin, an ssh alias's as well, when it or what `ssh -G` resolves it to is one of
+/// them. Empty without tea's logins.
 pub fn hosts(ctx: &Ctx) -> Vec<String> {
-    let mut hosts = Vec::new();
-    let root = ctx.project.as_ref().map(|project| project.repo_root());
-    let origin = root.and_then(|root| git(root, &["remote", "get-url", "origin"]).ok());
-    hosts.extend(origin.as_deref().and_then(url_host));
     let tea = tools::on_path("tea").and_then(|tea| {
         let mut list = Command::new(tea);
         list.args(["login", "list", "--output", "simple"]);
         list.stdin(Stdio::null()).stderr(Stdio::null()).output().ok()
     });
     let listed = tea.map(|out| String::from_utf8_lossy(&out.stdout).into_owned());
-    for word in listed.iter().flat_map(|text| text.split_whitespace()) {
-        let port = word.rsplit_once(':').is_some_and(|(name, port)| {
-            !name.is_empty() && !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit())
-        });
-        if word.contains("://") || port {
-            hosts.extend(url_host(word));
-        }
+    let mut hosts = login_hosts(listed.as_deref().unwrap_or_default());
+    let root = ctx.project.as_ref().map(|project| project.repo_root());
+    let origin = root.and_then(|root| git(root, &["remote", "get-url", "origin"]).ok());
+    let origin = origin.as_deref().map(crate::init::origin_hosts).unwrap_or_default();
+    if origin.iter().any(|host| hosts.contains(host)) {
+        hosts.extend(origin);
     }
     hosts.sort();
     hosts.dedup();
     hosts
 }
 
-/// The host of a git or web URL: `ssh://git@host:2222/o/r.git`, `git@host:o/r.git`,
-/// `https://host/o/r`, or `host:2222`.
-fn url_host(url: &str) -> Option<String> {
-    let rest = url.split_once("://").map_or(url, |(_, rest)| rest);
-    let rest = rest.split('/').next()?;
-    let rest = rest.rsplit_once('@').map_or(rest, |(_, host)| host);
-    let host = rest.split(':').next()?.to_ascii_lowercase();
-    (!host.is_empty()).then_some(host)
+/// The hosts of `tea login list --output simple`'s lines, `NAME URL SSHHOST USER DEFAULT`: the
+/// URL's and the SSH host's (`host:2222`, `host`, empty), lowercase and without ports.
+fn login_hosts(listed: &str) -> Vec<String> {
+    let mut hosts = Vec::new();
+    for line in listed.lines() {
+        let mut columns = line.split(' ').skip(1);
+        let (url, ssh) = (columns.next().unwrap_or_default(), columns.next().unwrap_or_default());
+        hosts.extend(url.contains("://").then(|| crate::init::url_host(url)).flatten());
+        let ssh = match ssh.contains("://") {
+            true => ssh.to_owned(),
+            false => format!("ssh://{ssh}"),
+        };
+        hosts.extend(crate::init::url_host(&ssh));
+    }
+    hosts
 }
 
 /// A Gitea time, `2026-10-29T20:13:49+03:00`, as `2026-10-29 20:13` in the server's zone.

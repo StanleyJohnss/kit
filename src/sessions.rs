@@ -266,8 +266,10 @@ fn remote(
         true => Some(serde_json::from_slice::<Value>(&answer.stdout)),
         false => None,
     };
+    let cut = matches!(command, Command::Show(args) if args.last) && !ctx.json;
     match &parsed {
         Some(Ok(value)) => print_json(value)?,
+        _ if cut => io::stdout().write_all(with_host(&answer.stdout, host).as_bytes())?,
         _ => io::stdout().write_all(&answer.stdout)?,
     }
     for line in String::from_utf8_lossy(&answer.stderr).lines() {
@@ -286,6 +288,30 @@ fn remote(
         3 => Err(missing(format!("{host}: kit sessions exited with 3"))),
         code => bail!("{host}: kit sessions exited with {code}"),
     }
+}
+
+/// The other kit's `--subagents --final` output with `--host HOST` added to each cut line's
+/// call (`  … 9486 bytes cut: kit sessions show agent-ID --entry 59`), which ends its reply, so
+/// the call reads the same host. A cut line is the last indented one of its block, which tells
+/// it from a reply's own line.
+fn with_host(stdout: &[u8], host: &str) -> String {
+    let text = String::from_utf8_lossy(stdout);
+    let lines = text.split_inclusive('\n').collect::<Vec<_>>();
+    let mut out = String::with_capacity(text.len());
+    for (at, line) in lines.iter().enumerate() {
+        let last = lines.get(at + 1).is_none_or(|next| !next.starts_with("  "));
+        let body = line.trim_end_matches('\n');
+        let hint = body.starts_with("  … ") && body.contains(" bytes cut: kit sessions show ");
+        let entry = body
+            .rsplit_once(" --entry ")
+            .is_some_and(|(_, n)| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
+        out.push_str(body);
+        if last && hint && entry {
+            out.push_str(&format!(" --host {host}"));
+        }
+        out.push_str(&line[body.len()..]);
+    }
+    out
 }
 
 /// A part's name as `--in` takes it: `prompts`, `commands`.
@@ -1832,7 +1858,9 @@ fn show(ctx: &Ctx, args: ShowArgs) -> Result<()> {
         let names = args.parts.iter().map(part_name).collect::<Vec<_>>();
         let of = if names.is_empty() { String::new() } else { format!(" {}", names.join(",")) };
         let (left, all, first) = (earlier + later, picked.len(), picked[0].n);
-        println!("{left} of {all}{of} entries not shown: --from {first} --limit {all}");
+        let parts =
+            if names.is_empty() { String::new() } else { format!(" --in {}", names.join(",")) };
+        println!("{left} of {all}{of} entries not shown: --from {first} --limit {all}{parts}");
     }
     println!("{header}");
     for entry in shown {
@@ -2087,7 +2115,9 @@ fn subagents(
     let sessions =
         files.iter().filter_map(|file| Some((file.path.as_path(), file.session.as_ref()?)));
     let sessions = sessions.collect::<HashMap<_, _>>();
-    type Seen = (u64, String, Option<String>, Option<Reply>);
+    // The last reply, and whether it is a StructuredOutput answer, which a later text reply
+    // (a closing "Done.") does not replace.
+    type Seen = (u64, String, Option<String>, Option<(Reply, bool)>);
     let mut agents: HashMap<&Path, Seen> =
         files.iter().map(|file| (file.path.as_path(), Default::default())).collect();
     let items = transcripts::scan(&files, None, None, |file, item| {
@@ -2096,10 +2126,10 @@ fn subagents(
         let answer = item.role == Role::Command && item.tool.as_deref() == Some("StructuredOutput");
         let role = if answer { Role::Reply } else { item.role };
         let kept = role == Role::Prompt || (last && role == Role::Reply);
-        Some((file.path.as_path(), item.time, role, kept.then_some(item.text)))
+        Some((file.path.as_path(), item.time, role, answer, kept.then_some(item.text)))
     });
     // Each file is read by one thread, so its items come in file order.
-    for (path, time, role, text) in items {
+    for (path, time, role, answer, text) in items {
         let (entries, first, prompt, reply) = agents.entry(path).or_default();
         *entries += 1;
         if first.is_empty() {
@@ -2107,7 +2137,9 @@ fn subagents(
         }
         match (role, text) {
             (Role::Prompt, text) if prompt.is_none() => *prompt = text,
-            (Role::Reply, Some(text)) => *reply = Some(Reply { n: *entries, text }),
+            (Role::Reply, Some(text)) if answer || !reply.as_ref().is_some_and(|(_, a)| *a) => {
+                *reply = Some((Reply { n: *entries, text }, answer));
+            }
             _ => {}
         }
     }
@@ -2127,7 +2159,7 @@ fn subagents(
             prompt: folded(&prompt.unwrap_or_default(), 100),
             file: path.to_owned(),
             id,
-            last: last.then_some(reply),
+            last: last.then_some(reply.map(|(reply, _)| reply)),
         };
         (time, agent)
     });

@@ -451,7 +451,7 @@ fn url_user(url: &str) -> Option<String> {
 }
 
 /// The host of a git URL, lowercased.
-fn url_host(url: &str) -> Option<String> {
+pub(crate) fn url_host(url: &str) -> Option<String> {
     let authority = authority(url)?;
     let host = authority.rsplit_once('@').map_or(authority, |(_, host)| host);
     let host = match host.strip_prefix('[') {
@@ -490,6 +490,18 @@ fn ssh_target(target: &str) -> Option<(String, String)> {
         .output()
         .ok()?;
     parse_g(&String::from_utf8_lossy(&output.stdout))
+}
+
+/// The names of a git URL's host, lowercased: its own, and for an ssh URL the hostname
+/// `ssh -G` gives it, the address behind an alias like gitea-ssh.
+pub(crate) fn origin_hosts(origin: &str) -> Vec<String> {
+    let Some(host) = url_host(origin) else { return Vec::new() };
+    let mut hosts = vec![host.clone()];
+    if is_ssh(&scheme(origin)) {
+        let resolved = ssh_target(&ssh_arg(url_user(origin).as_deref(), &host));
+        hosts.extend(resolved.map(|(name, _)| name).filter(|name| *name != host));
+    }
+    hosts
 }
 
 /// The web URL of a repository Gitea answered with.
