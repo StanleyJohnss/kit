@@ -73,8 +73,8 @@ pub struct ProbeArgs {
 #[derive(clap::Args)]
 #[command(group(clap::ArgGroup::new("shape").required(true).args(["profile", "size"])))]
 pub struct WebArgs {
-    /// An MP4, or the PNG frames of one: a folder, played in name order with numbers counted,
-    /// or a printf pattern such as frames/%04d.png from any start number.
+    /// An MP4, or the PNG or JPEG frames of one: a folder, played in name order with numbers
+    /// counted, or a printf pattern such as frames/%04d.png or %06d.jpg from any start number.
     #[arg(value_name = "MP4|FRAMES")]
     input: PathBuf,
     /// 16x9 (1920x1080, crf 26), 9x16 (1080x1920, crf 24) or clip (720x1280, crf 26).
@@ -93,8 +93,8 @@ pub struct WebArgs {
     /// Frames per second of the frames [default: 30]. Frames only.
     #[arg(long, value_parser = frame_rate)]
     fps: Option<f64>,
-    /// Flatten transparent frames onto this colour, since an MP4 carries no alpha: #rrggbb,
-    /// white or black. Frames only.
+    /// Flatten transparent PNG frames onto this colour, since an MP4 carries no alpha: #rrggbb,
+    /// white or black. Frames only; JPEG frames have no alpha.
     #[arg(long, value_name = "COLOR", value_parser = img::color)]
     bg: Option<image::Rgba<u8>>,
     /// The frames are a loop: exit 1 when the last frame repeats the first or the step from it
@@ -391,6 +391,12 @@ pub fn web(ctx: &Ctx, args: WebArgs) -> Result<()> {
     let bg = args.bg.map(|bg| image::Rgba([bg[0], bg[1], bg[2], 255]));
     let (name_of, source) = if is_frames {
         let (paths, label) = frames::resolve(&args.input)?;
+        let name = paths[0].file_name().map(|name| name.to_string_lossy()).unwrap_or_default();
+        if args.bg.is_some() && frames::kind(&name) == Some(frames::Kind::Jpeg) {
+            eprintln!(
+                "kit: --bg does nothing here: it flattens transparent PNG frames, and JPEG has no alpha"
+            );
+        }
         if args.looped && paths.len() < 2 {
             return Err(usage("--loop needs at least two frames"));
         }

@@ -1,12 +1,13 @@
-//! `kit film web` from a sequence of PNG frames: the folder or printf pattern that names them,
-//! the check that they share a size and carry no transparency kit cannot flatten, and the
-//! loop seam. The agents' loop.py and seam.py did these by hand in acme-mascot.
+//! `kit film web` from a sequence of PNG or JPEG frames: the folder or printf pattern that
+//! names them, the check that they share a size and carry no transparency kit cannot flatten,
+//! and the loop seam. The agents' loop.py and seam.py did these by hand in acme-mascot.
 
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::thread;
 
 use anyhow::{Result, bail};
+use image::codecs::jpeg::JpegDecoder;
 use image::codecs::png::PngDecoder;
 use image::{DynamicImage, ImageDecoder, Limits, Rgba};
 use regex::Regex;
@@ -30,29 +31,42 @@ fn spec() -> Regex {
 
 /// Whether `web`'s input is a sequence of frames: a folder, or a file name holding `%d` or
 /// `%0Nd` that is no existing file (a `%` in a folder name or in an MP4's name is just a
-/// character). A PNG name with another `%` is a pattern too, for `pattern` to refuse.
+/// character). A PNG or JPEG name with another `%` is a pattern too, for `pattern` to refuse.
 pub fn is_frames(input: &Path) -> bool {
     let file = input.file_name().map(|name| name.to_string_lossy());
     input.is_dir()
         || file.is_some_and(|file| {
-            file.contains('%') && !input.exists() && (is_png(&file) || spec().is_match(&file))
+            file.contains('%')
+                && !input.exists()
+                && (kind(&file).is_some() || spec().is_match(&file))
         })
 }
 
-/// The frame files in playing order and the name the default output takes.
+/// The frame files in playing order and the name the default output takes. A folder's frames
+/// are its PNG files or its JPEG files: a folder with both exits with 2, as ffmpeg's concat
+/// demuxer reads one codec.
 pub fn resolve(input: &Path) -> Result<(Vec<PathBuf>, String)> {
     if input.is_dir() {
-        let mut names = Vec::new();
+        let (mut names, mut kinds) = (Vec::new(), Vec::new());
         let bad = |e: std::io::Error| usage(format!("{}: {e}", input.display()));
         for entry in fs::read_dir(input).map_err(bad)? {
             let entry = entry.map_err(bad)?;
             let name = entry.file_name().to_string_lossy().into_owned();
-            if !name.starts_with('.') && is_png(&name) && entry.path().is_file() {
+            let found = kind(&name).filter(|_| !name.starts_with('.') && entry.path().is_file());
+            if let Some(found) = found {
                 names.push(name);
+                kinds.push(found);
             }
         }
         if names.is_empty() {
-            return Err(usage(format!("{}: no PNG frames in the folder", input.display())));
+            let shown = input.display();
+            return Err(usage(format!("{shown}: no PNG or JPEG frames in the folder")));
+        }
+        if kinds.iter().any(|&found| found != kinds[0]) {
+            let shown = input.display();
+            return Err(usage(format!(
+                "{shown}: PNG and JPEG frames in one folder; keep one kind"
+            )));
         }
         names.sort_by(|a, b| natural(a, b));
         let paths = names.iter().map(|name| input.join(name)).collect();
@@ -61,13 +75,13 @@ pub fn resolve(input: &Path) -> Result<(Vec<PathBuf>, String)> {
     pattern(input)
 }
 
-/// `dir/name%04d.png`: every file the pattern matches, counted from the lowest number, which
+/// `dir/name%04d.png` or `.jpg`: every file the pattern matches, counted from the lowest number, which
 /// may be any; a number missing between the first and the last exits with 2.
 fn pattern(input: &Path) -> Result<(Vec<PathBuf>, String)> {
     let shown = input.display();
     let file = input.file_name().map(|name| name.to_string_lossy().into_owned());
-    let Some(file) = file.filter(|file| is_png(file)) else {
-        return Err(usage(format!("{shown}: a pattern of PNG frames ends in .png")));
+    let Some(file) = file.filter(|file| kind(file).is_some()) else {
+        return Err(usage(format!("{shown}: a pattern of frames ends in .png, .jpg or .jpeg")));
     };
     let caps = spec().captures(&file).filter(|_| file.matches('%').count() == 1);
     let Some(caps) = caps else {
@@ -125,8 +139,21 @@ fn folder_name(dir: &Path) -> String {
     name.filter(|name| !name.is_empty()).unwrap_or_else(|| "frames".into())
 }
 
-fn is_png(name: &str) -> bool {
-    Path::new(name).extension().is_some_and(|ext| ext.eq_ignore_ascii_case("png"))
+/// The kinds of frame `web` reads, which ffmpeg also tells by the extension.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Kind {
+    Png,
+    Jpeg,
+}
+
+/// The kind of frame a file name ends in: .png, .jpg or .jpeg in any case.
+pub fn kind(name: &str) -> Option<Kind> {
+    let ext = Path::new(name).extension()?.to_string_lossy().to_ascii_lowercase();
+    match ext.as_str() {
+        "png" => Some(Kind::Png),
+        "jpg" | "jpeg" => Some(Kind::Jpeg),
+        _ => None,
+    }
 }
 
 /// What looking through the frames found.
@@ -258,18 +285,28 @@ pub fn dimensions(path: &Path) -> Result<(u32, u32)> {
     Ok(decoder(path)?.dimensions())
 }
 
-/// A frame is a PNG whatever its name says: a JPEG named .png exits 2.
-fn decoder(path: &Path) -> Result<PngDecoder<std::io::BufReader<fs::File>>> {
+/// A frame is what its name says, a PNG or a JPEG: a JPEG named .png exits 2, as ffmpeg would
+/// read it by its extension too.
+fn decoder(path: &Path) -> Result<Box<dyn ImageDecoder>> {
+    let name = path.file_name().map(|name| name.to_string_lossy()).unwrap_or_default();
+    let is_jpeg = kind(&name) == Some(Kind::Jpeg);
+    let what = if is_jpeg { "JPEG" } else { "PNG" };
     let bad =
-        |e: &dyn std::fmt::Display| usage(format!("{}: not a PNG frame: {e}", path.display()));
+        |e: &dyn std::fmt::Display| usage(format!("{}: not a {what} frame: {e}", path.display()));
     let file = fs::File::open(path).map_err(|e| usage(format!("{}: {e}", path.display())))?;
     // The decoder's own limits do not cover the pixels `from_decoder` allocates from the header's
     // size, so the decoded size is held to the default allocation limit here: a header that
     // claims 40000x40000 fails at once, not in every scan thread's allocation.
     let limits = Limits::default();
     let max = limits.max_alloc.unwrap_or(u64::MAX);
-    let decoder =
-        PngDecoder::with_limits(std::io::BufReader::new(file), limits).map_err(|e| bad(&e))?;
+    let reader = std::io::BufReader::new(file);
+    let decoder: Box<dyn ImageDecoder> = if is_jpeg {
+        let mut decoder = JpegDecoder::new(reader).map_err(|e| bad(&e))?;
+        decoder.set_limits(limits).map_err(|e| bad(&e))?;
+        Box::new(decoder)
+    } else {
+        Box::new(PngDecoder::with_limits(reader, limits).map_err(|e| bad(&e))?)
+    };
     if decoder.total_bytes() > max {
         let (width, height) = decoder.dimensions();
         return Err(usage(format!(
@@ -281,7 +318,7 @@ fn decoder(path: &Path) -> Result<PngDecoder<std::io::BufReader<fs::File>>> {
     Ok(decoder)
 }
 
-/// Reads one frame. A PNG without an alpha channel is opaque and, unless the pixels are wanted,
+/// Reads one frame. A JPEG, or a PNG without an alpha channel, is opaque and, unless the pixels are wanted,
 /// is not decoded; one with a channel is checked for a pixel that is not opaque.
 fn load(path: &Path, size: (u32, u32), bg: Option<Rgba<u8>>, pixels: bool) -> Result<Frame> {
     let decoder = decoder(path)?;
