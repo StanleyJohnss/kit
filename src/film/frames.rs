@@ -314,23 +314,39 @@ fn is_jpeg(path: &Path) -> bool {
 }
 
 /// A JPEG's size from its frame header (SOF), read without the rest of the file: the image
-/// crate's JPEG decoder reads the whole file before it gives the size.
+/// crate's JPEG decoder reads the whole file before it gives the size. A file the header scan
+/// cannot follow (bytes between segments, which the decoder skips), a frame the decoder does not
+/// read (lossless, hierarchical or arithmetic-coded) and a size that may pass the allocation limit
+/// go to the decoder, which reads such a file or refuses it with its own message.
 fn jpeg_size(path: &Path) -> Result<(u32, u32)> {
-    let bad =
-        |e: &dyn std::fmt::Display| usage(format!("{}: not a JPEG frame: {e}", path.display()));
-    let file = fs::File::open(path).map_err(|e| usage(format!("{}: {e}", path.display())))?;
-    let mut reader = std::io::BufReader::new(file);
-    let byte = |reader: &mut std::io::BufReader<fs::File>| -> Result<u8> {
+    let max = Limits::default().max_alloc.unwrap_or(u64::MAX);
+    match jpeg_header(path) {
+        // SOF0 to SOF2, baseline, extended and progressive, are what zune-jpeg decodes; at most
+        // four bytes a pixel.
+        Some((marker, width, height))
+            if marker <= 0xC2 && u64::from(width) * u64::from(height) * 4 <= max =>
+        {
+            Ok((width, height))
+        }
+        _ => Ok(decoder(path)?.dimensions()),
+    }
+}
+
+/// The first frame header's marker and size, or `None` where the segments do not follow each
+/// other as the standard lays them out.
+fn jpeg_header(path: &Path) -> Option<(u8, u32, u32)> {
+    let mut reader = std::io::BufReader::new(fs::File::open(path).ok()?);
+    let byte = |reader: &mut std::io::BufReader<fs::File>| -> Option<u8> {
         let mut one = [0u8];
-        reader.read_exact(&mut one).map_err(|e| bad(&e))?;
-        Ok(one[0])
+        reader.read_exact(&mut one).ok()?;
+        Some(one[0])
     };
     if (byte(&mut reader)?, byte(&mut reader)?) != (0xFF, 0xD8) {
-        return Err(bad(&"no start of image"));
+        return None;
     }
     loop {
         if byte(&mut reader)? != 0xFF {
-            return Err(bad(&"no marker where one is due"));
+            return None;
         }
         let mut marker = byte(&mut reader)?;
         while marker == 0xFF {
@@ -341,22 +357,18 @@ fn jpeg_size(path: &Path) -> Result<(u32, u32)> {
             continue;
         }
         if marker == 0xD9 {
-            return Err(bad(&"no frame header"));
+            return None;
         }
         let length = u16::from_be_bytes([byte(&mut reader)?, byte(&mut reader)?]);
         // Start of frame, baseline to lossless; C4 (DHT), C8 (JPG) and CC (DAC) are not.
         if matches!(marker, 0xC0..=0xCF) && !matches!(marker, 0xC4 | 0xC8 | 0xCC) {
             let mut header = [0u8; 5];
-            reader.read_exact(&mut header).map_err(|e| bad(&e))?;
+            reader.read_exact(&mut header).ok()?;
             let height = u32::from(u16::from_be_bytes([header[1], header[2]]));
             let width = u32::from(u16::from_be_bytes([header[3], header[4]]));
-            if width == 0 || height == 0 {
-                return Err(bad(&format!("{width}x{height} in the frame header")));
-            }
-            return Ok((width, height));
+            return (width > 0 && height > 0).then_some((marker, width, height));
         }
-        let skip = i64::from(length.checked_sub(2).ok_or_else(|| bad(&"a segment too short"))?);
-        reader.seek_relative(skip).map_err(|e| bad(&e))?;
+        reader.seek_relative(i64::from(length.checked_sub(2)?)).ok()?;
     }
 }
 
@@ -508,5 +520,28 @@ pub fn graph(
                 ),
             )
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Bytes between two segments stop the header scan, and the decoder, which skips them,
+    /// still gives the size.
+    #[test]
+    fn jpeg_with_bytes_between_segments() {
+        let image = image::RgbImage::from_pixel(7, 5, image::Rgb([10, 20, 30]));
+        let mut jpeg = Vec::new();
+        image::codecs::jpeg::JpegEncoder::new(&mut jpeg).encode_image(&image).unwrap();
+        // After SOI and the first segment, which the encoder writes as APP0 or DQT.
+        let first = 4 + usize::from(u16::from_be_bytes([jpeg[4], jpeg[5]]));
+        jpeg.splice(first..first, [0x00, 0x00]);
+        let path = std::env::temp_dir().join(format!("kit-frame-{}.jpg", std::process::id()));
+        fs::write(&path, &jpeg).unwrap();
+        let (scanned, size) = (jpeg_header(&path), dimensions(&path));
+        fs::remove_file(&path).unwrap();
+        assert!(scanned.is_none());
+        assert_eq!(size.unwrap(), (7, 5));
     }
 }

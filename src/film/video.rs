@@ -380,6 +380,19 @@ enum Source {
 }
 
 pub fn web(ctx: &Ctx, args: WebArgs) -> Result<()> {
+    // The note of skipped frames, until the result's warnings carry it: a failure before then
+    // says it in its own message.
+    let mut skipped = None;
+    let result = encode_web(ctx, args, &mut skipped);
+    match (result, skipped) {
+        (Err(error), Some(note)) => {
+            Err(crate::output::reworded(&error, format!("{error:#} ({note})")))
+        }
+        (result, _) => result,
+    }
+}
+
+fn encode_web(ctx: &Ctx, args: WebArgs, skipped_note: &mut Option<String>) -> Result<()> {
     let ffmpeg = program("ffmpeg")?;
     let is_frames = frames::is_frames(&args.input);
     let given =
@@ -392,6 +405,7 @@ pub fn web(ctx: &Ctx, args: WebArgs) -> Result<()> {
     let mut warnings = Vec::new();
     let (name_of, source) = if is_frames {
         let frames::Sequence { paths, label, kind, skipped } = frames::resolve(&args.input)?;
+        skipped_note.clone_from(&skipped);
         warnings.extend(skipped);
         if args.bg.is_some() && kind == frames::Kind::Jpeg {
             warnings.push(
@@ -580,6 +594,7 @@ pub fn web(ctx: &Ctx, args: WebArgs) -> Result<()> {
         let bytes = staged.commit()?;
         files.push(FileResult { path, width, height, bytes, warnings: Vec::new(), timings: None });
     }
+    skipped_note.take();
     print_files(ctx.json, &files)?;
     if !problems.is_empty() {
         bail!("{}", problems.join("; "));

@@ -26,9 +26,9 @@ transcripts hold 957 more inline Pillow snippets.
   it in its folder (one file with one box too), each under its name (`home`, or `before/home`;
   with several boxes `home #1`, `home #2`), four across, or with several boxes a row for each
   file. A crop is at most 720 px wide on it and narrower until the sheet fits the pixel limit, as
-  on the sheet of `diff DIR_A DIR_B`, and the sheet must fit its format's side (JPEG 65,535 px,
-  WebP 16,383). A `crop-sheet.png` that does not fit at 16 px is not written, with a warning on
-  stderr; a sheet `--out` names exits with 2 instead, before anything is written. A sheet that
+  on the sheet of `diff DIR_A DIR_B`, and until it fits its format's side (JPEG 65,535 px,
+  lossless WebP, which a `.webp` `--out` writes, 16,384). A `crop-sheet.png` that does not fit
+  at 16 px is not written, with a warning on stderr; a sheet `--out` names exits with 2 instead, before anything is written. A sheet that
   would replace an input or a crop exits with 2 before anything is written.
 - `zoom FILE... --scale N` or `--width W[,W...]`: nearest-neighbour when it enlarges an image
   of up to 64 px, such as an icon of 16–48 px, and Lanczos otherwise; `--filter
@@ -157,7 +157,8 @@ its extension sets the format; any other `--out` is a directory. Such an `--out`
 results exits with 2, and the message is the command to run instead: the same flags with
 `--out` naming the directory of that name without the extension (`--out crops.png` becomes
 `--out crops`), except for `crop --sheet` above. Without `--format` a second line says the
-results there keep their inputs' formats, since a directory names none. The picture of `diff` and
+results there keep their inputs' formats, SVG ones becoming PNG, since a directory names none;
+it is left out when the inputs already have the format of `--out`. The picture of `diff` and
 the sheet are PNG unless `--out` names another format, and `--out` may name none of their
 inputs. Without such
 an `--out` a result keeps the input's format, and a JPEG input is written at quality 90. JPEG

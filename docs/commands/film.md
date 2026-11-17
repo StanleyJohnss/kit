@@ -276,7 +276,8 @@ $ kit film web avatar/%04d.png --size 800x800 --fps 24 --max-kb 2048 --loop
 - FRAMES is a folder of PNG frames or of JPEG frames (`.jpg`, `.jpeg`), played in name order
   with the numbers counted (`frame2.png` before `frame10.png`; hidden files and other
   extensions are skipped; in a folder with both, the kind with more files plays and the
-  others are skipped with a warning naming how many, and as many of each exits 2), or a printf
+  others are skipped with a warning naming how many, which a later failure's message
+  repeats; as many of each exits 2), or a printf
   pattern, a file name ending in `.png`, `.jpg` or `.jpeg` with one `%d` or `%0Nd`
   (`frames/%04d.png`, `frames/f%d.png`, `screencast/%06d.jpg`; `%4d` and a name with another
   extension exit 2) and any start number, 0 or 1 among them. ffmpeg reads JPEG frames as

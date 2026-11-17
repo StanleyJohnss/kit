@@ -77,7 +77,8 @@ pub struct CropArgs {
     /// Flatten onto this colour: #rgb, #rrggbb, #rrggbbaa, white or black.
     #[arg(long, value_parser = color)]
     bg: Option<Rgba<u8>>,
-    /// Also lay the crops out on crop-sheet.png, a row for each file, each crop under its name.
+    /// Also lay the crops out on a sheet, a row for each file, each crop under its name:
+    /// crop-sheet.png beside them, or the file --out names, with the crops beside it.
     #[arg(long)]
     sheet: bool,
     /// The output file or directory [default: kit's output directory].
@@ -364,7 +365,7 @@ fn crop(ctx: &Ctx, args: CropArgs) -> Result<()> {
             let shown = file.display();
             return Err(usage(format!(
                 "several crops go to a directory: {}\nor add --sheet to lay them out on {shown}",
-                out_dir_form(file)
+                out_dir_form(file, &args.files)
             )));
         }
     }
@@ -499,7 +500,7 @@ type CropLayout = (Vec<(u32, u32)>, sheet::Layout);
 /// The sizes of the crops of `jobs` on the sheet at `path` and its layout: a row for each file
 /// of `per_file` crops, or four across when each file has one. Crops wider than
 /// `CROP_SHEET_WIDTH` are scaled down to it, and all narrower until the sheet fits the pixel
-/// limit, as on the sheet of `diff DIR_A DIR_B`, and checked against `format`. When it fits at
+/// limit, as on the sheet of `diff DIR_A DIR_B`, and `format`'s side. When it fits at
 /// no width: an exit with 2 for a sheet `--out` names, else `None` with a warning.
 fn crop_layout(
     jobs: &[Job],
@@ -517,7 +518,9 @@ fn crop_layout(
         };
         let sizes: Vec<_> = jobs.iter().map(|job| size(&job.to)).collect();
         let layout = sheet::Layout::new(&sizes, cols);
-        if !too_many_pixels(layout.width, layout.height) || widest <= 16 {
+        let fits = !too_many_pixels(layout.width, layout.height)
+            && layout.width.max(layout.height) <= format.max_side();
+        if fits || widest <= 16 {
             if let Err(error) = check_size(layout.width, layout.height, format) {
                 if named {
                     return Err(usage(format!("{}: {error:#}", path.display())));
@@ -635,7 +638,7 @@ fn sized_jobs(
     if exact && sizes.len() > 1 {
         return Err(usage(format!(
             "several widths go to a directory: {}",
-            out_dir_form(out.expect("a named --out"))
+            out_dir_form(out.expect("a named --out"), files)
         )));
     }
     let (mut jobs, mut skipped, mut warnings) = (Vec::new(), Vec::new(), Vec::new());
@@ -1296,7 +1299,7 @@ fn name_results(
     };
     let dir = match (out, named) {
         (Some(_), Some(_)) if files.len() > 1 => {
-            let form = out_dir_form(out.expect("a named --out"));
+            let form = out_dir_form(out.expect("a named --out"), files);
             return Err(usage(format!("several images go to a directory: {form}")));
         }
         (Some(file), Some(_)) => parent(file),
@@ -1321,9 +1324,9 @@ fn name_results(
 
 /// The command as typed, with its file `--out` replaced by the directory of the same name
 /// without the extension: the ready form when a file `--out` would get several results. A
-/// directory sets no format, so without `--format` a second line says the results keep their
-/// inputs' formats.
-fn out_dir_form(out: &Path) -> String {
+/// directory sets no format, so without `--format` a second line says the results keep the
+/// formats of `files`, an SVG's becoming PNG, unless those are already the one `out` names.
+fn out_dir_form(out: &Path, files: &[PathBuf]) -> String {
     let dir = crate::shell::word(&out.with_extension("").to_string_lossy());
     let mut words = vec!["kit".to_owned()];
     let typed: Vec<String> =
@@ -1342,10 +1345,21 @@ fn out_dir_form(out: &Path) -> String {
         }
     }
     let mut form = words.join(" ");
-    if let Some(format) = format.filter(|_| !asked) {
+    let kept = |file: &PathBuf| match svg::is_svg(file) {
+        true => Some(Format::Png),
+        false => Format::of_path(file).ok().flatten(),
+    };
+    let same = |format: &Format| {
+        files.iter().all(|file| kept(file).is_some_and(|k| k.extension() == format.extension()))
+    };
+    if let Some(format) = format.filter(|format| !asked && !same(format)) {
         let name = format.name();
+        let svg = match files.iter().any(|file| svg::is_svg(file)) {
+            true => ", SVG ones becoming PNG",
+            false => "",
+        };
         form.push_str(&format!(
-            "\nthere the results keep their inputs' formats; `kit img convert` makes them {name}"
+            "\nthere the results keep their inputs' formats{svg}; `kit img convert` makes them {name}"
         ));
     }
     form
