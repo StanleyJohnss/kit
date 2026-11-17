@@ -249,10 +249,32 @@ checkout that predates a `kit.toml` the task added would look for the PR from NA
 `feat/NAME`. land finds the open PR from the branch in this repository, or else the most
 recently updated one in any state, and
 
-- refuses with exit 2 when the current directory is inside the task's worktree (6 times
-  removing it broke the cwd) or when the branch is origin's default branch or the one the main
-  checkout is on, and with exit 1, deleting nothing, when the PR is not merged;
-- runs `git fetch --prune origin`;
+- runs from the main checkout, the first worktree git lists, when the current directory is
+  inside the task's worktree (a harness may refuse `cd` there): it changes its own directory
+  before anything else, so nothing depends on the folder it removes, though the calling shell
+  stays in it, and its last line is `removed the current directory DIR: work from the main
+  checkout ROOT` once that folder has gone (`--json`: `cwd_removed` and `work_from`); NAME is
+  still required there;
+- refuses with exit 2 when the branch is origin's default branch or the one the main checkout
+  is on, and with exit 1, deleting nothing, when the PR is not merged or, after the checks
+  that exit 2, when the task's worktree is locked (`git worktree lock`), which kit never
+  unlocks or forces. Claude Code locks an agent's worktree with `claude agent NAME (pid N
+  start S)`, where N is the session's process, shared by all its agents, and keeps a worktree
+  with commits locked for the session's life. When pid N is kit's ancestor the message says
+  the calling session holds it for agent NAME and kit cannot tell whether that agent still
+  works there: once it has finished, `git worktree unlock PATH` and land again; while pid N
+  runs elsewhere, to land it from that session or once it ends; when pid N no longer runs or,
+  on Linux, where S is the start in clock ticks since boot, is another process now, that the
+  session has ended and `git worktree unlock PATH` frees it. A start kit cannot read (hidepid,
+  another user's process) counts as the session's. Any other lock quotes its reason and says
+  `kit leaves locked worktrees alone`;
+- lands a branch with no PR (a checkout made only to deploy or check a commit, `kit task start
+  deploy-SHA --from origin/main`) when its tip, or without a local branch its worktree's HEAD,
+  is in origin's default branch once fetched: then that branch stands in for the PR's head and
+  base below, and the remote branch goes only at a commit in it; a branch with commits outside
+  it gets one line `kept branch BRANCH: no PR, and SHA is not in origin/BASE: nothing deleted`
+  and exit 1, and one with no branch and no worktree exits 1 with `BRANCH has no PR`;
+- runs `git fetch --prune origin` after a merged PR;
 - deletes the remote branch only when `git ls-remote --heads` still shows it (13 times the
   deletion failed because the server had already deleted it), and only at the PR's merged head
   or a commit in the base; the push carries `--force-with-lease` at the SHA it checked, so a
@@ -266,8 +288,8 @@ recently updated one in any state, and
   (Gitea's merge commit from `kit pr merge --update`) is fetched from `refs/pull/N/head`;
   `git worktree remove` runs without `--force`, so changes and untracked files keep it, but
   ignored files in it (`.env`, `runtime/`, `node_modules/`) are deleted with it;
-- stops, once nothing else it can check keeps the worktree (it is not locked and has no
-  changes or untracked files, which `git worktree remove` would refuse), the dev servers that
+- stops, once nothing else it can check keeps the worktree (it has no changes or untracked
+  files, which `git worktree remove` would refuse), the dev servers that
   run in it or a folder of it (`kit dev start` or `--serve`, warm or kept), as `kit dev stop`
   does, and removes their logs and locks, with a line `stopped dev server NAME pid PID` each.
   First it takes the start flock of each server whose lock file names a project root in the
@@ -304,7 +326,9 @@ recently updated one in any state, and
   it or `runtime/` is a symbolic link, and never deletes `runtime/kit/`, kit's own output
   directory, which a task named `kit` keeps (on macOS, which ignores case, `KIT` too);
 - prints one line per item, `deleted`, `stopped`, `skipped` (nothing there), `stays` (a scratch
-  db) or `kept` with the reason, and exits 1 when something was kept:
+  db) or `kept` with the reason, and exits 1 when something was kept; `--json` prints
+  `{steps, cwd_removed, work_from}`, each step `{action, what, reason}`, the last two fields
+  only when it removed the current directory:
 
 ```
 skipped origin/kit-pr: not on origin
@@ -322,8 +346,10 @@ the `kit.toml` around the current directory, else origin's, whatever the worktre
 out or its own `kit.toml` says. Before it closes or deletes anything it decides what refuses
 and what stays; a worktree whose folder is gone holds nothing to lose. It
 
-- refuses, deleting nothing, as `land` does when the current directory is inside the task's
-  worktree or the branch is origin's default branch or the main checkout's (exit 2), when the
+- runs from the main checkout when the current directory is inside the task's worktree, as
+  `land` does;
+- refuses, deleting nothing, as `land` does when the branch is origin's default branch or the
+  main checkout's (exit 2) or the task's worktree is locked (exit 1), when the
   task's worktree has another branch checked out (exit 2), and when that worktree has changes
   or untracked files, which it lists (exit 1); ignored files go with the worktree, as in
   `land`;

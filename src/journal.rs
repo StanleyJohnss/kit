@@ -22,9 +22,6 @@ use serde::{Deserialize, Serialize};
 use crate::project::{Project, state_dir};
 use crate::slot;
 
-mod vocabulary;
-use vocabulary::{GAP, KEYWORDS, PROGRAMS, SUBCOMMANDS, SYNTAX, WRAPPERS};
-
 /// The stderr lines an entry keeps, and the characters it keeps of each.
 const LINES: usize = 20;
 const LINE_CHARS: usize = 400;
@@ -32,28 +29,11 @@ const LINE_CHARS: usize = 400;
 /// and the arguments it keeps, so a call over many paths stays small too.
 const ARG_CHARS: usize = 300;
 const ARGS: usize = 100;
-/// A file of entries, the newest entries it keeps within this many bytes, and how long a write
-/// waits for the journal's lock.
-struct Log {
-    name: &'static str,
-    entries: usize,
-    bytes: usize,
-    wait: Duration,
-}
-
-/// kit's failed calls.
-const CALLS: Log =
-    Log { name: "journal.jsonl", entries: 100, bytes: 256 * 1024, wait: Duration::from_secs(2) };
-/// `kit hook`'s events, in a file of their own so they never push failed calls out. The hook
-/// runs before every Bash call, so it waits for the lock only briefly.
-const HOOK: Log = Log {
-    name: "hook-journal.jsonl",
-    entries: 50,
-    bytes: 64 * 1024,
-    wait: Duration::from_millis(200),
-};
-/// The characters a hook event keeps of the command line's skeleton.
-const SKELETON_CHARS: usize = 300;
+/// The newest entries the journal keeps, within this many bytes.
+const ENTRIES: usize = 100;
+const BYTES: usize = 256 * 1024;
+/// How long a write waits for the journal's lock: past it the entry is lost, not the call's time.
+const LOCK_WAIT: Duration = Duration::from_secs(2);
 
 /// The last lines kit wrote to stderr.
 static TAIL: Mutex<VecDeque<String>> = Mutex::new(VecDeque::new());
@@ -76,54 +56,6 @@ pub struct Entry {
     pub exit: i32,
     pub project: Option<Place>,
     pub stderr: Vec<String>,
-    /// What `kit hook` saw, for an entry of the hook's file; its `args` stay empty.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub hook: Option<Hook>,
-}
-
-/// An event of `kit hook`: its kit form was not used, or the hook failed. It holds no text of
-/// the command: its skeleton is made of a closed vocabulary's words. Nor does it hold the kit
-/// form: the class ids stand for it.
-#[derive(Serialize, Deserialize)]
-pub struct Hook {
-    /// `ran` (a command of a denied class ran), `again` (a hinted class came again) or `error`.
-    pub event: String,
-    pub classes: Vec<String>,
-    /// The command line's `skeleton`. An entry of an older format, which has none, does not
-    /// parse and is never read.
-    pub skeleton: String,
-    /// The kind of the hook's own failure.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub error: Option<Failure>,
-    /// For a panic, where in kit's source it happened, `src/hook.rs:120`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub at: Option<String>,
-}
-
-/// The kinds of `kit hook`'s own failure, a closed set: an entry with another fails to parse.
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
-pub enum Failure {
-    #[serde(rename = "panic")]
-    Panic,
-    #[serde(rename = "state cannot be opened")]
-    StateOpen,
-    #[serde(rename = "state cannot be written")]
-    StateWrite,
-}
-
-impl Failure {
-    /// The kind, and after a panic's its place: `panic at src/hook.rs:120`.
-    pub fn described(self, at: Option<&str>) -> String {
-        let kind = match self {
-            Failure::Panic => "panic",
-            Failure::StateOpen => "state cannot be opened",
-            Failure::StateWrite => "state cannot be written",
-        };
-        match at {
-            Some(at) => format!("{kind} at {at}"),
-            None => kind.to_owned(),
-        }
-    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -192,7 +124,6 @@ pub fn start(project: Option<&Project>) {
             slug: project.slug.clone(),
         }),
         stderr: Vec::new(),
-        hook: None,
     };
     if let Ok(mut call) = CALL.lock() {
         *call = Some(entry);
@@ -218,55 +149,12 @@ pub fn finish(code: i32) -> Option<Written> {
     entry.cut = entry.more > 0 || args.iter().any(|arg| arg.chars().count() > ARG_CHARS);
     entry.args = args.iter().map(|arg| cut(arg, ARG_CHARS)).collect();
     entry.stderr = TAIL.lock().map(|tail| tail.iter().cloned().collect()).unwrap_or_default();
-    write(&entry, &CALLS).ok()?;
+    write(&entry).ok()?;
     let place = entry.project.take()?;
     Some(Written { id: crate::issue::last_id(&place.name, entry), place })
 }
 
-/// Writes a `kit hook` event in `project` to the hook's file, `hook.skeleton` set to the
-/// skeleton of the command `line`. An `error` event the newest entry already holds for the
-/// project is not written again. Returns the entry when it wrote or found one.
-pub fn hook_event(project: &Project, mut hook: Hook, line: &str) -> Option<Written> {
-    let cut_off;
-    (hook.skeleton, cut_off) = skeleton(line);
-    let place = Place {
-        name: project.name.clone(),
-        root: project.root.clone(),
-        slug: project.slug.clone(),
-    };
-    // A failure that repeats, such as state that can never be written, adds no entry.
-    if hook.event == "error"
-        && let Some(newest) = newest_hook()
-        && newest.project.as_ref().is_some_and(|place| place.is(project))
-        && newest.hook.as_ref().is_some_and(|old| {
-            (&old.event, old.error, &old.at) == (&hook.event, hook.error, &hook.at)
-        })
-    {
-        return Some(Written { id: crate::issue::last_id(&place.name, newest), place });
-    }
-    let mut entry = Entry {
-        time: slot::now(),
-        args: Vec::new(),
-        cut: cut_off,
-        more: 0,
-        exit: 0,
-        project: Some(place),
-        stderr: Vec::new(),
-        hook: Some(hook),
-    };
-    write(&entry, &HOOK).ok()?;
-    let place = entry.project.take()?;
-    Some(Written { id: crate::issue::last_id(&place.name, entry), place })
-}
-
-/// The hook's newest entry, read without the lock.
-fn newest_hook() -> Option<Entry> {
-    let text = read(&HOOK).ok()?;
-    let line = text.lines().rev().find(|line| !line.trim().is_empty())?;
-    serde_json::from_str(line).ok()
-}
-
-/// A call `finish` or an event `hook_event` wrote.
+/// A call `finish` wrote.
 pub struct Written {
     /// The ID `kit issue file --last ID` takes.
     pub id: String,
@@ -274,26 +162,24 @@ pub struct Written {
 }
 
 impl Written {
-    /// The entry's project root when `kit issue file` run from `cwd`, the current directory
-    /// without one, would not find the entry: the directory is in another project, or in none
-    /// kit can read.
-    pub fn elsewhere(&self, cwd: Option<&Path>) -> Option<&Path> {
-        let cwd = cwd.map(Path::to_path_buf).or_else(|| std::env::current_dir().ok());
-        let here = cwd.and_then(|cwd| Project::find(&cwd));
+    /// The call's project root when `kit issue file` run from the current directory would not
+    /// find the call: the directory is in another project, or in none kit can read.
+    pub fn elsewhere(&self) -> Option<&Path> {
+        let here = std::env::current_dir().ok().and_then(|cwd| Project::find(&cwd));
         let found = here.is_some_and(|here| here.config_error.is_none() && self.place.is(&here));
         (!found).then_some(self.place.root.as_path())
     }
 }
 
-fn path(name: &str) -> io::Result<PathBuf> {
-    Ok(state_dir().map_err(io::Error::other)?.join(name))
+fn path() -> io::Result<PathBuf> {
+    Ok(state_dir().map_err(io::Error::other)?.join("journal.jsonl"))
 }
 
 /// The journal's text, empty when there is none. Bytes that are not UTF-8, such as a write a
 /// killed kit cut inside a character, read as U+FFFD, so such a journal stays readable and
 /// bounded.
-fn read(log: &Log) -> io::Result<String> {
-    match fs::read(path(log.name)?) {
+fn read() -> io::Result<String> {
+    match fs::read(path()?) {
         Ok(bytes) => Ok(String::from_utf8_lossy(&bytes).into_owned()),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(String::new()),
         Err(error) => Err(error),
@@ -301,8 +187,8 @@ fn read(log: &Log) -> io::Result<String> {
 }
 
 /// Appends `entry` under the journal's lock, and drops the oldest entries past the bounds.
-fn write(entry: &Entry, log: &Log) -> io::Result<()> {
-    let path = path(log.name)?;
+fn write(entry: &Entry) -> io::Result<()> {
+    let path = path()?;
     let dir = path.parent().expect("a file in the state directory");
     fs::create_dir_all(dir)?;
     let private = || {
@@ -313,7 +199,7 @@ fn write(entry: &Entry, log: &Log) -> io::Result<()> {
     let lock = private().create(true).append(true).open(dir.join("journal.lock"))?;
     // Another kit holds the lock only while it writes; one that stalls costs this entry, not
     // the call's time.
-    let deadline = Instant::now() + log.wait;
+    let deadline = Instant::now() + LOCK_WAIT;
     loop {
         match lock.try_lock() {
             Ok(()) => break,
@@ -324,10 +210,10 @@ fn write(entry: &Entry, log: &Log) -> io::Result<()> {
         }
     }
     let mut line = serde_json::to_string(entry)? + "\n";
-    let old = read(log)?;
+    let old = read()?;
     let mut lines: VecDeque<&str> = old.lines().collect();
     let mut bytes = old.len() + line.len();
-    if lines.len() < log.entries && bytes <= log.bytes {
+    if lines.len() < ENTRIES && bytes <= BYTES {
         // The end of a write a killed kit cut short stays a line of its own.
         if !old.is_empty() && !old.ends_with('\n') {
             line.insert(0, '\n');
@@ -336,10 +222,10 @@ fn write(entry: &Entry, log: &Log) -> io::Result<()> {
     }
     // Past a bound the journal shrinks to three quarters of it, so it is rewritten once in many
     // calls.
-    while !lines.is_empty() && (lines.len() >= log.entries * 3 / 4 || bytes > log.bytes * 3 / 4) {
+    while !lines.is_empty() && (lines.len() >= ENTRIES * 3 / 4 || bytes > BYTES * 3 / 4) {
         bytes -= lines.pop_front().map_or(0, |dropped| dropped.len() + 1);
     }
-    let temp = dir.join(format!("{}.tmp", log.name));
+    let temp = dir.join("journal.jsonl.tmp");
     let mut file = private().create(true).write(true).truncate(true).open(&temp)?;
     for kept in lines {
         file.write_all(kept.as_bytes())?;
@@ -349,25 +235,19 @@ fn write(entry: &Entry, log: &Log) -> io::Result<()> {
     fs::rename(&temp, &path)
 }
 
-/// The calls in `project` that exited with a code other than 0 and the hook's events there,
-/// newest first. A hook journal that cannot be read leaves only the calls.
+/// The calls in `project` that exited with a code other than 0, newest first.
 pub fn failures(project: &Project) -> io::Result<Vec<Entry>> {
-    let (calls, hook) = (read(&CALLS)?, read(&HOOK).unwrap_or_default());
+    let text = read()?;
+    // One file, appended in order, so its lines reversed are newest first.
     // A line cut short by a write in progress fails to parse and is skipped.
-    let mut entries: Vec<Entry> = calls
+    Ok(text
         .lines()
-        .chain(hook.lines())
+        .rev()
         .filter_map(|line| serde_json::from_str::<Entry>(line).ok())
         .filter(|entry| {
-            (entry.exit != 0 || entry.hook.is_some())
-                && entry.project.as_ref().is_some_and(|place| place.is(project))
+            entry.exit != 0 && entry.project.as_ref().is_some_and(|place| place.is(project))
         })
-        .collect();
-    // Reversed, then sorted stably by time, so of two entries of one second the hook's event
-    // comes before the failed call, and of two in one file the one written later comes first.
-    entries.reverse();
-    entries.sort_by_key(|entry| std::cmp::Reverse(entry.time));
-    Ok(entries)
+        .collect())
 }
 
 impl Entry {
@@ -436,339 +316,6 @@ fn mask_args(mut args: Vec<String>) -> Vec<String> {
         previous = std::mem::replace(arg, masked);
     }
     args
-}
-
-/// kit's command tree, whose command names a skeleton shows after `kit`.
-static KIT: LazyLock<clap::Command> = LazyLock::new(|| {
-    use clap::CommandFactory;
-    crate::Cli::command()
-});
-
-/// What a hook event keeps of a command line: of its first line, the words of the closed
-/// vocabulary (`vocabulary.rs`: operators, redirections without descriptor or target, keywords,
-/// programs, their subcommands) and kit's command names, with `…` for every run of anything
-/// else. More lines add ` … (+N lines)`. The text stays within `SKELETON_CHARS`, cut between
-/// words; the flag says whether it was cut.
-pub fn skeleton(line: &str) -> (String, bool) {
-    let (first, more) = first_line(line);
-    let mut words = bones(first);
-    let suffix = if more > 0 { format!(" {GAP} (+{more} lines)") } else { String::new() };
-    let room = SKELETON_CHARS - suffix.chars().count();
-    // Each word's end in the joined text.
-    let ends: Vec<usize> = words
-        .iter()
-        .scan(0, |end, word| {
-            *end += usize::from(*end > 0) + word.chars().count();
-            Some(*end)
-        })
-        .collect();
-    let cut = ends.last().is_some_and(|&end| end > room);
-    if cut {
-        // The words that leave room for ` …`.
-        words.truncate(ends.iter().take_while(|&&end| end + 2 <= room).count());
-        if words.last() != Some(&GAP) {
-            words.push(GAP);
-        }
-    }
-    ((words.join(" ") + &suffix).trim_start().to_owned(), cut)
-}
-
-/// The skeleton's words for `line`. Each is a `&'static str` of the vocabulary or of kit's
-/// command tree, and the signature lets no slice of `line` through: a misread can at worst show
-/// a vocabulary word in the wrong place. The line is only compared with the vocabulary.
-fn bones(line: &str) -> Vec<&'static str> {
-    let s = line.as_bytes();
-    let mut bones = Bones {
-        out: Vec::new(),
-        stage: Stage::Lead { wrapped: false },
-        target: false,
-        until: None,
-    };
-    // The word being read: where it starts, and whether it is bare, with no quote, escape,
-    // expansion or substitution, so it may be a vocabulary word.
-    let mut word: Option<(usize, bool)> = None;
-    let mut at = 0;
-    while at < s.len() {
-        let c = s[at];
-        let opaque =
-            move |word: &mut Option<(usize, bool)>| *word = Some((word.map_or(at, |w| w.0), false));
-        match c {
-            b' ' | b'\t' | b'\r' => {
-                bones.end(line, word.take(), at);
-                at += 1;
-            }
-            b'#' if word.is_none() => break,
-            b'\'' => {
-                opaque(&mut word);
-                at = quote_end(s, at + 1);
-            }
-            b'"' | b'`' => {
-                opaque(&mut word);
-                at = skip(s, at + 1, c);
-            }
-            b'\\' => {
-                opaque(&mut word);
-                at += 2;
-            }
-            b'$' => {
-                opaque(&mut word);
-                at = match s.get(at + 1) {
-                    Some(b'(') => skip(s, at + 2, b')'),
-                    Some(b'{') => skip(s, at + 2, b'}'),
-                    Some(b'"') => skip(s, at + 2, b'"'),
-                    Some(b'\'') => ansi_end(s, at + 2),
-                    _ => at + 1,
-                };
-            }
-            // Inside a word, an extglob or an array's list; at a word's start, `((`.
-            b'(' if word.is_some() || s.get(at + 1) == Some(&b'(') => {
-                opaque(&mut word);
-                at = skip(s, at + 1, b')');
-            }
-            b'<' | b'>' if s.get(at + 1) == Some(&b'(') => {
-                opaque(&mut word);
-                at = skip(s, at + 2, b')');
-            }
-            // A subshell or a group.
-            b'(' | b')' => {
-                bones.end(line, word.take(), at);
-                bones.group();
-                at += 1;
-            }
-            b'|' | b'&' | b';' | b'<' | b'>' => {
-                // A descriptor's digits before a redirection belong to it.
-                let fd = word.is_some_and(|(start, bare)| {
-                    bare && matches!(c, b'<' | b'>') && s[start..at].iter().all(u8::is_ascii_digit)
-                });
-                if fd {
-                    word = None;
-                } else {
-                    bones.end(line, word.take(), at);
-                }
-                let rest = &s[at..];
-                let found =
-                    SYNTAX.iter().find(|(written, ..)| rest.starts_with(written.as_bytes()));
-                if let Some(&(_, shown, redirect)) = found {
-                    bones.operator(shown, redirect);
-                }
-                at += found.map_or(1, |(written, ..)| written.len());
-            }
-            _ => {
-                word.get_or_insert((at, true));
-                at += 1;
-            }
-        }
-    }
-    bones.end(line, word, s.len());
-    bones.out
-}
-
-/// The skeleton being built, and where the next word stands.
-struct Bones {
-    out: Vec<&'static str>,
-    stage: Stage,
-    /// Whether the next word is a redirection's target.
-    target: bool,
-    /// Inside `case … esac` or `[[ … ]]`, the word that ends it: until it, all is `…`.
-    until: Option<&'static str>,
-}
-
-/// Where a word stands in a simple command.
-enum Stage {
-    /// Where a program may come, after keywords and assignments; `wrapped` after a program of
-    /// `WRAPPERS`, whose options and values pass over.
-    Lead { wrapped: bool },
-    /// After a program of `SUBCOMMANDS`, its subcommands.
-    Sub(&'static [&'static str]),
-    /// After `kit` or one of its command groups, the commands under it.
-    Kit(&'static clap::Command),
-    /// Among the arguments, or after `for`.
-    Args,
-}
-
-impl Bones {
-    fn push(&mut self, word: &'static str) {
-        if word != GAP || self.out.last() != Some(&GAP) {
-            self.out.push(word);
-        }
-    }
-
-    /// An operator between commands, which starts the next one, or a redirection.
-    fn operator(&mut self, shown: &'static str, redirect: bool) {
-        if self.until.is_some() {
-            return self.push(GAP);
-        }
-        self.push(shown);
-        self.target = redirect;
-        if !redirect {
-            self.stage = Stage::Lead { wrapped: false };
-        }
-    }
-
-    /// A parenthesis of a subshell: a command starts after it.
-    fn group(&mut self) {
-        if self.until.is_none() {
-            self.stage = Stage::Lead { wrapped: false };
-            self.target = false;
-        }
-    }
-
-    /// Ends the word `word` of `line`, which runs to `end`.
-    fn end(&mut self, line: &str, word: Option<(usize, bool)>, end: usize) {
-        if let Some((start, bare)) = word {
-            match line.get(start..end) {
-                Some(text) => self.word(text, bare),
-                None => self.word("", false),
-            }
-        }
-    }
-
-    /// The skeleton's word for the line's word `text`, `bare` when it may be a vocabulary word.
-    fn word(&mut self, text: &str, bare: bool) {
-        if std::mem::take(&mut self.target) {
-            return self.push(GAP);
-        }
-        if let Some(until) = self.until {
-            if bare && text == until {
-                self.until = None;
-                self.stage = Stage::Args;
-            }
-            return self.push(GAP);
-        }
-        match self.stage {
-            Stage::Lead { wrapped } => self.lead(text, bare, wrapped),
-            Stage::Sub(_) | Stage::Kit(_) if text.starts_with('-') => self.push(GAP),
-            Stage::Sub(subs) => {
-                self.stage = Stage::Args;
-                let sub = subs.iter().find(|sub| bare && **sub == text);
-                self.push(sub.copied().unwrap_or(GAP));
-            }
-            Stage::Kit(group) => {
-                self.stage = Stage::Args;
-                let mut subs = group.get_subcommands().filter(|sub| !sub.is_hide_set());
-                match subs.find(|sub| bare && sub.get_name() == text) {
-                    Some(sub) => {
-                        if sub.has_subcommands() {
-                            self.stage = Stage::Kit(sub);
-                        }
-                        self.push(sub.get_name());
-                    }
-                    None => self.push(GAP),
-                }
-            }
-            Stage::Args => self.push(GAP),
-        }
-    }
-
-    /// A word where a program may come.
-    fn lead(&mut self, text: &str, bare: bool, wrapped: bool) {
-        if bare {
-            if let Some(&keyword) = KEYWORDS.iter().find(|keyword| **keyword == text) {
-                if keyword == "for" {
-                    self.stage = Stage::Args;
-                }
-                return self.push(keyword);
-            }
-            match text {
-                "{" | "}" => return,
-                "elif" => return self.push(GAP),
-                "case" | "[[" => {
-                    self.until = Some(if text == "case" { "esac" } else { "]]" });
-                    return self.push(GAP);
-                }
-                _ => {}
-            }
-        }
-        let passed = wrapped && text.starts_with(|c: char| c == '-' || c.is_ascii_digit());
-        if passed || assignment(text) {
-            return self.push(GAP);
-        }
-        let base = text.rsplit('/').next().unwrap_or_default();
-        let Some(&program) = PROGRAMS.iter().find(|program| bare && **program == base) else {
-            self.stage = Stage::Args;
-            return self.push(GAP);
-        };
-        self.stage = match SUBCOMMANDS.iter().find(|(name, _)| *name == program) {
-            _ if WRAPPERS.contains(&program) => Stage::Lead { wrapped: true },
-            _ if program == "kit" => Stage::Kit(&KIT),
-            Some((_, subs)) => Stage::Sub(subs),
-            None => Stage::Args,
-        };
-        self.push(program);
-    }
-}
-
-/// Whether `word` is an assignment: `NAME=`, `NAME+=`, `NAME[…]=` or `NAME[…]+=` and a value.
-fn assignment(word: &str) -> bool {
-    let rest = word.trim_start_matches(|c: char| c.is_ascii_alphanumeric() || c == '_');
-    word.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
-        && (rest.starts_with('=')
-            || rest.starts_with("+=")
-            || rest.starts_with('[') && (rest.contains("]=") || rest.contains("]+=")))
-}
-
-/// The index past the `'` that closes a quoted string whose text starts at `at`.
-fn quote_end(s: &[u8], at: usize) -> usize {
-    let text = s.get(at..).unwrap_or_default();
-    text.iter().position(|&c| c == b'\'').map_or(s.len(), |end| at + end + 1)
-}
-
-/// The index past the `'` that closes a `$'…'` string whose text starts at `at`; a backslash
-/// escapes the next character.
-fn ansi_end(s: &[u8], mut at: usize) -> usize {
-    while let Some(&c) = s.get(at) {
-        at += 1;
-        match c {
-            b'\\' => at += 1,
-            b'\'' => return at,
-            _ => {}
-        }
-    }
-    s.len()
-}
-
-/// The index past the `close` that ends what an opener just before `at` began (`"`, a
-/// backtick, the `)` of `$(` or `(`, the `}` of `${`), past the quotes and substitutions
-/// nested in it; the line's end when it stays open. A stack, not recursion, so no nesting
-/// overflows it.
-fn skip(s: &[u8], mut at: usize, close: u8) -> usize {
-    let mut open = vec![close];
-    while let Some(&inner) = open.last() {
-        let Some(&c) = s.get(at) else { return s.len() };
-        at += 1;
-        let quoted = inner == b'"' || inner == b'`';
-        match c {
-            b'\\' => at += 1,
-            _ if c == inner => {
-                open.pop();
-            }
-            b'$' if s.get(at) == Some(&b'(') => {
-                at += 1;
-                open.push(b')');
-            }
-            b'$' if s.get(at) == Some(&b'{') => {
-                at += 1;
-                open.push(b'}');
-            }
-            b'`' => open.push(b'`'),
-            _ if quoted => {}
-            b'"' => open.push(b'"'),
-            b'\'' => at = quote_end(s, at),
-            b'$' if s.get(at) == Some(&b'\'') => at = ansi_end(s, at + 1),
-            b'(' if inner == b')' => open.push(b')'),
-            b'{' if inner == b'}' => open.push(b'}'),
-            _ => {}
-        }
-    }
-    at.min(s.len())
-}
-
-/// The text up to the first line break, and the number of lines after it.
-fn first_line(text: &str) -> (&str, usize) {
-    let Some(end) = text.find(['\n', '\r']) else { return (text, 0) };
-    let rest = &text[end..];
-    let rest = rest.strip_prefix("\r\n").unwrap_or(&rest[1..]);
-    (&text[..end], rest.lines().count())
 }
 
 /// A header's value as `***`, its name kept.

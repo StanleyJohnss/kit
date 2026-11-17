@@ -153,19 +153,25 @@ pub fn worktree(cwd: &Path) -> PathBuf {
 
 /// The listening TCP sockets from `/proc/net/tcp` and `tcp6` (state 0A), only those on `port`
 /// when it is given, with the pids of kit's user whose descriptors hold them:
-/// `/proc/PID/fd/N` links to `socket:[INODE]`. Without a socket kit reads no descriptors.
+/// `/proc/PID/fd/N` links to `socket:[INODE]`. Without a socket kit reads no descriptors. A
+/// socket no descriptor holds is read again, since one that closed after the first read also
+/// shows no pid: only one still listed stays, as another uid's.
 #[cfg(target_os = "linux")]
 fn sockets(port: Option<u16>) -> Result<Vec<Socket>> {
     use anyhow::Context;
     use std::fs;
 
-    let mut found: Vec<(u64, Socket)> = Vec::new();
-    for table in ["/proc/net/tcp", "/proc/net/tcp6"] {
-        // A kernel without IPv6 has no tcp6.
-        let Ok(text) = fs::read_to_string(table) else { continue };
-        let parsed = text.lines().skip(1).filter_map(parse_tcp);
-        found.extend(parsed.filter(|(_, socket)| port.is_none_or(|port| socket.port == port)));
-    }
+    let read = || {
+        let mut found: Vec<(u64, Socket)> = Vec::new();
+        for table in ["/proc/net/tcp", "/proc/net/tcp6"] {
+            // A kernel without IPv6 has no tcp6.
+            let Ok(text) = fs::read_to_string(table) else { continue };
+            let parsed = text.lines().skip(1).filter_map(parse_tcp);
+            found.extend(parsed.filter(|(_, socket)| port.is_none_or(|port| socket.port == port)));
+        }
+        found
+    };
+    let found = read();
     if found.is_empty() {
         return Ok(Vec::new());
     }
@@ -189,11 +195,19 @@ fn sockets(port: Option<u16>) -> Result<Vec<Socket>> {
             }
         }
     }
-    let sockets = found.into_iter().map(|(inode, socket)| Socket {
-        pids: owners.remove(&inode).unwrap_or_default(),
-        ..socket
-    });
-    Ok(sockets.collect())
+    let mut sockets: Vec<(u64, Socket)> = found
+        .into_iter()
+        .map(|(inode, socket)| {
+            let pids = owners.remove(&inode).unwrap_or_default();
+            (inode, Socket { pids, ..socket })
+        })
+        .collect();
+    if sockets.iter().any(|(_, socket)| socket.pids.is_empty()) {
+        let listed: std::collections::BTreeSet<u64> =
+            read().into_iter().map(|(inode, _)| inode).collect();
+        sockets.retain(|(inode, socket)| !socket.pids.is_empty() || listed.contains(inode));
+    }
+    Ok(sockets.into_iter().map(|(_, socket)| socket).collect())
 }
 
 /// A listening socket's inode, port and address from a line of `/proc/net/tcp{,6}`:
