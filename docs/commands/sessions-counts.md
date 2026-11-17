@@ -197,8 +197,11 @@ command, and the rows of the adoption check (#234):
   the sum of `count` over the days of `cmds --match REGEX --all` gives. To leave the toolkit
   project out as the baseline did, take its rows from `--project toolkit` and subtract:
   `--json` lists every project of a row.
-- The added classes are `curl` of `/api/v1/` and scripts that call the Gitea API (kit pr and
-  issue); `git -C` on a `worktrees/` path for `status` (kit task ls); `sed -n A,Bp` on a
+- The added classes are `curl` of Gitea's `/api/v1/` and scripts that call the Gitea API or
+  `tea api` (kit pr and issue): a call or script counts only when it names a Gitea host, the
+  project's origin host or a URL or SSH host of tea's logins (`tea login list`), any port, so
+  crates.io's or a project's own `/api/v1/` does not, and neither does a host kept in a shell
+  variable (`$GITEA/api/v1/`); `git -C` on a `worktrees/` path for `status` (kit task ls); `sed -n A,Bp` on a
   Markdown file (kit docs show); `git show REV:FILE`, piped or not (kit code show); commands and scripts that read the transcripts of Claude
   Code, Codex or OpenCode (kit sessions); and four classes of scripts told by their content,
   not their name: a browser driven (`playwright`, `puppeteer`, `chromium.launch`,

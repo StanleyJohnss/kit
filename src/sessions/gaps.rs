@@ -70,11 +70,12 @@ const REWRITE: usize = 3;
 const FFMPEG: usize = 4;
 const TRANSCRIPTS: usize = 5;
 
-/// What a script's text must hold to fall in a class by content. `REWRITE` is `rewrites`.
+/// What a script's text must hold to fall in a class by content. `REWRITE` is `rewrites`; `API`
+/// also takes `/api/v1/` with the name of a Gitea host (see `Patterns::gitea_api`).
 const CONTENT: [&str; 6] = [
     r"(?i)playwright|puppeteer|chromium\.launch|webkit\.launch|addCookies|selenium",
     r"\b(from|import) PIL\b|\bImage\.open\(|\bimport cv2\b|require\(.sharp.\)|from .sharp.",
-    r"/api/v1/|\btea api\b",
+    r"\btea api\b",
     "$^",
     r"\b(ffmpeg|ffprobe)\b",
     r#"\.claude(-2)?(/|["'] */ *["']|["'], *["'])projects|\.codex/sessions|opencode\.db"#,
@@ -169,7 +170,7 @@ const CLASSES: [Class; 21] = [
     class("scripts named like Gitea calls", "kit pr, issue", PR_ISSUE, None, GITEA, None),
     class("scripts named like edits", "kit replace", REPLACE, None, EDIT, None),
     class(
-        "curl or scripts of /api/v1",
+        "curl or scripts of Gitea's /api/v1",
         "kit pr, issue",
         PR_ISSUE,
         Some("^curl .*/api/v1/"),
@@ -323,6 +324,9 @@ struct Patterns {
     /// The index in `set` of each class's kit command.
     cover: Vec<usize>,
     content: Vec<Regex>,
+    /// The Gitea hosts (`gitea::hosts`) as whole names; None without any, so no `/api/v1/`
+    /// call is Gitea's.
+    gitea: Option<Regex>,
     writes: Regex,
     stdio: Regex,
     /// A name set to quoted text, or to a `Path` of it: `p = 'a.md'`.
@@ -335,7 +339,7 @@ struct Patterns {
 }
 
 impl Patterns {
-    fn new() -> Patterns {
+    fn new(hosts: &[String]) -> Patterns {
         let mut list = Vec::new();
         let mut owner = Vec::new();
         for (at, class) in CLASSES.iter().enumerate() {
@@ -362,6 +366,10 @@ impl Patterns {
             owner,
             cover,
             content: CONTENT.iter().map(|pattern| compile(pattern)).collect(),
+            gitea: (!hosts.is_empty()).then(|| {
+                let names = hosts.iter().map(|host| regex::escape(host)).collect::<Vec<_>>();
+                compile(&format!(r"(?i)(^|[^\w.-])({})([^\w.-]|$)", names.join("|")))
+            }),
             writes: compile(WRITES),
             stdio: compile(STDIO),
             literals: compile(LITERALS),
@@ -381,7 +389,11 @@ impl Patterns {
     fn content(&self, text: &str, path: &str) -> Content {
         let mut mask = 0;
         for (bit, pattern) in self.content.iter().enumerate() {
-            let found = if bit == REWRITE { self.rewrites(text) } else { pattern.is_match(text) };
+            let found = match bit {
+                REWRITE => self.rewrites(text),
+                API => pattern.is_match(text) || self.gitea_api(text),
+                _ => pattern.is_match(text),
+            };
             mask |= u32::from(found) << bit;
         }
         let main = if path.is_empty() { String::new() } else { self.main(text, path) };
@@ -436,11 +448,20 @@ impl Patterns {
     fn matched(&self, command: &shell::Simple) -> Option<(String, Vec<usize>)> {
         let (program, text) = from_program(command)?;
         let found = self.set.matches(&text).into_iter().filter(|at| {
-            let check = self.owner.get(*at).and_then(|class| CLASSES[*class].check);
-            check.is_none_or(|check| check(&program, &command.words))
+            let Some(class) = self.owner.get(*at).map(|class| &CLASSES[*class]) else {
+                return true;
+            };
+            let gitea = class.content != Some(API) || self.gitea_api(&text);
+            gitea && class.check.is_none_or(|check| check(&program, &command.words))
         });
         let found = found.collect();
         Some((text, found))
+    }
+
+    /// Whether a text calls `/api/v1/` of a Gitea host: crates.io's or a project's own API is
+    /// not Gitea's.
+    fn gitea_api(&self, text: &str) -> bool {
+        text.contains("/api/v1/") && self.gitea.as_ref().is_some_and(|hosts| hosts.is_match(text))
     }
 
     /// Whether a script reads a file, replaces text in it and writes back a path it read, or one
@@ -810,7 +831,7 @@ pub(super) fn run(ctx: &Ctx, args: Args, scope: &Scope) -> Result<()> {
     let start = args.since.start;
     let floor = start.saturating_sub(now.saturating_sub(start));
     let sources = sources(Some(floor))?;
-    let patterns = &Patterns::new();
+    let patterns = &Patterns::new(&crate::gitea::hosts(ctx));
     let own = patterns.owner.len();
     let seen = transcripts::scan(&sources, None, scope.only(), |source, mut item| {
         if item.role != Role::Command || !wanted(&item, scope, Some(floor)) {

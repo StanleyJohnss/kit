@@ -440,6 +440,43 @@ impl Done {
     }
 }
 
+/// The names of the Gitea servers kit reaches, lowercase and without ports: the host of the
+/// project's origin, and the URL and SSH hosts of tea's logins (`tea login list`, which prints
+/// no token). Empty when neither is known.
+pub fn hosts(ctx: &Ctx) -> Vec<String> {
+    let mut hosts = Vec::new();
+    let root = ctx.project.as_ref().map(|project| project.repo_root());
+    let origin = root.and_then(|root| git(root, &["remote", "get-url", "origin"]).ok());
+    hosts.extend(origin.as_deref().and_then(url_host));
+    let tea = tools::on_path("tea").and_then(|tea| {
+        let mut list = Command::new(tea);
+        list.args(["login", "list", "--output", "simple"]);
+        list.stdin(Stdio::null()).stderr(Stdio::null()).output().ok()
+    });
+    let listed = tea.map(|out| String::from_utf8_lossy(&out.stdout).into_owned());
+    for word in listed.iter().flat_map(|text| text.split_whitespace()) {
+        let port = word.rsplit_once(':').is_some_and(|(name, port)| {
+            !name.is_empty() && !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit())
+        });
+        if word.contains("://") || port {
+            hosts.extend(url_host(word));
+        }
+    }
+    hosts.sort();
+    hosts.dedup();
+    hosts
+}
+
+/// The host of a git or web URL: `ssh://git@host:2222/o/r.git`, `git@host:o/r.git`,
+/// `https://host/o/r`, or `host:2222`.
+fn url_host(url: &str) -> Option<String> {
+    let rest = url.split_once("://").map_or(url, |(_, rest)| rest);
+    let rest = rest.split('/').next()?;
+    let rest = rest.rsplit_once('@').map_or(rest, |(_, host)| host);
+    let host = rest.split(':').next()?.to_ascii_lowercase();
+    (!host.is_empty()).then_some(host)
+}
+
 /// A Gitea time, `2026-10-29T20:13:49+03:00`, as `2026-10-29 20:13` in the server's zone.
 pub fn minute(time: &str) -> String {
     time.get(..16).unwrap_or(time).replacen('T', " ", 1)
