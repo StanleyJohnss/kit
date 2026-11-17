@@ -351,6 +351,29 @@ fn rewrite(error: &clap::Error) -> Option<anyhow::Result<Vec<String>>> {
                 "kit test takes stages after --stage: kit test {tail}"
             ))));
         }
+        ("wait", ErrorKind::UnknownArgument) => {
+            let forms = wait::ready_form(&subcommand(sheet)?, args.get(at + 1..)?)?;
+            let mut lines = Vec::new();
+            for (command, what) in &forms {
+                let mut call = args[..=at].to_vec();
+                call.extend(command.iter().cloned());
+                if Cli::try_parse_from(call).is_err() {
+                    continue;
+                }
+                let words = args[1..=at].iter().chain(command).map(|arg| shell::word(arg));
+                let words = words.collect::<Vec<_>>().join(" ");
+                lines.push((format!("kit {words}"), *what));
+            }
+            // Each command stands alone on its line, so it copies whole.
+            let lines = match lines.as_slice() {
+                [] => return None,
+                [(one, _)] => format!(" {one}"),
+                _ => lines.iter().map(|(line, what)| format!("\n  {what}:\n  {line}")).collect(),
+            };
+            return Some(Err(output::usage(format!(
+                "kit wait takes what it waits for as a flag:{lines}"
+            ))));
+        }
         _ => return None,
     }
     Some(Ok(args))

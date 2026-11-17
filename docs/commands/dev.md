@@ -354,6 +354,15 @@ default, 230 with `--run`):
   the program finds that out, and later runs reuse it. timeout's own messages, such as GNU's
   `the monitored command dumped core`, are dropped, so the last line stays the program's;
 
+What to wait for is a flag. A call that gives it as a plain word exits 2 with the command to
+type, the other flags kept: a URL becomes `--url URL`; a number, a process or a port, gets
+`--pid N` and, up to 65535, `--port N`, each command on its own line under a line that says
+what it waits for; any other word, and the words after `--until`, become the program of
+`--until -- PROGRAM`. One quoted line made only of ASCII letters, digits, spaces and
+`-_./:=,@%+`, with no leading `NAME=`, splits into its words; any other runs under `sh -c`, and
+an empty one gets the plain usage error. So `kit wait https://x.test/ --timeout 5` answers
+`kit wait --timeout 5 --url https://x.test/`.
+
 A request or connection attempt takes at most 5 seconds. When the thing is ready, kit prints
 one line with what it saw and how long it took:
 

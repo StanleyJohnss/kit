@@ -176,6 +176,86 @@ pub struct Args {
     timeout: Option<u64>,
 }
 
+/// The words after `wait` of a call that gave what to wait for as plain words, which clap
+/// refuses, in the form kit takes, each with what it waits for when there are several: a bare
+/// number as `--pid N` (a process) or, up to 65535, `--port N` (a port), a URL as
+/// `--url URL`, anything else as the program of `--until -- PROGRAM...`, one quoted line split
+/// into its words when it holds no shell syntax, else run under `sh -c`.
+/// The flags given stay. None when `tail` holds no plain word, or only an empty one.
+pub fn ready_form(
+    command: &clap::Command,
+    tail: &[String],
+) -> Option<Vec<(Vec<String>, &'static str)>> {
+    let plain = crate::plain_words(command, tail);
+    let end = tail.iter().position(|word| word == "--").unwrap_or(tail.len());
+    // After `--until`, the first plain word starts the program, up to a long flag of `kit wait`:
+    // `--until test -f x --timeout 5`.
+    let until = tail[..end].iter().position(|word| word == "--until");
+    let start = until.and_then(|until| plain.iter().copied().find(|&at| at > until));
+    let ours = |word: &String| {
+        let long = word.strip_prefix("--").map(|long| long.split('=').next().unwrap_or(long));
+        long.is_some_and(|long| command.get_arguments().any(|arg| arg.get_long() == Some(long)))
+    };
+    let stop = start.map(|start| (start..end).find(|&at| ours(&tail[at])).unwrap_or(end));
+    let in_program =
+        |at: usize| start.zip(stop).is_some_and(|(start, stop)| (start..stop).contains(&at));
+    let mut flags: Vec<String> = Vec::new();
+    let mut given: Vec<&String> = Vec::new();
+    for (at, word) in tail[..end].iter().enumerate() {
+        match plain.contains(&at) || in_program(at) {
+            true => given.push(word),
+            false if word == "--until" => {}
+            false => flags.push(word.clone()),
+        }
+    }
+    let program: Vec<&String> = tail.get(end + 1..).unwrap_or_default().iter().collect();
+    let with = |more: Vec<String>| flags.iter().cloned().chain(more).collect::<Vec<_>>();
+    let forms = match (given.as_slice(), program.is_empty()) {
+        ([], _) => return None,
+        ([word], true) if !word.is_empty() && word.bytes().all(|b| b.is_ascii_digit()) => {
+            let mut forms = vec![(with(vec!["--pid".to_owned(), (*word).clone()]), "a process")];
+            if word.parse::<u16>().is_ok() {
+                forms.push((with(vec!["--port".to_owned(), (*word).clone()]), "a port"));
+            }
+            forms
+        }
+        // An empty line is no program: `sh -c ''` would be ready at once.
+        ([word], true) if word.trim().is_empty() => return None,
+        ([word], true) if word.starts_with("http://") || word.starts_with("https://") => {
+            vec![(with(vec!["--url".to_owned(), (*word).clone()]), "")]
+        }
+        _ => {
+            let mut more = vec!["--until".to_owned(), "--".to_owned()];
+            // One word is a command line in quotes: one with no shell syntax splits into its
+            // words, any other runs under `sh -c`. More are the words.
+            match given.as_slice() {
+                [word] if program.is_empty() && plain_line(word) => {
+                    more.extend(word.split_whitespace().map(str::to_owned));
+                }
+                [word] if program.is_empty() => {
+                    more.extend(["sh".to_owned(), "-c".to_owned(), (*word).clone()]);
+                }
+                _ => more.extend(given.into_iter().cloned()),
+            }
+            more.extend(program.into_iter().cloned());
+            vec![(with(more), "")]
+        }
+    };
+    Some(forms)
+}
+
+/// Whether a command line holds no shell syntax, so its words are its program: only ASCII letters,
+/// digits, spaces and `-_./:=,@%+`, and no leading `NAME=` assignment.
+fn plain_line(line: &str) -> bool {
+    let plain = |c: char| c.is_ascii_alphanumeric() || c == ' ' || "-_./:=,@%+".contains(c);
+    let first = line.split_whitespace().next().unwrap_or_default();
+    let assignment = first.split_once('=').is_some_and(|(name, _)| {
+        name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+            && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+    });
+    !first.is_empty() && line.chars().all(plain) && !assignment
+}
+
 /// What kit waits for; a `Url` whose `status` is None takes any 2xx status.
 pub enum Target {
     Url {

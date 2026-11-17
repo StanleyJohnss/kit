@@ -271,7 +271,16 @@ pub fn run(ctx: &Ctx, command: Command) -> Result<()> {
                 with_body || !select.section.is_empty() || crate::output::field_wanted("body");
             let with_comments = with_comments || crate::output::field_wanted("comments");
             let pr = match number {
-                Some(number) => read(&repo, number)?,
+                // An issue prints as `kit issue show N` would; it has a body always.
+                Some(number) => match lookup(&repo, number)? {
+                    Some(pr) => pr,
+                    None => {
+                        crate::issue::other_kind(ctx, number, "an issue");
+                        let show =
+                            crate::issue::Command::Show { number, comments: with_comments, select };
+                        return crate::issue::run(ctx, show);
+                    }
+                },
                 None => {
                     let branch = git(&repo.root, &["symbolic-ref", "--short", "-q", "HEAD"])
                         .map_err(|_| usage("HEAD is detached: give the PR number"))?;
@@ -440,18 +449,23 @@ fn path(number: u64) -> String {
 
 /// PR `number`; exit 2 when it is an issue, as `kit issue` exits 2 on a PR.
 fn read(repo: &Repo, number: u64) -> Result<Pull> {
+    lookup(repo, number)?.ok_or_else(|| usage(format!("#{number} is an issue; use kit issue")))
+}
+
+/// PR `number`, or None when it is an issue.
+fn lookup(repo: &Repo, number: u64) -> Result<Option<Pull>> {
     let value = match repo.get(&path(number)) {
         Ok(value) => value,
         Err(error) if error.to_string().contains(": 404 ") => {
             let issue = repo.get(&format!("repos/{{owner}}/{{repo}}/issues/{number}"));
             if issue.is_ok_and(|issue| issue["pull_request"].is_null()) {
-                return Err(usage(format!("#{number} is an issue; use kit issue")));
+                return Ok(None);
             }
             return Err(error);
         }
         Err(error) => return Err(error),
     };
-    serde_json::from_value(value).context("reading the pull request")
+    serde_json::from_value(value).context("reading the pull request").map(Some)
 }
 
 /// Sends a change to a PR with the content_version it was read at, so a concurrent edit fails

@@ -242,6 +242,11 @@ first line at a line end, and the last line says what the limit or the sections 
 which command prints it. Both work as in `kit issue show` (see [issue.md](issue.md)); `--json`
 is never cut, and `--section` adds `sections`.
 
+`kit pr show N` on an issue prints the line `#N is an issue:` and then the issue as `kit issue
+show N` does, `--comments`, `--section` and `--max-bytes` carried over; `--body` adds nothing,
+since an issue prints its body anyway. With `--json` the line goes to stderr. The other `kit
+pr` commands exit 2 on an issue.
+
 ```
 $ kit pr show 128
 #128 open not mergeable: conflicts in src/page/clock.rs, src/probe.rs  head scratch-task-gitea-06-conflict f165f8af89236c56ba662d84c30f3583e1a93621  base main 03da8e501a6543b1ba1a702edc94f919d4f79349  +2 -1 in 2 files  http://gitea.example.com:3030/owner/toolkit/pulls/128
