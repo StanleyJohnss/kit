@@ -87,7 +87,7 @@ web read exit 0 after 0.6s: 122 lines, 2 KB in $CLAUDE_JOB_DIR/tmp/kit/ssh/web-2
   next kit call does not stop a `--write` ssh that a killed kit left.
 - The exit code is 0 when the script or program exits 0, else 1 with its code on stderr
   (`the script exited with N`, `the command exited with N`); ssh's 255 means no connection or
-  login, or a script that exited 255. `--json` prints `host`, `script` or `command` (the quoted
+  login, or a script that exited 255 (see "A refused connection" below). `--json` prints `host`, `script` or `command` (the quoted
   words of PROGRAM and ARGS), `dir` with `--dir`, `interpreter`, `write`, `sudo`, `exit`,
   `timed_out`, `seconds`, `output`, `lines`, `bytes` and the `shown` lines.
 - `--sudo` runs the script or program as root: the remote command becomes
@@ -390,7 +390,9 @@ files from a host to here and writes nothing on the host, so auto mode can take 
   or a directory found a `warning:` line (`skipped, it changed while copied`), as for one that
   vanished between the listing and its frame. A file REMOTE names that is gone, that is no
   regular file any more (`not a regular file now`), or that the user may not read, fails the
-  run at its end (exit 1); a planned file the stream ended without a frame for is handled as
+  run at its end (exit 1), and so does any file the host has and cannot read, also one a glob
+  or a directory found (an I/O error, a security module: `the host has it and could not read
+  it`); a planned file the stream ended without a frame for is handled as
   gone; the other files still arrive and land.
   A stream cut short (the connection closed, or the timeout) fails with `the stream was cut
   short in …`; the temporary file goes, also on a signal, and the files that already landed
@@ -442,7 +444,8 @@ files from a host to here and writes nothing on the host, so auto mode can take 
   `sha256` and `seconds`, with the files done before a failure, and an entry of `host`,
   `remote`, `local` (absolute, left out when no place is known), `result` `failed` and `errors`
   (ssh's lines after a 255, or the reason for one file) for a failure; each planned file a
-  failed call left unwritten gets such an entry with the call's error, and every failure of a
+  failed call left unwritten gets such an entry with the call's error, one queued for the second
+  call with `changed here meanwhile and was not fetched again`, and every failure of a
   file prints on stderr before the call's error. `--timeout` (60)
   bounds the whole run, the transfer included, as `put` bounds its call: on a timeout kit
   kills ssh's group, prints the files that landed, and exits 1 with `raise --timeout for a
@@ -462,3 +465,26 @@ $ kit ssh get box-root /srv/orbit/data
 box-root:/srv/orbit/data: directory, 31 files, 8.2 MB
 box-root:/srv/orbit/data/a.tsv -> runtime/kit/ssh/box-root/data/a.tsv: unchanged
 ```
+
+## A refused connection
+
+A read tries its ssh call once more, after 1.5 s and within its `--timeout`, when ssh exits 255,
+nothing came on stdout, and ssh's stderr (the log of `ssh run`, where the two are one) holds only
+lines of a connection that failed before the login: `Connection refused` or `No route to host`
+on connect, nc's `connection failed, SOCKSv5 error:` through box's proxy, a
+`kex_exchange_identification:` line (a reset or a closed connection), or a banner exchange that
+timed out. The reads are `ssh run` without `--write`, `read`, `diff` and `get`, `sessions
+--host`, `db query --host` (its first call), the check of box in `kit init` and the upload of
+`test --on`. Any other line rules the retry out; the log of `ssh run` starts anew for the retry.
+When the retry fails the same way, the error says `the host refused or dropped the connection
+twice, before the command started; such a refusal often passes within a minute`: run the same
+kit command again then, as plain ssh meets the same refusal. A read with no time left for the
+retry says the same without `twice`.
+
+A call that may write runs once, as its program's own output may look like ssh's lines: `ssh run
+--write`, `ssh put`, the steps of `kit init` on box, the stages of `test --on` and `kit deploy`.
+Such a refusal ends it with `the connection failed with a message like a refusal, yet the command
+may have run on the host; such a refusal often passes within a minute`: check the host's state
+(with `kit ssh read`, for one) before running it again. `wait --host` neither retries nor adds
+the advice: a refused poll is one failed poll, and the wait polls again until its deadline. The
+exit code stays 1.

@@ -81,8 +81,9 @@ the same session.
   every call reads the docs as they are. Exit codes: 0 done, also when a search finds nothing;
   1 when `check` finds problems; 2 for a PATH or REF that names nothing or several places, a bad
   flag, or a setting the command needs that the project lacks. `--json` prints the same data.
-- **`--max-bytes N`** (default 16384) is the limit of the text a command prints; maps mark the
-  sections over it, since printing one takes its subsections or a line range. Nine in ten
+- **`--max-bytes N`** (default 16384, `0` for all, as in `kit issue show`) is the limit of the
+  text a command prints; maps mark the sections over it, since printing one takes its
+  subsections or a line range. Nine in ten
   level-2 sections of acme-dashboard's docs are under about 9 KB.
 
 ## kit docs toc [PATH...]

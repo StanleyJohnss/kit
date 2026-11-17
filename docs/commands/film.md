@@ -247,7 +247,7 @@ code.
 
 **`kit film web MP4|FRAMES --profile 16x9|9x16|clip | --size WxH [--crf N] [--max-kb KB]
 [--fps N] [--bg COLOR] [--loop] [--poster T [--poster-out F.jpg]] [--out F.mp4] [--timeout S]`**
-encodes a video, or a sequence of PNG frames, for a site or a profile, the step
+encodes a video, or a sequence of PNG or JPEG frames, for a site or a profile, the step
 `site-files.sh` repeats in Sundial and polyshop and loop.py in acme-mascot:
 
 ```
@@ -273,25 +273,31 @@ $ kit film web avatar/%04d.png --size 800x800 --fps 24 --max-kb 2048 --loop
   at most about six encodes. The result line names the crf and the size. When nothing fits,
   kit writes the smallest file it made and exits with 1, naming its size and crf. Telegram
   takes a profile video up to 2 MB, `--max-kb 2048`;
-- FRAMES is a folder of PNG frames, played in name order with the numbers counted
-  (`frame2.png` before `frame10.png`; hidden files and other extensions are skipped), or a
-  printf pattern, a file name ending in `.png` with one `%d` or `%0Nd` (`frames/%04d.png`,
-  `frames/f%d.png`; `%4d` and a name not ending in `.png` exit 2) and any start number, 0 or 1
-  among them. A name holding `%d` or `%0Nd` that is no existing file is a pattern; a `%` in a
+- FRAMES is a folder of PNG frames or of JPEG frames (`.jpg`, `.jpeg`), played in name order
+  with the numbers counted (`frame2.png` before `frame10.png`; hidden files and other
+  extensions are skipped; in a folder with both, the kind with more files plays and the
+  others are skipped with a warning naming how many, which a later failure's message
+  repeats; as many of each exits 2), or a printf
+  pattern, a file name ending in `.png`, `.jpg` or `.jpeg` with one `%d` or `%0Nd`
+  (`frames/%04d.png`, `frames/f%d.png`, `screencast/%06d.jpg`; `%4d` and a name with another
+  extension exit 2) and any start number, 0 or 1 among them. ffmpeg reads JPEG frames as
+  they are, with no conversion pass. A name holding `%d` or `%0Nd` that is no existing file is a pattern; a `%` in a
   folder name or in an MP4's name is a plain character. A number missing between the first and the last file in a pattern exits with 2
   naming the missing file. The frames play at `--fps` (30 by default, 1 to 240), and the
   default output is named after the folder, or the pattern's text before its number
   (the folder when there is none). The encode is the one above with no audio track. Frames of
-  different sizes, a file that is no PNG (a JPEG named `.png` too) and a path with a newline
+  different sizes, a file that is not what its extension says (a JPEG named `.png`, a PNG
+  named `.jpg`) and a path with a newline
   in it exit with 2 naming the file; the aspect ratio of
   the frames is checked against the profile or the size like a video's. `--fps`, `--bg` and
   `--loop` with an MP4 exit with 2, and `--loop` with fewer than two frames too;
-- a frame with a pixel that is not opaque (an alpha under 255) needs `--bg
+- a PNG frame with a pixel that is not opaque (an alpha under 255) needs `--bg
   COLOR`, `#rrggbb`, `white` or `black` (an alpha in the colour is ignored): the frames
   are flattened onto it in the encode, since an MP4 carries no alpha. Without it kit exits
   with 2 naming the flag and the frame. kit reads the alpha from the PNG, palette
   transparency included, and opens only the frames that have an alpha channel unless
-  `--loop` reads them all;
+  `--loop` reads them all. JPEG has no alpha: `--bg` with JPEG frames does nothing and says
+  so in the result's warnings. kit reads only a JPEG frame's header unless `--loop` reads them all;
 - `--loop` says the frames are a loop. kit takes the mean absolute RGB difference of
   consecutive frames (after flattening), the last to the first included, and exits with 1
   after writing the video when the last frame repeats the first (a difference under 0.01 of

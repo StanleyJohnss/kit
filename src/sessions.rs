@@ -10,7 +10,6 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io::{self, Write};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -70,21 +69,28 @@ pub struct ShowArgs {
     #[command(flatten)]
     remote: Remote,
     /// How many entries to print: the last ones, or the first ones from --from.
-    #[arg(long, default_value_t = 50, value_parser = clap::value_parser!(u64).range(1..))]
-    tail: u64,
+    #[arg(long, visible_alias = "tail", default_value_t = 50,
+        value_parser = clap::value_parser!(u64).range(1..))]
+    limit: u64,
     /// Start at entry N or at a UTC time (2026-10-29 11:37).
     #[arg(long, value_name = "N|TIME", value_parser = start, conflicts_with = "entry")]
     from: Option<Start>,
     /// Print entry N whole.
     #[arg(long, value_name = "N", value_parser = clap::value_parser!(u64).range(1..),
-        conflicts_with = "tail")]
+        conflicts_with = "limit")]
     entry: Option<u64>,
     /// Print only these parts [default: all].
     #[arg(long = "in", value_enum, value_delimiter = ',', value_name = "PART")]
     parts: Vec<Role>,
     /// List the session's subagents instead of its entries.
-    #[arg(long, conflicts_with_all = ["tail", "from", "entry", "parts"])]
+    #[arg(long, conflicts_with_all = ["limit", "from", "entry", "parts"])]
     subagents: bool,
+    /// With --subagents, print each subagent's last reply under its line.
+    #[arg(long = "final", requires = "subagents")]
+    last: bool,
+    /// Stop each reply of --final at N bytes, at a line end; 0 prints all. --json is never cut.
+    #[arg(long, value_name = "N", default_value_t = 2000, requires = "last")]
+    max_bytes: u64,
 }
 
 /// Where `--from` starts: an entry's number, or a UTC time as entries hold it.
@@ -251,7 +257,7 @@ fn remote(
          exec kit {words}"
     );
     let script = format!("sh -c {}", shell::quote(&script));
-    let null = Stdio::null();
+    let null = ssh::Input::Null;
     let answer = ssh::call(&ssh, host, host, &script, null, false, true, timeout, "")?;
     // --field narrows the whole JSON of the other kit here, as print_json does a local one,
     // whatever it exited with; a failed kit that printed no JSON passes its output on as is.
@@ -259,8 +265,10 @@ fn remote(
         true => Some(serde_json::from_slice::<Value>(&answer.stdout)),
         false => None,
     };
+    let cut = matches!(command, Command::Show(args) if args.last) && !ctx.json;
     match &parsed {
         Some(Ok(value)) => print_json(value)?,
+        _ if cut => io::stdout().write_all(with_host(&answer.stdout, host).as_bytes())?,
         _ => io::stdout().write_all(&answer.stdout)?,
     }
     for line in String::from_utf8_lossy(&answer.stderr).lines() {
@@ -274,11 +282,37 @@ fn remote(
     match answer.code {
         0 => Ok(()),
         127 => Err(missing(format!("{host}: kit is not installed there"))),
-        255 => bail!("{host}: ssh exited with 255: no connection or login"),
+        255 => Err(answer.refusal.error(host).unwrap_or_else(|| {
+            anyhow::anyhow!("{host}: ssh exited with 255: no connection or login")
+        })),
         2 => Err(usage(format!("{host}: kit sessions exited with 2"))),
         3 => Err(missing(format!("{host}: kit sessions exited with 3"))),
         code => bail!("{host}: kit sessions exited with {code}"),
     }
+}
+
+/// The other kit's `--subagents --final` output with `--host HOST` added to each cut line's
+/// call (`  … 9486 bytes cut: kit sessions show agent-ID --entry 59`), which ends its reply, so
+/// the call reads the same host. A cut line is the last indented one of its block, which tells
+/// it from a reply's own line.
+fn with_host(stdout: &[u8], host: &str) -> String {
+    let text = String::from_utf8_lossy(stdout);
+    let lines = text.split_inclusive('\n').collect::<Vec<_>>();
+    let mut out = String::with_capacity(text.len());
+    for (at, line) in lines.iter().enumerate() {
+        let last = lines.get(at + 1).is_none_or(|next| !next.starts_with("  "));
+        let body = line.trim_end_matches('\n');
+        let hint = body.starts_with("  … ") && body.contains(" bytes cut: kit sessions show ");
+        let entry = body
+            .rsplit_once(" --entry ")
+            .is_some_and(|(_, n)| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
+        out.push_str(body);
+        if last && hint && entry {
+            out.push_str(&format!(" --host {host}"));
+        }
+        out.push_str(&line[body.len()..]);
+    }
+    out
 }
 
 /// A part's name as `--in` takes it: `prompts`, `commands`.
@@ -354,9 +388,10 @@ fn remote_words(json: bool, command: &Command, project: Option<&str>) -> Vec<Str
         }
         Command::Show(args) => {
             words.push("show".to_owned());
-            // --tail conflicts with --entry and --subagents, so it goes only without them.
+            // --limit conflicts with --entry and --subagents, so it goes only without them, as
+            // --tail, which a kit from before --limit takes as well.
             if args.entry.is_none() && !args.subagents {
-                words.push(format!("--tail={}", args.tail));
+                words.push(format!("--tail={}", args.limit));
             }
             words.extend(args.from.iter().map(|from| match from {
                 Start::Entry(n) => format!("--from={n}"),
@@ -366,6 +401,10 @@ fn remote_words(json: bool, command: &Command, project: Option<&str>) -> Vec<Str
             parts(&mut words, &args.parts);
             if args.subagents {
                 words.push("--subagents".to_owned());
+            }
+            if args.last {
+                words.push("--final".to_owned());
+                words.push(format!("--max-bytes={}", args.max_bytes));
             }
             words.extend(["--".to_owned(), args.session.clone()]);
         }
@@ -1684,9 +1723,19 @@ struct Subagent {
     entries: u64,
     prompt: String,
     file: PathBuf,
+    /// With `--final`, the last reply's number and whole text; None without one.
+    #[serde(rename = "final", skip_serializing_if = "Option::is_none")]
+    last: Option<Option<Reply>>,
 }
 
-/// One transcript's entries in file order, numbered from 1: the last `--tail`, `--tail` from
+/// A subagent's last reply: its entry number and text.
+#[derive(Serialize)]
+struct Reply {
+    n: u64,
+    text: String,
+}
+
+/// One transcript's entries in file order, numbered from 1: the last `--limit`, `--limit` from
 /// `--from`, or `--entry` whole. With `--subagents`, a Claude session's subagent files or an
 /// OpenCode session's child sessions instead.
 fn show(ctx: &Ctx, args: ShowArgs) -> Result<()> {
@@ -1734,7 +1783,7 @@ fn show(ctx: &Ctx, args: ShowArgs) -> Result<()> {
         None => format!("session {session}, project {project}, {total} entries: {file}"),
     };
     if args.subagents {
-        let subagents = subagents(&source, opencode);
+        let subagents = subagents(&source, opencode, args.last);
         if ctx.json {
             return print_json(&json!({
                 "session": session, "agent": agent, "project": project, "file": source.path,
@@ -1747,6 +1796,11 @@ fn show(ctx: &Ctx, args: ShowArgs) -> Result<()> {
             let prompt = if agent.prompt.is_empty() { "" } else { ": " };
             let line = format!("{id} {kind} {entries} entries \"{}\"", agent.description);
             println!("{line}{prompt}{}", agent.prompt);
+            match &agent.last {
+                Some(Some(reply)) => print_reply(id, reply, args.max_bytes),
+                Some(None) => println!("  (no reply)"),
+                None => {}
+            }
         }
         println!("{} subagents", subagents.len());
         return Ok(());
@@ -1780,16 +1834,16 @@ fn show(ctx: &Ctx, args: ShowArgs) -> Result<()> {
     let picked =
         entries.iter().filter(|entry| args.parts.is_empty() || args.parts.contains(&entry.role));
     let picked = picked.collect::<Vec<_>>();
-    let tail = usize::try_from(args.tail).unwrap_or(usize::MAX);
+    let limit = usize::try_from(args.limit).unwrap_or(usize::MAX);
     let (start, end) = match &args.from {
-        None => (picked.len().saturating_sub(tail), picked.len()),
+        None => (picked.len().saturating_sub(limit), picked.len()),
         Some(from) => {
             let start = picked.iter().position(|entry| match from {
                 Start::Entry(n) => entry.n >= *n,
                 Start::Time(time) => entry.time.as_str() >= time.as_str(),
             });
             let start = start.unwrap_or(picked.len());
-            (start, start.saturating_add(tail).min(picked.len()))
+            (start, start.saturating_add(limit).min(picked.len()))
         }
     };
     let shown = &picked[start..end];
@@ -1800,17 +1854,49 @@ fn show(ctx: &Ctx, args: ShowArgs) -> Result<()> {
             "total": total, "entries": shown, "earlier": earlier, "later": later
         }));
     }
+    // What the limit left out comes first, so a reader that takes the top lines sees it.
+    if earlier + later > 0 {
+        let names = args.parts.iter().map(part_name).collect::<Vec<_>>();
+        let of = if names.is_empty() { String::new() } else { format!(" {}", names.join(",")) };
+        let (left, all, first) = (earlier + later, picked.len(), picked[0].n);
+        let parts =
+            if names.is_empty() { String::new() } else { format!(" --in {}", names.join(",")) };
+        println!("{left} of {all}{of} entries not shown: --from {first} --limit {all}{parts}");
+    }
     println!("{header}");
     for entry in shown {
         print_entry(entry, false);
     }
     if earlier > 0 {
-        println!("{earlier} earlier entries: --from {}", picked[start.saturating_sub(tail)].n);
+        println!("{earlier} earlier entries: --from {}", picked[start.saturating_sub(limit)].n);
     }
     if later > 0 {
         println!("{later} later entries: --from {}", picked[end].n);
     }
     Ok(())
+}
+
+/// A subagent's last reply indented two spaces, without control characters but newline and
+/// tab, up to `max_bytes` (0 for all) at a line end, the first line at least in part, then a
+/// line with the bytes left and the call that prints the entry whole.
+fn print_reply(agent: &str, reply: &Reply, max_bytes: u64) {
+    let text = reply.text.chars().filter(|&c| !c.is_control() || c == '\n' || c == '\t');
+    let text = text.collect::<String>();
+    let text = text.trim_end();
+    let limit = usize::try_from(max_bytes).unwrap_or(usize::MAX);
+    let end = match limit {
+        0 => text.len(),
+        _ if text.len() <= limit => text.len(),
+        _ => {
+            let limit = (0..=limit).rev().find(|&at| text.is_char_boundary(at)).unwrap_or(0);
+            text[..limit].rfind('\n').filter(|&at| at > 0).unwrap_or(limit)
+        }
+    };
+    text[..end].lines().for_each(|line| println!("  {line}"));
+    if end < text.len() {
+        let (left, n) = (text.len() - end, reply.n);
+        println!("  … {left} bytes cut: kit sessions show {agent} --entry {n}");
+    }
 }
 
 /// An entry's header, `#57 2026-10-29 11:37:02 command/Bash`, and its text indented two spaces
@@ -2009,7 +2095,12 @@ pub(crate) fn session_id(path: &Path) -> &str {
 /// included, in the order they started, with `agentType` and `description` from each one's
 /// `agent-<id>.meta.json`; or an OpenCode session's child sessions and theirs, with their agent
 /// and title, from `opencode`, the database's sessions. Codex sessions have none.
-fn subagents(source: &transcripts::Source, opencode: Vec<transcripts::Source>) -> Vec<Subagent> {
+/// With `last`, each one's last reply too.
+fn subagents(
+    source: &transcripts::Source,
+    opencode: Vec<transcripts::Source>,
+    last: bool,
+) -> Vec<Subagent> {
     if source.kind == transcripts::Kind::Codex {
         return Vec::new();
     }
@@ -2025,23 +2116,35 @@ fn subagents(source: &transcripts::Source, opencode: Vec<transcripts::Source>) -
     let sessions =
         files.iter().filter_map(|file| Some((file.path.as_path(), file.session.as_ref()?)));
     let sessions = sessions.collect::<HashMap<_, _>>();
-    let mut agents: HashMap<&Path, (u64, String, Option<String>)> =
+    // The last reply, and whether it is a StructuredOutput answer, which a later text reply
+    // (a closing "Done.") does not replace.
+    type Seen = (u64, String, Option<String>, Option<(Reply, bool)>);
+    let mut agents: HashMap<&Path, Seen> =
         files.iter().map(|file| (file.path.as_path(), Default::default())).collect();
     let items = transcripts::scan(&files, None, None, |file, item| {
-        Some((file.path.as_path(), item.time, (item.role == Role::Prompt).then_some(item.text)))
+        // A workflow's subagent returns its answer as a StructuredOutput call, which counts as
+        // its last reply.
+        let answer = item.role == Role::Command && item.tool.as_deref() == Some("StructuredOutput");
+        let role = if answer { Role::Reply } else { item.role };
+        let kept = role == Role::Prompt || (last && role == Role::Reply);
+        Some((file.path.as_path(), item.time, role, answer, kept.then_some(item.text)))
     });
     // Each file is read by one thread, so its items come in file order.
-    for (path, time, prompt) in items {
-        let (entries, first, text) = agents.entry(path).or_default();
+    for (path, time, role, answer, text) in items {
+        let (entries, first, prompt, reply) = agents.entry(path).or_default();
         *entries += 1;
         if first.is_empty() {
             *first = time;
         }
-        if text.is_none() {
-            *text = prompt;
+        match (role, text) {
+            (Role::Prompt, text) if prompt.is_none() => *prompt = text,
+            (Role::Reply, Some(text)) if answer || !reply.as_ref().is_some_and(|(_, a)| *a) => {
+                *reply = Some((Reply { n: *entries, text }, answer));
+            }
+            _ => {}
         }
     }
-    let list = agents.into_iter().map(|(path, (entries, time, prompt))| {
+    let list = agents.into_iter().map(|(path, (entries, time, prompt, reply))| {
         let id = session_id(path).to_owned();
         let (kind, description) = match sessions.get(path) {
             Some(session) => (folded(&session.agent, 100), folded(&session.title, 100)),
@@ -2057,6 +2160,7 @@ fn subagents(source: &transcripts::Source, opencode: Vec<transcripts::Source>) -
             prompt: folded(&prompt.unwrap_or_default(), 100),
             file: path.to_owned(),
             id,
+            last: last.then_some(reply.map(|(reply, _)| reply)),
         };
         (time, agent)
     });

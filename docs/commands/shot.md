@@ -350,7 +350,9 @@ Flags, with what agents used in ~480 scratch scripts:
   after it from running, unless `--keep-going` runs every view.
   `--save-auth` lets its `save-auth` steps write the session files they name.
 - `--timeout S`, 30 by default, bounds the wait for a browser slot, the page load and network
-  idle; `--wait-for` and `--wait-js` get at least 5 seconds more.
+  idle; `--wait-for` and `--wait-js` get at least 5 seconds more. It counts seconds, while a
+  step's `timeout = MS` counts milliseconds, so 1000 or more exits with 2 and gives the call
+  with the value in seconds: `--timeout is in seconds: kit shot URL --steps a.toml --timeout 20`.
 - `--jobs N` captures up to N views at once, a view being the target, or a page of `--pages`,
   at one width and scheme, each in a tab under a browser slot of its own (see the browser slots
   in docs/commands.md). It is 4 by default, and 1 when `[page] setup` is set or with `--steps`,

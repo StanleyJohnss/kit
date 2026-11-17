@@ -333,7 +333,9 @@ fn command(docs: &Docs, no_sub: bool, refs: &[String]) -> String {
     if let Some((at, _)) = &docs.at {
         words.push(format!("--at {}", quote(at)));
     }
-    if docs.limit != LIMIT {
+    if docs.limit == u64::MAX {
+        words.push("--max-bytes 0".to_owned());
+    } else if docs.limit != LIMIT {
         words.push(format!("--max-bytes {}", docs.limit));
     }
     if crate::project::elsewhere(&docs.root, &docs.start, &docs.cwd) {

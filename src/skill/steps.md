@@ -13,7 +13,8 @@ with `expect-text = "..."`, narrowed with `in = "CSS"`.
 ## Keys on any step
 
 - `frame = "CSS"`, or `frame = ["#app", "#editor"]` one selector per level: the step runs in an iframe's document.
-- `timeout = MS`: the own limit of a step that waits for an element, a `wait-response` or a check; others wait up to `--timeout`, checks 5 seconds.
+- `timeout = MS`: the own limit of a step that waits for an element, a `wait-response` or a check; others wait up to `--timeout`, checks 5 seconds. `--timeout` counts seconds: 1000 or more exits 2 with the call in seconds.
+- `[[steps]]` with no keys at the end of the file are ignored; an empty one between steps exits 2, `step 4 is empty`.
 
 ## Actions
 

@@ -224,7 +224,10 @@ e2e ok 95.4s runtime/kit/test/20261029-200418/e2e.log
   command with the targets in it. Their order means nothing to kit: it sorts them and drops
   repeats as it reads the flags, and that one list goes to the command, the record, the reuse,
   the wait on another kit, `--plan` and the Checks section. `--target` on a named stage that
-  runs on them without `targets` exits 2. A run on targets takes the slots, port, env, HOME,
+  runs on them without `targets` exits 2 with the command to type. When other named stages
+  have `targets`, a first line keeps the targets and `--enough` for them and drops the stages
+  without, and a second runs those stages whole, without `--target` and `--enough`; otherwise
+  that second call alone, "run the whole stage" or "stages". A run on targets takes the slots, port, env, HOME,
   lock, log, output and timeout of a full run, prints `unit ok 3.1s LOG  on tests/a.py`, and
   is recorded with its targets as `targeted` when it passed, `failed` when not. A full pass on
   this code, or one that carries to it, stands for it, and so does a pass on the same targets
@@ -320,7 +323,8 @@ e2e ok 95.4s runtime/kit/test/20261029-200418/e2e.log
   `kit shot` and `kit probe`.
 - `--on ALIAS` runs the stages on another host, an `~/.ssh/config` alias or `USER@HOST`. kit
   streams a git pack into a new repository `${TMPDIR:-/tmp}/kit-test-XXXXXX/tree` there and
-  checks HEAD out in it, all within `--timeout`, prints `uploaded HEAD <sha12> to
+  checks HEAD out in it, all within `--timeout` (an upload whose ssh was refused before the
+  login is tried once more, docs/commands/ssh.md, "A refused connection"), prints `uploaded HEAD <sha12> to
   ALIAS:<folder>`, and runs each stage over its own ssh in the project's folder of that tree,
   its output in the local log. Output of the host's shell startup files lands in the logs too
   and does not disturb the upload. Uncommitted and untracked changes stay here: before

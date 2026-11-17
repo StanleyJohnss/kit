@@ -50,7 +50,7 @@ The `--field PATH` flag of the `--json` commands reads the same syntax through t
 - A `[]` or several PATHs print one value per line as compact JSON, a string quoted, so a line
   break inside it cannot split a value; a `[]` does so even when it reaches one element. With
   several PATHs each line starts with the concrete path: `items[3].id: 5`.
-- **`--max-bytes N`** (default 8192) cuts the text at N bytes in whole lines, or inside the
+- **`--max-bytes N`** (default 8192, `0` for all, as in `kit issue show`) cuts the text at N bytes in whole lines, or inside the
   first line when it alone is longer, and ends with a line naming the limit, what is left in
   bytes and lines, and the `--max-bytes` that prints it all:
   `[cut at the 8 KB limit, 133 KB in 12961 lines left: --max-bytes 144365 prints all; --shape
@@ -76,6 +76,17 @@ dependencies.clap      object of 2 keys
 dependencies.clap.features    array of 1
 dependencies.clap.features[]  string of 6 chars
 ```
+
+## Keys
+
+**`kit json SOURCE [PATH...] --keys`** prints the keys of the object at each PATH, one per
+line, sorted as everywhere in `kit json`; of an array, the keys any of its objects has, so
+`kit json runs.jsonl --keys` names the fields of JSON Lines records. Several PATHs, or a
+`[]`, print the union of the keys of every object they reach. A PATH that reaches no object
+exits 1, even when another PATH reaches one (`no keys at name: not an object or an array of
+objects`). The text is cut at `--max-bytes` like values; `--json` prints the keys as an array
+uncut. It goes with neither
+`--shape`, which prints the nested keys with their types, nor `--keys-diff`.
 
 ## Key differences
 

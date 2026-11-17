@@ -118,8 +118,8 @@ Flags:
   measuring, as by a reload, lists no findings and keeps none of its crops, and a failed step
   or check exits 1; a bad `--select`, `--contrast`, `--ax-root` or `--style` stops the run
   with exit 2. `--cls` counts the shifts since the last page load, the steps' included.
-- `--wait-for`, `--wait-js`, `--settle`, `--timeout` and `--jobs N` work as in `kit shot`:
-  up to N widths are measured at once, 4 by default and 1 with `[page] setup` or `--steps`,
+- `--wait-for`, `--wait-js`, `--settle`, `--timeout` (in seconds, under 1000) and `--jobs N`
+  work as in `kit shot`: up to N widths are measured at once, 4 by default and 1 with `[page] setup` or `--steps`,
   and the lines are those of `--jobs 1`, but for the widths a failure finds under way, which
   are listed too. A `--select`, `--contrast` or `--ax-root` selector the browser cannot parse
   and an unknown `--style` property exit 2.

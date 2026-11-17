@@ -50,9 +50,8 @@ pub struct Common {
     /// tree.
     #[arg(long, value_name = "REF")]
     at: Option<String>,
-    /// Stop the text at N bytes; sections over it are marked in maps.
-    #[arg(long, value_name = "N", default_value_t = LIMIT,
-        value_parser = clap::value_parser!(u64).range(1..))]
+    /// Stop the text at N bytes (0 for all); sections over it are marked in maps.
+    #[arg(long, value_name = "N", default_value_t = LIMIT)]
     max_bytes: u64,
 }
 
@@ -193,7 +192,8 @@ impl Docs {
             at: None,
             paths,
             exclude,
-            limit: common.max_bytes,
+            // 0 means all, as in `kit issue show`.
+            limit: if common.max_bytes == 0 { u64::MAX } else { common.max_bytes },
         };
         if let Some(at) = &common.at {
             if !git {
