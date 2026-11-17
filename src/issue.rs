@@ -206,7 +206,7 @@ pub fn run(ctx: &Ctx, command: Command) -> Result<()> {
         Command::File(args) => file(ctx, &repo, args),
         Command::Show { number, comments, select } => {
             let comments = comments || crate::output::field_wanted("comments");
-            show(ctx, &repo, number, comments, &select)
+            show(ctx, &repo, number, comments, select)
         }
         Command::Comment(args) => {
             comment_command(&repo, args, |repo, number| read(repo, number).map(drop))?
@@ -255,6 +255,15 @@ fn read(repo: &Repo, number: u64) -> Result<Issue> {
         return Err(usage(format!("#{number} is a pull request; use kit pr")));
     }
     Ok(issue)
+}
+
+/// The line before a read of the other kind than the command names: on stderr with --json,
+/// which keeps stdout one JSON value.
+pub(crate) fn other_kind(ctx: &Ctx, number: u64, what: &str) {
+    match ctx.json {
+        true => eprintln!("#{number} is {what}:"),
+        false => println!("#{number} is {what}:"),
+    }
 }
 
 fn patch(repo: &Repo, number: u64, change: Value) -> Result<Issue> {
@@ -313,8 +322,18 @@ fn list(
     Ok(())
 }
 
-fn show(ctx: &Ctx, repo: &Repo, number: u64, with_comments: bool, select: &Select) -> Result<()> {
-    let issue = read(repo, number)?;
+fn show(ctx: &Ctx, repo: &Repo, number: u64, with_comments: bool, select: Select) -> Result<()> {
+    let issue: Issue =
+        serde_json::from_value(repo.get(&path(number))?).context("reading the issue")?;
+    // A read of the other kind prints it, as `kit pr show N --body` does, the body standing
+    // for the issue's.
+    if issue.pull_request.is_some() {
+        other_kind(ctx, number, "a pull request");
+        let (comments, body) = (with_comments, true);
+        let show = crate::pr::Command::Show { number: Some(number), comments, body, select };
+        return crate::pr::run(ctx, show);
+    }
+    let select = &select;
     let comments = if with_comments { comments(repo, number)? } else { Vec::new() };
     let body = issue.body.trim_end();
     let headings = markdown::outline(body);
