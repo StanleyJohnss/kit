@@ -1402,12 +1402,19 @@ fn resolved(path: &Path) -> PathBuf {
     }
 }
 
-/// The task's own worktree and the paths of the other worktrees with its branch checked out,
-/// after the checks `land` and `--drop` make before anything else: exit 2 when the branch is
-/// the main checkout's or the `base` branch, origin's default branch or the local one (a drop
-/// without an origin may know none), and exit 1 when the task's worktree is locked, which kit
-/// never unlocks or forces, so neither the PR, the branches nor the worktree change.
-fn guard(task: &Task, base: &Base) -> Result<(Option<Worktree>, Vec<PathBuf>)> {
+/// What `guard` found: the task's own worktree, the paths of the other worktrees with its branch
+/// checked out, and the base branch it guarded, origin's default branch with an origin.
+struct Guarded {
+    own: Option<Worktree>,
+    others: Vec<PathBuf>,
+    default: Option<String>,
+}
+
+/// The checks `land` and `--drop` make before anything else: exit 2 when the branch is the main
+/// checkout's or the `base` branch, origin's default branch or the local one (a drop without an
+/// origin may know none), and exit 1 when the task's worktree is locked, which kit never unlocks
+/// or forces, so neither the PR, the branches nor the worktree change.
+fn guard(task: &Task, base: &Base) -> Result<Guarded> {
     let (root, branch) = (&task.root, task.branch.as_str());
     let home = task.home();
     // Only the linked worktree at the task's path is removed, even on a detached HEAD; another
@@ -1433,7 +1440,7 @@ fn guard(task: &Task, base: &Base) -> Result<(Option<Worktree>, Vec<PathBuf>)> {
     if let Some(Worktree { path, lock: Some(reason), .. }) = &own {
         bail!("{}: {}: nothing deleted", path.display(), lock_reason(reason));
     }
-    Ok((own, others))
+    Ok(Guarded { own, others, default })
 }
 
 /// The SHA of `branch` on origin, by `git ls-remote`; none when origin has no such branch.
@@ -1506,8 +1513,11 @@ fn land(
 ) -> Result<Vec<Step>> {
     let (root, branch) = (&task.root, task.branch.as_str());
     let home = task.home();
-    let (own, others) = guard(task, base)?;
+    let Guarded { own, others, default } = guard(task, base)?;
     let reference = format!("refs/heads/{branch}");
+    // The branch's tip, or without a local branch its worktree's HEAD.
+    let tip = git(root, &["rev-parse", "--verify", "-q", &reference]).ok();
+    let tip = tip.or_else(|| own.as_ref().and_then(|own| own.head.clone()));
     let evidence = match base {
         Base::Origin => match lookup(branch)? {
             Some(pr) => {
@@ -1520,10 +1530,9 @@ fn land(
             }
             // A checkout made only to deploy or check a commit has no PR and nothing to lose.
             None => {
-                let tip = git(root, &["rev-parse", "--verify", "-q", &reference]).ok();
-                let tip = tip.or_else(|| own.as_ref().and_then(|own| own.head.clone()));
                 let tip = tip.ok_or_else(|| anyhow!("{branch} has no PR"))?;
-                let (default, remote) = base.fetch(root)?;
+                let default = default.ok_or_else(|| anyhow!("origin names no default branch"))?;
+                let remote = fetch(root, &default)?;
                 if git(root, &["merge-base", "--is-ancestor", &tip, &remote]).is_err() {
                     let reason = format!("no PR, and {tip} is not in origin/{default}");
                     let reason = Some(format!("{reason}: nothing deleted"));
@@ -1534,8 +1543,7 @@ fn land(
         },
         Base::Local(local) => {
             let local = Base::local(local)?;
-            let tip = git(root, &["rev-parse", "--verify", "-q", &reference]).ok();
-            match tip.or_else(|| own.as_ref().and_then(|own| own.head.clone())) {
+            match tip {
                 Some(tip) => merged_locally(root, branch, &tip, &local)?,
                 // Nothing to lose; runtime/NAME/ and the candidate may still be left.
                 None if fs::symlink_metadata(root.join("runtime").join(&task.name)).is_ok() => {}
@@ -1556,20 +1564,26 @@ fn land(
     let mut steps = Vec::new();
 
     let remote = format!("origin/{branch}");
+    // The head a PR merged, or a commit in the base: deleting the remote branch there loses
+    // nothing.
+    let merged_head = match &evidence {
+        Evidence::Pr(pr) => Some(pr.head_sha.as_str()),
+        _ => None,
+    };
     steps.push(match &evidence {
         Evidence::Local(_) => step("skipped", remote, Some("no origin".into())),
-        Evidence::Pr(pr) => match remote_sha(root, branch)? {
+        Evidence::Pr(_) | Evidence::InBase(_) => match remote_sha(root, branch)? {
             None => step("skipped", remote, Some("not on origin".into())),
-            // The head the PR merged, or a commit in the base: deleting it loses nothing.
-            Some(sha) if sha == pr.head_sha || in_base(&sha) => {
+            Some(sha) if merged_head == Some(sha.as_str()) || in_base(&sha) => {
                 delete_remote(root, branch, &sha, remote)
             }
-            Some(sha) => step("kept", remote, Some(format!("at {sha}, past the merged head"))),
-        },
-        Evidence::InBase(_) => match remote_sha(root, branch)? {
-            None => step("skipped", remote, Some("not on origin".into())),
-            Some(sha) if in_base(&sha) => delete_remote(root, branch, &sha, remote),
-            Some(sha) => step("kept", remote, Some(format!("at {sha}, not in {base_name}"))),
+            Some(sha) => {
+                let reason = match merged_head {
+                    Some(_) => format!("at {sha}, past the merged head"),
+                    None => format!("at {sha}, not in {base_name}"),
+                };
+                step("kept", remote, Some(reason))
+            }
         },
     });
 
@@ -1632,7 +1646,7 @@ fn discard(
     close: impl FnOnce(&str) -> Result<Option<Done>>,
 ) -> Result<Vec<Step>> {
     let (root, branch) = (&task.root, task.branch.as_str());
-    let (own, others) = guard(task, base)?;
+    let Guarded { own, others, .. } = guard(task, base)?;
     let started = git(root, &["config", "--get", &format!("branch.{branch}.kitStart")]).is_ok();
     if matches!(base, Base::Local(None)) && !started {
         return Err(usage(format!(
