@@ -77,6 +77,16 @@ dependencies.clap.features    array of 1
 dependencies.clap.features[]  string of 6 chars
 ```
 
+## Keys
+
+**`kit json SOURCE [PATH...] --keys`** prints the keys of the object at each PATH, one per
+line, sorted as everywhere in `kit json`; of an array, the keys any of its objects has, so
+`kit json runs.jsonl --keys` names the fields of JSON Lines records. Several PATHs, or a
+`[]`, print the union of the keys of every object they reach. A PATH that reaches no object
+exits 1 (`no keys at name: not an object or an array of objects`). The text is cut at
+`--max-bytes` like values; `--json` prints the keys as an array uncut. It goes with neither
+`--shape`, which prints the nested keys with their types, nor `--keys-diff`.
+
 ## Key differences
 
 **`kit json --keys-diff A B [--format F] [--max-bytes N]`** compares the nested keys of two

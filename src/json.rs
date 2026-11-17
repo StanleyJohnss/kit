@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 use std::io::Read;
 use std::process::Command;
 
-use anyhow::{Result, anyhow};
+use anyhow::{Result, anyhow, bail};
 use serde::Serialize;
 use serde_json::Value;
 
@@ -26,6 +26,10 @@ pub struct Args {
     /// Print the keys, types and sizes under each path instead of the values.
     #[arg(long)]
     shape: bool,
+    /// Print the keys of the object at each path, one per line; of an array of objects, the
+    /// keys any of them has.
+    #[arg(long, conflicts_with_all = ["shape", "keys_diff"])]
+    keys: bool,
     /// Compare the nested keys of two sources, such as locale files; exits 1 when one has keys
     /// the other lacks.
     #[arg(long, num_args = 2, value_names = ["A", "B"], conflicts_with_all = ["source", "shape"])]
@@ -85,6 +89,30 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
         let wide = rows.iter().map(|row| row.path.chars().count()).max().unwrap_or(0).min(WIDE);
         let text: String =
             rows.iter().map(|row| format!("{:wide$}  {}\n", row.path, row.shape)).collect();
+        return print_bounded(&text, args.max_bytes, "a deeper PATH");
+    }
+    if args.keys {
+        let (mut keys, mut objects) = (std::collections::BTreeSet::new(), 0);
+        for (_, value) in picked.iter().flat_map(|(_, found)| found.iter()) {
+            let items = match value {
+                Value::Array(items) => items.iter().collect(),
+                other => vec![*other],
+            };
+            for item in items {
+                if let Value::Object(map) = item {
+                    objects += 1;
+                    keys.extend(map.keys().map(String::as_str));
+                }
+            }
+        }
+        if objects == 0 {
+            let at: Vec<&str> = picked.iter().map(|(path, _)| path.text.as_str()).collect();
+            bail!("{source}: no keys at {}: not an object or an array of objects", at.join(", "));
+        }
+        if ctx.json {
+            return print_json(&keys);
+        }
+        let text: String = keys.iter().map(|key| format!("{key}\n")).collect();
         return print_bounded(&text, args.max_bytes, "a deeper PATH");
     }
     if ctx.json {
