@@ -843,15 +843,16 @@ pub(crate) fn seconds(timeout: u64) -> Result<()> {
     if timeout < MILLIS {
         return Ok(());
     }
-    let given = timeout.to_string();
     let seconds = timeout.div_ceil(1000).to_string();
     let mut args: Vec<String> =
         std::env::args_os().skip(1).map(|arg| arg.to_string_lossy().into_owned()).collect();
+    // The value at the flag's place, however it was written (`020000`, `+20000`).
     let mut at = 0;
     while at < args.len() && args[at] != "--" {
-        if args[at] == "--timeout" && args.get(at + 1) == Some(&given) {
+        if args[at] == "--timeout" && at + 1 < args.len() {
             args[at + 1] = seconds.clone();
-        } else if args[at] == format!("--timeout={given}") {
+            at += 1;
+        } else if args[at].starts_with("--timeout=") {
             args[at] = format!("--timeout={seconds}");
         }
         at += 1;
