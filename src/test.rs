@@ -813,6 +813,7 @@ pub fn run(ctx: &Ctx, mut args: Args) -> Result<()> {
                 "keep the targets for the other stages and run these whole:\n  {}\n  {whole_call}",
                 call_without(args(), |name| !lacking(name), true)
             ),
+            false if whole.len() > 1 => format!("run the whole stages: {whole_call}"),
             false => format!("run the whole stage: {whole_call}"),
         };
         return Err(usage(format!("stage {}: {what}; {fix}", whole.join(", "))));

@@ -26,4 +26,4 @@ Mistakes:
 - A `--contains` marker for success alone hangs to the timeout when the job fails; add the failure text as a second `--contains` or `--match`.
 - `kit wait --file F --status 200`: `--status` goes with `--url`; `--contains`, `--match`, `--quiet`, `--nonempty` and `--tail` go with `--file`. Others exit 2.
 - A `kit wait` after `kit dev start` or `kit shot --serve`: they already wait until the server answers.
-- `kit wait 1234`, `kit wait http://…` or `kit wait --until "curl -fsS URL"`: what to wait for is a flag; kit exits 2 with the command to type (`--pid 1234` or `--url http://localhost:1234/` for a number, `--url …`, `--until -- curl -fsS URL`, `sh -c` for a line with shell syntax).
+- `kit wait 1234`, `kit wait http://…` or `kit wait --until "curl -fsS URL"`: what to wait for is a flag; kit exits 2 with the command to type (`--pid 1234` or `--port 1234` for a number, `--url …`, `--until -- curl -fsS URL`, `sh -c` for a line with shell syntax).

@@ -178,10 +178,10 @@ pub struct Args {
 
 /// The words after `wait` of a call that gave what to wait for as plain words, which clap
 /// refuses, in the form kit takes, each with what it waits for when there are several: a bare
-/// number as `--pid N` (a process) or `--url http://localhost:N/` (a port), a URL as
+/// number as `--pid N` (a process) or, up to 65535, `--port N` (a port), a URL as
 /// `--url URL`, anything else as the program of `--until -- PROGRAM...`, one quoted line split
 /// into its words when it holds no shell syntax, else run under `sh -c`.
-/// The flags given stay. None when `tail` holds no plain word.
+/// The flags given stay. None when `tail` holds no plain word, or only an empty one.
 pub fn ready_form(
     command: &clap::Command,
     tail: &[String],
@@ -212,10 +212,15 @@ pub fn ready_form(
     let with = |more: Vec<String>| flags.iter().cloned().chain(more).collect::<Vec<_>>();
     let forms = match (given.as_slice(), program.is_empty()) {
         ([], _) => return None,
-        ([word], true) if !word.is_empty() && word.bytes().all(|b| b.is_ascii_digit()) => vec![
-            (with(vec!["--pid".to_owned(), (*word).clone()]), "a process"),
-            (with(vec!["--url".to_owned(), format!("http://localhost:{word}/")]), "a port"),
-        ],
+        ([word], true) if !word.is_empty() && word.bytes().all(|b| b.is_ascii_digit()) => {
+            let mut forms = vec![(with(vec!["--pid".to_owned(), (*word).clone()]), "a process")];
+            if word.parse::<u16>().is_ok() {
+                forms.push((with(vec!["--port".to_owned(), (*word).clone()]), "a port"));
+            }
+            forms
+        }
+        // An empty line is no program: `sh -c ''` would be ready at once.
+        ([word], true) if word.trim().is_empty() => return None,
         ([word], true) if word.starts_with("http://") || word.starts_with("https://") => {
             vec![(with(vec!["--url".to_owned(), (*word).clone()]), "")]
         }
@@ -239,7 +244,7 @@ pub fn ready_form(
     Some(forms)
 }
 
-/// Whether a command line holds no shell syntax, so its words are its program: only letters,
+/// Whether a command line holds no shell syntax, so its words are its program: only ASCII letters,
 /// digits, spaces and `-_./:=,@%+`, and no leading `NAME=` assignment.
 fn plain_line(line: &str) -> bool {
     let plain = |c: char| c.is_ascii_alphanumeric() || c == ' ' || "-_./:=,@%+".contains(c);
