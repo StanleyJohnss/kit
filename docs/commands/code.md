@@ -14,7 +14,7 @@ definition around each match. It only reads: no checkout, no temporary copies, n
 numbered.
 
 - **A REF** is `PATH:FROM-TO`, `PATH:LINE` or `PATH`, each also as `REV:PATH...`
-  (`origin/main:src/hook.rs:44-60`). `PATH:FROM,TO` works as sed writes it, and `rg -n`'s
+  (`origin/main:src/shell.rs:44-60`). `PATH:FROM,TO` works as sed writes it, and `rg -n`'s
   `PATH:LINE:text` with its text. `PATH:LINE` prints `--context` lines on each side of LINE,
   20 by default, about a function's worth; the enclosing definition is `kit code find`'s.
   `PATH` alone prints the whole file, under the limit. A TO past the file's end stops at it.
@@ -45,16 +45,13 @@ numbered.
   `[REV:]PATH  empty`.
 - **The limit.** Output stops at `--max-bytes`, 16 KB by default (the limit of `kit docs show`),
   at a whole line. A last line names the rest:
-  `[cut at the 16.0 KB limit, 44.0 KB left: kit code show src/hook.rs:331-1092 src/a.rs:1-40]`,
+  `[cut at the 16.0 KB limit, 3.8 KB left: kit code show src/shell.rs:385-445 src/output.rs:1-40]`,
   with `--max-bytes` when it was given; an empty file past the limit is in it too. When the
   first line alone is longer than the limit (minified code), its head prints, cut to the
   limit, and the rest names that line again with a `--max-bytes` it fits in.
 - **`--json`** prints `ranges` (`ref`, `path`, `rev`, `commit`, `from`, `to`, `lines`, `text`
   without numbers and under the same limit, `cut`), `rest` (the command, or null) and
   `left_bytes`. An empty file is a range with `from` and `to` 0.
-
-The hook hints `kit code show` for `git show REV:FILE | sed -n 'A,Bp'` (class `rev-range`,
-docs/commands/hook.md).
 
 ## kit code find
 
@@ -116,6 +113,3 @@ grep needs no second call.
   printed matches as `[REV:]PATH:LINE`), `ranges` as `kit code show --json` gives them,
   `definitions_left` (the refs the cap left out), `matches_left` and `rest` (the command, the
   two joined by `, then ` when the first range was cut, or null).
-
-The hook gives no hint for `grep -n` with `sed -n` in one command: the study found those calls
-already batch a known range with an unrelated grep.
