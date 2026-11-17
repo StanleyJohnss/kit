@@ -146,7 +146,11 @@ the listener and its descendants only, because its group holds kit's shell, gets
 one line, `port N listens
 again: pid X CMD in FOLDER, parent pid Y CMD`, with `(another worktree's)` after the folder when
 it is in a worktree other than the current one, so that `--force` does not stop another agent's
-server by mistake. The line does not say whether that is a restart or another process. NAME and `--port` exclude each other.
+server by mistake. The line does not say whether that is a restart or another process. A
+listener of another uid alone gives a line naming another uid, `port N listens again: a process
+of another uid (another user's, or a rootless container's under a subordinate uid: docker ps or
+podman ps names it)`; where several share the port, one with a pid is named. NAME and `--port`
+exclude each other.
 
 **`kit dev ls`** (`kit dev list`) lists the servers of every worktree on the machine, one line each: name,
 worktree, URL, pid, uptime, how long a warm server has been idle and when it stops (`idle 2m,
@@ -167,7 +171,8 @@ to find out), `kit port lease` when
 the port has a `kit port` lease that has not ended, and `not kit` otherwise. A socket of
 a process of another uid (another user's, or a rootless container's) has the pid `-` and neither command nor folder. On Linux kit reads
 `/proc/net/tcp` and `tcp6` and finds the pids through the `socket:[INODE]` links of its own
-processes' descriptors; on the Mac it runs `lsof`, which lists only the user's own sockets,
+processes' descriptors, and reads the two tables once more when a socket has no pid, so a
+socket that closed meanwhile is left out rather than shown as another uid's; on the Mac it runs `lsof`, which lists only the user's own sockets,
 and exits 3 without it. `--json` prints the results of all three
 commands as structured data; for `start` it adds `started` (whether this call started the
 server) and `ready_after` (the seconds it took to answer, null when it was already running),
