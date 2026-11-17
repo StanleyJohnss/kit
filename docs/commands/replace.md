@@ -74,7 +74,8 @@ name, and box's worktree isolation refused `sed` with a computed value 76 times.
   next span from the end of the last, so spans do not overlap. Unless `--count N` says
   otherwise, each file holds one span: a file with two exits 1 with its name, and a named file
   with none exits 1. `--count N` is the number of spans in all files together, and it replaces
-  all of them; `--all` replaces every span in every file, any number. An empty anchor exits 2.
+  all of them; `--all` replaces every span, one or more, in each named file. An empty anchor
+  exits 2.
 - **`kit replace DOC.md --section '## Heading' (--new TEXT | --new-file F)`** replaces the
   section from the heading line to the last line that is not blank before the next heading of
   the same or a higher level, or the end of the file. The new text replaces the heading too,
@@ -97,14 +98,16 @@ one `--new` or `--new-file`.
 A PATH is a file, a folder or a quoted glob that kit expands itself, since zsh fails on a glob
 without matches. A folder and a glob cover only regular files under git (`git ls-files`, so no
 build output, symlinks or submodules); a glob follows git's glob pathspec, where `*` stays
-within a folder and `**/` crosses folders. Braces in a glob are alternates, as in kit.toml,
-an empty one included: kit expands them into one glob pathspec per alternate for one `git
-ls-files`, so `'frontend/vite{,.studio}.config.ts'` covers `frontend/vite.config.ts` and
-`frontend/vite.studio.config.ts`, and `'{src,docs}'` covers both folders' files. A PATH that
-exists as a file is that file, braces or not. A folder name is taken literally, so `app/[id]`
-is that folder only, and so is a leading part of a glob that names an existing folder:
-`app/[id]/*.ts` covers `app/[id]/` and not `app/i/`. git runs in the folder, or for a glob in
-the folder before its first part with a wildcard, so a path into another repository or
+within a folder and `**/` crosses folders. Braces in a glob are alternates, an empty one
+included: kit expands them into one glob pathspec per alternate for one `git ls-files` and lets
+git judge each, so `'frontend/vite{,.studio}.config.ts'` covers `frontend/vite.config.ts` and
+`frontend/vite.studio.config.ts`, `'{src,docs}'` covers both folders' files and
+`'{,src}/*.ts'` covers `*.ts` and `src/*.ts`. Braces nest, a `[...]` class and a backslash keep
+what they hold, a `}` without a `{` is a literal, as in git, and a `{` without its `}` exits
+2. A PATH that exists as a file is that file, braces or not. A folder name is taken literally,
+so `app/[id]` is that folder only, and so is a leading part of a glob that names an existing
+folder: `app/[id]/*.ts` covers `app/[id]/` and not `app/i/`. git runs in the folder, or for a
+glob in the folder before its first part with a wildcard, so a path into another repository or
 worktree uses that repository. Paths are relative to the current directory. A folder or glob
 without files under git, a missing or unreadable file and a folder outside git exit 2. A file
 named twice is edited once.

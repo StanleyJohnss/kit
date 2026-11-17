@@ -326,7 +326,9 @@ pub fn positional(command: &clap::Command, tail: &[String]) -> Option<Result<Vec
     // A reading runs only when it is the one possible: its paths are files that exist as
     // written (no glob, which could match files meant as text), and its texts name no path.
     // Any other call is refused with both forms, so a guess never writes a file.
-    let file = |word: &&str| !is_glob(word) && fs::metadata(word).is_ok_and(|meta| meta.is_file());
+    let file = |word: &&str| {
+        !word.contains(['*', '?', '[']) && fs::metadata(word).is_ok_and(|meta| meta.is_file())
+    };
     let text = |word: &&str| fs::metadata(word).is_err();
     let call = |paths: &[&str], old: &str, new: &str| {
         let mut call = paths.iter().map(|path| path.to_string()).collect::<Vec<_>>();
@@ -627,17 +629,12 @@ impl Pair {
         }
         let several = sources.len() > 1;
         let pairs = sources.into_iter().zip(news).enumerate();
-        let mut pairs = pairs
+        let flags = &args.flags;
+        pairs
             .map(|(index, (source, new))| {
-                Pair::new(index, several, source, new, args.flags.count, args.flags.regex)
+                Pair::new(index, several, source, new, flags.count, flags.all, flags.regex)
             })
-            .collect::<Result<Vec<Pair>>>()?;
-        for pair in &mut pairs {
-            if let Edit::Span(span) = &mut pair.edit {
-                span.all = args.flags.all;
-            }
-        }
-        Ok(pairs)
+            .collect()
     }
 
     /// The pairs of a TOML file of `[[pair]]` tables; `count` and `regex` are the defaults of
@@ -682,18 +679,20 @@ impl Pair {
                         return Err(wrong("until and through do not go together"));
                     }
                 };
-                Pair::new(index, several, source, entry.new, count, regex)
+                Pair::new(index, several, source, entry.new, count, false, regex)
             })
             .collect()
     }
 
-    /// One text, regex or span pair; errors name the pair when the call has several.
+    /// One text, regex or span pair; `all` lets a span pair replace every span in a file.
+    /// Errors name the pair when the call has several.
     fn new(
         index: usize,
         several: bool,
         source: Source,
         new: String,
         count: Option<usize>,
+        all: bool,
         regex: bool,
     ) -> Result<Pair> {
         let label = match &source {
@@ -726,7 +725,7 @@ impl Pair {
                     until_source: end,
                     through,
                     new: new.into_bytes(),
-                    all: false,
+                    all,
                 };
                 return Ok(Pair { edit: Edit::Span(span), count, label });
             }
@@ -928,17 +927,20 @@ fn expand(paths: &[String]) -> Result<Vec<Target>> {
                 if !Path::new(&dir).is_dir() {
                     return Err(usage(format!("{path}: no files under git")));
                 }
-                // git's `:(glob)` takes no braces, so a glob with braces becomes one pathspec
-                // per alternate, `{,x}` included, as kit.toml reads braces, all for one git call.
+                // git's `:(glob)` takes no braces, so a glob with `{` becomes one pathspec per
+                // alternate, `{,x}` included, all for one git call; git judges each of them.
                 let glob = parts[fixed..].join("/");
-                if glob.contains(['{', '}']) {
-                    crate::test::glob(&glob).map_err(|error| usage(format!("{path}: {error}")))?;
+                let globs = match glob.contains('{') {
+                    true => alternates(&glob).map_err(|error| usage(format!("{path}: {error}")))?,
+                    false => vec![glob],
+                };
+                let mut specs: Vec<String> = Vec::new();
+                for glob in globs {
+                    let spec = format!(":(glob){}", tidy(&glob));
+                    if spec != ":(glob)" && !specs.contains(&spec) {
+                        specs.push(spec);
+                    }
                 }
-                let specs: Vec<String> = alternates(&glob)
-                    .into_iter()
-                    .filter(|glob| !glob.is_empty())
-                    .map(|glob| format!(":(glob){glob}"))
-                    .collect();
                 if specs.is_empty() {
                     return Err(usage(format!("{path}: no files under git")));
                 }
@@ -964,23 +966,30 @@ fn is_glob(path: &str) -> bool {
     path.contains(['*', '?', '[', '{'])
 }
 
-/// The globs without braces that a glob with them stands for, in order and each once:
+/// The globs without braces that a glob with them stands for, in order:
 /// `vite{,.studio}.config.ts` is `vite.config.ts` and `vite.studio.config.ts`. Braces nest; a
-/// backslash and a `[...]` class keep what they hold. The glob must parse as kit.toml's do.
-fn alternates(glob: &str) -> Vec<String> {
+/// backslash and a `[...]` class keep what they hold, and a `}` outside braces is a literal,
+/// as in git. A `{` left open is an error.
+fn alternates(glob: &str) -> Result<Vec<String>, String> {
     let chars: Vec<char> = glob.chars().collect();
-    let mut globs = Vec::new();
-    for glob in sequence(&chars, &mut 0, false) {
-        if !globs.contains(&glob) {
-            globs.push(glob);
+    sequence(&chars, &mut 0, false)
+}
+
+/// An alternate as a path under the glob's folder: repeated `/` collapsed and a leading one
+/// dropped, so `{,src}/*.ts` gives `*.ts` and `src/*.ts`.
+fn tidy(glob: &str) -> String {
+    let mut tidy = String::with_capacity(glob.len());
+    for c in glob.chars() {
+        if c != '/' || !(tidy.is_empty() || tidy.ends_with('/')) {
+            tidy.push(c);
         }
     }
-    globs
+    tidy
 }
 
 /// The expansions of `chars` from `at` to the end, or inside braces (`nested`) to the `,` or
 /// `}` that ends the alternate, which stays unread.
-fn sequence(chars: &[char], at: &mut usize, nested: bool) -> Vec<String> {
+fn sequence(chars: &[char], at: &mut usize, nested: bool) -> Result<Vec<String>, String> {
     let mut heads = vec![String::new()];
     let push = |heads: &mut Vec<String>, text: &[char]| {
         for head in heads.iter_mut() {
@@ -1011,10 +1020,13 @@ fn sequence(chars: &[char], at: &mut usize, nested: bool) -> Vec<String> {
             }
             '{' => {
                 *at += 1;
-                let mut options = sequence(chars, at, true);
+                let mut options = sequence(chars, at, true)?;
                 while chars.get(*at) == Some(&',') {
                     *at += 1;
-                    options.extend(sequence(chars, at, true));
+                    options.extend(sequence(chars, at, true)?);
+                }
+                if chars.get(*at) != Some(&'}') {
+                    return Err("a '{' without its '}'".to_owned());
                 }
                 *at += 1;
                 heads = heads
@@ -1028,7 +1040,7 @@ fn sequence(chars: &[char], at: &mut usize, nested: bool) -> Vec<String> {
             }
         }
     }
-    heads
+    Ok(heads)
 }
 
 /// The regular files under git in `dir`, all of them or the ones `pathspecs` name relative to
@@ -1189,7 +1201,8 @@ mod tests {
     }
 
     fn pair(old: &str, new: &str, count: Option<usize>) -> Pair {
-        Pair::new(0, false, Source::Old(old.to_owned()), new.to_owned(), count, false).unwrap()
+        Pair::new(0, false, Source::Old(old.to_owned()), new.to_owned(), count, false, false)
+            .unwrap()
     }
 
     /// Pairs apply in order, each to the text the earlier ones left, and a later pair that
@@ -1240,7 +1253,7 @@ mod tests {
 
     fn span(from: &str, end: &str, through: bool, new: &str, count: Option<usize>) -> Pair {
         let source = Source::Span { from: from.to_owned(), end: end.to_owned(), through };
-        Pair::new(0, false, source, new.to_owned(), count, false).unwrap()
+        Pair::new(0, false, source, new.to_owned(), count, false, false).unwrap()
     }
 
     /// A span missing from one of two files writes neither, and the error names the anchor,
@@ -1277,11 +1290,21 @@ mod tests {
         let pairs = [span("def uno", "    0\n", true, "", None)];
         replace(&one, &pairs).unwrap();
         assert_eq!(fs::read_to_string(&a).unwrap(), "x\ndef two():\n    2\n");
+
+        // Two spans in one file: refused as one per file, both replaced with --all.
+        fs::write(&a, "<a>1</a>\n<a>2</a>\n").unwrap();
+        let (_, written, failure) = replace(&one, &[span("<a>", "</a>", true, "-", None)]).unwrap();
+        assert!(failure.is_some() && written == Written::None);
+        let source = Source::Span { from: "<a>".to_owned(), end: "</a>".to_owned(), through: true };
+        let all = Pair::new(0, false, source, "-".to_owned(), None, true, false).unwrap();
+        let (_, written, failure) = replace(&one, &[all]).unwrap();
+        assert!(failure.is_none() && written == Written::All);
+        assert_eq!(fs::read_to_string(&a).unwrap(), "-\n-\n");
         fs::remove_dir_all(&dir).unwrap();
     }
 
     /// A PATH glob with braces, an empty alternate included, edits the files under git it
-    /// matches and no other.
+    /// matches and no other; an empty alternate next to a `/` stays inside the folder.
     #[test]
     fn brace_glob_edits_matching_files() {
         /// Removes the fixture folder when the test ends, passed or failed.
@@ -1298,6 +1321,11 @@ mod tests {
         let dir = fixture.0.clone();
         let front = dir.join("frontend");
         fs::create_dir_all(&front).unwrap();
+        for folder in ["src", "lib"] {
+            fs::create_dir_all(dir.join(folder)).unwrap();
+            fs::write(dir.join(folder).join("x.ts"), "b\n").unwrap();
+        }
+        fs::write(dir.join("x.ts"), "b\n").unwrap();
         let names = ["vite.config.ts", "vite.studio.config.ts", "vite.other.config.ts"];
         for name in names {
             fs::write(front.join(name), "b\n").unwrap();
@@ -1314,5 +1342,12 @@ mod tests {
         assert!(failure.is_none() && written == Written::All);
         let text = |name: &str| fs::read_to_string(front.join(name)).unwrap();
         assert_eq!([text(names[0]), text(names[1]), text(names[2])], ["c\n", "c\n", "b\n"]);
+
+        let glob = dir.join("{,src}/*.ts").display().to_string();
+        let targets = expand(&[glob]).unwrap();
+        let (_, written, failure) = replace(&targets, &[pair("b", "c", None)]).unwrap();
+        assert!(failure.is_none() && written == Written::All);
+        let text = |name: &str| fs::read_to_string(dir.join(name)).unwrap();
+        assert_eq!([text("x.ts"), text("src/x.ts"), text("lib/x.ts")], ["c\n", "c\n", "b\n"]);
     }
 }
