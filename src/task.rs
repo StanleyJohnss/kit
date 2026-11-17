@@ -1323,29 +1323,48 @@ fn remove_stopped(
     removed
 }
 
-/// Why a worktree locked with `reason` stays. Claude Code locks the worktree an agent works in
-/// with a reason such as `claude agent NAME (pid N start S)`, so a pid there that still runs is
-/// a live agent; kit never unlocks or forces it.
-fn lock_reason(reason: &str) -> String {
-    let pid = reason.split("pid ").skip(1).find_map(|rest| {
-        let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
-        digits.parse::<i32>().ok()
-    });
-    let locked = match reason.is_empty() {
-        true => "it is locked".to_owned(),
-        false => format!("it is locked ({reason})"),
+/// The pid and, when it names one, the start time in Claude Code's lock reason `claude agent
+/// NAME (pid N start S)`; None for any other reason.
+fn claude_lock(reason: &str) -> Option<(i32, Option<u64>)> {
+    let inner = reason.strip_prefix("claude agent ")?.strip_suffix(')')?.rsplit_once(" (pid ")?.1;
+    let (pid, start) = match inner.split_once(" start ") {
+        Some((pid, start)) => (pid, Some(start.parse().ok()?)),
+        None => (inner, None),
     };
-    match pid {
-        Some(pid) if process::alive(pid) => {
-            format!("a live agent holds it: {locked}, and pid {pid} runs; land it once that ends")
-        }
-        Some(pid) => format!(
+    Some((pid.parse().ok()?, start))
+}
+
+/// Why a worktree locked with `reason` stays; kit never unlocks or forces it. Claude Code locks
+/// the worktree an agent works in with `claude agent NAME (pid N start S)`, where N is the
+/// session's Claude Code process and, on Linux, S its start in clock ticks since boot, as in
+/// `/proc/PID/stat`, so a pid reused by another process is not taken for the agent. macOS's unit
+/// for S is unverified there, so a pid that runs counts as the agent.
+fn lock_reason(reason: &str) -> String {
+    let Some((pid, start)) = claude_lock(reason) else {
+        let reason = match reason.is_empty() {
+            true => "no reason given".to_owned(),
+            false => format!("reason: {reason}"),
+        };
+        return format!("it is locked ({reason}); kit leaves locked worktrees alone");
+    };
+    let locked = format!("it is locked ({reason})");
+    let same = |start: u64| !cfg!(target_os = "linux") || process::start_time(pid) == Some(start);
+    if !process::alive(pid) {
+        format!(
             "{locked}, but pid {pid} no longer runs: git worktree unlock it if no agent works there"
-        ),
-        None => format!(
-            "{locked}, by an agent that may still work there: git worktree unlock it once none \
-             does"
-        ),
+        )
+    } else if start.is_some_and(|start| !same(start)) {
+        format!(
+            "{locked}, but pid {pid} is another process now: git worktree unlock it if no agent \
+             works there"
+        )
+    } else if process::lineage().contains(&pid) {
+        format!(
+            "{locked} for an agent of this very Claude Code session (pid {pid} runs kit): the \
+             harness removes the worktree when that agent ends"
+        )
+    } else {
+        format!("{locked}, and pid {pid} still runs: a live agent holds it; land it once that ends")
     }
 }
 
@@ -1386,7 +1405,9 @@ fn resolved(path: &Path) -> PathBuf {
 /// The task's own worktree and the paths of the other worktrees with its branch checked out,
 /// after the checks `land` and `--drop` make before anything else: exit 2 when `cwd` is inside
 /// the task's worktree, or when the branch is the main checkout's or the `base` branch, origin's
-/// default branch or the local one (a drop without an origin may know none).
+/// default branch or the local one (a drop without an origin may know none), and exit 1 when
+/// the task's worktree is locked, which kit never unlocks or forces, so neither the PR, the
+/// branches nor the worktree change.
 fn guard(task: &Task, cwd: &Path, base: &Base) -> Result<(Option<Worktree>, Vec<PathBuf>)> {
     let (root, branch) = (&task.root, task.branch.as_str());
     let home = task.home();
@@ -1418,6 +1439,9 @@ fn guard(task: &Task, cwd: &Path, base: &Base) -> Result<(Option<Worktree>, Vec<
     };
     if checked_out.as_deref() == Some(branch) || default.as_deref() == Some(branch) {
         return Err(usage(format!("{branch} is {what} or the main checkout's branch, not a task")));
+    }
+    if let Some(Worktree { path, lock: Some(reason), .. }) = &own {
+        bail!("{}: {}: nothing deleted", path.display(), lock_reason(reason));
     }
     Ok((own, others))
 }
@@ -2888,6 +2912,24 @@ pub(crate) mod tests {
         run(&fixture.worktree, &["commit", "-q", "--allow-empty", "-m", "later"]);
         let steps = discard(&fixture.task, &fixture.dir, &Base::Origin, closed).unwrap();
         assert_eq!(Fixture::actions(&steps), ["closed", "deleted", "kept", "deleted", "kept"]);
+        assert!(fixture.worktree.exists() && fixture.task.root.join("runtime/t1/log").exists());
+    }
+
+    #[test]
+    fn locked_worktree_refuses_before_anything_changes() {
+        // A Claude Code lock whose pid runs, but whose start is not that process's.
+        let fixture = fixture("locked", false);
+        let reason = format!("claude agent t1 (pid {} start 1)", std::process::id());
+        let path = fixture.worktree.to_str().unwrap();
+        run(&fixture.task.root, &["worktree", "lock", "--reason", &reason, path]);
+        let result = discard(&fixture.task, &fixture.dir, &Base::Origin, |_| panic!("closed"));
+        let error = result.err().expect("a refusal").to_string();
+        assert!(error.contains(&reason) && error.ends_with("nothing deleted"), "{error}");
+        if cfg!(target_os = "linux") {
+            assert!(error.contains("is another process now"), "{error}");
+        }
+        let (local, remote) = fixture.branches();
+        assert!(!local.is_empty() && remote.contains("refs/heads/t1"));
         assert!(fixture.worktree.exists() && fixture.task.root.join("runtime/t1/log").exists());
     }
 

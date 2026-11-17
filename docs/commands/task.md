@@ -254,7 +254,14 @@ recently updated one in any state, and
   before anything else, so nothing depends on the folder it removes, though the calling shell
   stays in it; NAME is still required there;
 - refuses with exit 2 when the branch is origin's default branch or the one the main checkout
-  is on, and with exit 1, deleting nothing, when the PR is not merged;
+  is on, and with exit 1, deleting nothing, when the PR is not merged or when the task's
+  worktree is locked (`git worktree lock`), which kit never unlocks or forces. The message
+  quotes the lock's reason; for Claude Code's `claude agent NAME (pid N start S)` it says that
+  a live agent holds it while pid N runs, that an agent of the calling session holds it (pid N
+  is kit's ancestor), whose harness removes the worktree when that agent ends, or that pid N
+  no longer runs or, on Linux, where S is the start in clock ticks since boot, is another
+  process now, and `git worktree unlock` frees it; any other lock says `kit leaves locked
+  worktrees alone`;
 - lands a branch with no PR (a checkout made only to deploy or check a commit, `kit task start
   deploy-SHA --from origin/main`) when its tip, or without a local branch its worktree's HEAD,
   is in origin's default branch once fetched: then that branch stands in for the PR's head and
@@ -274,13 +281,9 @@ recently updated one in any state, and
   PR's head, with no commits yet, is removed); a PR head missing locally
   (Gitea's merge commit from `kit pr merge --update`) is fetched from `refs/pull/N/head`;
   `git worktree remove` runs without `--force`, so changes and untracked files keep it, but
-  ignored files in it (`.env`, `runtime/`, `node_modules/`) are deleted with it; a worktree
-  `git worktree lock` locked is never unlocked or forced: its `kept` line quotes the lock's
-  reason and, when the reason names a pid, as Claude Code's `claude agent NAME (pid N start S)`
-  does, says `a live agent holds it` while that pid runs, or that it no longer runs and
-  `git worktree unlock` frees it; the branch checked out there is kept with it;
-- stops, once nothing else it can check keeps the worktree (it is not locked and has no
-  changes or untracked files, which `git worktree remove` would refuse), the dev servers that
+  ignored files in it (`.env`, `runtime/`, `node_modules/`) are deleted with it;
+- stops, once nothing else it can check keeps the worktree (it has no changes or untracked
+  files, which `git worktree remove` would refuse), the dev servers that
   run in it or a folder of it (`kit dev start` or `--serve`, warm or kept), as `kit dev stop`
   does, and removes their logs and locks, with a line `stopped dev server NAME pid PID` each.
   First it takes the start flock of each server whose lock file names a project root in the
@@ -338,7 +341,7 @@ and what stays; a worktree whose folder is gone holds nothing to lose. It
 - runs from the main checkout when the current directory is inside the task's worktree, as
   `land` does;
 - refuses, deleting nothing, as `land` does when the branch is origin's default branch or the
-  main checkout's (exit 2), when the
+  main checkout's (exit 2) or the task's worktree is locked (exit 1), when the
   task's worktree has another branch checked out (exit 2), and when that worktree has changes
   or untracked files, which it lists (exit 1); ignored files go with the worktree, as in
   `land`;
