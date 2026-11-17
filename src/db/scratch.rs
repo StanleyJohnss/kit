@@ -992,10 +992,11 @@ fn stop(ctx: &Ctx, args: StopArgs) -> Result<()> {
         Ok(())
     };
     // A name with no lock file and no container, such as a mistyped one, has no base: this stop
-    // says so and makes no lock file.
+    // sweeps the expired bases, says so and makes no lock file.
     if !state()?.join(&file).exists() {
         let bases = list(&docker)?;
         if !bases.iter().any(|base| base.name == name && same_dir(&base.worktree, &root)) {
+            sweep(&docker)?;
             forget(&docker, &root, &[]);
             return none();
         }
@@ -1198,6 +1199,24 @@ pub(crate) mod tests {
         let base = mine(kept, &root, "live").unwrap();
         remove_base(&docker.file, &base).unwrap();
         assert!(!docker.exists(&live) && docker.exists(&foreign));
+        drop(docker);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A stop of a name with no base still removes the expired bases.
+    #[test]
+    fn stop_of_unknown_name_sweeps() {
+        let dir = std::env::temp_dir().join(format!("kit-scratch-unknown-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let root = fs::canonicalize(&dir).unwrap();
+        let Some(docker) = Docker::new(&root) else { return };
+        let old = docker.marked("old", now() - 1);
+        fs::write(root.join("kit.toml"), "").unwrap();
+        let project = crate::project::Project::find(&root);
+        assert!(project.as_ref().is_some_and(|project| project.repo_root() == root));
+        let ctx = Ctx { json: true, project, start: root.clone() };
+        stop(&ctx, StopArgs { name: "typo".into(), timeout: 5 }).unwrap();
+        assert!(!docker.exists(&old));
         drop(docker);
         let _ = fs::remove_dir_all(&dir);
     }

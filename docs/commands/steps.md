@@ -185,7 +185,8 @@ The actions:
   session site is a session host's registrable domain by the Public Suffix List kit carries,
   as Chromium computes a site, so a name the list does not know falls under its last two
   labels (`app.corp.internal` under `corp.internal`); an IP address, `localhost` or a public
-  suffix is its own site. kit
+  suffix is its own site. The Domain cookies of the session hosts' parent domains that
+  `--auth` takes, as an SSO sets on `example.com`, are saved too. kit
   keeps the session in memory until the view ends with every step and check passed in one
   tab, then writes a file of mode 0600 from its creation beside FILE and renames it over
   FILE, so a failed or restarted view, or one where a fresh tab without the session took the
