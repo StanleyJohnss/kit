@@ -146,7 +146,10 @@ the listener and its descendants only, because its group holds kit's shell, gets
 one line, `port N listens
 again: pid X CMD in FOLDER, parent pid Y CMD`, with `(another worktree's)` after the folder when
 it is in a worktree other than the current one, so that `--force` does not stop another agent's
-server by mistake. The line does not say whether that is a restart or another process. NAME and `--port` exclude each other.
+server by mistake. The line does not say whether that is a restart or another process. A
+listener kit sees with no pid, as a closing one can be for a moment, counts only when it still
+has none at the end of the second: then the line is `port N listens again: a process of another
+uid`. NAME and `--port` exclude each other.
 
 **`kit dev ls`** (`kit dev list`) lists the servers of every worktree on the machine, one line each: name,
 worktree, URL, pid, uptime, how long a warm server has been idle and when it stops (`idle 2m,

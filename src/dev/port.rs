@@ -244,8 +244,15 @@ fn listens_again<'a>(
     loop {
         let again = relist()?.into_iter().find(|listener| listener.port == port);
         if let Some(listener) = again {
+            // A listener that closes between the read of the sockets and that of the processes
+            // shows no pid, so only one that stays without a pid to the end counts as another
+            // uid's.
             let Some(pid) = listener.pid else {
-                bail!("port {port} listens again: {OTHER_UID}");
+                if Instant::now() >= until {
+                    bail!("port {port} listens again: {OTHER_UID}");
+                }
+                thread::sleep(Duration::from_millis(100));
+                continue;
             };
             let command = listener.command.as_deref().unwrap_or("-");
             let folder = listener.worktree.as_deref();
