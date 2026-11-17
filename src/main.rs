@@ -352,14 +352,25 @@ fn rewrite(error: &clap::Error) -> Option<anyhow::Result<Vec<String>>> {
             ))));
         }
         ("wait", ErrorKind::UnknownArgument) => {
-            let command = wait::ready_form(&subcommand(sheet)?, args.get(at + 1..)?)?;
-            let mut call = args[..=at].to_vec();
-            call.extend(command.iter().cloned());
-            Cli::try_parse_from(call).ok()?;
-            let words = args[1..=at].iter().chain(&command).map(|arg| shell::word(arg));
-            let words = words.collect::<Vec<_>>().join(" ");
+            let forms = wait::ready_form(&subcommand(sheet)?, args.get(at + 1..)?)?;
+            let mut lines = Vec::new();
+            for (command, what) in &forms {
+                let mut call = args[..=at].to_vec();
+                call.extend(command.iter().cloned());
+                Cli::try_parse_from(call).ok()?;
+                let words = args[1..=at].iter().chain(command).map(|arg| shell::word(arg));
+                let words = words.collect::<Vec<_>>().join(" ");
+                lines.push(match what.is_empty() {
+                    true => format!("kit {words}"),
+                    false => format!("kit {words}  ({what})"),
+                });
+            }
+            let lines = match lines.as_slice() {
+                [one] => format!(" {one}"),
+                _ => lines.iter().map(|line| format!("\n  {line}")).collect(),
+            };
             return Some(Err(output::usage(format!(
-                "kit wait takes what it waits for as a flag: kit {words}"
+                "kit wait takes what it waits for as a flag:{lines}"
             ))));
         }
         _ => return None,

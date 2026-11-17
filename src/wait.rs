@@ -177,11 +177,15 @@ pub struct Args {
 }
 
 /// The words after `wait` of a call that gave what to wait for as plain words, which clap
-/// refuses, in the form kit takes: a bare number as `--pid N`, a URL as `--url URL`, anything
-/// else as the program of `--until -- PROGRAM...`, one word with spaces split as a shell would
-/// or run under `sh -c`.
+/// refuses, in the form kit takes, each with what it waits for when there are several: a bare
+/// number as `--pid N` (a process) or `--url http://localhost:N/` (a port), a URL as
+/// `--url URL`, anything else as the program of `--until -- PROGRAM...`, one quoted line split
+/// into its words when it holds no shell syntax, else run under `sh -c`.
 /// The flags given stay. None when `tail` holds no plain word.
-pub fn ready_form(command: &clap::Command, tail: &[String]) -> Option<Vec<String>> {
+pub fn ready_form(
+    command: &clap::Command,
+    tail: &[String],
+) -> Option<Vec<(Vec<String>, &'static str)>> {
     let plain = crate::plain_words(command, tail);
     let end = tail.iter().position(|word| word == "--").unwrap_or(tail.len());
     // After `--until`, the first plain word starts the program, up to a long flag of `kit wait`:
@@ -205,38 +209,46 @@ pub fn ready_form(command: &clap::Command, tail: &[String]) -> Option<Vec<String
         }
     }
     let program: Vec<&String> = tail.get(end + 1..).unwrap_or_default().iter().collect();
-    match (given.as_slice(), program.is_empty()) {
+    let with = |more: Vec<String>| flags.iter().cloned().chain(more).collect::<Vec<_>>();
+    let forms = match (given.as_slice(), program.is_empty()) {
         ([], _) => return None,
-        ([word], true) if !word.is_empty() && word.bytes().all(|b| b.is_ascii_digit()) => {
-            flags.extend(["--pid".to_owned(), (*word).clone()]);
-        }
+        ([word], true) if !word.is_empty() && word.bytes().all(|b| b.is_ascii_digit()) => vec![
+            (with(vec!["--pid".to_owned(), (*word).clone()]), "a process"),
+            (with(vec!["--url".to_owned(), format!("http://localhost:{word}/")]), "a port"),
+        ],
         ([word], true) if word.starts_with("http://") || word.starts_with("https://") => {
-            flags.extend(["--url".to_owned(), (*word).clone()]);
+            vec![(with(vec!["--url".to_owned(), (*word).clone()]), "")]
         }
         _ => {
-            flags.extend(["--until".to_owned(), "--".to_owned()]);
-            // One word is a command line in quotes: a simple command splits into its words, and
-            // a pipe, list or redirection runs under `sh -c`. More are the words.
-            let line = match given.as_slice() {
-                [word] if program.is_empty() => Some((word, crate::shell::split(word))),
-                _ => None,
-            };
-            match line {
-                Some((_, line)) if simple(&line) => flags.extend(line[0].words.iter().cloned()),
-                Some((word, _)) if word.contains(char::is_whitespace) => {
-                    flags.extend(["sh".to_owned(), "-c".to_owned(), (*word).clone()]);
+            let mut more = vec!["--until".to_owned(), "--".to_owned()];
+            // One word is a command line in quotes: one with no shell syntax splits into its
+            // words, any other runs under `sh -c`. More are the words.
+            match given.as_slice() {
+                [word] if program.is_empty() && plain_line(word) => {
+                    more.extend(word.split_whitespace().map(str::to_owned));
                 }
-                _ => flags.extend(given.into_iter().cloned()),
+                [word] if program.is_empty() => {
+                    more.extend(["sh".to_owned(), "-c".to_owned(), (*word).clone()]);
+                }
+                _ => more.extend(given.into_iter().cloned()),
             }
-            flags.extend(program.into_iter().cloned());
+            more.extend(program.into_iter().cloned());
+            vec![(with(more), "")]
         }
-    }
-    Some(flags)
+    };
+    Some(forms)
 }
 
-/// Whether a split command line is one simple command with words, no redirection or heredoc.
-fn simple(line: &[crate::shell::Simple]) -> bool {
-    matches!(line, [one] if one.targets.is_empty() && !one.heredoc && !one.words.is_empty())
+/// Whether a command line holds no shell syntax, so its words are its program: only letters,
+/// digits, spaces and `-_./:=,@%+`, and no leading `NAME=` assignment.
+fn plain_line(line: &str) -> bool {
+    let plain = |c: char| c.is_ascii_alphanumeric() || c == ' ' || "-_./:=,@%+".contains(c);
+    let first = line.split_whitespace().next().unwrap_or_default();
+    let assignment = first.split_once('=').is_some_and(|(name, _)| {
+        name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+            && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+    });
+    !first.is_empty() && line.chars().all(plain) && !assignment
 }
 
 /// What kit waits for; a `Url` whose `status` is None takes any 2xx status.

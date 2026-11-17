@@ -224,8 +224,9 @@ e2e ok 95.4s runtime/kit/test/20261029-200418/e2e.log
   command with the targets in it. Their order means nothing to kit: it sorts them and drops
   repeats as it reads the flags, and that one list goes to the command, the record, the reuse,
   the wait on another kit, `--plan` and the Checks section. `--target` on a named stage that
-  runs on them without `targets` exits 2 with the command that runs the stages whole: the
-  call without `--target` and `--enough`. A run on targets takes the slots, port, env, HOME,
+  runs on them without `targets` exits 2 with the command that runs those stages whole: the
+  call without `--target` and `--enough`; when other named stages have `targets`, a second
+  line keeps the targets and `--enough` for them and drops the stages without. A run on targets takes the slots, port, env, HOME,
   lock, log, output and timeout of a full run, prints `unit ok 3.1s LOG  on tests/a.py`, and
   is recorded with its targets as `targeted` when it passed, `failed` when not. A full pass on
   this code, or one that carries to it, stands for it, and so does a pass on the same targets

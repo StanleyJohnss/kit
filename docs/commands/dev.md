@@ -355,9 +355,12 @@ default, 230 with `--run`):
   `the monitored command dumped core`, are dropped, so the last line stays the program's;
 
 What to wait for is a flag. A call that gives it as a plain word exits 2 with the command to
-type, the other flags kept: a number becomes `--pid N`, a URL `--url URL`, any other word, and
-the words after `--until`, the program of `--until -- PROGRAM` (one quoted word split as a
-shell splits it, or under `sh -c` when it holds a pipe, list or redirection), so `kit wait 1234 --timeout 5` answers `kit wait --timeout 5 --pid 1234`.
+type, the other flags kept: a URL becomes `--url URL`; a number, a process or a port, gets two
+lines, `--pid N` and `--url http://localhost:N/`; any other word, and the words after
+`--until`, become the program of `--until -- PROGRAM`. One quoted line made only of letters,
+digits, spaces and `-_./:=,@%+`, with no leading `NAME=`, splits into its words; any other runs
+under `sh -c`. So `kit wait https://x.test/ --timeout 5` answers
+`kit wait --timeout 5 --url https://x.test/`.
 
 A request or connection attempt takes at most 5 seconds. When the thing is ready, kit prints
 one line with what it saw and how long it took:

@@ -581,18 +581,38 @@ pub fn mistake(
     Some(Ok(fixed))
 }
 
-/// The kit command of `args`, the words after `kit`, without `--target` and `--enough`, which
-/// needs it: the call that runs its stages whole.
-fn without_targets(args: impl Iterator<Item = String>) -> String {
+/// The kit command of `args`, the words after `kit`, without the `--stage` of each stage
+/// `keep` refuses and, when `targets` is false, without `--target` and `--enough`, which
+/// needs it.
+fn call_without(
+    args: impl Iterator<Item = OsString>,
+    keep: impl Fn(&str) -> bool,
+    targets: bool,
+) -> String {
     let mut words = vec!["kit".to_owned()];
-    let mut args = args;
+    let mut args = args.map(|arg| arg.to_string_lossy().into_owned());
     while let Some(arg) = args.next() {
-        match arg.as_str() {
-            "--target" | "--enough" => {
+        let (flag, value) = match arg.split_once('=') {
+            Some((flag, value)) if flag.starts_with("--") => (flag, Some(value.to_owned())),
+            _ => (arg.as_str(), None),
+        };
+        let dropped = match flag {
+            "--target" | "--enough" if !targets => true,
+            "--stage" => {
+                let value = value.or_else(|| args.next()).unwrap_or_default();
+                if keep(&value) {
+                    words.extend(["--stage".to_owned(), crate::shell::word(&value)]);
+                }
+                continue;
+            }
+            _ => false,
+        };
+        match (dropped, value.is_none()) {
+            (true, true) => {
                 args.next();
             }
-            _ if arg.starts_with("--target=") || arg.starts_with("--enough=") => {}
-            _ => words.push(crate::shell::word(&arg)),
+            (true, false) => {}
+            (false, _) => words.push(crate::shell::word(&arg)),
         }
     }
     words.join(" ")
@@ -772,20 +792,30 @@ pub fn run(ctx: &Ctx, mut args: Args) -> Result<()> {
     // chosen stage needs: it makes what that one uses, so it runs fully, as every stage pulled
     // in by needs does, and the targets of --target need no `targets` command in it.
     let mut run_stages: Vec<&Stage> = Vec::new();
+    let mut whole: Vec<&str> = Vec::new();
     for stage in with_needs(all, &chosen) {
         let on = named.iter().find(|named| named.name == stage.name && !named.picked.is_empty());
         match on.filter(|_| !needed_by_another(all, &chosen, stage)) {
-            Some(named) if named.targets.is_none() => {
-                let what = "no `targets` command in kit.toml to put --target in";
-                return Err(usage(format!(
-                    "stage {}: {what}; run the whole stage: {}",
-                    stage.name,
-                    without_targets(std::env::args().skip(1))
-                )));
-            }
+            Some(named) if named.targets.is_none() => whole.push(&stage.name),
             Some(named) => run_stages.push(named),
             None => run_stages.push(stage),
         }
+    }
+    if !whole.is_empty() {
+        // The stages with a `targets` command keep the targets; the others run whole apart.
+        let what = "no `targets` command in kit.toml to put --target in";
+        let lacking = |name: &str| whole.contains(&name);
+        let args = || std::env::args_os().skip(1);
+        let whole_call = call_without(args(), lacking, false);
+        let targeted = named.iter().any(|stage| stage.targets.is_some() && !lacking(&stage.name));
+        let fix = match targeted {
+            true => format!(
+                "keep the targets for the other stages and run these whole:\n  {}\n  {whole_call}",
+                call_without(args(), |name| !lacking(name), true)
+            ),
+            false => format!("run the whole stage: {whole_call}"),
+        };
+        return Err(usage(format!("stage {}: {what}; {fix}", whole.join(", "))));
     }
     let stages = run_stages;
     // The plan names each stage the host refuses instead.

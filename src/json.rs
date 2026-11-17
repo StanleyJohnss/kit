@@ -37,9 +37,8 @@ pub struct Args {
     /// Read the input as this format instead of choosing by the extension or the text.
     #[arg(long, value_enum)]
     format: Option<Format>,
-    /// Stop the text at N bytes; the last line says what was cut.
-    #[arg(long, value_name = "N", default_value_t = LIMIT,
-        value_parser = clap::value_parser!(u64).range(1..))]
+    /// Stop the text at N bytes (0 for all); the last line says what was cut.
+    #[arg(long, value_name = "N", default_value_t = LIMIT)]
     max_bytes: u64,
 }
 
@@ -92,22 +91,29 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
         return print_bounded(&text, args.max_bytes, "a deeper PATH");
     }
     if args.keys {
-        let (mut keys, mut objects) = (std::collections::BTreeSet::new(), 0);
-        for (_, value) in picked.iter().flat_map(|(_, found)| found.iter()) {
-            let items = match value {
-                Value::Array(items) => items.iter().collect(),
-                other => vec![*other],
-            };
-            for item in items {
-                if let Value::Object(map) = item {
-                    objects += 1;
-                    keys.extend(map.keys().map(String::as_str));
+        let mut keys = std::collections::BTreeSet::new();
+        let mut empty: Vec<&str> = Vec::new();
+        for (path, found) in &picked {
+            let mut objects = 0;
+            for (_, value) in found {
+                let items = match value {
+                    Value::Array(items) => items.iter().collect(),
+                    other => vec![*other],
+                };
+                for item in items {
+                    if let Value::Object(map) = item {
+                        objects += 1;
+                        keys.extend(map.keys().map(String::as_str));
+                    }
                 }
             }
+            if objects == 0 {
+                empty.push(path.text.as_str());
+            }
         }
-        if objects == 0 {
-            let at: Vec<&str> = picked.iter().map(|(path, _)| path.text.as_str()).collect();
-            bail!("{source}: no keys at {}: not an object or an array of objects", at.join(", "));
+        if !empty.is_empty() {
+            let at = empty.join(", ");
+            bail!("{source}: no keys at {at}: not an object or an array of objects");
         }
         if ctx.json {
             return print_json(&keys);
@@ -166,7 +172,7 @@ struct Picked<'a> {
 /// a line saying how much was cut and how to see it.
 fn print_bounded(text: &str, limit: u64, narrower: &str) -> Result<()> {
     let limit = usize::try_from(limit).unwrap_or(usize::MAX);
-    if text.len() <= limit {
+    if limit == 0 || text.len() <= limit {
         print!("{text}");
         return Ok(());
     }

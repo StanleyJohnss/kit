@@ -10,7 +10,7 @@ Flags:
 - `--keys` on `kit json`: the keys of the object at each PATH, one per line; of an array of objects, the keys any of them has. A PATH that reaches no object exits 1.
 - `--keys-diff A B` on `kit json`: the nested keys one source has and the other lacks, as for locale files `en.json` and `ru.json`; a missing object is one line with the number of keys under it. Exits 1 when the keys differ. Takes no SOURCE or PATH.
 - `--format json|toml` on `kit json`: read as this format, for stdin or an odd extension.
-- `--max-bytes N` on `kit json`: cut the text at N bytes (default 8192) in whole lines; the last line says how much was cut and the `--max-bytes` that prints it all.
+- `--max-bytes N` on `kit json`: cut the text at N bytes (default 8192, `0` for all) in whole lines; the last line says how much was cut and the `--max-bytes` that prints it all.
 
 Output: one PATH without `[]` prints its value whole, a string raw and an object or array as indented JSON. A `[]` or several PATHs print one value per line as compact JSON, a string quoted, after its concrete path (`items[3].id: 5`) when there are several PATHs. Empty input exits 1. `--json` prints `{source, format, values: [{path, value}]}`, the `--shape` rows or the `--keys-diff` lists, uncut.
 
