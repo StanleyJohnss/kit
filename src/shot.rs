@@ -1279,7 +1279,7 @@ async fn sheet(plan: &Plan, paths: &[PathBuf]) -> Result<FileResult> {
 }
 
 /// The scheme in a capture's name and sheet label: none for a single light scheme.
-fn scheme_name(dark: bool, several: bool) -> Option<&'static str> {
+pub(crate) fn scheme_name(dark: bool, several: bool) -> Option<&'static str> {
     match (dark, several) {
         (true, _) => Some("dark"),
         (false, true) => Some("light"),
