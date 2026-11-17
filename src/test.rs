@@ -581,6 +581,23 @@ pub fn mistake(
     Some(Ok(fixed))
 }
 
+/// The kit command of `args`, the words after `kit`, without `--target` and `--enough`, which
+/// needs it: the call that runs its stages whole.
+fn without_targets(args: impl Iterator<Item = String>) -> String {
+    let mut words = vec!["kit".to_owned()];
+    let mut args = args;
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--target" | "--enough" => {
+                args.next();
+            }
+            _ if arg.starts_with("--target=") || arg.starts_with("--enough=") => {}
+            _ => words.push(crate::shell::word(&arg)),
+        }
+    }
+    words.join(" ")
+}
+
 pub fn run(ctx: &Ctx, mut args: Args) -> Result<()> {
     let project = ctx.project.as_ref().ok_or_else(|| {
         usage_project("kit test needs a project: a git checkout or a directory with kit.toml")
@@ -760,7 +777,11 @@ pub fn run(ctx: &Ctx, mut args: Args) -> Result<()> {
         match on.filter(|_| !needed_by_another(all, &chosen, stage)) {
             Some(named) if named.targets.is_none() => {
                 let what = "no `targets` command in kit.toml to put --target in";
-                return Err(usage(format!("stage {}: {what}", stage.name)));
+                return Err(usage(format!(
+                    "stage {}: {what}; run the whole stage: {}",
+                    stage.name,
+                    without_targets(std::env::args().skip(1))
+                )));
             }
             Some(named) => run_stages.push(named),
             None => run_stages.push(stage),
