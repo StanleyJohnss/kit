@@ -29,18 +29,9 @@ const LINE_CHARS: usize = 400;
 /// and the arguments it keeps, so a call over many paths stays small too.
 const ARG_CHARS: usize = 300;
 const ARGS: usize = 100;
-/// A file of entries, the newest entries it keeps within this many bytes, and how long a write
-/// waits for the journal's lock.
-struct Log {
-    name: &'static str,
-    entries: usize,
-    bytes: usize,
-    wait: Duration,
-}
-
-/// kit's failed calls.
-const CALLS: Log =
-    Log { name: "journal.jsonl", entries: 100, bytes: 256 * 1024, wait: Duration::from_secs(2) };
+/// The newest entries the journal keeps, within this many bytes.
+const ENTRIES: usize = 100;
+const BYTES: usize = 256 * 1024;
 
 /// The last lines kit wrote to stderr.
 static TAIL: Mutex<VecDeque<String>> = Mutex::new(VecDeque::new());
@@ -156,7 +147,7 @@ pub fn finish(code: i32) -> Option<Written> {
     entry.cut = entry.more > 0 || args.iter().any(|arg| arg.chars().count() > ARG_CHARS);
     entry.args = args.iter().map(|arg| cut(arg, ARG_CHARS)).collect();
     entry.stderr = TAIL.lock().map(|tail| tail.iter().cloned().collect()).unwrap_or_default();
-    write(&entry, &CALLS).ok()?;
+    write(&entry).ok()?;
     let place = entry.project.take()?;
     Some(Written { id: crate::issue::last_id(&place.name, entry), place })
 }
@@ -169,26 +160,24 @@ pub struct Written {
 }
 
 impl Written {
-    /// The entry's project root when `kit issue file` run from `cwd`, the current directory
-    /// without one, would not find the entry: the directory is in another project, or in none
-    /// kit can read.
-    pub fn elsewhere(&self, cwd: Option<&Path>) -> Option<&Path> {
-        let cwd = cwd.map(Path::to_path_buf).or_else(|| std::env::current_dir().ok());
-        let here = cwd.and_then(|cwd| Project::find(&cwd));
+    /// The call's project root when `kit issue file` run from the current directory would not
+    /// find the call: the directory is in another project, or in none kit can read.
+    pub fn elsewhere(&self) -> Option<&Path> {
+        let here = std::env::current_dir().ok().and_then(|cwd| Project::find(&cwd));
         let found = here.is_some_and(|here| here.config_error.is_none() && self.place.is(&here));
         (!found).then_some(self.place.root.as_path())
     }
 }
 
-fn path(name: &str) -> io::Result<PathBuf> {
-    Ok(state_dir().map_err(io::Error::other)?.join(name))
+fn path() -> io::Result<PathBuf> {
+    Ok(state_dir().map_err(io::Error::other)?.join("journal.jsonl"))
 }
 
 /// The journal's text, empty when there is none. Bytes that are not UTF-8, such as a write a
 /// killed kit cut inside a character, read as U+FFFD, so such a journal stays readable and
 /// bounded.
-fn read(log: &Log) -> io::Result<String> {
-    match fs::read(path(log.name)?) {
+fn read() -> io::Result<String> {
+    match fs::read(path()?) {
         Ok(bytes) => Ok(String::from_utf8_lossy(&bytes).into_owned()),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(String::new()),
         Err(error) => Err(error),
@@ -196,8 +185,8 @@ fn read(log: &Log) -> io::Result<String> {
 }
 
 /// Appends `entry` under the journal's lock, and drops the oldest entries past the bounds.
-fn write(entry: &Entry, log: &Log) -> io::Result<()> {
-    let path = path(log.name)?;
+fn write(entry: &Entry) -> io::Result<()> {
+    let path = path()?;
     let dir = path.parent().expect("a file in the state directory");
     fs::create_dir_all(dir)?;
     let private = || {
@@ -208,7 +197,7 @@ fn write(entry: &Entry, log: &Log) -> io::Result<()> {
     let lock = private().create(true).append(true).open(dir.join("journal.lock"))?;
     // Another kit holds the lock only while it writes; one that stalls costs this entry, not
     // the call's time.
-    let deadline = Instant::now() + log.wait;
+    let deadline = Instant::now() + Duration::from_secs(2);
     loop {
         match lock.try_lock() {
             Ok(()) => break,
@@ -219,10 +208,10 @@ fn write(entry: &Entry, log: &Log) -> io::Result<()> {
         }
     }
     let mut line = serde_json::to_string(entry)? + "\n";
-    let old = read(log)?;
+    let old = read()?;
     let mut lines: VecDeque<&str> = old.lines().collect();
     let mut bytes = old.len() + line.len();
-    if lines.len() < log.entries && bytes <= log.bytes {
+    if lines.len() < ENTRIES && bytes <= BYTES {
         // The end of a write a killed kit cut short stays a line of its own.
         if !old.is_empty() && !old.ends_with('\n') {
             line.insert(0, '\n');
@@ -231,10 +220,10 @@ fn write(entry: &Entry, log: &Log) -> io::Result<()> {
     }
     // Past a bound the journal shrinks to three quarters of it, so it is rewritten once in many
     // calls.
-    while !lines.is_empty() && (lines.len() >= log.entries * 3 / 4 || bytes > log.bytes * 3 / 4) {
+    while !lines.is_empty() && (lines.len() >= ENTRIES * 3 / 4 || bytes > BYTES * 3 / 4) {
         bytes -= lines.pop_front().map_or(0, |dropped| dropped.len() + 1);
     }
-    let temp = dir.join(format!("{}.tmp", log.name));
+    let temp = dir.join("journal.jsonl.tmp");
     let mut file = private().create(true).write(true).truncate(true).open(&temp)?;
     for kept in lines {
         file.write_all(kept.as_bytes())?;
@@ -246,20 +235,16 @@ fn write(entry: &Entry, log: &Log) -> io::Result<()> {
 
 /// The calls in `project` that exited with a code other than 0, newest first.
 pub fn failures(project: &Project) -> io::Result<Vec<Entry>> {
-    let calls = read(&CALLS)?;
+    let text = read()?;
     // A line cut short by a write in progress fails to parse and is skipped.
-    let mut entries: Vec<Entry> = calls
+    Ok(text
         .lines()
+        .rev()
         .filter_map(|line| serde_json::from_str::<Entry>(line).ok())
         .filter(|entry| {
             entry.exit != 0 && entry.project.as_ref().is_some_and(|place| place.is(project))
         })
-        .collect();
-    // Reversed, then sorted stably by time, so of two entries of one second the one written
-    // later comes first.
-    entries.reverse();
-    entries.sort_by_key(|entry| std::cmp::Reverse(entry.time));
-    Ok(entries)
+        .collect())
 }
 
 impl Entry {

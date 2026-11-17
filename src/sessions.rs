@@ -27,7 +27,7 @@ use crate::{Ctx, output, shell, ssh, tools};
 
 mod chains;
 mod cost;
-pub(crate) mod gaps;
+mod gaps;
 
 #[derive(clap::Subcommand)]
 pub enum Command {
@@ -1716,8 +1716,6 @@ fn show(ctx: &Ctx, args: ShowArgs) -> Result<()> {
         }
     });
     read.with_context(|| format!("reading {}", source.path.display()))?;
-    // A hint after its call, before the calls issued with it.
-    entries.sort_by_key(|entry| entry.n);
     if let Some(own) = source.session.as_ref().filter(|_| session.is_empty()) {
         session = own.root().to_owned();
     }
@@ -1755,13 +1753,13 @@ fn show(ctx: &Ctx, args: ShowArgs) -> Result<()> {
     }
     // `--entry N` picks one entry, which `--in` keeps or leaves out, naming the part it is of.
     if let Some(n) = args.entry {
-        let numbered = entries.iter().filter(|entry| entry.n == n).collect::<Vec<_>>();
-        let Some(entry) = numbered.first() else {
-            return Err(usage(format!("--entry {n}: the session has {total} entries")));
-        };
-        let kept = |entry: &&&Entry| args.parts.is_empty() || args.parts.contains(&entry.role);
-        let shown = numbered.iter().filter(kept).copied().collect::<Vec<_>>();
-        let filtered = shown.is_empty().then(|| part_name(&entry.role));
+        let at = usize::try_from(n - 1).unwrap_or(usize::MAX);
+        let entry = entries
+            .get(at)
+            .ok_or_else(|| usage(format!("--entry {n}: the session has {total} entries")))?;
+        let kept = args.parts.is_empty() || args.parts.contains(&entry.role);
+        let shown = if kept { vec![entry] } else { vec![] };
+        let filtered = (!kept).then(|| part_name(&entry.role));
         if ctx.json {
             return print_json(&json!({
                 "session": session, "agent": agent, "project": project, "file": source.path,
@@ -1775,7 +1773,7 @@ fn show(ctx: &Ctx, args: ShowArgs) -> Result<()> {
                 let names = args.parts.iter().map(part_name).collect::<Vec<_>>();
                 println!("entry {n} is of part {part}, not of --in {}", names.join(","));
             }
-            None => shown.iter().for_each(|entry| print_entry(entry, true)),
+            None => print_entry(entry, true),
         }
         return Ok(());
     }

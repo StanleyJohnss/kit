@@ -213,7 +213,7 @@ pub struct Ctx {
 }
 
 fn main() -> ExitCode {
-    if std::env::args_os().nth(1).is_some_and(|word| word == "hook") {
+    if skill::command_word(std::env::args_os()).is_some_and(|(_, word)| word == "hook") {
         return old_hook();
     }
     detach::adopt();

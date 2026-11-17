@@ -45,7 +45,7 @@ numbered.
   `[REV:]PATH  empty`.
 - **The limit.** Output stops at `--max-bytes`, 16 KB by default (the limit of `kit docs show`),
   at a whole line. A last line names the rest:
-  `[cut at the 16.0 KB limit, 44.0 KB left: kit code show src/shell.rs:331-1092 src/a.rs:1-40]`,
+  `[cut at the 16.0 KB limit, 3.8 KB left: kit code show src/shell.rs:385-445 src/output.rs:1-40]`,
   with `--max-bytes` when it was given; an empty file past the limit is in it too. When the
   first line alone is longer than the limit (minified code), its head prints, cut to the
   limit, and the rest names that line again with a `--max-bytes` it fits in.
