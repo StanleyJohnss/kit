@@ -45,10 +45,14 @@ impl Stored {
         let Some(domain) = self.domain.strip_prefix('.') else {
             return host.eq_ignore_ascii_case(&self.domain);
         };
-        // Lower case on both sides and `ends_with`, so a non-ASCII name splits no character.
-        let (host, domain) = (host.to_ascii_lowercase(), domain.to_ascii_lowercase());
-        host == domain || host.ends_with(&format!(".{domain}"))
+        domain_match(&host.to_ascii_lowercase(), &domain.to_ascii_lowercase())
     }
+}
+
+/// Whether `host` is `domain` or a host under it, both in lower case: the browser's domain
+/// match. `strip_suffix` works on whole characters, so a non-ASCII name splits none.
+fn domain_match(host: &str, domain: &str) -> bool {
+    host.strip_suffix(domain).is_some_and(|rest| rest.is_empty() || rest.ends_with('.'))
 }
 
 /// localStorage items, name and value, by origin.
@@ -441,10 +445,10 @@ pub struct Local {
     pub items: Vec<(String, String)>,
 }
 
-/// The cookies a browser lists for a tab's context that belong to the run's session hosts
-/// `hosts` and their site family, as `Auth::bound` says: Chromium's `Network.getAllCookies`,
-/// expiry in seconds, or WebKit's `Playwright.getAllCookies`, in milliseconds; -1 or `session`
-/// for a session cookie. Other sites' cookies, as a third-party frame's, are left out and
+/// The cookies a browser lists for a tab's context that `--auth` would send the run's session
+/// hosts `hosts`, as `Auth::sends` says: Chromium's `Network.getAllCookies`, expiry in
+/// seconds, or WebKit's `Playwright.getAllCookies`, in milliseconds; -1 or `session` for a
+/// session cookie. Other sites' cookies, as a third-party frame's, are left out and
 /// counted, and so are opaque partitioned ones and those partitioned under another site; a
 /// cookie partitioned under a session site is saved as a plain one, unless the same cookie
 /// is there unpartitioned too. Messages name a cookie's place, never its name or value.
@@ -477,7 +481,8 @@ pub fn listed(cookies: &Value, engine: Engine, hosts: &[String]) -> Result<(Vec<
                     site.host_str().is_some_and(|site| sessions().any(|own| own_site(own, site)))
                 })
         });
-        if !own || flag("partitionKeyOpaque") || !family(sessions(), &domain) {
+        let sent = family(sessions(), &domain) || parent_domain(sessions(), &domain);
+        if !own || flag("partitionKeyOpaque") || !sent {
             left += 1;
             continue;
         }
@@ -610,15 +615,13 @@ pub fn write(path: &Path, saved: &Saved) -> Result<()> {
     Ok(())
 }
 
-/// Whether `host` is one of the `sessions` hosts or of their site family: a host in the family
-/// of a session host has the session's registrable domain by the Public Suffix List kit carries
-/// and is under the session's parent (the host without its first label) or one the session
-/// host is under, as `example.com` for `a.b.example.com`, whose cookies with that domain the
-/// browser sends to the session host, as an SSO sets them. A session host that
-/// is an IP address, `localhost`, a public suffix or a name with an empty label stands alone.
-/// Trailing dots are set aside to find the family, and a host belongs to it only with the same
-/// trailing dots as the session host, since the browser keeps `app.example.com.` apart from
-/// `app.example.com`.
+/// Whether `host` is one of the `sessions` hosts or in the site family of one. The family of
+/// a session host holds the hosts that are its parent (the host without its first label) or
+/// under that parent and have its registrable domain by the Public Suffix List kit carries.
+/// A session host that is an IP address, `localhost`, a public suffix or a name with an empty
+/// label has no family. Trailing dots are set aside to find the family, and a host joins it
+/// only with the same trailing dots as the session host, since the browser keeps
+/// `app.example.com.` apart from `app.example.com`.
 fn family<'a>(sessions: impl IntoIterator<Item = &'a str>, host: &str) -> bool {
     let host = host.trim_start_matches('.').to_ascii_lowercase();
     sessions.into_iter().any(|session| {
@@ -638,8 +641,30 @@ fn kin(session: &str, host: &str) -> bool {
     else {
         return false;
     };
-    let below = other == parent || other.ends_with(&format!(".{parent}"));
-    (below || name.ends_with(&format!(".{other}"))) && psl::domain_str(other) == Some(registrable)
+    (other == parent || other.ends_with(&format!(".{parent}")))
+        && psl::domain_str(other) == Some(registrable)
+}
+
+/// Whether a cookie with the domain `domain` is a Domain cookie of a parent domain of one of
+/// the `sessions` hosts, as an SSO sets on `example.com` for `a.b.example.com`. Its domain
+/// has a leading dot, the session host is that domain or under it, so the browser sends the
+/// cookie there, and both have one registrable domain by the Public Suffix List kit carries,
+/// which a public suffix lacks. Trailing dots must be the same on both, as in `family`.
+fn parent_domain<'a>(sessions: impl IntoIterator<Item = &'a str>, domain: &str) -> bool {
+    let Some(domain) = domain.strip_prefix('.') else { return false };
+    let domain = domain.to_ascii_lowercase();
+    let name = domain.trim_end_matches('.');
+    let Some(registrable) = named(name).then(|| psl::domain_str(name)).flatten() else {
+        return false;
+    };
+    sessions.into_iter().any(|session| {
+        let session = session.to_ascii_lowercase();
+        let host = session.trim_end_matches('.');
+        session.len() - host.len() == domain.len() - name.len()
+            && domain_match(host, name)
+            && named(host)
+            && psl::domain_str(host) == Some(registrable)
+    })
 }
 
 /// Whether `name`, a host without trailing dots, is a domain name other than `localhost` with
@@ -715,13 +740,24 @@ impl Auth {
         }
     }
 
-    /// Whether `host` is one of the session hosts or of their site family: the run's browsed
-    /// hosts (targets, servers, the pages a steps file opens) and, as `family` says, the hosts
-    /// under each one's parent or that it is under, of its registrable domain. Stored cookies,
-    /// localStorage and site check's HTTP rules all follow it.
-    pub fn bound(&self, host: &str) -> bool {
+    /// The session hosts: the run's browsed hosts (targets, servers, the pages a steps file
+    /// opens).
+    fn hosts(&self) -> impl Iterator<Item = &str> {
         let targets = self.targets.iter().filter_map(|target| target.host_str());
-        family(targets.chain(self.opened.iter().map(String::as_str)), host)
+        targets.chain(self.opened.iter().map(String::as_str))
+    }
+
+    /// Whether `host` is one of the session hosts or in the site family of one, as `family`
+    /// says. localStorage and site check's HTTP rules follow it, and stored cookies follow
+    /// `sends`.
+    pub fn bound(&self, host: &str) -> bool {
+        family(self.hosts(), host)
+    }
+
+    /// Whether a stored cookie of `domain` goes to the tabs: its domain is `bound`, or it is a
+    /// Domain cookie of a parent domain of a session host, as `parent_domain` says.
+    fn sends(&self, domain: &str) -> bool {
+        self.bound(domain) || parent_domain(self.hosts(), domain)
     }
 
     /// The cookies a fresh tab of `engine` gets before its first page: the stored ones the
@@ -735,7 +771,7 @@ impl Auth {
                 cookies.push(host_cookie(&from, engine, url, (name, value), true)?);
             }
         }
-        cookies.extend(self.stored.iter().filter(|stored| self.bound(&stored.domain)).map(
+        cookies.extend(self.stored.iter().filter(|stored| self.sends(&stored.domain)).map(
             |stored| Cookie {
                 url: String::new(),
                 domain: Some(stored.domain.clone()),
@@ -778,7 +814,7 @@ impl Auth {
     /// The session, bound for the last time, as the tabs share it; a warning counts the stored
     /// cookies and localStorage origins of other sites, which no tab gets.
     pub fn ready(self) -> Arc<Auth> {
-        let cookies = self.stored.iter().filter(|stored| !self.bound(&stored.domain)).count();
+        let cookies = self.stored.iter().filter(|stored| !self.sends(&stored.domain)).count();
         let left = self.storage.iter().filter(|(origin, _)| self.seeded(origin).is_none());
         let (ported, origins): (Vec<_>, Vec<_>) = left.partition(|(origin, _)| {
             url::Url::parse(origin)
@@ -823,7 +859,7 @@ impl Auth {
         let plain = self.plain.iter().any(|(plain, _)| plain == name)
             && self.targets.iter().any(|target| target.host_str() == Some(host));
         let named = |stored: &&Stored| stored.name == name && stored.on(host);
-        plain || self.stored.iter().filter(named).any(|stored| self.bound(&stored.domain))
+        plain || self.stored.iter().filter(named).any(|stored| self.sends(&stored.domain))
     }
 
     /// Each origin's script that sets its localStorage items, run in every frame before the
@@ -1015,14 +1051,23 @@ mod tests {
     }
 
     #[test]
-    fn save_auth_keeps_a_parent_domain_sso_cookie_and_no_other_site() {
+    fn a_parent_domain_sso_cookie_is_saved_and_loaded_and_no_other_site() {
+        let domains = [".example.com", "example.com", "c.example.com", ".example.org", ".com"];
         let cookie =
             |domain: &str| serde_json::json!({"name": "sid", "value": SECRET, "domain": domain});
-        let domains = [".example.com", "c.example.com", ".example.org", ".com"];
         let cookies = Value::from(domains.map(cookie).to_vec());
         let hosts = ["a.b.example.com".to_owned()];
-        let (kept, left) = listed(&cookies, Engine::Chromium, &hosts).unwrap();
-        let kept: Vec<_> = kept.iter().filter_map(|cookie| cookie.domain.as_deref()).collect();
-        assert_eq!((kept, left), (vec![".example.com"], 3));
+        let (saved, left) = listed(&cookies, Engine::Chromium, &hosts).unwrap();
+        let saved: Vec<_> = saved.iter().filter_map(|cookie| cookie.domain.clone()).collect();
+        assert_eq!((saved, left), (vec![".example.com".to_owned()], 4));
+
+        let dir = folder("parent");
+        let state = serde_json::json!({ "cookies": cookies });
+        let mut auth = read_text(&dir, &state.to_string()).unwrap().unwrap();
+        auth.bind(["https://a.b.example.com/"], &[Engine::Chromium]).unwrap();
+        let loaded = auth.cookies(Engine::Chromium).unwrap();
+        let loaded: Vec<_> = loaded.iter().filter_map(|cookie| cookie.domain.clone()).collect();
+        assert_eq!(loaded, [".example.com"]);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

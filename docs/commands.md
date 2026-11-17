@@ -247,22 +247,27 @@ transcript study AGENTS.md describes.
 
   Stored cookies and localStorage go only to the session hosts: the browsed hosts (the
   target, the servers of `--serve` and `--compare`, every page a steps file opens) and their
-  site family: the hosts that have its registrable domain by the Public Suffix List kit
-  carries and are its parent (the host without its first label), under that parent, or a
-  host it is under, whose domain cookies the browser sends it. So `app.example.com` takes
-  cookies of `example.com` and `api.example.com`, `example.com` those of
-  `www.example.com`, and `a.b.example.com` those of `b.example.com`, `c.b.example.com` and
-  `example.com`, such as an SSO sets, but none of `c.example.com`. `myapp.vercel.app`,
-  `user.github.io` and `www.amazonaws.com` share nothing with `other.vercel.app`,
-  `github.io` or `bucket.s3.amazonaws.com`. A name the list does not know falls under its last label, so
+  site family: the hosts that are its parent (the host without its first label) or under
+  that parent and have its registrable domain by the Public Suffix List kit carries. So
+  `app.example.com` takes cookies of `example.com` and `api.example.com`, and `example.com`
+  those of `www.example.com`, while `myapp.vercel.app`, `user.github.io` and
+  `www.amazonaws.com` share nothing with `other.vercel.app`, `github.io` or
+  `bucket.s3.amazonaws.com`. A name the list does not know falls under its last label, so
   `a.b.localhost` takes cookies of `b.localhost`, and `app.localhost` those of
   `x.app.localhost`. An IP address, `localhost`, a public suffix and a name with an empty
   label stand alone. Trailing dots are set aside to find the family, but the browser keeps
   `app.example.com.` apart from `app.example.com`, so a host joins only with the same
-  trailing dots. A cookie
-  goes in when its domain, without the leading dot, is in that set, an origin's localStorage
-  when its host is; kit leaves out the others with one warning that counts them. Each
-  tab gets the cookies once, before its first page, so a cookie the site renews stays
+  trailing dots. A cookie goes in when its domain, without the leading dot, is in that set.
+  A Domain cookie (one whose domain has a leading dot) of a parent domain of a session host
+  goes in too when both have one registrable domain, as an SSO sets on `example.com` for
+  `a.b.example.com`: kit keeps it because the browser sends it to the session host, and the
+  browser then sends it to every host under that domain, as it would in a real session. A
+  host-only cookie of a host above the family, as one of `example.com` for
+  `a.b.example.com`, stays out, and so does a cookie of a public suffix. An origin's
+  localStorage goes in when its host is in the set. kit leaves out the other stored cookies
+  and localStorage origins with one warning that counts them.
+
+  Each tab gets the cookies once, before its first page, so a cookie the site renews stays
   renewed in that tab. Within one call every new tab starts again from the file, so a site
   that rotates refresh tokens (each refresh replaces the token and revokes the old one) may
   sign the session out once the first tab refreshes it, and the later tabs fail; running
