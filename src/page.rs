@@ -561,6 +561,12 @@ pub fn target_url(target: &str) -> Result<String> {
     Err(usage(format!("{target}: not a URL or an existing file")))
 }
 
+/// Whether `word` reads as a page target: what `target_url` opens, or a path on a server
+/// (`/`, `./`, `../`).
+pub fn looks_like_target(word: &str) -> bool {
+    ["/", "./", "../"].iter().any(|start| word.starts_with(start)) || target_url(word).is_ok()
+}
+
 /// Why an attempt stopped: the dev server reloaded the page, with what failed on the new
 /// document if anything did, or something else failed.
 pub enum Stop {

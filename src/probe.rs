@@ -20,7 +20,7 @@ use crate::output::{Fail, print_json, short, usage};
 use crate::page::{self, Clip, Engine, Grab, Launch, Load, Page, Stop, evaluate};
 use crate::project::default_out;
 use crate::shot::steps::{self, After, Steps};
-use crate::shot::{Plan, url_stem};
+use crate::shot::{Plan, Scheme, scheme_name, url_stem};
 use crate::views::{self, Tabs, Timings, millis};
 use crate::{dev, img};
 
@@ -67,6 +67,11 @@ pub struct Args {
     /// Emulate a phone: isMobile and touch.
     #[arg(long)]
     mobile: bool,
+    /// Color schemes, comma-separated: light, dark or light,dark, each measured at every width;
+    /// --scheme alone is dark [default: light].
+    #[arg(long, value_delimiter = ',', ignore_case = true, num_args = 0..=1)]
+    #[arg(default_missing_value = "dark")]
+    scheme: Vec<Scheme>,
     /// Emulate prefers-reduced-motion: reduce. --reduced-motion=false turns off kit.toml's
     /// [page] reduced_motion.
     #[arg(long, value_name = "BOOL", num_args = 0..=1, require_equals = true)]
@@ -83,8 +88,8 @@ pub struct Args {
     #[arg(long, value_delimiter = ',', value_name = "PROPERTY")]
     style: Vec<String>,
     /// Check the contrast of the text inside the elements that match a CSS selector, [role=img]
-    /// included; repeat it for more selectors.
-    #[arg(long, value_name = "CSS")]
+    /// included; repeat it for more selectors. --contrast alone checks all the page's text.
+    #[arg(long, value_name = "CSS", num_args = 0..=1, default_missing_value = "body")]
     contrast: Vec<String>,
     /// Print the accessibility tree of the page.
     #[arg(long)]
@@ -321,6 +326,9 @@ enum Answer {
 #[derive(Serialize)]
 struct Probe {
     width: u32,
+    /// With `--scheme`, but for a single light one: `light` or `dark`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    scheme: Option<&'static str>,
     engine: Engine,
     #[serde(flatten)]
     report: Report,
@@ -331,7 +339,10 @@ struct Probe {
     /// With `--steps`, the size the width's `viewport` steps left, when they changed it.
     #[serde(skip_serializing_if = "Option::is_none")]
     measured: Option<Size>,
-    /// What its lines start with: `390`, or `390 webkit` when two engines run, followed by
+    /// The width and the scheme it names: `390`, or `390 dark` with `--scheme`.
+    #[serde(skip)]
+    place: String,
+    /// What its lines start with: the place, or `390 webkit` when two engines run, followed by
     /// `(measured 1024x800)` when the steps changed the size.
     #[serde(skip)]
     label: String,
@@ -363,6 +374,32 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
     let mut seen = HashSet::new();
     widths.retain(|&width| seen.insert(width));
     browser::check_sizes(&widths, args.height)?;
+    // Each width in each scheme, a scheme given twice once.
+    let mut schemes: Vec<Scheme> = Vec::new();
+    for &scheme in &args.scheme {
+        if !schemes.contains(&scheme) {
+            schemes.push(scheme);
+        }
+    }
+    let several = schemes.len() > 1;
+    let schemes = if schemes.is_empty() { vec![Scheme::Light] } else { schemes };
+    let views: Vec<View> = (widths.iter())
+        .flat_map(|&width| {
+            let view = move |&scheme| {
+                View::new(width, args.height, None, args.mobile, scheme == Scheme::Dark)
+            };
+            schemes.iter().map(view)
+        })
+        .collect();
+    // What each view's lines start with before the engine: `390`, or `390 dark`.
+    let places: Vec<(String, Option<&'static str>)> = (views.iter())
+        .map(|view| {
+            let scheme = scheme_name(view.dark, several);
+            let place =
+                scheme.map_or(view.width.to_string(), |name| format!("{} {name}", view.width));
+            (place, scheme)
+        })
+        .collect();
     let styles: Vec<String> = (args.style.iter().map(|name| name.trim()))
         .filter(|name| !name.is_empty())
         .map(str::to_owned)
@@ -415,8 +452,7 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
     if let Some(auth) = &mut auth {
         auth.bind([target.as_str()], &engines)?;
     }
-    let views = widths.iter().map(|&width| View::new(width, args.height, None, args.mobile, false));
-    let mut asks = page::Asks { views: views.collect(), ..Default::default() };
+    let mut asks = page::Asks { views: views.clone(), ..Default::default() };
     let only = [(args.ax, "--ax"), (args.ax_root.is_some(), "--ax-root"), (args.cls, "--cls")];
     asks.chromium_only =
         only.iter().filter(|(on, _)| *on).map(|(_, flag)| flag.to_string()).collect();
@@ -471,30 +507,31 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
         timeout: load.timeout,
     };
     if let Some(steps) = &steps {
-        let views =
-            widths.iter().map(|&width| View::new(width, args.height, None, args.mobile, false));
         let (jobs, _) = steps.jobs(args.jobs, true);
         let tabs = Tabs::take(jobs, load.timeout)?;
-        let plan = Plan::for_steps(browsers, load, views.collect(), jobs);
-        let (probes, entries, failure) = after_steps(&plan, steps, &measuring, &tabs)?;
+        let plan = Plan::for_steps(browsers, load, views, jobs);
+        let (probes, entries, failure) = after_steps(&plan, steps, &measuring, &places, &tabs)?;
         drop(tabs);
-        return report(ctx.json, probes, Some(entries), failure, &styles, plan.browsers());
+        return report(ctx.json, probes, Some(entries), failure, &styles, plan.browsers(), several);
     }
     // One engine's widths, as many at once as `tabs` allows; those measured before a failure,
     // and beside it, included.
     let measure = async |browser: page::Browser<'_>, engine: Engine, tabs: &Tabs| {
         let tag = page::engine_tag(&browsers, engine);
-        let results = views::run(tabs, widths.len(), async |index, waited| {
-            let width = widths[index];
-            let view = View::new(width, args.height, None, args.mobile, false);
+        let results = views::run(tabs, views.len(), async |index, waited| {
+            let (view, (place, scheme)) = (views[index], &places[index]);
+            let (width, scheme) = (view.width, *scheme);
             // The visit's own deadline, which its work does not see. page::visit shares one
             // deadline over all its attempts by design (page::retry), so the crops of an attempt
             // after a reload get what the earlier attempts left, as the page load does.
             let deadline = Instant::now() + measuring.timeout;
             let visit = page::visit(browser, &load, view, async |page| {
-                measuring.page(page, view, width, engine, deadline).await
+                measuring.page(page, view, place, engine, deadline).await
             });
-            let visit = visit.await.map_err(|error| error.context(format!("{width}px{tag}")))?;
+            let scheme_tag = scheme.map(|name| format!(" {name}")).unwrap_or_default();
+            let visit = visit.await;
+            let visit =
+                visit.map_err(|error| error.context(format!("{width}px{scheme_tag}{tag}")))?;
             let (report, failed, took) = visit.value;
             let timings = Timed::Visit(Timings {
                 capture: millis(took),
@@ -503,8 +540,20 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
             let mut warnings = visit.warnings;
             warnings.extend(visit.errors);
             warnings.extend(failed);
-            let (label, differs) = (format!("{width}{tag}"), Vec::new());
-            Ok(Probe { width, engine, report, warnings, differs, measured: None, label, timings })
+            let (label, differs, place) = (format!("{place}{tag}"), Vec::new(), place.clone());
+            let measured = None;
+            Ok(Probe {
+                width,
+                scheme,
+                engine,
+                report,
+                warnings,
+                differs,
+                measured,
+                place,
+                label,
+                timings,
+            })
         })
         .await;
         let (mut probes, mut failures) = (Vec::new(), Vec::new());
@@ -542,11 +591,12 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
         }
     }
     drop(tabs);
-    report(ctx.json, probes, None, views::failure(failures), &styles, &browsers)
+    report(ctx.json, probes, None, views::failure(failures), &styles, &browsers, several)
 }
 
 /// Prints the probes, after the steps' lines with `--steps`, and fails on the run's failure,
-/// then on the steps' failed checks, then on layout problems.
+/// then on the steps' failed checks, then on layout problems; `several` when the run has
+/// several schemes, so that a probe is a width in a scheme.
 fn report(
     json: bool,
     mut probes: Vec<Probe>,
@@ -554,6 +604,7 @@ fn report(
     failure: Option<anyhow::Error>,
     styles: &[String],
     browsers: &[(Engine, crate::tools::Found)],
+    several: bool,
 ) -> Result<()> {
     differ(&mut probes);
     match &entries {
@@ -573,7 +624,8 @@ fn report(
     let failing = probes.iter().filter(|probe| probe.report.problems() > 0).count();
     if failing > 0 {
         let engines = if browsers.len() > 1 { " over both engines" } else { "" };
-        bail!("layout problems at {failing} of {} widths{engines}", probes.len());
+        let views = if several { "views" } else { "widths" };
+        bail!("layout problems at {failing} of {} {views}{engines}", probes.len());
     }
     Ok(())
 }
@@ -596,13 +648,13 @@ struct Measure<'a> {
 type Found = (Report, Vec<String>, Duration);
 
 impl Measure<'_> {
-    /// Measures the page as it is at `view`; `width`, the `--width` value, names its crops. The
-    /// crops and `--cls` end at `deadline`.
+    /// Measures the page as it is at `view`; `place`, the `--width` value and the scheme, names
+    /// its crops. The crops and `--cls` end at `deadline`.
     async fn page(
         &self,
         page: &Page,
         view: View,
-        width: u32,
+        place: &str,
         engine: Engine,
         deadline: Instant,
     ) -> Result<Found, Stop> {
@@ -640,7 +692,7 @@ impl Measure<'_> {
             if args.cls {
                 early = Some(cls::load(page, deadline).await?);
             }
-            let stem = self.crop_stem(dir, width, engine);
+            let stem = self.crop_stem(dir, place, engine);
             failed = take_crops(page, &mut report, view, &stem, deadline).await?;
         }
         if args.cls {
@@ -651,9 +703,10 @@ impl Measure<'_> {
         Ok((report, failed, started.elapsed()))
     }
 
-    /// The start of the crops' names at `width` in `engine`, in `dir`.
-    fn crop_stem(&self, dir: &Path, width: u32, engine: Engine) -> PathBuf {
-        dir.join(format!("{}-{width}{}", self.stem, engine.suffix()))
+    /// The start of the crops' names at `place`, the width and scheme, in `engine`, in `dir`.
+    fn crop_stem(&self, dir: &Path, place: &str, engine: Engine) -> PathBuf {
+        let place = place.replace(' ', "-");
+        dir.join(format!("{}-{place}{}", self.stem, engine.suffix()))
     }
 }
 
@@ -661,8 +714,8 @@ impl Measure<'_> {
 /// keeps what it found by engine and the view's place in `--width`, which names it.
 struct Probed<'a> {
     measure: &'a Measure<'a>,
-    /// The views of `--width`, before the steps.
-    views: &'a [View],
+    /// What names each view of `--width` and `--scheme`: its width and scheme.
+    places: &'a [(String, Option<&'static str>)],
     found: RefCell<Vec<(Engine, usize, View, Found)>>,
 }
 
@@ -676,7 +729,7 @@ impl After for Probed<'_> {
         if found.len() < before
             && let Some(dir) = self.measure.crops
         {
-            let stem = self.measure.crop_stem(dir, self.views[index].width, engine);
+            let stem = self.measure.crop_stem(dir, &self.places[index].0, engine);
             if let Err(error) = remove_crops(&stem) {
                 eprintln!("kit: warning: {error:#}");
             }
@@ -692,8 +745,8 @@ impl After for Probed<'_> {
     ) -> futures::future::LocalBoxFuture<'p, Result<(), Stop>> {
         Box::pin(async move {
             let deadline = Instant::now() + self.measure.timeout;
-            let width = self.views[index].width;
-            let measured = self.measure.page(page, view, width, engine, deadline).await?;
+            let place = &self.places[index].0;
+            let measured = self.measure.page(page, view, place, engine, deadline).await?;
             self.found.borrow_mut().push((engine, index, view, measured));
             Ok(())
         })
@@ -707,10 +760,11 @@ fn after_steps(
     plan: &Plan,
     steps: &Steps,
     measure: &Measure,
+    places: &[(String, Option<&'static str>)],
     tabs: &Tabs,
 ) -> Result<(Vec<Probe>, Vec<steps::Entry>, Option<anyhow::Error>)> {
     let views = plan.views();
-    let probed = Probed { measure, views, found: RefCell::new(Vec::new()) };
+    let probed = Probed { measure, places, found: RefCell::new(Vec::new()) };
     let (entries, failure) = steps::run_engines(plan, steps, tabs, Some(&probed))?;
     let mut found = probed.found.into_inner();
     let order = |engine: Engine| plan.browsers().iter().position(|&(other, _)| other == engine);
@@ -719,14 +773,15 @@ fn after_steps(
         let tag = page::engine_tag(plan.browsers(), engine);
         let asked = views[index];
         let (width, differs) = (asked.width, Vec::new());
+        let (place, scheme) = places[index].clone();
         let timings = Timed::Measured { capture: millis(took) };
         let changed = (view.width, view.height) != (asked.width, asked.height);
         let measured = changed.then_some(Size { width: view.width, height: view.height });
         let label = match &measured {
-            Some(size) => format!("{width}{tag} (measured {}x{})", size.width, size.height),
-            None => format!("{width}{tag}"),
+            Some(size) => format!("{place}{tag} (measured {}x{})", size.width, size.height),
+            None => format!("{place}{tag}"),
         };
-        Probe { width, engine, report, warnings, differs, measured, label, timings }
+        Probe { width, scheme, engine, report, warnings, differs, measured, place, label, timings }
     });
     Ok((probes.collect(), entries, failure))
 }
@@ -1117,7 +1172,7 @@ impl Report {
 fn differ(probes: &mut [Probe]) {
     for index in 0..probes.len() {
         let webkit = &probes[index];
-        let same = |probe: &&Probe| probe.engine == Engine::Chromium && probe.width == webkit.width;
+        let same = |probe: &&Probe| probe.engine == Engine::Chromium && probe.place == webkit.place;
         let Some(chromium) = probes.iter().find(same).filter(|_| webkit.engine == Engine::Webkit)
         else {
             continue;
@@ -1190,7 +1245,7 @@ fn print(
             // all, a tagged one once per engine.
             // The engine that alone raised the warning at a probe's width, or None for both.
             let alone = |it: &Probe| {
-                let other = |o: &Probe| o.engine != it.engine && o.width == it.width;
+                let other = |o: &Probe| o.engine != it.engine && o.place == it.place;
                 let both = probes.iter().any(|o| other(o) && o.warnings.contains(warning));
                 (!both).then_some(it.engine)
             };
@@ -1198,24 +1253,26 @@ fn print(
             if warned.insert((engine, warning)) {
                 let mut widths: Vec<String> = Vec::new();
                 for it in probes.iter().filter(|it| it.warnings.contains(warning)) {
-                    let width = it.width.to_string();
-                    if alone(it) == engine && !widths.contains(&width) {
-                        widths.push(width);
+                    if alone(it) == engine && !widths.contains(&it.place) {
+                        widths.push(it.place.clone());
                     }
                 }
                 // With two engines the lines name the engine after the width.
                 let tag = engine.map(|engine| page::engine_tag(browsers, engine));
-                let (widths, tag) = (widths.join(","), tag.unwrap_or_default());
+                // A place with a scheme has a space, so places join with ", " then.
+                let schemed = probes.iter().any(|probe| probe.scheme.is_some());
+                let (widths, tag) =
+                    (widths.join(if schemed { ", " } else { "," }), tag.unwrap_or_default());
                 println!("{widths}{tag} warning: {}", short(warning));
             }
         }
     }
     for probe in probes {
         for line in probe.differs.iter().take(DIFFERS) {
-            println!("differs: {} {line}", probe.width);
+            println!("differs: {} {line}", probe.place);
         }
         if probe.differs.len() > DIFFERS {
-            println!("differs: {} {} more", probe.width, probe.differs.len() - DIFFERS);
+            println!("differs: {} {} more", probe.place, probe.differs.len() - DIFFERS);
         }
     }
     Ok(())

@@ -1008,6 +1008,18 @@ fn ready_or_stop(
     Ok(())
 }
 
+/// The error of a server that exited, or did not answer within its wait, before it answered.
+#[derive(Debug)]
+pub struct NotUp(String);
+
+impl std::fmt::Display for NotUp {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for NotUp {}
+
 /// Waits until `url` answers 200, while the server runs. A request may take all the time left,
 /// since a page compiled on its first request can take longer than kit wait's 5 seconds. A
 /// server that is `starting` is checked as often as `wait::poll_after` says; one that answered
@@ -1035,16 +1047,18 @@ fn until_ready(
         };
         // The keeper, the group's leader, runs as long as anything the command started.
         if !process::alive(record.pid) {
-            bail!("{url}: the server exited before it answered");
+            return Err(NotUp(format!("{url}: the server exited before it answered")).into());
         }
         // A command that failed but left processes running, as its keeper records; a server
         // that answered once is waited for as before.
         let exited = exited_path(key).ok().filter(|_| !record.ready);
         if let Some(code) = exited.and_then(|path| fs::read_to_string(path).ok()) {
-            bail!("{url}: the server's command exited with {} before it answered", code.trim());
+            let code = code.trim();
+            let line = format!("{url}: the server's command exited with {code} before it answered");
+            return Err(NotUp(line).into());
         }
         if Instant::now() >= deadline {
-            bail!("{url}: gave up after {timeout}s: {seen}");
+            return Err(NotUp(format!("{url}: gave up after {timeout}s: {seen}")).into());
         }
         let poll = if starting { wait::poll_after(begun) } else { wait::POLL };
         thread::sleep(poll.min(deadline.saturating_duration_since(Instant::now())));

@@ -16,6 +16,12 @@ The target is a URL, `host:port/path` (kit adds `http://`) or a local HTML file,
 `file://`, or over loopback with `--css` (29 scratch scripts shot logos and mockups that way, with Google fonts through the
 proxy).
 
+Several targets in one call (`kit shot a.html b.html`, or `kit shot /a /b --serve`) are shot
+as `--pages` shoots its paths: in one browser, with the same flags for each, their files named
+as each target alone would name them, in one directory, one line per file. Two targets that
+would make one file exit 2 before anything is shot, and so do `--out` with a file name, `--css`
+and `--steps`, which take one target.
+
 `kit shot --pages --base URL` takes no target: it shoots every page of `pages` in `[page]` of
 `kit.toml`, the list `kit site check` reads, on the site at URL, page after page in one
 browser, with the same flags and settings for each. The pages are paths joined to URL as in
@@ -74,8 +80,8 @@ kit: web http://localhost:44451/ already up
 `--pages --serve --compare REF` shoots the pages of this worktree and of commit REF and compares
 them, in place of acme-dashboard's `capture-app.sh` (98 runs) on two checkouts and
 `compare.mjs` (~230 runs). kit adds a detached worktree of REF under its state directory, with
-the `[task]` sparse patterns and bootstrap commands of `kit.toml` as `kit task start` does, and
-starts the same server there, from this worktree's `kit.toml`, on a port of its own. It shoots
+the `[task]` sparse patterns and `[task] bootstrap` commands of `kit.toml` as `kit task start`
+does, and starts the same server there, from this worktree's `kit.toml`, on a port of its own. It shoots
 every page with the same flags into `OUT/current/` and `OUT/<REF>/` (REF as a file name:
 `main~3` is `main-3`), after removing the PNG and JPEG files an earlier run left there and in
 `OUT/diff/`. The pages of both sides are views of one run, current first, shot at once up to
@@ -100,8 +106,11 @@ Mac's sh, may run the rest of a bootstrap command when a child ends after cleani
 SIGINT. A kit that dies otherwise, as by SIGKILL, closes a pipe the group's leader reads, and
 the leader then kills the group with SIGKILL. A signal between two commands starts no further
 one. The server's log and start lock in kit's state directory go with the worktree. When the
-server fails to start there, kit stops what it left running first; when that stop fails, they
-stay with it and kit says so. This worktree's files and checkout stay as they were. A run
+server fails to start there (its command exits, which ends the wait at once, or it does not
+answer within 120 s), kit prints the last lines of its log, and its error names the bootstrap that ran, or says that `kit.toml` has no
+`[task] bootstrap`, so REF's worktree has no dependencies (such as `node_modules`) until the
+key installs them (`bootstrap = ["pnpm install"]`). It stops what the server left running
+first; when that stop fails, they stay with it and kit says so. This worktree's files and checkout stay as they were. A run
 killed with SIGKILL leaves its worktree, `worktrees/HASH-PID` in kit's state directory, and the
 server there. Each run holds a lock on `worktrees/HASH-PID.lock` while its worktree lives, and
 the next `--compare` run, before it adds its own, sweeps each folder whose pid does not run, or

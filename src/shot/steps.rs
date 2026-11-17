@@ -16,7 +16,7 @@ mod hint;
 
 pub use hint::not_a_command;
 
-use super::{Plan, engine_tag, hide_caret, screenshot, write_capture};
+use super::{Plan, engine_tag, hide_caret, scheme_name, screenshot, write_capture};
 use crate::browser::View;
 use crate::output::{self, FileResult, file_line, print_json, short, usage};
 use crate::page::auth;
@@ -1281,7 +1281,7 @@ struct Run<'a> {
     after: Option<&'a dyn After>,
     /// The view as a `viewport` step last set it.
     view: Cell<View>,
-    /// The view in messages: `390px` or `390px dark`.
+    /// The view in messages: `390px`, `390px dark`, or `390px light` with both schemes.
     name: String,
     dir: &'a Path,
     /// `-WIDTH` with several widths, `-light` or `-dark` with several schemes, and the
@@ -1412,13 +1412,11 @@ pub async fn run(
     let mut out = Vec::new();
     let mut failures = Vec::new();
     let suffixes = view_suffixes(&plan.views);
-    let label =
-        |view: &View| format!("{}px{}{tag}", view.width, if view.dark { " dark" } else { "" });
-    // The name of a view in the not-run line, which says "light" when the run has both schemes.
+    // The name of a view in its lines, which says "light" when the run has both schemes.
     let schemes_vary = plan.views.iter().any(|view| view.dark != plan.views[0].dark);
-    let named = |view: &View| match schemes_vary && !view.dark {
-        true => format!("{}px light{tag}", view.width),
-        false => label(view),
+    let label = |view: &View| {
+        let scheme = scheme_name(view.dark, schemes_vary).map(|name| format!(" {name}"));
+        format!("{}px{}{tag}", view.width, scheme.unwrap_or_default())
     };
     let reports: RefCell<Vec<Option<Report>>> =
         RefCell::new((0..plan.views.len()).map(|_| None).collect());
@@ -1511,9 +1509,9 @@ pub async fn run(
     if stopped {
         let text = format!(
             "not run after the failure at {} (--keep-going runs every view)",
-            named(&plan.views[ran - 1])
+            label(&plan.views[ran - 1])
         );
-        for rest in plan.views[ran..].iter().map(named) {
+        for rest in plan.views[ran..].iter().map(label) {
             out.push(Entry::Line(Line {
                 result: "skipped",
                 view: Some(rest),

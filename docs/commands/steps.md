@@ -334,7 +334,7 @@ line per failed stage. The views run one after another, and the views after one 
 step (a FAIL check is a finding and does not count) are not run: a step that could not act fails
 the same way, after the same wait, in the next width or scheme. kit lists them after that view's
 lines as `390px light, 390px dark: not run after the failure at 1440px light (--keep-going runs
-every view)` (the schemes are named when the run has both; `--json`: one `skipped` line per view
+every view)` (each view's lines name its scheme, light too, when the run has both; `--json`: one `skipped` line per view
 with its own `view`), and the run exits with 1. `--keep-going` runs every view.
 
 `--jobs N` above 1 runs up to N views at once, each in a tab of its own under a browser slot

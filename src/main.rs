@@ -286,8 +286,9 @@ fn quiet_broken_pipe() {
 
 /// A call clap refused that is in a form agents type for another, parsed again in that form:
 /// `kit docs REF…` as `kit docs show REF…`, and `kit replace FILE OLD NEW` or `OLD NEW PATH…`
-/// with --old and --new (see `replace::positional`); or the usage error that gives the command
-/// to type. Clap's error stands when the call is in neither form, and the rewritten call's
+/// with --old and --new (see `replace::positional`), and `kit probe --scheme TARGET` or
+/// `--contrast TARGET` as `--scheme=dark TARGET` or `--contrast=body TARGET`; or the usage
+/// error that gives the command to type. Clap's error stands when the call is in neither form, and the rewritten call's
 /// error when clap refuses that too.
 fn reform(error: clap::Error) -> Result<Cli, Refused> {
     match rewrite(&error) {
@@ -318,6 +319,24 @@ fn rewrite(error: &clap::Error) -> Option<anyhow::Result<Vec<String>>> {
                 return None;
             }
             args.insert(at + 1, "show".to_owned());
+        }
+        // A bare --scheme or --contrast took the target for its value.
+        ("probe", ErrorKind::InvalidValue | ErrorKind::MissingRequiredArgument) => {
+            let (flag, explicit) = match error.kind() {
+                ErrorKind::InvalidValue => ("--scheme", "--scheme=dark"),
+                _ => ("--contrast", "--contrast=body"),
+            };
+            let tail = &mut args[at + 1..];
+            let end = tail.iter().position(|word| word == "--").unwrap_or(tail.len());
+            let bare = (0..end.saturating_sub(1))
+                .filter(|&i| tail[i] == flag && page::looks_like_target(&tail[i + 1]))
+                .collect::<Vec<_>>();
+            if bare.is_empty() {
+                return None;
+            }
+            for i in bare {
+                tail[i] = explicit.to_owned();
+            }
         }
         ("replace", ErrorKind::MissingRequiredArgument) => {
             let tail = match replace::positional(&subcommand(sheet)?, &args[at + 1..])? {

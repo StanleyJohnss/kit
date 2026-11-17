@@ -89,8 +89,34 @@ impl Compare {
         let worktree = task::temporary(root, dir, &self.commit, &self.reference, config)?;
         let at = Some(self.reference.as_str());
         // A sub-project serves from its own folder of the worktree.
-        let server = dev::serve_in(project, &folder(&worktree.path, &project.dir), name, "/", at)?;
+        let server = dev::serve_in(project, &folder(&worktree.path, &project.dir), name, "/", at);
+        let server = server.map_err(|error| self.not_served(error, config.bootstrap()))?;
         Ok(Other { url: server.url.clone(), _server: server, _worktree: worktree })
+    }
+
+    /// The error of a server in REF's worktree that exited or never answered, with the bootstrap
+    /// that prepared the worktree, or a hint when none did: such a worktree has no dependencies,
+    /// a likely reason. Any other error stays as it is.
+    fn not_served(&self, error: anyhow::Error, bootstrap: &[String]) -> anyhow::Error {
+        if error.downcast_ref::<dev::NotUp>().is_none() || process::interrupted() != 0 {
+            return error;
+        }
+        let reference = &self.reference;
+        let cause = match bootstrap {
+            [] => format!(
+                "if {reference} needs dependencies, set [task] bootstrap in kit.toml to the \
+                 commands that install them, such as [task] bootstrap = [\"pnpm install\"]"
+            ),
+            commands => {
+                let commands: Vec<_> =
+                    commands.iter().map(|command| format!("`{command}`")).collect();
+                format!(
+                    "kit ran [task] bootstrap {} in the worktree of {reference}",
+                    commands.join(", ")
+                )
+            }
+        };
+        error.context(format!("--compare {reference}: the dev server did not start ({cause})"))
     }
 
     /// Compares the two folders: a line per pair, the sheet of the pages that differ, exit 1
