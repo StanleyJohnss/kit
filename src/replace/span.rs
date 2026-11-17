@@ -47,6 +47,8 @@ pub struct Span {
     pub until_source: String,
     pub through: bool,
     pub new: Vec<u8>,
+    /// Any number of spans in a file (`--all`), in place of one.
+    pub all: bool,
 }
 
 impl Span {
