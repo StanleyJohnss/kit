@@ -661,9 +661,10 @@ fn interrupted(signal: Interrupt, line: &str, error: Option<&str>, log: &Path) -
 #[derive(Debug)]
 struct Head {
     /// The full SHA HEAD named before the lock. Without a `publish` directory the archive packs
-    /// this commit's `paths`, whatever HEAD names later; with one the release holds the
-    /// directory's files as they are at the upload, and the SHA only names it. A build that
-    /// moves HEAD stops the deploy before the upload.
+    /// this commit's `paths`, whatever HEAD names later, and a build that moves HEAD gets a
+    /// warning. With one the release holds the directory's files as they are on disk at the
+    /// upload, which a checkout or write in another shell changes, and the SHA only names it;
+    /// a build that moves HEAD stops the deploy before the upload.
     sha: String,
     /// Its short form, for the release's name.
     short: String,
@@ -801,15 +802,20 @@ fn check_head(root: &Path, target: &Target, say: &dyn Fn(String), limit: Duratio
     Ok(Head { sha, short, files, uncommitted, warning: None })
 }
 
-/// HEAD's commit, its full and short SHA, from one git call. A HEAD that names no commit yet
-/// is a bad setting that names the fix.
+/// HEAD's commit, its full and short SHA, from one git call. A HEAD that names no commit yet,
+/// an unborn branch, is a bad setting that names the fix; any other failure keeps git's message.
 fn head_commit(root: &Path) -> Result<(String, String)> {
     let named = match git(root, &["rev-parse", "HEAD^{commit}", "--short", "HEAD^{commit}"]) {
         Ok(named) => named,
-        Err(_) if git(root, &["rev-parse", "-q", "--verify", "HEAD"]).is_err() => {
-            return Err(usage("HEAD names no commit yet: commit first, then kit deploy"));
+        Err(error) => {
+            // Unborn: HEAD names a branch, and nothing resolves it.
+            let unborn = git(root, &["symbolic-ref", "-q", "HEAD"]).is_ok()
+                && git(root, &["rev-parse", "-q", "--verify", "HEAD"]).is_err();
+            if unborn {
+                return Err(usage("HEAD names no commit yet: commit first, then kit deploy"));
+            }
+            return Err(error);
         }
-        Err(error) => return Err(error),
     };
     match named.split_once('\n') {
         Some((sha, short)) => Ok((sha.to_owned(), short.to_owned())),
@@ -1035,11 +1041,12 @@ fn stopped_before(
 }
 
 /// Runs the build, packs the release, ships it and starts the transaction; the caller holds the
-/// host's lock. Without a `publish` directory the release holds the `paths` of `head`'s commit;
-/// with one, the directory's files as the build left them, or as `check_head` listed them
-/// without a build. Either way the release is named after `head`'s commit, and a build that
-/// moved HEAD off it stops the deploy before the upload. Returns whether the transaction
-/// started, which then lets the lock go.
+/// host's lock. Without a `publish` directory the release holds the `paths` of `head`'s commit,
+/// and a build that moved HEAD off it gets a warning. With one it holds the directory's files
+/// as they are on disk at the upload, after the build or as `check_head` listed them without
+/// one, and a build that moved HEAD stops the deploy before the upload. Either way the release
+/// is named after `head`'s commit. Returns whether the transaction started, which then lets the
+/// lock go.
 fn build_and_ship(
     remote: &Remote,
     root: &Path,
@@ -1078,15 +1085,39 @@ fn build_and_ship(
             bail!("build exited with {code}{}", remote.last_line());
         }
         say(format!("built in {:.1}s", start.elapsed().as_secs_f64()));
-        // The release is named after the checked commit, so a build that commits, or a commit
-        // in another shell, would put a release live whose name and content disagree.
-        let (now, moved) = head_commit(root)?;
+        // A signal while the build ended.
+        if let Some(signal) = remote.interrupt() {
+            stopped(remote, None, signal, outcome);
+            return Ok(false);
+        }
+        // Under the lock any failure here fails the deploy with its log and outcome, an unborn
+        // HEAD included.
+        let read = head_commit(root);
+        let (now, moved) =
+            read.map_err(|error| anyhow!("reading HEAD after the build: {error:#}"))?;
         if now != head.sha {
-            bail!(
-                "HEAD moved during the build ({} -> {moved}): kit ships only the commit it \
-                 checked; commit before kit deploy, not in [deploy] build",
-                head.short
+            // The release is named after the checked commit, so a build that commits, or a
+            // commit in another shell, would put a `publish` directory made of another commit
+            // live under its name. The archive of `paths` holds the checked commit anyway.
+            if target.publish.is_some() {
+                bail!(
+                    "HEAD moved during the build ({} -> {moved}): kit ships only the commit it \
+                     checked; commit before kit deploy, not in [deploy] build",
+                    head.short
+                );
+            }
+            let line = format!(
+                "HEAD moved during the build ({} -> {moved}); the release holds {}, the checked \
+                 commit",
+                head.short, head.short
             );
+            // After SIGHUP the terminal may be gone, and eprintln! would panic.
+            let _ = writeln!(io::stderr(), "kit: warning: {line}");
+            if let Some(log) = remote.log {
+                note(log, "warning", &line);
+            }
+            // Without `publish` check_head gives no warning, so this one takes the field.
+            outcome.warning = Some(line);
         }
     }
     let mut archive = Process::new("git");
@@ -1143,9 +1174,9 @@ enum Published {
 }
 
 /// What the `publish` directory gives the release. It gives none when it is not a directory,
-/// when it holds a link to a directory or one kit cannot follow, which git archive refuses, and
-/// when it holds no file: git archive would pack the empty tree alone, and the switch would put
-/// an empty release live.
+/// when it holds anything but regular files, directories and links to regular files, which git
+/// archive refuses, and when it holds no file: git archive would pack the empty tree alone, and
+/// the switch would put an empty release live.
 fn published(root: &Path, target: &Target, publish: &str) -> Result<Published> {
     let dir = root.join(publish);
     let built = if target.build.is_empty() { "" } else { " after the build" };
@@ -1165,10 +1196,12 @@ fn published(root: &Path, target: &Target, publish: &str) -> Result<Published> {
     Ok(Published::Files(files))
 }
 
-/// Lists the files below `dir` with their parents relative to it. A link is a file to it: git
-/// archive copies the file it points to. It refuses a directory, so a link to one, or one kit
-/// cannot follow, stops the walk, which returns what that link is.
+/// Lists the files below `dir` with their parents relative to it. git archive --add-file takes
+/// a regular file alone and follows a link to one, so anything else, a link to a directory, a
+/// FIFO, a socket, a device or a link to one, and a link kit cannot follow, stops the walk,
+/// which returns what that entry is.
 fn walk(dir: &Path, parent: &Path, files: &mut Vec<(PathBuf, PathBuf)>) -> Result<Option<String>> {
+    use std::os::unix::fs::FileTypeExt;
     let here = dir.join(parent);
     let entries = std::fs::read_dir(&here).with_context(|| format!("reading {}", here.display()));
     let mut entries = entries?.collect::<io::Result<Vec<_>>>()?;
@@ -1176,23 +1209,35 @@ fn walk(dir: &Path, parent: &Path, files: &mut Vec<(PathBuf, PathBuf)>) -> Resul
     for entry in entries {
         let kind = entry.file_type()?;
         if kind.is_dir() {
-            if let Some(link) = walk(dir, &parent.join(entry.file_name()), files)? {
-                return Ok(Some(link));
+            if let Some(refused) = walk(dir, &parent.join(entry.file_name()), files)? {
+                return Ok(Some(refused));
             }
             continue;
         }
         let path = entry.path();
-        if kind.is_symlink() {
-            let shown = path.display();
-            match std::fs::metadata(&path) {
-                Ok(meta) if meta.is_dir() => {
-                    return Ok(Some(format!("{shown} is a link to a directory")));
-                }
-                Err(error) => {
-                    return Ok(Some(format!("{shown} is a link kit cannot follow ({error})")));
-                }
-                Ok(_) => {}
+        let shown = path.display();
+        let link = if kind.is_symlink() { "a link to " } else { "" };
+        let meta = match std::fs::metadata(&path) {
+            Ok(meta) => meta,
+            Err(error) if kind.is_symlink() => {
+                return Ok(Some(format!("{shown} is a link kit cannot follow ({error})")));
             }
+            Err(error) => return Ok(Some(format!("{shown} cannot be read ({error})"))),
+        };
+        if !meta.is_file() {
+            let what = meta.file_type();
+            let what = if what.is_dir() {
+                "a directory"
+            } else if what.is_fifo() {
+                "a FIFO"
+            } else if what.is_socket() {
+                "a socket"
+            } else if what.is_block_device() || what.is_char_device() {
+                "a device"
+            } else {
+                "no regular file"
+            };
+            return Ok(Some(format!("{shown} is {link}{what}, which git archive cannot add")));
         }
         files.push((parent.to_path_buf(), path));
     }
@@ -3353,11 +3398,13 @@ exit "$code"
         let error = check_head(&bench.dir.join("repo"), &unbuilt, &|_| {}, LIMIT).unwrap_err();
         assert!(crate::output::is_usage(&error), "{error:#}");
         assert_eq!(error.to_string(), "the release would be empty: dist/ holds no file");
-        // So is a link git archive would refuse under the lock, named.
-        std::os::unix::fs::symlink("nowhere", bench.dir.join("repo/dist/sub/gone")).unwrap();
+        // So is an entry git archive --add-file would refuse under the lock, named.
+        let pipe = bench.dir.join("repo/dist/sub/pipe");
+        assert!(Process::new("mkfifo").arg(&pipe).status().unwrap().success());
         let error = check_head(&bench.dir.join("repo"), &unbuilt, &|_| {}, LIMIT).unwrap_err();
         assert!(crate::output::is_usage(&error), "{error:#}");
-        assert!(error.to_string().contains("dist/sub/gone is a link kit cannot follow"), "{error}");
+        let refused = "dist/sub/pipe is a FIFO, which git archive cannot add";
+        assert!(error.to_string().ends_with(refused), "{error}");
         // A build that removes the folder fails the deploy under the lock the same way, with
         // the outcome and the log.
         let gone = Target { build: "rm -rf dist".into(), ..unbuilt };
@@ -3504,6 +3551,28 @@ exit "$code"
         assert_eq!(outcome.live.as_deref(), Some(first.name().as_str()));
         assert_eq!(bench.releases(), vec![first.name()]);
         assert!(!bench.locked());
+        fs::remove_dir_all(&bench.dir).unwrap();
+    }
+
+    #[test]
+    fn commit_during_the_build_ships_the_checked_one() {
+        let bench = Bench::new("committed");
+        let commit = "git -c user.name=kit -c user.email=kit@example.com commit -qam moved";
+        let build = format!("echo moved > version && {commit}");
+        let target = Target { build, ..bench.target(None) };
+        let outcome = bench.deploy(&target, "checked");
+        assert!(outcome.switched, "{:?}", outcome.failure);
+        // HEAD moved under the lock; the release is the commit kit checked, by content and name.
+        let repo = bench.dir.join("repo");
+        let checked = git(&repo, &["rev-parse", "--short", "HEAD~1"]).unwrap();
+        let moved = git(&repo, &["rev-parse", "--short", "HEAD"]).unwrap();
+        assert!(outcome.name().ends_with(&format!("-{checked}")), "{}", outcome.name());
+        assert_eq!(bench.live().1, "checked");
+        let warning = format!(
+            "HEAD moved during the build ({checked} -> {moved}); the release holds {checked}, \
+             the checked commit"
+        );
+        assert_eq!(outcome.warning.as_deref(), Some(warning.as_str()));
         fs::remove_dir_all(&bench.dir).unwrap();
     }
 
