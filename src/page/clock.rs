@@ -64,7 +64,7 @@ pub fn parse(text: &str) -> Result<Clock, String> {
     let wrong = || {
         format!(
             "{text}: expected a date such as 2026-09-14, or a time such as 2026-09-14T12:00, \
-             2026-09-14T12:00:30.5+03:00 or 2026-09-14T09:00Z"
+             2026-09-14T12:00:30.5+01:00 or 2026-09-14T11:00Z"
         )
     };
     let pair = |part: Option<&str>, most: u32| {
@@ -122,7 +122,7 @@ pub fn zone(name: &str) -> Result<String, String> {
     if plain && (present.is_empty() || present.iter().any(|dir| dir.join(name).is_file())) {
         return Ok(name.to_owned());
     }
-    Err(format!("{name}: not a time zone of the tz database, such as Europe/Moscow or UTC"))
+    Err(format!("{name}: not a time zone of the tz database, such as Europe/Berlin or UTC"))
 }
 
 /// `[page] clock`, checked as `--clock` is. `[page] timezone` is checked by the commands that

@@ -10,13 +10,6 @@ macro_rules! eprintln {
     };
 }
 
-/// kit's own repository in Gitea, as a literal for `concat!`.
-macro_rules! kit_repo {
-    () => {
-        "owner/toolkit"
-    };
-}
-
 mod body;
 mod browser;
 mod capture;
@@ -39,6 +32,7 @@ mod issue;
 mod journal;
 mod json;
 mod listen;
+mod machine;
 mod markdown;
 mod merge;
 mod origin;
@@ -150,7 +144,7 @@ enum Command {
     #[command(subcommand)]
     Task(task::Command),
     /// Start a project: a folder in ~/dev, a Gitea repository as its origin, a first commit and
-    /// its line in the launchers' list.
+    /// its push, plus the machine settings' [init] steps.
     Init(init::Args),
     /// Run a script on a host over ssh, read a journal, container log, file, directory or the
     /// disks there, or copy files to it.

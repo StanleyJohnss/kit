@@ -177,9 +177,9 @@ transcripts, as the Mac reads box's (box never needs the Mac):
 in a debug build on 16 cores; `cmds --since 7d` takes 2 s and 105 MB of memory.
 
 The sources are every `*.jsonl` under `projects/` of each Claude Code folder (`~/.claude`,
-`~/.claude-2`, `CLAUDE_CONFIG_DIR`), session subfolders (`subagents/`) included and a file or
-folder reached through symlinks read once (box's `~/.claude-2/projects` is a symlink to
-`~/.claude/projects`), and `~/.codex/sessions/**/*.jsonl` and `.jsonl.zst`, decoded in Rust
+every `~/.claude-*` beside it, one per extra account, and `CLAUDE_CONFIG_DIR`), session
+subfolders (`subagents/`) included and a file or folder reached through symlinks read once (an
+extra account's `projects` may be a symlink to `~/.claude/projects`), and `~/.codex/sessions/**/*.jsonl` and `.jsonl.zst`, decoded in Rust
 (box has no `.zst` files, the Mac has), and OpenCode's database,
 `$XDG_DATA_HOME/opencode/opencode.db`, else `~/.local/share/opencode/opencode.db`. kit opens
 the database read-only with the SQLite built into it, while OpenCode's service keeps writing to

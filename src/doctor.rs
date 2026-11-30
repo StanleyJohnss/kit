@@ -28,6 +28,7 @@ struct Report {
     kit: Build,
     tools: Vec<Tool>,
     project: Option<ProjectInfo>,
+    machine: MachineInfo,
     out: PathBuf,
     out_reason: &'static str,
     state: Option<PathBuf>,
@@ -63,6 +64,16 @@ struct ProjectInfo {
     config_error: Option<String>,
 }
 
+/// The machine settings' file: where kit looks for it, whether it is there, and why it could not
+/// be read.
+#[derive(Serialize)]
+struct MachineInfo {
+    path: Option<PathBuf>,
+    found: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<String>,
+}
+
 pub fn run(ctx: &Ctx) -> Result<()> {
     let chromium = tools::chromium().map(|found| (found.path, Some(found.source)));
     let webkit = tools::webkit().map(|found| (found.path, Some(found.source)));
@@ -88,6 +99,7 @@ pub fn run(ctx: &Ctx) -> Result<()> {
     let out_reason = out_kind.reason();
     let state = state_dir().map_err(|error| error.to_string());
     let proxy = tools::proxy();
+    let machine = crate::machine::machine();
     let report = Report {
         kit: Build {
             version: env!("CARGO_PKG_VERSION"),
@@ -106,6 +118,11 @@ pub fn run(ctx: &Ctx) -> Result<()> {
             config: project.config_path.clone(),
             config_error: project.config_error.clone(),
         }),
+        machine: MachineInfo {
+            path: machine.path.clone(),
+            found: machine.found,
+            error: machine.error.clone(),
+        },
         out,
         out_reason,
         state_error: state.as_ref().err().cloned(),
@@ -122,6 +139,9 @@ pub fn run(ctx: &Ctx) -> Result<()> {
     }
     if let Some(error) = report.project.as_ref().and_then(|project| project.config_error.as_ref()) {
         return Err(usage_project(format!("kit.toml: {error}")));
+    }
+    if let Some(error) = &machine.error {
+        return Err(usage_project(format!("{}: {error}", machine.shown())));
     }
     let absent: Vec<_> = report
         .tools
@@ -150,12 +170,11 @@ fn program(name: &'static str) -> Result<(PathBuf, Option<String>), String> {
 pub fn install_hint(name: &str) -> String {
     match name {
         "ffmpeg" | "ffprobe" if tools::MAC => "brew install ffmpeg".into(),
-        "ffmpeg" | "ffprobe" => "sudo box-admin apt-install ffmpeg".into(),
-        "tea" if tools::MAC => {
-            "brew install tea, then set up the selfhost login (~/.codex/docs/gitea.md)".into()
-        }
+        "ffmpeg" | "ffprobe" => "sudo apt install ffmpeg".into(),
+        "tea" if tools::MAC => "brew install tea, then add a Gitea login (tea login add)".into(),
+        "tea" => "install tea, then add a Gitea login (tea login add)".into(),
         "psql" if tools::MAC => "brew install libpq && brew link --force libpq".into(),
-        "psql" => "sudo box-admin apt-install postgresql-client".into(),
+        "psql" => "sudo apt install postgresql-client".into(),
         _ => format!("install {name}"),
     }
 }
@@ -234,6 +253,13 @@ fn print_text(report: &Report) {
             );
         }
         None => println!("{:<9} none: not in a git repository or under a kit.toml", "project"),
+    }
+    let machine = &report.machine;
+    let shown = crate::machine::machine().shown();
+    match (&machine.error, machine.found) {
+        (Some(error), _) => println!("{:<9} {shown} is broken: {error}", "machine"),
+        (None, true) => println!("{:<9} {shown}", "machine"),
+        (None, false) => println!("{:<9} no {shown}: defaults", "machine"),
     }
     println!("{:<9} {} ({})", "out", report.out.display(), report.out_reason);
     match (&report.state, &report.state_error) {

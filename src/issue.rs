@@ -588,13 +588,10 @@ fn report(done: Done, appended: Appended, json: bool) -> Result<()> {
     Ok(())
 }
 
-/// kit's own repository in Gitea.
-const KIT_REPO: &str = kit_repo!();
-
-/// Whether `slug` is kit's own repository: another owner's `toolkit` gets no host name or
-/// project root.
+/// Whether `slug` is the repository the machine settings' `[reports] repo` names for kit's own
+/// bugs: any other gets no host name or project root, and none does while the key is unset.
 fn is_toolkit(slug: &str) -> bool {
-    slug.eq_ignore_ascii_case(KIT_REPO)
+    crate::machine::reports_repo().is_some_and(|repo| slug.eq_ignore_ascii_case(repo))
 }
 
 /// The kit that files, the system and host it runs on, and the project it ran in.

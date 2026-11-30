@@ -84,8 +84,8 @@ transcript study AGENTS.md describes.
   `--project` or a `kit.toml` that cannot be read or does not parse, has no pointer; an error
   about a setting or about stages keeps it. An unknown subcommand or argument clap suggests no
   similar name for, a panic and an error that can only be kit's own end with one more line, the
-  command that files the call with `kit issue file --repo toolkit --last ID`
-  ([issue.md](commands/issue.md)).
+  command that files the call with `kit issue file --repo REPO --last ID`, when the machine
+  settings name the repository of kit's bugs, `[reports] repo` ([issue.md](commands/issue.md)).
   When the reader of stdout goes away (`kit … | head`), kit ends quietly by SIGPIPE, as `grep`
   does: status 141 in the shell.
 - `kit.toml` is TOML. A file that does not parse or has an unknown key stops every command with
@@ -224,6 +224,28 @@ transcript study AGENTS.md describes.
   - `[slots]`: `locks`, the lock files of the project's own scripts that `kit slots` lists,
     relative to the project root; a glob such as `runtime/locks/*.lock` matches files, and
     skips `.git`, `node_modules` and `target` directories its wildcards would enter.
+- Machine settings, what differs per machine rather than per project, live in
+  `$XDG_CONFIG_HOME/kit/config.toml`, else `~/.config/kit/config.toml` (a relative
+  `XDG_CONFIG_HOME` is ignored). The file is optional, TOML and as strict as `kit.toml`: an
+  unknown key is an error. kit reads it when a command first needs it, so a broken file stops
+  with exit 2 only the commands that need it, those that call tea; the others warn where they
+  would read it and go on with the defaults. `kit doctor` prints its path and whether it was
+  found, or why it could not be read, and exits 2 on a broken file. Keys, all unset by default:
+  - `[gitea] login`: the tea login every `tea` call of kit names with `--login`; unset, kit
+    passes no `--login` and tea uses its default login;
+  - `[reports] repo`: `OWNER/REPO`, the Gitea repository where kit's own bugs are filed.
+    Unset, kit names no tracker for them: a failed call prints no `kit issue file` line,
+    `kit issue file` appends kit's build and host to no issue ([issue.md](commands/issue.md)),
+    and `kit skill` leaves out where to file what a hatch covered;
+  - `[init] launchers`: a file of project names, one per line, that `kit init` appends NAME to,
+    absolute or `~/PATH` and not a folder, such as `~/.local/share/launcher/projects`;
+  - `[init] remote`: the ssh alias of a dev server, such as `box`, where `kit init` clones the
+    project into `~/dev/NAME`;
+  - `[init] trust`: a shell command that makes Claude Code trust the new folder, run by `sh -c`
+    on `remote` after the clone, or on this machine without `remote`, with `KIT_INIT_NAME` set
+    to the project's name and `KIT_INIT_DIR` to its folder on the machine it runs on; it prints
+    a line for each change and exits non-zero on a problem
+    ([init.md](commands/init.md)).
 - `--auth FILE` (also `--cookies` and `--storage-state`) on `kit shot`, `kit probe` and
   `kit site check` opens the pages signed in, in every mode (`--steps`, `--serve`, `--pages`,
   both sides of `--compare`), in both engines and in every browser tab of a call. kit tells

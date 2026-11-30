@@ -23,8 +23,8 @@ errors with `2>/dev/null`.
 
 When a command falls a little short, use its hatch instead of a scratch script (a `js` step or
 `on-open`, `[page] init` and `setup`, `--wait-js`, `[site] script`, a `route` step's
-`body-file`, a `kit test` stage, `kit run`, `kit wait --until`) and file what it covered with
-`kit issue file --repo toolkit --title TEXT --body TEXT`.
+`body-file`, a `kit test` stage, `kit run`, `kit wait --until`).
+File what it covered with `kit issue file --repo REPORTS --title TEXT --body TEXT`.
 
 ## Pages and images
 
