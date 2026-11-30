@@ -8,7 +8,7 @@
 //!
 //! Sanitization is structural rather than pattern-based:
 //! - kit's own argv is kept in full, with values of kit's own secret-bearing flags (`--header`)
-//!   and owner/guessed flags redacted, and URL userinfo and query/assignment-fragment values
+//!   and unknown or guessed flags redacted, and URL userinfo and query/assignment-fragment values
 //!   redacted.
 //! - kit's own error messages stay verbatim (with URL userinfo and query/assignment-fragment
 //!   values redacted), so errors such as `--auth FILE: cause` keep their cause.
