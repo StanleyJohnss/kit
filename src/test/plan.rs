@@ -64,6 +64,8 @@ pub struct Plan<'a, 'c> {
     pub code: Option<&'a checks::Code<'c>>,
     pub machine: &'a str,
     pub folder: &'a str,
+    /// The worktree's hash for local runs, None for `--on`.
+    pub worktree: Option<&'a str>,
     /// The base's name, the merge base and the files changed since, relative to the project.
     pub changes: Option<&'a (String, String, Vec<String>)>,
     pub vars: &'a [(&'a str, Option<OsString>)],
@@ -111,6 +113,9 @@ struct Line {
     /// The targets of that result when it was a pass on targets; empty for a full run.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     passed_targets: Vec<String>,
+    /// The `--enough` reason of a targeted pass, when set.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reason: Option<String>,
     /// What a run says of that pass when it stands on it.
     #[serde(skip)]
     note: Option<String>,
@@ -283,21 +288,23 @@ impl Plan<'_, '_> {
             head: None,
             log: None,
             passed_targets: Vec::new(),
+            reason: None,
             note: None,
             targets: stage.targets.clone(),
             plan: Vec::new(),
         };
         if let Some(code) = self.code {
             line.state = "never";
-            // The newest result, which a run stands on when it passed. Whether it is on this
-            // code comes from the record: a pass this code stood on keeps the kind of the pass
-            // it came from, so a `carried` one may be on this code. A pass on targets is one on
-            // the same targets.
+            // The newest result, which a run stands on when it passed, or a newer targeted pass
+            // with `--enough` that supersedes an earlier failure from another code. Whether it is
+            // on this code comes from the record: a pass this code stood on keeps the kind of the
+            // pass it came from, so a `carried` one may be on this code.
             let paths = stage.paths.0.as_ref().map(|(patterns, _)| &patterns[..]);
             let name = (self.folder, stage.name.as_str());
             let def = (&*stage.def(), paths);
+            let scope = stage.scope(self.worktree);
             if let Some(last) =
-                checks::last(self.runs, code, self.machine, name, def, &stage.picked)
+                checks::plan_last(self.runs, code, self.machine, name, def, &stage.picked, scope)
             {
                 line.on_this_code = last.same;
                 match last.stage.status.as_str() {
@@ -308,6 +315,7 @@ impl Plan<'_, '_> {
                         (line.time, line.head) = (Some(via.time), Some(via.head));
                         line.log = via.log;
                         line.passed_targets = via.targets;
+                        line.reason = last.stage.reason.clone();
                     }
                     _ => {
                         line.state = "failed";
@@ -318,8 +326,9 @@ impl Plan<'_, '_> {
                 }
             }
         }
-        // A pass stands for it, but the run runs it anyway.
-        if action == "runs" && matches!(line.state, "passed" | "carried") {
+        // A pass stands for this run, but the run runs it anyway.
+        let stands_for_run = line.passed_targets.is_empty() || line.passed_targets == stage.picked;
+        if action == "runs" && matches!(line.state, "passed" | "carried") && stands_for_run {
             let why = match self.args.force {
                 true => "--force",
                 false => "tied by needs to a stage that runs",
@@ -550,7 +559,14 @@ fn text(line: &Line) -> String {
     let head = line.head.as_deref().map(|head| head.get(..7).unwrap_or(head)).unwrap_or_default();
     let log = line.log.as_ref().map_or(String::new(), |log| format!(" (log {})", log.display()));
     parts.push(match line.state {
-        "passed" | "carried" => format!("{}{log}", line.note.as_deref().unwrap_or_default()),
+        "passed" | "carried" => {
+            let note = line.note.as_deref().unwrap_or_default();
+            let reason = line
+                .reason
+                .as_deref()
+                .map_or(String::new(), |reason| format!("; enough: {reason}"));
+            format!("{note}{reason}{log}")
+        }
         "failed" if line.on_this_code => format!("failed at {at} on this code{log}"),
         "failed" => format!("failed on {head} at {at}{log}"),
         "never" => "never ran on this code".to_owned(),
@@ -671,4 +687,157 @@ pub fn ran_fully(
     Some(format!(
         "{name} ran fully {times}; to check a fix, pass its targets: kit test --stage {name} --target T"
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use super::*;
+    use crate::test::{TestConfig, stood_on};
+
+    #[test]
+    fn plan_shows_targeted_enough_pass_after_earlier_failure_and_respects_worktree_scope() {
+        let config: TestConfig = toml::from_str(
+            r#"
+[install]
+command = "true"
+paths = ["package.json"]
+reuse = "worktree"
+
+[db]
+command = "true"
+paths = ["src/**"]
+targets = "pytest {targets}"
+"#,
+        )
+        .unwrap();
+        let all = &config.stages;
+        let install = &all[0];
+        let db = &all[1];
+        let make_run = |head: &str,
+                        code: &str,
+                        worktree: Option<&str>,
+                        stage: &Stage,
+                        status: &str,
+                        targets: &[&str],
+                        reason: Option<&str>| {
+            checks::Run {
+                time: "20261122T043900Z".into(),
+                machine: "box".into(),
+                project: String::new(),
+                worktree: worktree.map(str::to_owned),
+                head: head.into(),
+                tree: checks::CLEAN.into(),
+                code: Some(code.into()),
+                selection: checks::Selection { pick: "stage".into(), profile: None, base: None },
+                required: vec!["install".into(), "db".into()],
+                rules: BTreeMap::new(),
+                stages: vec![checks::StageRun {
+                    name: stage.name.clone(),
+                    status: status.into(),
+                    seconds: 1.0,
+                    def: Some(stage.def()),
+                    log: Some(format!("/logs/{}-{status}.log", stage.name).into()),
+                    via: None,
+                    targets: targets.iter().map(|t| (*t).into()).collect(),
+                    reason: reason.map(str::to_owned),
+                }],
+            }
+        };
+        let runs = vec![
+            make_run(
+                "1111111111111111111111111111111111111111",
+                "tree-a",
+                Some("wt1"),
+                install,
+                "ok",
+                &[],
+                None,
+            ),
+            make_run(
+                "1111111111111111111111111111111111111111",
+                "tree-a",
+                Some("wt1"),
+                db,
+                "failed",
+                &["tests/test_x.py"],
+                None,
+            ),
+            make_run(
+                "2222222222222222222222222222222222222222",
+                "tree-b",
+                Some("wt1"),
+                db,
+                "targeted",
+                &["tests/test_x.py"],
+                Some("regression fixed"),
+            ),
+        ];
+        let code_b = checks::Code::new(Some("tree-b".into()), |from| {
+            (from == "tree-a").then(|| vec!["README.md".to_owned()])
+        });
+        let args = Args { plan: true, changed: true, ..Args::default() };
+        let stages_ref: Vec<&Stage> = vec![install, db];
+        let files = vec![String::from("src/app.py")];
+
+        // In wt1: install carries its pass; db shows commit B's targeted pass with --enough, not A's failure.
+        let install_via = checks::earlier(
+            &runs,
+            &code_b,
+            "box",
+            ("", "install"),
+            (&install.def(), Some(&[String::from("package.json")])),
+            &[],
+            install.scope(Some("wt1")),
+        )
+        .map(|via| stood_on(install, via));
+        let earlier_wt1 = vec![install_via, None];
+        let plan_wt1 = Plan {
+            json: false,
+            root: Path::new("/tmp"),
+            all,
+            chosen: &stages_ref,
+            stages: &stages_ref,
+            earlier: &earlier_wt1,
+            runs: &runs,
+            code: Some(&code_b),
+            machine: "box",
+            folder: "",
+            worktree: Some("wt1"),
+            changes: None,
+            vars: &[],
+            host: None,
+            args: &args,
+        };
+        let install_line = plan_wt1.line(install, Some(&files));
+        assert_eq!(install_line.action, "carried");
+        assert_eq!(install_line.state, "carried");
+
+        let db_line = plan_wt1.line(db, Some(&files));
+        assert_eq!(db_line.action, "runs");
+        assert_eq!(db_line.state, "passed");
+        assert!(db_line.on_this_code);
+        assert_eq!(db_line.passed_targets, ["tests/test_x.py"]);
+        assert_eq!(db_line.reason.as_deref(), Some("regression fixed"));
+        assert!(
+            db_line.why.as_deref().is_none_or(|why| !why.contains("tied by needs")),
+            "unexpected why: {:?}",
+            db_line.why
+        );
+        let rendered = text(&db_line);
+        assert!(
+            rendered.contains("tests/test_x.py passed")
+                && rendered.contains("; enough: regression fixed")
+                && !rendered.contains("failed"),
+            "unexpected plan line: {rendered}"
+        );
+
+        // In wt2: install has reuse = "worktree", so wt1's pass does not show or reuse.
+        let earlier_wt2 = vec![None, None];
+        let plan_wt2 = Plan { worktree: Some("wt2"), earlier: &earlier_wt2, ..plan_wt1 };
+        let install_wt2 = plan_wt2.line(install, Some(&files));
+        assert_eq!(install_wt2.action, "runs");
+        assert_eq!(install_wt2.state, "never");
+    }
 }
