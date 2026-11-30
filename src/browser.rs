@@ -294,13 +294,38 @@ impl Browser {
 /// the proxy from the environment, and the switches chromiumoxide adds when it launches
 /// Chromium itself.
 fn command(executable: &Path, switches: &[&str]) -> Result<Vec<String>> {
+    let proxy = tools::proxy();
+    let no_proxy = tools::no_proxy();
+    command_for(
+        executable,
+        switches,
+        cfg!(target_os = "linux"),
+        proxy.as_ref().map(|(url, variable)| (url.as_str(), *variable)),
+        no_proxy.as_deref(),
+    )
+}
+
+/// Chromium's command line for `linux` with the given proxy settings, factored out so tests can
+/// check Linux-only switches on any host.
+fn command_for(
+    executable: &Path,
+    switches: &[&str],
+    linux: bool,
+    proxy: Option<(&str, &str)>,
+    no_proxy: Option<&str>,
+) -> Result<Vec<String>> {
     let mut values: Vec<(&str, String)> =
         VALUES.iter().map(|(key, value)| (*key, value.to_string())).collect();
+    // On Linux headless Chromium otherwise rounds glyph advances to whole pixels, so text
+    // measures narrower than on macOS/iOS and WebKit.
+    if linux {
+        values.push(("font-render-hinting", "none".to_owned()));
+    }
     // Chromium ignores the proxy variables; it bypasses loopback by itself.
-    if let Some((proxy, variable)) = tools::proxy() {
-        values.push(("proxy-server", proxy_server(&proxy, variable, Engine::Chromium)?));
-        if let Some(bypass) = tools::no_proxy() {
-            values.push(("proxy-bypass-list", bypass_list(&bypass)));
+    if let Some((proxy, variable)) = proxy {
+        values.push(("proxy-server", proxy_server(proxy, variable, Engine::Chromium)?));
+        if let Some(bypass) = no_proxy {
+            values.push(("proxy-bypass-list", bypass_list(bypass)));
         }
     }
     let launch = [
@@ -894,5 +919,14 @@ mod tests {
         let fresh = browser_dir(&base, "fresh", Duration::from_secs(3600));
         assert!(remove_stale(&fresh, none).is_none());
         assert!(fresh.exists());
+    }
+
+    #[test]
+    fn linux_disables_font_render_hinting_and_macos_keeps_default() {
+        let linux = command_for(Path::new("chromium"), &[], true, None, None).unwrap();
+        assert!(linux.iter().any(|arg| arg == "--font-render-hinting=none"), "{linux:?}");
+
+        let macos = command_for(Path::new("chromium"), &[], false, None, None).unwrap();
+        assert!(!macos.iter().any(|arg| arg.starts_with("--font-render-hinting")), "{macos:?}");
     }
 }

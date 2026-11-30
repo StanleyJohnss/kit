@@ -393,11 +393,13 @@ impl Tab {
         // refusal may quote them; a timeout or a lost connection does not.
         if let Some(auth) = &setup.auth {
             let cookies = auth.cookies(Engine::Chromium)?;
-            let cookies = cookie_params(&cookies).map_err(|error| auth.context(error))?;
-            match self.execute(SetCookiesParams::new(cookies)).await {
-                Ok(_) => {}
-                Err(CdpError::Chrome(_)) => return Err(auth.refused(Engine::Chromium)),
-                Err(error) => return Err(error.into()),
+            if !cookies.is_empty() {
+                let cookies = cookie_params(&cookies).map_err(|error| auth.context(error))?;
+                match self.execute(SetCookiesParams::new(cookies)).await {
+                    Ok(_) => {}
+                    Err(CdpError::Chrome(_)) => return Err(auth.refused(Engine::Chromium)),
+                    Err(error) => return Err(error.into()),
+                }
             }
         }
         Ok(())
@@ -741,9 +743,10 @@ impl Tab {
         Ok(())
     }
 
-    /// The cookies of the tab's browser context, HttpOnly ones included, of the session `hosts` and
-    /// their site family (`auth::listed`), and how many others it holds. The answer is read as
-    /// plain JSON, so a field a later Chromium adds fails nothing.
+    /// The cookies of the tab's browser context, HttpOnly ones included, that `--auth` would send
+    /// the session `hosts` (`auth::listed`: their site family and Domain cookies of their parent
+    /// domains), and how many others it holds. The answer is read as plain JSON, so a field a
+    /// later Chromium adds fails nothing.
     pub async fn context_cookies(&self, hosts: &[String]) -> Result<(Vec<Cookie>, usize)> {
         let params = ContextCookies {};
         let answer = self.execute(params).await;

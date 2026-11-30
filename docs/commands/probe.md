@@ -41,8 +41,8 @@ Flags:
   pixels, and with `--style font-size,padding` its computed styles.
 - `--contrast CSS`, repeated for more selectors, or `--contrast` alone for `body`, all the
   page's text: alone before a flag, or before the target (a URL, `/path`, `./`, `../` or an
-  existing file) when the call has no other target, as `--contrast https://…`; with `--serve`,
-  which needs no target, `--contrast /pricing` checks the selector `/pricing`. It measures the contrast of the shown text inside the elements that match, in open shadow roots too, text inside `[role=img]` included, which axe
+  existing file) when the call has no other target, as `--contrast https://…` or
+  `--serve --contrast /pricing`. It measures the contrast of the shown text inside the elements that match, in open shadow roots too, text inside `[role=img]` included, which axe
   skips: mockups drawn in HTML. Each box's text colour (an SVG text's `fill` and
   `fill-opacity`) is measured against its background: the background colours of the box and
   the boxes around it painted over the canvas colour, which is white, or dark under

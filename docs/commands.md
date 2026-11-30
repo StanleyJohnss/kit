@@ -316,7 +316,9 @@ transcript study AGENTS.md describes.
 - The browser commands share one Chromium per machine, one per executable, switches (the proxy
   among them) and rendering environment: `TZ`, `LANG`, `LANGUAGE`, `LC_*` and `FONTCONFIG_*`,
   which Chromium takes from the command that starts it, so a command with other values gets a
-  Chromium of its own. Chromium gets no `TMPDIR`, which may lie in a job's directory that goes
+  Chromium of its own. On Linux Chromium also starts with `--font-render-hinting=none` so glyph
+  advances keep subpixel precision matching macOS/iOS and WebKit instead of rounding to whole
+  pixels; macOS keeps its default. Chromium gets no `TMPDIR`, which may lie in a job's directory that goes
   away while Chromium runs on. The hash is FNV-1a, so kit builds from any Rust release name the
   same browser. The first command starts it through the hidden `kit browser-keeper`, which
   skips the project lookup, leads a process group of its own with Chromium in it and has the

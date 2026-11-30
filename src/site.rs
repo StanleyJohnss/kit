@@ -1209,7 +1209,7 @@ fn fetched(
     // that is gone or failing counts.
     let session = |url: &Url| {
         let auth = setup.auth.as_ref();
-        auth.is_some_and(|auth| url.host_str().is_some_and(|host| auth.bound(host)))
+        auth.is_some_and(|auth| url.host_str().is_some_and(|host| auth.session_host(host)))
     };
     let counted = |status: Option<u16>| {
         status.is_none_or(|status| matches!(status, 404 | 410) || status >= 500)
