@@ -14,6 +14,7 @@ use tokio::sync::mpsc::UnboundedSender;
 use super::pipe::Pipe;
 use super::target::{MISSING, Tab};
 use crate::page::Stop;
+use crate::page::auth::HttpAuth;
 use crate::page::net::Listening;
 use crate::page::route::{Paused, Preflight, Reply};
 
@@ -34,6 +35,77 @@ pub(super) fn interception(on: bool) -> [(&'static str, Value); 3] {
 }
 
 impl Tab {
+    /// Starts the tab-level `Network.requestIntercepted` task for `--http-auth`.
+    ///
+    /// We inject origin-scoped `Authorization: Basic ...` via `Network.interceptWithRequest`
+    /// rather than `Emulation.setAuthCredentials`: in Playwright's WebKit build,
+    /// `shouldSendAutomationCredentialsForProtectionSpace` compares `WebProtectionSpace::port()`
+    /// (80/443) against `WTF::URL(origin).port().value_or(0)` (0 for default ports), rejecting
+    /// default-port `http://` and `https://` origins when `origin` is set, while omitting `origin`
+    /// skips host and server-type checks. Request-stage interception enforces exact origin and
+    /// http-to-https upgrade scoping across all ports and `HTTPS_PROXY`, never leaks to foreign
+    /// hosts or `407` proxies, and composes cleanly with `route` steps.
+    pub(super) fn start_http_auth(&self, proxy: &str, http_auth: Arc<HttpAuth>) -> Listening {
+        let mut events = self.events();
+        let pipe = self.pipe.clone();
+        let proxy = proxy.to_owned();
+        let route_tx = self.state.route_tx.clone();
+        let task = tokio::spawn(async move {
+            let mut tasks = tokio::task::JoinSet::new();
+            while let Some(event) = events.recv().await {
+                while tasks.try_join_next().is_some() {}
+                let (Some(target), "Network.requestIntercepted") =
+                    (&event.target, event.method.as_str())
+                else {
+                    continue;
+                };
+                let request = &event.params["request"];
+                let raw_id = event.params["requestId"].as_str().unwrap_or_default().to_owned();
+                let id = format!("{target}/{raw_id}");
+                let url = request["url"].as_str().unwrap_or_default().to_owned();
+                let method = request["method"].as_str().unwrap_or_default();
+                let mut preflight = Preflight::asked(method, &request["headers"]);
+                let mut headers = request_headers(&request["headers"]);
+                let tx = route_tx.lock().unwrap().clone();
+                if let Some(tx) = tx {
+                    let req = Some(id.clone());
+                    match tx.send(Paused { id, request: req, url: url.clone(), preflight, headers })
+                    {
+                        Ok(()) => continue,
+                        Err(unsent) => {
+                            *route_tx.lock().unwrap() = None;
+                            preflight = unsent.0.preflight;
+                            headers = unsent.0.headers;
+                        }
+                    }
+                }
+                let params = continue_params(
+                    &raw_id,
+                    &headers,
+                    &url,
+                    preflight.as_ref(),
+                    Some(http_auth.as_ref()),
+                );
+                let pipe = pipe.clone();
+                let proxy = proxy.clone();
+                let target = target.clone();
+                tasks.spawn(async move {
+                    let deadline = Instant::now() + ANSWER;
+                    let _ = pipe
+                        .call_target(
+                            &proxy,
+                            &target,
+                            "Network.interceptWithRequest",
+                            params,
+                            deadline,
+                        )
+                        .await;
+                });
+            }
+        });
+        Listening(task)
+    }
+
     /// Pauses every request of the tab's targets, those to come too, and reports each to
     /// `paused` until the returned task stops. A request's id is `TARGET/REQUEST`, the one
     /// `listen` counts it by. On a failure no target pauses requests any more.
@@ -44,8 +116,17 @@ impl Tab {
         if let Some(why) = self.bound.broken() {
             return Err(Stop::Failed(anyhow!(why)));
         }
-        let mut events = self.events();
         let proxy = self.proxy()?.to_owned();
+        let http_auth = self.state.http_auth.clone();
+        // When `--http-auth` already enabled interception on every target, attach `paused` to
+        // its listener instead of calling `Network.setInterceptionEnabled` twice (which WebKit
+        // refuses).
+        if self.state.lock().auth_task.is_some() {
+            *self.state.route_tx.lock().unwrap() = Some(paused);
+            let answers = Answers { pipe: self.pipe.clone(), proxy, http_auth };
+            return Ok((answers, Listening(tokio::spawn(std::future::pending()))));
+        }
+        let mut events = self.events();
         // The targets whose setup kit built before get the calls here, until none is left;
         // then every target set up later pauses its requests from the start.
         let (mut done, mut took): (Vec<String>, Vec<(String, usize)>) = (Vec::new(), Vec::new());
@@ -107,12 +188,14 @@ impl Tab {
                 let method = request["method"].as_str().unwrap_or_default();
                 let preflight = Preflight::asked(method, &request["headers"]);
                 let request = Some(id.clone());
-                if paused.send(Paused { id, request, url, preflight }).is_err() {
+                if paused.send(Paused { id, request, url, preflight, headers: Vec::new() }).is_err()
+                {
                     break;
                 }
             }
         });
-        Ok((Answers { pipe: self.pipe.clone(), proxy }, Listening(task)))
+        let answers = Answers { pipe: self.pipe.clone(), proxy, http_auth };
+        Ok((answers, Listening(task)))
     }
 
     /// Sends each target the call of `interception(on)` at its index, and returns the calls
@@ -151,14 +234,25 @@ impl Tab {
 pub struct Answers {
     pipe: Arc<Pipe>,
     proxy: String,
+    http_auth: Option<Arc<HttpAuth>>,
 }
 
 impl Answers {
-    /// Fulfills the request, fails it as a network error does, or with no reply sends it on.
+    /// Fulfills the request, fails it as a network error does, or with no reply sends it on
+    /// (adding `--http-auth`'s Basic `Authorization` header when the URL's origin is allowed).
     pub async fn answer(&self, paused: &Paused, reply: Option<&Reply>) -> Result<()> {
         let (target, id) = paused.id.split_once('/').unwrap_or_default();
         let (method, params) = match reply {
-            None => ("Network.interceptWithRequest", json!({ "requestId": id })),
+            None => (
+                "Network.interceptWithRequest",
+                continue_params(
+                    id,
+                    &paused.headers,
+                    &paused.url,
+                    paused.preflight.as_ref(),
+                    self.http_auth.as_deref(),
+                ),
+            ),
             Some(Reply::Abort) => {
                 let params = json!({ "requestId": id, "errorType": "General" });
                 ("Network.interceptRequestWithError", params)
@@ -199,4 +293,41 @@ impl Answers {
         self.pipe.call_target(&self.proxy, target, method, params, deadline).await?;
         Ok(())
     }
+}
+
+/// Extracts string request headers from WebKit's `request.headers` JSON object.
+fn request_headers(headers: &Value) -> Vec<(String, String)> {
+    let Some(map) = headers.as_object() else {
+        return Vec::new();
+    };
+    map.iter()
+        .filter_map(|(name, value)| Some((name.clone(), value.as_str()?.to_owned())))
+        .collect()
+}
+
+/// Parameters for `Network.interceptWithRequest`, adding `Authorization: Basic ...` when `url`
+/// is an allowed target origin, the request is not a CORS preflight, and no `Authorization`
+/// header is already present.
+fn continue_params(
+    id: &str,
+    headers: &[(String, String)],
+    url: &str,
+    preflight: Option<&Preflight>,
+    http_auth: Option<&HttpAuth>,
+) -> Value {
+    let Some(http_auth) = http_auth else {
+        return json!({ "requestId": id });
+    };
+    if preflight.is_some()
+        || !http_auth.allows(url)
+        || headers.iter().any(|(name, _)| name.eq_ignore_ascii_case("authorization"))
+    {
+        return json!({ "requestId": id });
+    }
+    let mut map = Map::new();
+    for (name, value) in headers {
+        map.insert(name.clone(), Value::String(value.clone()));
+    }
+    map.insert("Authorization".to_owned(), Value::String(http_auth.header().to_owned()));
+    json!({ "requestId": id, "headers": map })
 }

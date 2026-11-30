@@ -64,10 +64,13 @@ are, in order:
 - TARGET alone, with a note on stderr.
 
 Each page opens as in `kit probe` (a fresh browser context, the `[page]` setup with
-`--reduced-motion`, `--clock`, `--timezone`, `--locale` and `--auth`, network idle, fonts, a
+`--reduced-motion`, `--clock`, `--timezone`, `--locale`, `--auth` and `--http-auth`, network idle, fonts, a
 fresh start when the dev server reloads the page). `--auth FILE`'s session, described in
 "Common flags and files" of docs/commands.md, goes to the browser's tabs alone, never to
-kit's HTTP requests or to `--live`. The problems, one line each, after the page's path:
+kit's HTTP requests or to `--live`. `--http-auth FILE`, also described there, sends Basic Auth
+in browser tabs, sitemap fetches and link, `og:image` and 404 HTTP requests to the target
+origin (and `http` to `https` upgrade of the same host and port), never to foreign hosts,
+proxies or `--live` alone. The problems, one line each, after the page's path:
 
 ```
 / dash: span "…tickets during April–September 2025 than…"
@@ -91,8 +94,10 @@ kit: problems on 4 of 22 pages
 ```
 
 - `status N`: a response other than 200;
-- `page error` and `console error`: what Playwright's `pageerror` and `console` events give,
-  except the failed load of a page whose status is already reported;
+- `page error`, `console error` and `csp violation`: what the browser's `pageerror`, `console`
+  and enforced `securitypolicyviolation` events give, except the failed load of a page whose
+  status is already reported (report-only CSP events print as `csp report-only:` warnings
+  rather than problems);
 - overflow at any width, the line of `kit probe` after the width;
 - `dash`: an em or en dash in visible text, unless `dashes = false` in `[site]`, for sites that
   use them on purpose, in ranges such as 50–199 and in Russian punctuation;
@@ -161,9 +166,9 @@ kit: problems on 4 of 22 pages
   fetched as it is. Each image is fetched once. An image that is not an http(s) URL, such as
   a `data:` URL, gets `og:image data:image/png;base64,…: not an http(s) URL`, the value cut
   to 60 characters;
-- the link, image and 404 requests send TARGET's user name and password to TARGET's origin
-  and to the same host and port upgraded from http to https, never to another host or port
-  and never from https down to http. They send `[page] cookies` where the browser would:
+- the link, image and 404 requests send `--http-auth` (or TARGET's user name and password) to
+  TARGET's origin and to the same host and port upgraded from http to https, never to another
+  host or port and never from https down to http. They send `[page] cookies` where the browser would:
   to TARGET's host at any scheme and port, and, when TARGET is https or a loopback host
   (where the cookies are Secure), only to https or loopback URLs on it. `[page] setup` is not
   replayed for these requests, so a link that needs the login a setup step makes gets the

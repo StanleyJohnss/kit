@@ -313,6 +313,29 @@ transcript study AGENTS.md describes.
   host at another port, as a `--serve` run takes a free port; with several, kit leaves it
   out with a warning. A `save-auth` step of `kit shot --steps --save-auth` writes the
   storage state of a sign-in through a form (docs/commands/steps.md).
+- `--http-auth FILE` on `kit shot`, `kit probe` and `kit site check` sends HTTP Basic Auth
+  from a single `user:password` line in FILE (split on the first `:`, so passwords may hold
+  `:`; one trailing `\n` or `\r\n` is stripped). FILE must be a regular file with mode `0600`
+  or `0400` and, inside a git repository, ignored by git, under the same git check as
+  `--auth`; an inline `user:password` value, wider permissions, an empty username, control
+  characters, NUL bytes or extra lines exit 2 without echoing the credentials, and a file
+  target exits 2. Credentials go as `Authorization: Basic …` in both Chromium and WebKit,
+  including through `HTTPS_PROXY`, only to the target's exact origin and to an `http` to
+  `https` upgrade of the same host and port: never to foreign third-party hosts, different
+  ports, `https` to `http` downgrades, CORS `OPTIONS` preflights or proxy `407` challenges,
+  and never replacing an `Authorization` header the page or a `route` step already sets.
+  `--http-auth` works in every mode (`--steps`, `--serve`, `--pages`, `--compare`), combines
+  with `--auth` and `--save-auth` (a saved session writes only cookies and localStorage,
+  never basic-auth credentials), keeps read-only commands read-only, and never writes
+  credentials to URLs, stdout, stderr, `--json` or the failure journal. On `kit site check`
+  it applies to browser tabs, sitemap fetches and link, `og:image` and 404 HTTP requests on
+  allowed origins, and exits 2 with `--live` alone (without TARGET or `--serve`).
+- Content Security Policy `securitypolicyviolation` events are captured from document load
+  start in both Chromium and WebKit. Enforced violations format as
+  `csp violation: DIRECTIVE blocked BLOCKED` (followed by ` (SOURCE:LINE)` when known, with
+  URL userinfo stripped) and report-only ones as `csp report-only: …`. `kit shot`,
+  `kit shot --steps` and `kit probe` report both as warnings; `kit site check` counts
+  enforced violations as problems (exit 1) and report-only ones as warnings.
 - The browser commands share one Chromium per machine, one per executable, switches (the proxy
   among them) and rendering environment: `TZ`, `LANG`, `LANGUAGE`, `LC_*` and `FONTCONFIG_*`,
   which Chromium takes from the command that starts it, so a command with other values gets a

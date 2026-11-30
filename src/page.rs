@@ -310,6 +310,8 @@ pub struct Setup {
     pub before: Vec<Before>,
     /// `--auth FILE`: the session each tab starts with, bound to the run's targets.
     pub auth: Option<Arc<auth::Auth>>,
+    /// `--http-auth FILE`: HTTP basic auth credentials, bound to the run's targets.
+    pub http_auth: Option<Arc<auth::HttpAuth>>,
 }
 
 /// The page's locale, a BCP 47 tag, and where it was set, for messages.
@@ -402,6 +404,7 @@ pub fn setup(
         init,
         before,
         auth: None,
+        http_auth: None,
     })
 }
 
@@ -441,13 +444,15 @@ fn check_before(before: &[Before]) -> Result<()> {
 }
 
 /// The scripts a page of `engine` in `view` runs before its own, in order: the clock first, so
-/// the others see it too, then the setup's, then `[page] init` with the view as `kit`.
+/// the others see it too, then the CSP violation listener, then the setup's, then `[page] init`
+/// with the view as `kit`.
 pub fn scripts(setup: &Setup, engine: Engine, view: View) -> Vec<String> {
     let installed = setup.clock.is_some() || setup.freeze_scripts;
     let clock = installed.then(|| clock::script(setup.clock.as_ref(), engine));
+    let csp = std::iter::once(net::CSP_SCRIPT.to_owned());
     let kit = view.kit();
     let init = (setup.init.as_ref()).map(|init| format!("((kit) => {{\n{init}\n}})({kit});"));
-    clock.into_iter().chain(setup.scripts.iter().cloned()).chain(init).collect()
+    clock.into_iter().chain(csp).chain(setup.scripts.iter().cloned()).chain(init).collect()
 }
 
 /// The selectors of the elements `kit shot` hides on the project's pages.
@@ -880,6 +885,15 @@ impl Page {
         match &self.driver {
             Driver::Chromium(tab) => tab.context_cookies(hosts).await,
             Driver::Webkit(tab) => tab.context_cookies(hosts).await,
+        }
+    }
+
+    /// The cookie names and security flags of the tab's browser context for `hosts`, never
+    /// reading or returning any cookie value.
+    pub async fn cookie_flags(&self, hosts: &[String]) -> Result<Vec<auth::CookieInfo>> {
+        match &self.driver {
+            Driver::Chromium(tab) => tab.cookie_flags(hosts).await,
+            Driver::Webkit(tab) => tab.cookie_flags(hosts).await,
         }
     }
 
@@ -1592,8 +1606,13 @@ async fn open_with<T>(
     let value = value?;
     // The listener task takes the errors the browser already sent before the list is read.
     tokio::task::yield_now().await;
-    let errors = watch.net.lock().unwrap().errors().to_vec();
-    Ok(Visit { value, warnings: watch.warnings.into_inner().unwrap(), errors, timings })
+    let (errors, net_warnings) = {
+        let net = watch.net.lock().unwrap();
+        (net.errors().to_vec(), net.warnings().to_vec())
+    };
+    let mut warnings = watch.warnings.into_inner().unwrap();
+    warnings.extend(net_warnings);
+    Ok(Visit { value, warnings, errors, timings })
 }
 
 /// The main frame's documents while a visit's work runs, so that a step that navigates can wait

@@ -145,6 +145,18 @@ impl Tab {
         crate::page::auth::listed(&got["cookies"], crate::page::Engine::Webkit, hosts)
     }
 
+    /// Cookie names and security flags for `hosts`, never reading or returning any cookie value.
+    pub async fn cookie_flags(
+        &self,
+        hosts: &[String],
+    ) -> Result<Vec<crate::page::auth::CookieInfo>> {
+        let params = json!({ "browserContextId": self.state.context });
+        let got =
+            self.bounded(async |by| self.pipe.call("Playwright.getAllCookies", params, by).await);
+        let got = got.await.map_err(|error| anyhow!("reading the tab's cookies: {error:#}"))?;
+        crate::page::auth::cookie_flags(&got["cookies"], crate::page::Engine::Webkit, hosts)
+    }
+
     /// Adds a script that runs before the page's own in every later document of the tab, after
     /// the setup's, and returns its id for `remove_script`. A script WebKit did not take is
     /// taken back from the targets that took it, as far as they answer.
@@ -769,9 +781,25 @@ struct Follow {
     /// error of WebKit's own, until provisionalLoadFailed tells that error or another
     /// navigation starts.
     lost: Option<String>,
-    /// The error line of each target's last console message, when it was an error, which
-    /// WebKit counts again when the target's next message repeats it.
-    repeated: HashMap<String, String>,
+    /// The error or CSP event of each target's last console message, which WebKit counts again
+    /// when the target's next message repeats it.
+    repeated: HashMap<String, Repeated>,
+}
+
+/// What `Console.messageRepeatCountUpdated` replays for a target.
+#[derive(Clone)]
+enum Repeated {
+    Error(String),
+    Csp(crate::page::net::CspViolation),
+}
+
+impl Repeated {
+    fn into_event(self) -> Event {
+        match self {
+            Repeated::Error(line) => Event::Error(line),
+            Repeated::Csp(violation) => Event::Csp(violation),
+        }
+    }
 }
 
 impl Follow {
@@ -952,22 +980,41 @@ impl Follow {
                 events.push(Event::Failed { id, error, document: true });
                 events
             }
-            "Console.messageAdded" => match error_line(&params["message"]) {
-                Some(line) => {
-                    self.repeated.insert(target, line.clone());
+            "Console.messageAdded" => {
+                if let Some(violation) = csp_event(&params["message"]) {
+                    self.repeated.insert(target, Repeated::Csp(violation.clone()));
+                    vec![Event::Csp(violation)]
+                } else if let Some(line) = error_line(&params["message"]) {
+                    self.repeated.insert(target, Repeated::Error(line.clone()));
                     vec![Event::Error(line)]
-                }
-                None => {
+                } else {
                     self.repeated.remove(&target);
                     Vec::new()
                 }
-            },
+            }
             "Console.messageRepeatCountUpdated" => {
-                self.repeated.get(&target).cloned().map(Event::Error).into_iter().collect()
+                self.repeated.get(&target).cloned().map(Repeated::into_event).into_iter().collect()
             }
             _ => Vec::new(),
         }
     }
+}
+
+/// Extracts a `securitypolicyviolation` event emitted by `net::CSP_SCRIPT` through
+/// `console.debug(CSP_MARKER, payload)`.
+fn csp_event(message: &Value) -> Option<crate::page::net::CspViolation> {
+    if message["source"] != "console-api" {
+        return None;
+    }
+    let parameters = message["parameters"].as_array()?;
+    if parameters.len() != 2 {
+        return None;
+    }
+    if parameters[0]["value"].as_str() != Some(crate::page::net::CSP_MARKER) {
+        return None;
+    }
+    let payload = parameters[1]["value"].as_str()?;
+    crate::page::net::CspViolation::from_payload(payload)
 }
 
 /// A console message of level error as a line of the visit's errors, worded as Chromium's: an

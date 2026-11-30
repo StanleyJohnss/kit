@@ -36,6 +36,7 @@ with `expect-text = "..."`, narrowed with `in = "CSS"`.
 - `upload = "CSS"` with `files = ["PATH", ...]`: sets a file input's files, relative to the steps file.
 - `clipboard = "..."`: writes the clipboard, which `press = "Control+V"` (`Meta+V` on the Mac) pastes.
 - `save-auth = "FILE"` with `--save-auth` on the command line: saves the cookies of the browsed hosts, of their site family and the Domain cookies of their parent domains (HttpOnly too) and the page's localStorage, relative to the steps file and mode 0600, for `--auth FILE` on later calls; sign in through the form (`fill`, `click`, `wait = "CSS"` for the signed-in page), then `save-auth`, at one width in one engine. The file is written once the first view ends without a failure; FILE must be where git ignores it (`runtime/`), and no value prints. A steps file with save-auth holds the password, so it must sit where git ignores it, like the session file.
+- `cookies = true`: lists the tab's cookies for the browsed hosts by name and security flags (`Secure`, `HttpOnly`, `SameSite`, `path`, `domain`, `host-only`), never values.
 - `scroll = "top"` or `"bottom"`: scrolls the page and every scroller; `scroll = "CSS"` brings an element to the middle.
 - `reload = true`, `back = true`, `forward = true`: reloads or moves in the history; `on-open` runs.
 - `viewport = "390x844"`: resizes the view for the rest of the run.

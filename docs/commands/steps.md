@@ -231,6 +231,13 @@ The actions:
   ```
 
   A session an API sign-in returns as `{name: value}` goes to `--auth` as it is.
+- `cookies = true` lists the tab's cookies for the browsed hosts (the target, pages the steps
+  file opens, the current page and their site family plus kept parent-domain cookies, as in
+  `save-auth`) by name and security flags only (`Secure`, `HttpOnly`, `SameSite=…`, `path=…`,
+  `domain=…`, `host-only`), sorted by name, domain and path. Cookie values are never read,
+  stored or printed. It is read-only, works in Chromium and WebKit and in `kit probe --steps`,
+  prints one line per cookie (`1440px step 3 (cookies): session (Secure, HttpOnly, SameSite=Lax, path=/, domain=panel.example.com, host-only)`)
+  or `no cookies`, and exits 2 on `cookies = false`.
 - `reload = true`, `back = true` and `forward = true` reload the page or move in its history;
   the new page is ready as after `open`, and `on-open` runs. A move within the document, such
   as back to a `#fragment`, waits for no load.
@@ -313,7 +320,7 @@ step, `miniapp.toml: step 4: one action per step, not click and shot`, or for a 
 not know its line; so do a key or combo `press` does not know, a blank `click-text` or
 `expect-text`, a `clock` that is not such a date or time, a `timeout` on `open`, `wait = MS`,
 `js`, `shot` without `selector`, `reload`, `back`, `forward`, `viewport`, `clock`, `route`,
-`clipboard`, `save-auth`,
+`clipboard`, `save-auth`, `cookies`,
 `scroll = "top"`/`"bottom"` or a `press` without `on`, two captures that write one file, a
 `swipe` without `--mobile` or with another `to`, a `distance` or `scale` not above 0, an
 `upload` file kit cannot find, a `save-auth` FILE in a missing folder, one git would commit or no file name, a blank `expect-clipboard` without `exact = true`, a
@@ -490,8 +497,9 @@ expect-focus = "[aria-controls=menu-product]"
 # OK 1440px step 6 (expect-focus "[aria-controls=menu-product]"): button.nav-trigger "Product"
 ```
 
-The lines come in the order of the run, captures among them; page errors and console errors
-of a view follow its lines once each as `warning 1440px: page error: ...`. With one view at a
+The lines come in the order of the run, captures among them; page errors, console errors and
+CSP `securitypolicyviolation` events of a view follow its lines once each as
+`warning 1440px: page error: ...` (or `csp violation: ...` / `csp report-only: ...`). With one view at a
 time and no `--json`, as `--steps` runs by default, each step's lines print as the step ends, so
 a later failure or an outer kill leaves those of the steps before it; a reload that makes kit
 run the view again voids them with `warning 1440px: the page reloaded, so the 2 lines above from
@@ -501,7 +509,9 @@ and a `save-auth` line that the view's end leaves unwritten
 prints again as its `save-auth wrote nothing` warning. The last line counts
 the checks, `4 OK, 1 FAIL`, and any FAIL makes kit exit with 1, after every view ran unless a failed step stopped the views after it. `--json`
 prints the captures and a `{result, view, step, action, text}` object per line, with `result`
-`ok`, `fail`, `value`, `warning`, `skipped` or `saved` (a `save-auth` line), and `view` null for the unused-route warnings, which
+`ok`, `fail`, `value`, `warning`, `skipped`, `saved` (a `save-auth` line) or `cookie` (a
+`cookies` line, with a `cookie` object of `name`, `domain`, `host_only`, `path`, `secure`,
+`http_only`, optional `same_site` and `session`, never a value), and `view` null for the unused-route warnings, which
 follow every view's lines.
 
 ## Errors that name the form that works

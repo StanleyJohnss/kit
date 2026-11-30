@@ -84,6 +84,7 @@ struct Fields {
     clipboard: Option<String>,
     expect_clipboard: Option<String>,
     save_auth: Option<PathBuf>,
+    cookies: Option<bool>,
     reload: Option<bool>,
     back: Option<bool>,
     forward: Option<bool>,
@@ -166,6 +167,8 @@ enum Action {
     Clipboard(String),
     /// Saves the tab's session to the file, its folder resolved, named as written.
     SaveAuth(PathBuf, String),
+    /// Lists the tab's cookies by name and security flags only (never values).
+    Cookies,
     /// Moves by the offset in the history; 0 reloads.
     Navigate(i64),
     Viewport(u32, u32),
@@ -581,6 +584,7 @@ pub fn read(source: &Source, target: &str, slice: bool, mobile: bool) -> Result<
             | Action::Route(_)
             | Action::Clipboard(_)
             | Action::SaveAuth(..)
+            | Action::Cookies
                 if timeout.is_some() =>
             {
                 return Err(fail(format!(
@@ -721,6 +725,7 @@ fn parse(
         clipboard,
         expect_clipboard,
         save_auth,
+        cookies,
         reload,
         back,
         forward,
@@ -916,6 +921,11 @@ fn parse(
         let shown = file.display().to_string();
         actions.push(("save-auth", quoted(&shown), Action::SaveAuth(dir.join(&file), shown)));
     }
+    match cookies {
+        Some(true) => actions.push(("cookies", String::new(), Action::Cookies)),
+        Some(false) => return Err("cookies takes true".into()),
+        None => {}
+    }
     for (key, given, offset) in [("reload", reload, 0), ("back", back, -1), ("forward", forward, 1)]
     {
         match given {
@@ -1026,8 +1036,8 @@ fn parse(
         1 => Ok(actions.pop().unwrap()),
         0 => Err("no action: use open, wait, js, click, click-text, hover, fill, press, \
                   dispatch, select, check, uncheck, swipe, drag, pinch, upload, clipboard, \
-                  save-auth, reload, back, forward, viewport, scroll, shot, clock, route, \
-                  wait-response or an expect- check"
+                  save-auth, cookies, reload, back, forward, viewport, scroll, shot, clock, \
+                  route, wait-response or an expect- check"
             .to_owned()
             + "\n"
             + hint::ONE_ACTION),
@@ -1158,7 +1168,7 @@ pub enum Entry {
 
 #[derive(Serialize)]
 pub struct Line {
-    /// `ok`, `fail`, `value`, `warning`, `skipped` or `saved`.
+    /// `ok`, `fail`, `value`, `cookie`, `warning`, `skipped` or `saved`.
     result: &'static str,
     /// None for a line of the whole run, as the unused-route warning.
     view: Option<String>,
@@ -1168,6 +1178,9 @@ pub struct Line {
     #[serde(skip_serializing_if = "Option::is_none")]
     action: Option<String>,
     text: String,
+    /// Structured cookie metadata for a `cookies` step (name and flags only, never value).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cookie: Option<auth::CookieInfo>,
 }
 
 impl Line {
@@ -1553,6 +1566,7 @@ pub async fn run(
                 step: None,
                 action: None,
                 text: text.clone(),
+                cookie: None,
             }));
         }
     }
@@ -1570,6 +1584,7 @@ pub async fn run(
                     true => "answered no request".into(),
                     false => format!("answered no request in{tag}"),
                 },
+                cookie: None,
             }));
         }
     }
@@ -1963,6 +1978,20 @@ impl Run<'_> {
             step: step.map(|step| step.number),
             action,
             text,
+            cookie: None,
+        };
+        self.out.borrow_mut().push(Entry::Line(line));
+    }
+
+    /// Adds a structured cookie-flags line for a `cookies` step (never holding a cookie value).
+    fn cookie_line(&self, step: &Step, cookie: auth::CookieInfo) {
+        let line = Line {
+            result: "cookie",
+            view: Some(self.name.clone()),
+            step: Some(step.number),
+            action: Some(step.shown.clone()),
+            text: cookie.line(),
+            cookie: Some(cookie),
         };
         self.out.borrow_mut().push(Entry::Line(line));
     }
@@ -2446,6 +2475,16 @@ impl Run<'_> {
                 self.saved.borrow_mut().push(Pending { at, label, path: path.clone(), saved });
             }
             Action::SaveAuth(..) => {}
+            Action::Cookies => {
+                let cookies = list_cookies(page, self.steps, &self.plan.load.url).await?;
+                if cookies.is_empty() {
+                    self.line("cookie", Some(step), "no cookies".into());
+                } else {
+                    for cookie in cookies {
+                        self.cookie_line(step, cookie);
+                    }
+                }
+            }
             Action::Navigate(offset) => navigate(page, watch, *offset, deadline).await?,
             Action::Viewport(width, height) => {
                 let view = View { width: *width, height: *height, ..self.view.get() };
@@ -2783,6 +2822,30 @@ async fn save_auth(page: &Page, steps: &Steps, target: &str) -> Result<auth::Sav
     hosts.dedup();
     let (cookies, left) = page.context_cookies(&hosts).await.map_err(Stop::Failed)?;
     auth::gather(&cookies, left, Some(&local)).map_err(Stop::Failed)
+}
+
+/// Lists cookie names and security flags for the run's browsed hosts and current page host,
+/// never reading or returning cookie values.
+async fn list_cookies(
+    page: &Page,
+    steps: &Steps,
+    target: &str,
+) -> Result<Vec<auth::CookieInfo>, Stop> {
+    let current = page
+        .url()
+        .await
+        .and_then(|url| url::Url::parse(&url).ok())
+        .filter(|url| matches!(url.scheme(), "http" | "https"));
+    let opened = steps
+        .urls()
+        .chain([target])
+        .filter_map(|url| url::Url::parse(url).ok())
+        .filter(|url| matches!(url.scheme(), "http" | "https"));
+    let mut hosts: Vec<String> =
+        opened.chain(current).filter_map(|url| url.host_str().map(str::to_owned)).collect();
+    hosts.sort();
+    hosts.dedup();
+    page.cookie_flags(&hosts).await.map_err(Stop::Failed)
 }
 
 /// Reloads the page or moves in its history, and waits until the navigation starts, or for a
@@ -3313,8 +3376,14 @@ mod tests {
         let local =
             auth::Local { origin: "https://a.test".into(), items: vec![("k".into(), "v".into())] };
         let saved = auth::gather(&[], 0, Some(&local)).unwrap();
-        let line =
-            |result| Line { result, view: None, step: Some(1), action: None, text: String::new() };
+        let line = |result| Line {
+            result,
+            view: None,
+            step: Some(1),
+            action: None,
+            text: String::new(),
+            cookie: None,
+        };
         let mut out = vec![Entry::Line(line("saved")), Entry::Line(line("fail"))];
         let failed = view_failed(&out, &[]);
         let label = "step 1".to_owned();
@@ -3366,6 +3435,24 @@ mod tests {
         let error = read_text("[[steps]]\n[[steps]]\nwait = 10\n").err().unwrap();
         assert!(output::is_usage(&error));
         assert!(format!("{error:#}").contains("a.toml: step 1 is empty"), "{error:#}");
+    }
+
+    #[test]
+    fn cookies_step_parses_true_only_and_rejects_timeout() {
+        let read_text = |text: &str| {
+            let (path, flag, saves) = (PathBuf::from("c.toml"), String::new(), Default::default());
+            let source = Source { path, flag, text: text.into(), saves };
+            read(&source, "http://localhost/", false, false)
+        };
+        let steps = read_text("[[steps]]\ncookies = true\n").unwrap();
+        assert!(!steps.shoots && !steps.saves_auth);
+        assert_eq!(steps.stages[0].steps.len(), 1);
+        assert!(matches!(steps.stages[0].steps[0].action, Action::Cookies));
+
+        let err = read_text("[[steps]]\ncookies = false\n").err().unwrap();
+        assert!(output::is_usage(&err));
+        let err = read_text("[[steps]]\ncookies = true\ntimeout = 1000\n").err().unwrap();
+        assert!(output::is_usage(&err));
     }
 
     #[test]
