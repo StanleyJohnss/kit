@@ -333,6 +333,30 @@ fn show(ctx: &Ctx, repo: &Repo, number: u64, with_comments: bool, select: Select
         let show = crate::pr::Command::Show { number: Some(number), comments, body, select };
         return crate::pr::run(ctx, show);
     }
+    show_issue(ctx, repo, issue, with_comments, select)
+}
+
+/// Prints an issue already fetched from `GET issues/N` (used by `kit pr show` on an issue so it
+/// does not issue a second Gitea request).
+pub(crate) fn show_fetched(
+    ctx: &Ctx,
+    repo: &Repo,
+    value: Value,
+    with_comments: bool,
+    select: Select,
+) -> Result<()> {
+    let issue: Issue = serde_json::from_value(value).context("reading the issue")?;
+    show_issue(ctx, repo, issue, with_comments, select)
+}
+
+fn show_issue(
+    ctx: &Ctx,
+    repo: &Repo,
+    issue: Issue,
+    with_comments: bool,
+    select: Select,
+) -> Result<()> {
+    let number = issue.number;
     let select = &select;
     let comments = if with_comments { comments(repo, number)? } else { Vec::new() };
     let body = issue.body.trim_end();

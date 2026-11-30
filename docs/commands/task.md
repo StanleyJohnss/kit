@@ -246,8 +246,9 @@ worktree's `kit.toml` (only that key is read) plus NAME; only without those does
 around the current directory count, or origin's when that directory has none, as in `start`,
 because a main
 checkout that predates a `kit.toml` the task added would look for the PR from NAME instead of
-`feat/NAME`. land finds the open PR from the branch in this repository, or else the most
-recently updated one in any state, and
+`feat/NAME`. land checks for an open PR from the branch in this repository first, else every
+merged PR from the branch (so a branch with a second merged PR lands cleanly even if an earlier
+PR was updated more recently), else the most recently updated closed PR, and
 
 - runs from the main checkout, the first worktree git lists, when the current directory is
   inside the task's worktree (a harness may refuse `cd` there): it changes its own directory
@@ -256,18 +257,20 @@ recently updated one in any state, and
   checkout ROOT` once that folder has gone (`--json`: `cwd_removed` and `work_from`); NAME is
   still required there;
 - refuses with exit 2 when the branch is origin's default branch or the one the main checkout
-  is on, and with exit 1, deleting nothing, when the PR is not merged or, after the checks
-  that exit 2, when the task's worktree is locked (`git worktree lock`), which kit never
-  unlocks or forces. Claude Code locks an agent's worktree with `claude agent NAME (pid N
-  start S)`, where N is the session's process, shared by all its agents, and keeps a worktree
-  with commits locked for the session's life. When pid N is kit's ancestor the message says
-  the calling session holds it for agent NAME and kit cannot tell whether that agent still
-  works there: once it has finished, `git worktree unlock PATH` and land again; while pid N
-  runs elsewhere, to land it from that session or once it ends; when pid N no longer runs or,
-  on Linux, where S is the start in clock ticks since boot, is another process now, that the
-  session has ended and `git worktree unlock PATH` frees it. A start kit cannot read (hidepid,
-  another user's process) counts as the session's. Any other lock quotes its reason and says
-  `kit leaves locked worktrees alone`;
+  is on (checked before naming a missing local base when there is no origin and no
+  `main`/`master`), and with exit 1, deleting nothing (the remote branch also stays until you
+  unlock the worktree and land again), when the PR is not merged or, after the checks that exit
+  2, when the task's worktree is locked (`git worktree lock`), which kit never unlocks or
+  forces. Claude Code locks an agent's worktree with `claude agent NAME (pid N start S)`, where
+  N is the session's process, shared by all its agents, and keeps a worktree with commits
+  locked for the session's life. When pid N is kit's ancestor the message says the calling
+  session holds it for agent NAME and kit cannot tell whether that agent still works there: once
+  it has finished, `git worktree unlock PATH` (shell-quoted when needed) and land (or drop, for
+  `--drop`) again; while pid N runs elsewhere, to land (or drop) it from that session or once it
+  ends; when pid N no longer runs or, on Linux, where S is the start in clock ticks since boot,
+  is another process now, that the session has ended and `git worktree unlock PATH` frees it. A
+  start kit cannot read (hidepid, another user's process) counts as the session's. Any other
+  lock quotes its reason and says `kit leaves locked worktrees alone`;
 - lands a branch with no PR (a checkout made only to deploy or check a commit, `kit task start
   deploy-SHA --from origin/main`) when its tip, or without a local branch its worktree's HEAD,
   is in origin's default branch once fetched: then that branch stands in for the PR's head and
@@ -276,15 +279,16 @@ recently updated one in any state, and
   and exit 1, and one with no branch and no worktree exits 1 with `BRANCH has no PR`;
 - runs `git fetch --prune origin` after a merged PR;
 - deletes the remote branch only when `git ls-remote --heads` still shows it (13 times the
-  deletion failed because the server had already deleted it), and only at the PR's merged head
+  deletion failed because the server had already deleted it), and only at any merged PR's head
   or a commit in the base; the push carries `--force-with-lease` at the SHA it checked, so a
   push in between keeps the branch;
 - removes the task's worktree (a detached HEAD too), and no other,
-  only when its HEAD, as git records it, is in the PR's head; one whose folder was deleted by
+  only when its HEAD, as git records it, is in `origin/BASE` (the base of any merged PR or
+  origin's default branch) or in any merged PR's head; one whose folder was deleted by
   hand, which `git worktree list` shows as prunable, is the task's too and loses only git's
   entry, so the worktree of a later task with the same name
   stays once it has commits of its own (one started from a base that fast-forwarded to the
-  PR's head, with no commits yet, is removed); a PR head missing locally
+  PR's head, with no commits yet, is removed); a merged PR head missing locally
   (Gitea's merge commit from `kit pr merge --update`) is fetched from `refs/pull/N/head`;
   `git worktree remove` runs without `--force`, so changes and untracked files keep it, but
   ignored files in it (`.env`, `runtime/`, `node_modules/`) are deleted with it;
@@ -327,8 +331,9 @@ recently updated one in any state, and
   directory, which a task named `kit` keeps (on macOS, which ignores case, `KIT` too);
 - prints one line per item, `deleted`, `stopped`, `skipped` (nothing there), `stays` (a scratch
   db) or `kept` with the reason, and exits 1 when something was kept; `--json` prints
-  `{steps, cwd_removed, work_from}`, each step `{action, what, reason}`, the last two fields
-  only when it removed the current directory:
+  `{steps, cwd_removed, work_from}`, each step `{action, what, reason}` (plus `id`, for a
+  `stays` scratch db step when docker listed its container), the last two fields of the top
+  object only when it removed the current directory:
 
 ```
 skipped origin/kit-pr: not on origin

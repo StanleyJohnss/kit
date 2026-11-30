@@ -883,6 +883,106 @@ fn needed<'a>(
     crate::test::with_needs_by(required, picked, needs).into_iter().copied().collect()
 }
 
+/// Whether the runs on `sha`'s code (or carried to it) record any required stage.
+pub fn has_required(runs: &[Run], sha: &str, code: &Code) -> bool {
+    !records(runs, sha, code).required.is_empty()
+}
+
+/// The checked stages of `sha` that incoming commits from `base` touching `incoming` files
+/// would make stale during `kit pr merge --update`: each stage the PR needs (`needed`, or all
+/// `required` without `diff`) whose paths match an incoming file (or whose project's `kit.toml`
+/// changed, or that has no `paths`, `paths = []`, no rule, or bad globs when any incoming file
+/// falls in its project), plus any checked stage that transitively needs a stale one. Also
+/// flags a project's required stages when `incoming` edits that project's `kit.toml` and the PR
+/// touches files in that project (even if no stage was needed under the old `kit.toml`).
+pub fn stale_on_update(
+    runs: &[Run],
+    sha: &str,
+    code: &Code,
+    diff: Option<&Diff>,
+    incoming: &[String],
+) -> Vec<String> {
+    if incoming.is_empty() {
+        return Vec::new();
+    }
+    let Records { required, rules, .. } = records(runs, sha, code);
+    if required.is_empty() {
+        return Vec::new();
+    }
+    let checked = match diff {
+        Some(diff) => needed(&required, &rules, &diff.files),
+        None => required.clone(),
+    };
+    let mut stale: Vec<bool> = checked
+        .iter()
+        .map(|want| touches_project(rules.get(want).copied(), want.0, incoming))
+        .collect();
+    // A checked stage that needs a stale stage in the same project is stale too.
+    loop {
+        let mut changed = false;
+        for (at, &(project, name)) in checked.iter().enumerate() {
+            if stale[at] {
+                continue;
+            }
+            let Some(rule) = rules.get(&(project, name)) else { continue };
+            let stale_need = checked.iter().zip(&stale).any(|(&(other_proj, other_name), &bad)| {
+                bad && other_proj == project && rule.needs.iter().any(|need| need == other_name)
+            });
+            if stale_need {
+                stale[at] = true;
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    let mut names: Vec<String> = checked
+        .iter()
+        .zip(&stale)
+        .filter(|&(_, &bad)| bad)
+        .map(|(&(project, name), _)| stage_name(project, name))
+        .collect();
+    // If `base` edited a project's `kit.toml` while the PR also touched files in that project
+    // (even if no stage matched under the old `kit.toml`), the base's `kit.toml` may have added
+    // or widened stages covering the PR's files.
+    if let Some(diff) = diff {
+        for &(project, name) in &required {
+            let folder = if project.is_empty() { String::new() } else { format!("{project}/") };
+            let toml = format!("{folder}kit.toml");
+            let pr_in_project = diff.files.iter().any(|file| file.starts_with(&folder));
+            if pr_in_project && incoming.iter().any(|file| file == &toml) {
+                let shown = stage_name(project, name);
+                if !names.contains(&shown) {
+                    names.push(shown);
+                }
+            }
+        }
+    }
+    names
+}
+
+/// Whether `incoming` files (relative to the repository root) touch a stage of `project` with
+/// `rule`: false when no incoming file lies in `project`; otherwise true for `kit.toml`, any
+/// file matching its `paths`, or any incoming file in `project` when the stage has no `paths`,
+/// `paths = []`, no rule, or globs that do not build.
+fn touches_project(rule: Option<&Rule>, project: &str, files: &[String]) -> bool {
+    let folder = if project.is_empty() { String::new() } else { format!("{project}/") };
+    let local: Vec<String> =
+        files.iter().filter_map(|file| file.strip_prefix(&folder)).map(str::to_owned).collect();
+    if local.is_empty() {
+        return false;
+    }
+    let Some(paths) = rule.and_then(|rule| rule.paths.as_ref()).filter(|paths| !paths.is_empty())
+    else {
+        return true;
+    };
+    let Ok(set) = crate::test::glob_set(paths) else {
+        return true;
+    };
+    crate::test::touches(Some(&set), &local)
+}
+
 /// Whether `rule` picks its stage of the project in the folder `project` for the PR's `files`:
 /// as `kit test --changed` picks it in that project, a change to its kit.toml included, except
 /// that a stage with `paths = []`, which `--changed` leaves to `--all`, is always picked, as is
@@ -1738,6 +1838,99 @@ mod tests {
         );
         // Default Scope::Any still shares across worktrees.
         assert!(earlier(&runs, &same, "box", name, def, &[], Scope::Any).is_some());
+    }
+
+    #[test]
+    fn stale_on_update_flags_only_checked_stages_touched_by_incoming_base_files() {
+        let rule = |paths: Option<&[&str]>, needs: &[&str]| Rule {
+            paths: paths.map(|paths| paths.iter().map(|path| (*path).into()).collect()),
+            needs: needs.iter().map(|need| (*need).into()).collect(),
+        };
+        let mut top = run(A, CLEAN, &[("build", "ok"), ("backend", "ok"), ("docs", "ok")]);
+        top.required = vec!["build".into(), "backend".into(), "docs".into()];
+        top.rules = BTreeMap::from([
+            ("build".into(), rule(Some(&["Cargo.*"]), &[])),
+            ("backend".into(), rule(Some(&["backend/**"]), &["build"])),
+            ("docs".into(), rule(Some(&["docs/**"]), &[])),
+        ]);
+        let mut web = run(A, CLEAN, &[("e2e", "ok")]);
+        web.project = "web".into();
+        web.required = vec!["e2e".into()];
+        web.rules = BTreeMap::from([("e2e".into(), rule(None, &[]))]);
+        let runs = [top, web];
+        let diff = |files: &[&str]| Diff {
+            files: files.iter().map(|file| (*file).into()).collect(),
+            projects: vec![
+                HeadProject { folder: String::new(), tested: true },
+                HeadProject { folder: "web".into(), tested: true },
+            ],
+        };
+        let incoming = |files: &[&str]| files.iter().map(|f| (*f).to_owned()).collect::<Vec<_>>();
+
+        // PR touches backend/caller.py (checked: build, backend, web: e2e because e2e has no paths).
+        // Base touches only docs/guide.md -> none of build/backend/web:e2e are touched!
+        let pr_backend = diff(&["backend/caller.py"]);
+        assert!(
+            stale_on_update(
+                &runs,
+                A,
+                &none_code(),
+                Some(&pr_backend),
+                &incoming(&["docs/guide.md"])
+            )
+            .is_empty()
+        );
+        // Base touches backend/api.py -> backend is stale!
+        assert_eq!(
+            stale_on_update(
+                &runs,
+                A,
+                &none_code(),
+                Some(&pr_backend),
+                &incoming(&["backend/api.py"])
+            ),
+            ["backend"]
+        );
+        // Base touches Cargo.toml -> build is stale, AND backend (which needs build) is stale too!
+        assert_eq!(
+            stale_on_update(&runs, A, &none_code(), Some(&pr_backend), &incoming(&["Cargo.toml"])),
+            ["build", "backend"]
+        );
+        // Base touches kit.toml -> all checked root stages are stale!
+        assert_eq!(
+            stale_on_update(&runs, A, &none_code(), Some(&pr_backend), &incoming(&["kit.toml"])),
+            ["build", "backend", "docs"]
+        );
+        // Base touches web/anything.ts -> web: e2e (paths = None) is stale!
+        assert_eq!(
+            stale_on_update(&runs, A, &none_code(), Some(&pr_backend), &incoming(&["web/a.ts"])),
+            ["web: e2e"]
+        );
+        // Empty incoming -> never stale.
+        assert!(stale_on_update(&runs, A, &none_code(), Some(&pr_backend), &[]).is_empty());
+
+        // PR touches only .gitignore (no root stage needed under old kit.toml), base edits kit.toml:
+        // root stages are flagged because base's kit.toml may now cover .gitignore.
+        let pr_misc = diff(&[".gitignore"]);
+        assert_eq!(
+            stale_on_update(&runs, A, &none_code(), Some(&pr_misc), &incoming(&["kit.toml"])),
+            ["build", "backend", "docs"]
+        );
+
+        // Stage with paths = [] is stale whenever base touches a file in its project.
+        let mut all_only = run(A, CLEAN, &[("smoke", "ok")]);
+        all_only.required = vec!["smoke".into()];
+        all_only.rules = BTreeMap::from([("smoke".into(), rule(Some(&[]), &[]))]);
+        assert_eq!(
+            stale_on_update(
+                &[all_only],
+                A,
+                &none_code(),
+                Some(&pr_backend),
+                &incoming(&["docs/x.md"])
+            ),
+            ["smoke"]
+        );
     }
 
     #[test]
