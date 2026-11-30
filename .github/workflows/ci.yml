@@ -1,4 +1,4 @@
-# Formatting, lints and tests of the public copy on GitHub (docs/public.md).
+# Formatting, lints and tests.
 name: CI
 
 on:
@@ -14,9 +14,6 @@ env:
 
 jobs:
   check:
-    # Gitea Actions skips this folder while .gitea/workflows exists (see its README); should it
-    # read it anyway, the job still runs only on github.com.
-    if: github.server_url == 'https://github.com'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
