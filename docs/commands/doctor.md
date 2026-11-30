@@ -30,7 +30,7 @@ project (name, root, Gitea slug, `kit.toml`; `sub-project of TOPLEVEL` and `sub_
 defaults` when there is none, or `PATH is broken: ERROR`; `path`, `found` and `error` in
 `--json`; [commands.md](../commands.md), "Common flags and files"), the output directory and
 why it was chosen, the state directory and the proxy. A broken machine file, like a broken
-`kit.toml`, makes the command exit 2 after the report. A missing program gets a line with what to install, and the command exits with
-3. WebKit, psql and docker are optional: a missing one gets `missing (optional)` and
+`kit.toml`, makes the command exit 2 after the report. A missing program gets a line with what to install (`brew install NAME`
+on macOS, `sudo apt install NAME` on Linux), and the command exits with 3. WebKit, psql and docker are optional: a missing one gets `missing (optional)` and
 `"optional": true` in `--json` but no exit 3; a command that needs it exits 3 itself. A
 `KIT_WEBKIT` that is set but names no executable file is missing WebKit, with exit 3.

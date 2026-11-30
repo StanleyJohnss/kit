@@ -170,11 +170,11 @@ fn program(name: &'static str) -> Result<(PathBuf, Option<String>), String> {
 pub fn install_hint(name: &str) -> String {
     match name {
         "ffmpeg" | "ffprobe" if tools::MAC => "brew install ffmpeg".into(),
-        "ffmpeg" | "ffprobe" => "sudo box-admin apt-install ffmpeg".into(),
+        "ffmpeg" | "ffprobe" => "sudo apt install ffmpeg".into(),
         "tea" if tools::MAC => "brew install tea, then add a Gitea login (tea login add)".into(),
         "tea" => "install tea, then add a Gitea login (tea login add)".into(),
         "psql" if tools::MAC => "brew install libpq && brew link --force libpq".into(),
-        "psql" => "sudo box-admin apt-install postgresql-client".into(),
+        "psql" => "sudo apt install postgresql-client".into(),
         _ => format!("install {name}"),
     }
 }
