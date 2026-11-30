@@ -487,7 +487,7 @@ fn login_hosts(listed: &str) -> Vec<String> {
     hosts
 }
 
-/// A Gitea time, `2026-10-29T20:13:49+03:00`, as `2026-10-29 20:13` in the server's zone.
+/// A Gitea time, `2026-10-29T20:13:49+01:00`, as `2026-10-29 20:13` in the server's zone.
 pub fn minute(time: &str) -> String {
     time.get(..16).unwrap_or(time).replacen('T', " ", 1)
 }
