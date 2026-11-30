@@ -219,7 +219,7 @@ kit: similar open issues in owner/toolkit: 1; comment on one with --to N, or fil
   - **kit's own argv** stays in full, with values of kit's own secret-bearing flags (`--header`,
     keeping a valid single-line header name as `Name: ***` and dropping malformed or multi-line
     values whole, and inline `user:password` values passed to `--http-auth` redacted to `***`
-    while file paths stay) and owner/guessed flags redacted (`--token ***`, `--pw=***`, `-p***`), and
+    while file paths stay) and unknown or guessed flags redacted (`--token ***`, `--pw=***`, `-p***`), and
     with URL userinfo, query parameter values and assignment-bearing fragments redacted
     (`https://user:pass@host/x?a=1&sig=y#access_token=z` as
     `https://***@host/x?a=***&sig=***#access_token=***`);
