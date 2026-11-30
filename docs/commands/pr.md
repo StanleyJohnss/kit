@@ -274,11 +274,18 @@ poster. It exits 2 too when it cannot read that user (`GET user`, which a token 
   same command, which defeated the guard, and one merge failed on an 8-character SHA. A short
   or non-hex SHA exits 2; a PR whose head on the server differs is refused with exit 1;
 - with `--update`, when git does not find the base's head in the PR's head, as
-  `kit pr update --from-base` checks, calls `/pulls/N/update?style=merge`, which merges the
-  base into the branch; a conflict exits 1 with the same hint. kit accepts the new
-  head only when it is a merge commit whose first parent is FULLSHA and whose second parent is
-  the base's head; anything else (another push, a rebase) carries changes nobody checked, and
-  kit stops. The merge then goes in at that merge commit;
+  `kit pr update --from-base` checks, kit first checks whether incoming commits on `origin/BASE`
+  since the merge base with FULLSHA touch any `paths` of the stages checked on FULLSHA (or a
+  project's `kit.toml`, a checked stage without `paths` or with `paths = []`, or a need of a
+  checked stage). When they do, kit refuses with exit 1 before calling `/pulls/N/update` so
+  nothing is updated on the server, lists the stale stages, and hints to run `kit task sync`,
+  `kit test`, push, and merge again. When incoming commits touch no file covered by the checked
+  stages, kit calls `/pulls/N/update?style=merge`, which merges the base into the branch; a
+  conflict exits 1 with the same hint. kit accepts the new head only when it is a merge commit
+  whose first parent is FULLSHA and whose second parent is the base's head (and re-checks
+  incoming files before merging if `base` moved on Gitea during the update); anything else
+  (another push, a rebase) carries changes nobody checked, and kit stops. The merge then goes in
+  at that merge commit;
 - waits for `mergeable` up to `--timeout` seconds with `--wait` or `--update` (Gitea reports
   not mergeable while it checks); without them a PR that is not mergeable is refused at once.
   Right after a push Gitea still reports the old head's `mergeable` for a moment and answers
@@ -326,9 +333,9 @@ poster. It exits 2 too when it cannot read that user (`GET user`, which a token 
   whose `kit test --changed` passed the docs stage merges, and so does one whose `--changed`
   matched no stage, unless a stage has `paths = []`. The `## Checks` section of the SHA shows
   the same newest results and the needed stages and projects without one. With `--update` the
-  check and the section still cover FULLSHA, the commit the agent tested: the
-  merge commit Gitea's update makes was never tested, and kit accepts it only as a merge of
-  FULLSHA and the base's head;
+  check and the section still cover FULLSHA, the commit the agent tested, and `--update` only
+  proceeds when incoming commits on the base do not touch any checked stage's paths (above);
+  otherwise kit refuses before updating the branch and names the stale stages to sync and retest;
 - merges in the repository's default merge style (read once per call) with `head_commit_id`,
   so Gitea refuses a head that changed in between;
 - reads `merged` and `merge_commit_sha` back, fetches the base into `origin/BASE` and checks

@@ -271,14 +271,19 @@ pub fn run(ctx: &Ctx, command: Command) -> Result<()> {
                 with_body || !select.section.is_empty() || crate::output::field_wanted("body");
             let with_comments = with_comments || crate::output::field_wanted("comments");
             let pr = match number {
-                // An issue prints as `kit issue show N` would; it has a body always.
+                // An issue prints as `kit issue show N` would, reusing the JSON `lookup` read so
+                // it makes no second Gitea request; it has a body always.
                 Some(number) => match lookup(&repo, number)? {
-                    Some(pr) => pr,
-                    None => {
+                    Found::Pull(pr) => *pr,
+                    Found::Issue(issue) => {
                         crate::issue::other_kind(ctx, number, "an issue");
-                        let show =
-                            crate::issue::Command::Show { number, comments: with_comments, select };
-                        return crate::issue::run(ctx, show);
+                        return crate::issue::show_fetched(
+                            ctx,
+                            &repo,
+                            issue,
+                            with_comments,
+                            select,
+                        );
                     }
                 },
                 None => {
@@ -447,25 +452,37 @@ fn path(number: u64) -> String {
     format!("repos/{{owner}}/{{repo}}/pulls/{number}")
 }
 
-/// PR `number`; exit 2 when it is an issue, as `kit issue` exits 2 on a PR.
-fn read(repo: &Repo, number: u64) -> Result<Pull> {
-    lookup(repo, number)?.ok_or_else(|| usage(format!("#{number} is an issue; use kit issue")))
+/// What `lookup` found at a number: a pull request, or an issue with its already-fetched JSON.
+enum Found {
+    Pull(Box<Pull>),
+    Issue(Value),
 }
 
-/// PR `number`, or None when it is an issue.
-fn lookup(repo: &Repo, number: u64) -> Result<Option<Pull>> {
+/// PR `number`; exit 2 when it is an issue, as `kit issue` exits 2 on a PR.
+fn read(repo: &Repo, number: u64) -> Result<Pull> {
+    match lookup(repo, number)? {
+        Found::Pull(pr) => Ok(*pr),
+        Found::Issue(_) => Err(usage(format!("#{number} is an issue; use kit issue"))),
+    }
+}
+
+/// PR `number`, or `Found::Issue` with the already-fetched issue JSON when it is an issue.
+fn lookup(repo: &Repo, number: u64) -> Result<Found> {
     let value = match repo.get(&path(number)) {
         Ok(value) => value,
         Err(error) if error.to_string().contains(": 404 ") => {
             let issue = repo.get(&format!("repos/{{owner}}/{{repo}}/issues/{number}"));
-            if issue.is_ok_and(|issue| issue["pull_request"].is_null()) {
-                return Ok(None);
+            if let Ok(issue) = issue
+                && issue["pull_request"].is_null()
+            {
+                return Ok(Found::Issue(issue));
             }
             return Err(error);
         }
         Err(error) => return Err(error),
     };
-    serde_json::from_value(value).context("reading the pull request").map(Some)
+    let pr: Pull = serde_json::from_value(value).context("reading the pull request")?;
+    Ok(Found::Pull(Box::new(pr)))
 }
 
 /// Sends a change to a PR with the content_version it was read at, so a concurrent edit fails
@@ -789,16 +806,48 @@ pub struct Landing {
     pub head_sha: String,
 }
 
-/// The open PR from `branch` of this repository, or else the most recently updated one in any
-/// state: an open PR means the branch's latest work has not merged, however old the merged one.
-pub fn latest(repo: &Repo, branch: &str) -> Result<Option<Landing>> {
-    Ok(of_branch(repo, branch)?.map(|pr| Landing {
-        number: pr.number,
-        merged: pr.merged,
-        state: pr.state,
-        base: pr.base.name,
-        head_sha: pr.head.sha,
-    }))
+impl Landing {
+    fn from_pull(pr: Pull) -> Landing {
+        Landing {
+            number: pr.number,
+            merged: pr.merged,
+            state: pr.state,
+            base: pr.base.name,
+            head_sha: pr.head.sha,
+        }
+    }
+}
+
+/// The PRs `kit task land` weighs for `branch` of this repository: its open PR if one exists
+/// (unmerged work stops the land), else every merged PR from `branch` (so a branch with a second
+/// merged PR checks all of them even if an earlier one was updated more recently), else the most
+/// recently updated closed PR, else empty.
+pub fn landings(repo: &Repo, branch: &str) -> Result<Vec<Landing>> {
+    let from = |pr: &Pull| pr.is_from(branch);
+    if let Some(open) = find(repo, "open", from)? {
+        return Ok(vec![Landing::from_pull(open)]);
+    }
+    let closed: Vec<Pull> = repo.pages_up_to(
+        "repos/{owner}/{repo}/pulls?state=closed&sort=recentupdate",
+        None,
+        |pr: &Pull| pr.is_in(repo) && pr.is_from(branch),
+    )?;
+    Ok(select_landings(closed))
+}
+
+/// Picks what `landings` returns from the closed PRs of a branch, newest-updated first: every
+/// merged PR when at least one merged, else the most recently updated closed one, else empty.
+fn select_landings(closed: Vec<Pull>) -> Vec<Landing> {
+    let mut merged: Vec<Landing> = Vec::new();
+    let mut first_closed: Option<Landing> = None;
+    for pr in closed {
+        if pr.merged {
+            merged.push(Landing::from_pull(pr));
+        } else if first_closed.is_none() {
+            first_closed = Some(Landing::from_pull(pr));
+        }
+    }
+    if !merged.is_empty() { merged } else { first_closed.into_iter().collect() }
 }
 
 /// The open PR from `branch` of this repository, or else the most recently updated one in any
@@ -1019,10 +1068,10 @@ fn merge(ctx: &Ctx, repo: &Repo, args: MergeArgs) -> Result<()> {
     // Before the head check and the update: a stage the PR touches without a pass or a decision
     // on FULLSHA's code stops the merge. Without records that require a stage, and with no
     // project with stages that lacks a run, kit can only warn.
+    let loaded = checks::load(&repo.root);
     let diff = pr_diff(&repo.root, fetch(&repo.root, &pr.base.name), &typed);
     let code = checks::Code::of(&repo.root, &typed);
-    let lacking =
-        checks::load(&repo.root).map(|runs| checks::lacking(&runs, &typed, &code, diff.as_ref()));
+    let lacking = loaded.as_ref().map(|runs| checks::lacking(runs, &typed, &code, diff.as_ref()));
     match lacking {
         Err(error) => eprintln!("kit: warning: no proof that kit test passed: {error:#}"),
         Ok(Err(why)) => eprintln!("kit: warning: {why}"),
@@ -1033,6 +1082,23 @@ fn merge(ctx: &Ctx, repo: &Repo, args: MergeArgs) -> Result<()> {
     // The head kit will merge: the SHA typed, or the update's merge commit on top of it.
     let mut head = typed.clone();
     if args.update && !has_base(repo, &pr, &pr.base.name)? {
+        let checked_base = match &loaded {
+            Ok(runs) => {
+                let remote_base = format!("refs/remotes/origin/{}", pr.base.name);
+                check_update_stale(
+                    &repo.root,
+                    number,
+                    &pr.base.name,
+                    &remote_base,
+                    &typed,
+                    runs,
+                    &code,
+                    diff.as_ref(),
+                    false,
+                )?
+            }
+            Err(_) => None,
+        };
         pr = from_base(repo, &pr)?;
         if pr.head.sha != typed {
             let commit =
@@ -1051,6 +1117,24 @@ fn merge(ctx: &Ctx, repo: &Repo, args: MergeArgs) -> Result<()> {
                     parents.join(" "),
                     pr.base.sha
                 );
+            }
+            // If `base` advanced on Gitea between the pre-update check and `from_base`, re-check
+            // the commit Gitea actually merged before posting the merge.
+            if let (Ok(runs), Some(before_sha)) = (&loaded, checked_base)
+                && pr.base.sha != before_sha
+            {
+                let _ = fetch(&repo.root, &pr.base.name);
+                check_update_stale(
+                    &repo.root,
+                    number,
+                    &pr.base.name,
+                    &pr.base.sha,
+                    &typed,
+                    runs,
+                    &code,
+                    diff.as_ref(),
+                    true,
+                )?;
             }
             head = pr.head.sha.clone();
         }
@@ -1163,6 +1247,74 @@ fn fetch_missing(repo: &Repo, pr: &Pull) -> Option<String> {
         }
     }
     (!failed.is_empty()).then(|| failed.join("; "))
+}
+
+/// The files `onto` changes since its merge base with `head`, relative to the repository root,
+/// both names of a rename.
+fn incoming_files(root: &Path, head: &str, onto: &str) -> Result<Vec<String>> {
+    let base = git(root, &["merge-base", head, onto])?;
+    let list = git_raw(
+        root,
+        &["diff", "--name-only", "--no-relative", "--no-renames", "-z", &base, onto],
+    )?;
+    Ok(list.split('\0').filter(|file| !file.is_empty()).map(str::to_owned).collect())
+}
+
+/// Refuses `--update` when commits on `base_rev` (`base_name`) touch files covered by stages
+/// checked on `typed`, so `kit pr merge --update` never merges unchecked interactions. Returns
+/// the resolved `base_rev` SHA when the repo has recorded stages and none went stale; `updated`
+/// is true only on the post-update re-check when `base` moved on Gitea during `from_base`.
+#[allow(clippy::too_many_arguments)]
+fn check_update_stale(
+    root: &Path,
+    number: u64,
+    base_name: &str,
+    base_rev: &str,
+    typed: &str,
+    runs: &[checks::Run],
+    code: &checks::Code,
+    diff: Option<&checks::Diff>,
+    updated: bool,
+) -> Result<Option<String>> {
+    if !checks::has_required(runs, typed, code) {
+        return Ok(None);
+    }
+    let base_sha = git(root, &["rev-parse", base_rev]).with_context(|| {
+        format!(
+            "#{number}: cannot read {base_name} before --update; sync with kit task sync, run \
+             kit test, push, and merge again"
+        )
+    })?;
+    let incoming = incoming_files(root, typed, &base_sha).with_context(|| {
+        let when = if updated {
+            format!("after --update moved {base_name}")
+        } else {
+            "before --update; nothing updated".to_owned()
+        };
+        format!(
+            "#{number}: cannot list files changed on {base_name} since {typed} ({when}); sync \
+             with kit task sync, run kit test, push, and merge again"
+        )
+    })?;
+    let stale = checks::stale_on_update(runs, typed, code, diff, &incoming);
+    if !stale.is_empty() {
+        let short = base_sha.get(..7).unwrap_or(&base_sha);
+        let list = stale.iter().map(|stage| format!("\n  {stage}")).collect::<String>();
+        let header = match updated {
+            false => format!(
+                "#{number}: updating from {base_name} ({short}) brings changes that touch \
+                 checked stages; nothing updated:{list}\n\
+                 sync with `kit task sync`, run `kit test`, push, and merge again"
+            ),
+            true => format!(
+                "#{number}: {base_name} moved to {short} during --update and brings changes that \
+                 touch checked stages; merge refused:{list}\n\
+                 sync with `kit task sync`, run `kit test`, push, and merge again"
+            ),
+        };
+        bail!("{header}");
+    }
+    Ok(Some(base_sha))
 }
 
 /// Why `kit pr merge` refuses: what kit test has not checked on `sha`'s code, each with the
@@ -1463,5 +1615,121 @@ mod tests {
         assert!(!update_accepted(A, &parents(&[A]), B));
         assert!(!update_accepted(A, &parents(&[A, B, B]), B));
         assert!(!update_accepted(A, &parents(&[A, A]), B));
+    }
+
+    #[test]
+    fn select_landings_keeps_all_merged_prs_or_falls_back_to_closed() {
+        let make = |number: u64, merged: bool, sha: &str| {
+            let mut pr = pull(sha, false);
+            pr.number = number;
+            pr.merged = merged;
+            pr.state = "closed".into();
+            pr
+        };
+        // Two merged PRs (even when older PR #11 was touched after #12) and a closed unmerged PR:
+        // both merged PRs stay so `task land` checks HEAD against every merged PR.
+        let picked =
+            select_landings(vec![make(13, false, B), make(11, true, A), make(12, true, B)]);
+        let nums: Vec<u64> = picked.iter().map(|pr| pr.number).collect();
+        assert_eq!(nums, [11, 12]);
+        // Only closed-unmerged PRs: keeps the most recently updated one so `land` refuses naming it.
+        let picked = select_landings(vec![make(13, false, B), make(10, false, A)]);
+        assert_eq!(picked.len(), 1);
+        assert_eq!(picked[0].number, 13);
+        assert!(!picked[0].merged);
+        // No PRs at all: empty (triggers no-PR land path).
+        assert!(select_landings(vec![]).is_empty());
+    }
+
+    #[test]
+    fn check_update_stale_refuses_overlapping_base_changes_and_allows_disjoint() {
+        use std::collections::BTreeMap;
+        use std::fs;
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("kit-pr-stale-{}-{nanos}", std::process::id()));
+        fs::create_dir_all(dir.join("src")).unwrap();
+        fs::create_dir_all(dir.join("docs")).unwrap();
+        let run_git = |args: &[&str]| crate::task::tests::run(&dir, args);
+        run_git(&["init", "-q", "-b", "main"]);
+        fs::write(dir.join("src/api.rs"), "fn f() {}\n").unwrap();
+        fs::write(dir.join("docs/guide.md"), "guide\n").unwrap();
+        fs::write(
+            dir.join("kit.toml"),
+            "[test.unit]\ncommand = \"true\"\npaths = [\"src/**\"]\n\
+             [test.docs]\ncommand = \"true\"\npaths = [\"docs/**\"]\n",
+        )
+        .unwrap();
+        run_git(&["add", "-A"]);
+        run_git(&["commit", "-q", "-m", "initial"]);
+
+        // PR branch edits src/caller.rs and passes `unit`.
+        run_git(&["checkout", "-q", "-b", "feat"]);
+        fs::write(dir.join("src/caller.rs"), "fn call() { f(); }\n").unwrap();
+        run_git(&["add", "src/caller.rs"]);
+        run_git(&["commit", "-q", "-m", "add caller"]);
+        let pr_head = run_git(&["rev-parse", "HEAD"]);
+
+        let runs = vec![checks::Run {
+            time: "20261122T043900Z".into(),
+            machine: "box".into(),
+            project: String::new(),
+            worktree: None,
+            head: pr_head.clone(),
+            tree: checks::CLEAN.into(),
+            code: Some(run_git(&["rev-parse", "HEAD^{tree}"])),
+            selection: checks::Selection { pick: "changed".into(), profile: None, base: None },
+            required: vec!["unit".into(), "docs".into()],
+            rules: BTreeMap::from([
+                ("unit".into(), checks::Rule { paths: Some(vec!["src/**".into()]), needs: vec![] }),
+                (
+                    "docs".into(),
+                    checks::Rule { paths: Some(vec!["docs/**".into()]), needs: vec![] },
+                ),
+            ]),
+            stages: vec![checks::StageRun {
+                name: "unit".into(),
+                status: "ok".into(),
+                ..checks::StageRun::default()
+            }],
+        }];
+        let code = checks::Code::of(&dir, &pr_head);
+        let diff = checks::Diff {
+            files: vec!["src/caller.rs".into()],
+            projects: vec![checks::HeadProject { folder: String::new(), tested: true }],
+        };
+
+        // Advance `main` with a disjoint docs commit -> --update is allowed.
+        run_git(&["checkout", "-q", "main"]);
+        fs::write(dir.join("docs/guide.md"), "guide v2\n").unwrap();
+        run_git(&["add", "docs/guide.md"]);
+        run_git(&["commit", "-q", "-m", "docs update"]);
+        let docs_main = run_git(&["rev-parse", "HEAD"]);
+        let ok =
+            check_update_stale(&dir, 7, "main", "main", &pr_head, &runs, &code, Some(&diff), false);
+        assert_eq!(ok.unwrap().as_deref(), Some(docs_main.as_str()));
+
+        // Advance `main` with a commit touching src/api.rs -> `unit` is stale; refused before update!
+        fs::write(dir.join("src/api.rs"), "fn f(_x: i32) {}\n").unwrap();
+        run_git(&["add", "src/api.rs"]);
+        run_git(&["commit", "-q", "-m", "change signature"]);
+        let err =
+            check_update_stale(&dir, 7, "main", "main", &pr_head, &runs, &code, Some(&diff), false)
+                .unwrap_err()
+                .to_string();
+        assert!(err.contains("nothing updated"), "{err}");
+        assert!(err.contains("\n  unit"), "{err}");
+        assert!(err.contains("kit task sync") && err.contains("kit test"), "{err}");
+
+        // Post-update re-check wording when `base` moved during `from_base`.
+        let err =
+            check_update_stale(&dir, 7, "main", "main", &pr_head, &runs, &code, Some(&diff), true)
+                .unwrap_err()
+                .to_string();
+        assert!(err.contains("merge refused") && err.contains("\n  unit"), "{err}");
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
