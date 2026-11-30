@@ -301,7 +301,17 @@ pub(super) fn failure(
             anyhow::anyhow!("{host}: sudo needs a password (sudo -n)")
         }
         code => match errors.last() {
-            Some(error) => anyhow::anyhow!("{at}: {error}{}", hint(error)),
+            Some(error) => {
+                let extra = hint(error);
+                crate::output::foreign_line(
+                    format!("{at}: {error}{extra}"),
+                    format!(
+                        "{}: {}{extra}",
+                        crate::journal::sanitize_kit_text(at),
+                        crate::journal::skeleton_stderr(error)
+                    ),
+                )
+            }
             None => anyhow::anyhow!("{at}: the host's script exited with {code}"),
         },
     }

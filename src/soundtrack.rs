@@ -362,7 +362,10 @@ fn checked(output: std::io::Result<Output>, ffmpeg: &Path, what: &str) -> Result
     let log = String::from_utf8_lossy(&output.stderr).into_owned();
     if !output.status.success() {
         let last = log.lines().rev().find(|line| !line.trim().is_empty()).unwrap_or_default();
-        bail!("ffmpeg failed {what} ({}): {last}", output.status);
+        return Err(crate::output::foreign(
+            format!("ffmpeg failed {what} ({})", output.status),
+            last,
+        ));
     }
     Ok(log)
 }

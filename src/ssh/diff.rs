@@ -227,7 +227,7 @@ pub fn run(ctx: &Ctx, args: DiffArgs) -> Result<()> {
             bail!("{at}: ssh exited with 255: no connection or login");
         }
         code => match errors.last() {
-            Some(error) => bail!("{at}: {error}"),
+            Some(error) => return Err(crate::output::foreign(at, *error)),
             None => bail!("{at}: the host's script exited with {code}"),
         },
     }

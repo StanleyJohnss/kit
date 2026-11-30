@@ -1081,7 +1081,7 @@ fn tracked(path: &str, dir: &Path, pathspecs: &[String]) -> Result<Vec<PathBuf>>
         .map_err(|_| missing("git is not on PATH"))?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(usage(format!("{path}: git ls-files: {}", stderr.trim())));
+        return Err(crate::output::foreign_usage(format!("{path}: git ls-files"), stderr.trim()));
     }
     let files: Vec<PathBuf> = output
         .stdout

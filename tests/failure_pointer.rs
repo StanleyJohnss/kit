@@ -160,8 +160,48 @@ fn foreign_commands_and_stderr_are_skeletonized_while_kits_own_errors_stay_verba
         project.kit(&["site", "status", "--header", "Bearer secretval42", "https://h.example/"]);
     assert_eq!(bad_header.status.code(), Some(2));
 
+    // Check `--last` preview while `wait --until`, `--auth`, and `--header` are the 3 newest.
+    let early_preview = project.kit(&["issue", "file", "--last"]);
+    assert_eq!(early_preview.status.code(), Some(0));
+    let early_out = String::from_utf8_lossy(&early_preview.stdout);
+    assert!(
+        early_out.contains("--auth runtime/missing-auth.json: No such file or directory"),
+        "{early_out}"
+    );
+    assert!(early_out.contains("$ kit wait --until --timeout 1 -- sh "), "{early_out}");
+    assert!(early_out.contains("The command line is shortened at `…`."), "{early_out}");
+    assert!(
+        !early_out.contains("topsecret99") && !early_out.contains("secretval42"),
+        "{early_out}"
+    );
+
+    // 6. Long boolean flag given `=VALUE` (`--until=...`) does not leak into journal argv.
+    let bool_eq = project.kit(&[
+        "wait",
+        "--no-such-flag",
+        "--until=curl -u admin:boolsecret88 https://h.example/",
+    ]);
+    assert_eq!(bool_eq.status.code(), Some(2));
+
+    // 7. Unrecognized subcommand with whitespace/assignment and unexpected positional argument
+    //    do not leak into `entry.stderr` (clap error text).
+    let bad_sub = project.kit(&["SSHPASS=clapsubsecret77 curl https://h.example/"]);
+    assert_eq!(bad_sub.status.code(), Some(2));
+    let extra_pos = project.kit(&["probe", "https://h.example/", "DB_PASSWORD=clappossecret66"]);
+    assert_eq!(extra_pos.status.code(), Some(2));
+
     let journal = project.journal();
-    for secret in ["hunter2", "s3cret", "deadbeef", "topsecret99", "secretval42", "SSHPASS"] {
+    for secret in [
+        "hunter2",
+        "s3cret",
+        "deadbeef",
+        "topsecret99",
+        "secretval42",
+        "boolsecret88",
+        "clapsubsecret77",
+        "clappossecret66",
+        "SSHPASS",
+    ] {
         assert!(!journal.contains(secret), "leaked {secret:?} in journal:\n{journal}");
     }
     assert!(
@@ -169,18 +209,14 @@ fn foreign_commands_and_stderr_are_skeletonized_while_kits_own_errors_stay_verba
         "{journal}"
     );
     assert!(journal.contains(r#""--header","***""#), "{journal}");
+    assert!(journal.contains(r#""--until=***""#), "{journal}");
     assert!(journal.contains(r#""foreign":"sh "#), "{journal}");
 
-    // `--last` preview renders the skeletonized foreign command cleanly without single-quoting it
-    // and keeps the shortened-command notice.
     let preview = project.kit(&["issue", "file", "--last"]);
     assert_eq!(preview.status.code(), Some(0));
     let stdout = String::from_utf8_lossy(&preview.stdout);
-    assert!(
-        stdout.contains("--auth runtime/missing-auth.json: No such file or directory"),
-        "{stdout}"
-    );
-    assert!(stdout.contains("$ kit wait --until --timeout 1 -- sh "), "{stdout}");
-    assert!(stdout.contains("The command line is shortened at `…`."), "{stdout}");
-    assert!(!stdout.contains("topsecret99") && !stdout.contains("secretval42"), "{stdout}");
+    assert!(!stdout.contains("clapsubsecret77") && !stdout.contains("clappossecret66"), "{stdout}");
+    assert!(!stdout.contains("boolsecret88") && !stdout.contains("secretval42"), "{stdout}");
+    assert!(journal.contains(r#""--until","--timeout","1","--""#), "{journal}");
+    assert!(journal.contains(r#""cut":true"#), "{journal}");
 }

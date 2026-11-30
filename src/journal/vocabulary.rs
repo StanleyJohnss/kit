@@ -101,11 +101,13 @@ pub const SUBCOMMANDS: &[(&str, &[&str])] = &[
         &[
             "add", "am", "apply", "archive", "bisect", "blame", "branch", "cat-file",
             "check-ignore", "checkout", "cherry-pick", "clean", "clone", "commit", "config",
-            "describe", "diff", "fetch", "format-patch", "gc", "grep", "hash-object", "init", "log",
-            "ls-files", "ls-remote", "ls-tree", "merge", "merge-base", "merge-tree", "mv", "notes",
-            "pull", "push", "range-diff", "rebase", "reflog", "remote", "reset", "restore",
-            "rev-list", "rev-parse", "revert", "rm", "shortlog", "show", "show-ref", "stash",
-            "status", "submodule", "switch", "tag", "update-index", "update-ref", "worktree",
+            "describe", "diff", "fetch", "for-each-ref", "format-patch", "gc", "grep",
+            "hash-object", "init", "log", "ls-files", "ls-remote", "ls-tree", "merge",
+            "merge-base", "merge-tree", "mv", "notes", "pull", "push", "range-diff", "read-tree",
+            "rebase", "reflog", "remote", "reset", "restore", "rev-list", "rev-parse", "revert",
+            "rm", "shortlog", "show", "show-ref", "sparse-checkout", "stash", "status",
+            "submodule", "switch", "symbolic-ref", "tag", "update-index", "update-ref",
+            "worktree", "write-tree",
         ],
     ),
     (

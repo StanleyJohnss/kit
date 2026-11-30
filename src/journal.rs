@@ -139,9 +139,21 @@ pub fn eprint_foreign(text: &str) {
     push_tail(skeleton_stderr(text));
 }
 
-/// Keeps kit's own stderr lines for the journal: URL userinfo/query values are redacted, and
-/// foreign-tool stderr tails after `kit: <tool> ...: ` are reduced to a skeleton.
+/// Keeps kit's own stderr text for the journal: a foreign-tool stderr tail after
+/// `kit: <tool> ...: ` is reduced as a whole (across all lines) to a single skeleton line;
+/// otherwise each line stays verbatim with URL userinfo/query values redacted.
 pub fn keep(text: &str) {
+    if let Some(rest) = text.strip_prefix("kit: ")
+        && let Some((prefix, foreign, suffix)) = split_foreign_tool_tail(rest)
+    {
+        push_tail(format!(
+            "kit: {}{}{}",
+            redact_urls(prefix),
+            skeleton_stderr(foreign),
+            redact_urls(suffix)
+        ));
+        return;
+    }
     for line in text.lines() {
         push_tail(sanitize_stderr_line(line));
     }
@@ -154,11 +166,11 @@ pub fn keep_panic(text: &str) {
     }
 }
 
-/// Keeps a clap error for a refused call: unknown flags stay named, URL userinfo/query values
-/// are redacted, and an unexpected non-flag positional on `ssh` or `wait` (a likely forgotten
-/// `--` before a foreign command) is reduced to a skeleton.
-pub fn keep_clap(error: &clap::Error, rendered: &str, sheet: Option<&str>) {
-    let sanitized = sanitize_clap_error(error, rendered, sheet);
+/// Keeps a clap error for a refused call: guessed flag names stay named (with any inline
+/// values redacted), URL userinfo/query values are redacted, and non-flag unexpected arguments
+/// or whitespace/`=`-bearing unrecognized subcommands are reduced to a skeleton.
+pub fn keep_clap(error: &clap::Error, rendered: &str) {
+    let sanitized = sanitize_clap_error(error, rendered);
     for line in sanitized.lines() {
         push_tail(redact_urls(line));
     }
@@ -364,19 +376,92 @@ pub fn sanitize_kit_text(text: &str) -> String {
     redact_urls(text)
 }
 
+/// Sanitizes one cause string from an `anyhow::Error` chain for the journal: checks for a
+/// foreign-tool stderr tail across the whole (possibly multi-line) cause first, reducing it to
+/// a closed-vocabulary skeleton; otherwise redacts only URL userinfo/query values.
+pub fn sanitize_error_cause(cause: &str) -> String {
+    if let Some((prefix, foreign, suffix)) = split_foreign_tool_tail(cause) {
+        return format!(
+            "{}{}{}",
+            redact_urls(prefix),
+            skeleton_stderr(foreign),
+            redact_urls(suffix)
+        );
+    }
+    redact_urls(cause)
+}
+
 /// Sanitizes a clap error message before journaling.
-fn sanitize_clap_error(error: &clap::Error, rendered: &str, sheet: Option<&str>) -> String {
+fn sanitize_clap_error(error: &clap::Error, rendered: &str) -> String {
     use clap::error::{ContextKind, ContextValue, ErrorKind};
-    if error.kind() == ErrorKind::UnknownArgument
-        && matches!(sheet, Some("ssh" | "wait"))
-        && let Some(ContextValue::String(invalid)) = error.get(ContextKind::InvalidArg)
-        && !invalid.starts_with('-')
-    {
-        let needle = format!("'{invalid}'");
-        let replacement = format!("'{}'", skeleton_stderr(invalid));
-        return rendered.replace(&needle, &replacement);
+    match error.kind() {
+        ErrorKind::InvalidSubcommand => {
+            if let Some(ContextValue::String(sub)) = error.get(ContextKind::InvalidSubcommand)
+                && is_opaque_subcommand(sub)
+            {
+                let replacement = skeleton_stderr(sub);
+                return replace_clap_token(rendered, sub, &replacement);
+            }
+        }
+        ErrorKind::UnknownArgument => {
+            if let Some(ContextValue::String(invalid)) = error.get(ContextKind::InvalidArg) {
+                let replacement = sanitize_clap_invalid_arg(invalid);
+                if replacement != *invalid {
+                    return replace_clap_token(rendered, invalid, &replacement);
+                }
+            }
+        }
+        _ => {}
     }
     rendered.to_owned()
+}
+
+/// Whether an unrecognized subcommand looks like a pasted shell command or assignment rather
+/// than a plain guessed command name or URL.
+fn is_opaque_subcommand(sub: &str) -> bool {
+    sub.chars().any(char::is_whitespace) || (sub.contains('=') && !sub.contains("://"))
+}
+
+/// Sanitizes a clap `InvalidArg` token: guessed flag names stay named (with inline/attached
+/// values or whitespace redacted as in `emit_unknown_flag`), while any non-flag unexpected
+/// positional argument on any command is reduced to a closed-vocabulary skeleton.
+fn sanitize_clap_invalid_arg(invalid: &str) -> String {
+    if let Some(rest) = invalid.strip_prefix("--") {
+        if let Some((name, _)) = rest.split_once('=') {
+            return if !name.is_empty() && !name.chars().any(char::is_whitespace) {
+                format!("--{name}=***")
+            } else {
+                "***".to_owned()
+            };
+        }
+        return if invalid.chars().any(char::is_whitespace) {
+            "***".to_owned()
+        } else {
+            invalid.to_owned()
+        };
+    }
+    if let Some(rest) = invalid.strip_prefix('-')
+        && !rest.is_empty()
+    {
+        let mut chars = rest.chars();
+        let first = chars.next().expect("non-empty");
+        if first.is_whitespace() {
+            return "***".to_owned();
+        }
+        return if chars.as_str().is_empty() {
+            format!("-{first}")
+        } else {
+            format!("-{first}***")
+        };
+    }
+    skeleton_stderr(invalid)
+}
+
+/// Replaces clap's quoted occurrences of `raw` (in both `error:` and `tip: to pass '...' as a
+/// value, use '-- ...'`) with `replacement`.
+fn replace_clap_token(rendered: &str, raw: &str, replacement: &str) -> String {
+    let rendered = rendered.replace(&format!("'-- {raw}'"), &format!("'-- {replacement}'"));
+    rendered.replace(&format!("'{raw}'"), &format!("'{replacement}'"))
 }
 
 /// Sanitizes a stderr line recorded via `eprint` / `keep`: kit's own lines stay verbatim (URL
@@ -413,11 +498,18 @@ fn sanitize_legacy_stderr_line(line: &str) -> String {
     if own { redact_urls(line) } else { skeleton_stderr(line) }
 }
 
-/// Detects errors where kit formats a foreign tool's stderr after a `kit: <tool> ...: ` prefix
-/// (such as `git`, `tea api`, `docker`, `ffmpeg`, `ffprobe`, `lsof`). Returns
-/// `(prefix, foreign, suffix)` so kit's own text stays verbatim while the foreign stderr slice
-/// becomes a skeleton.
+/// Detects errors where kit formats a foreign tool's stderr after a `<tool> ...: ` prefix
+/// (such as `git`, `tea api`, `docker`, `ffmpeg`, `ffprobe`, `lsof`, or `[deploy] paths: git
+/// archive`). Returns `(prefix, foreign, suffix)` so kit's own text stays verbatim while the
+/// entire foreign stderr slice (including any trailing lines) becomes a skeleton.
 fn split_foreign_tool_tail(rest: &str) -> Option<(&str, &str, &str)> {
+    // `kit.toml: [deploy] paths: git archive refuses them: <git stderr>`
+    const DEPLOY_ARCHIVE: &str = "kit.toml: [deploy] paths: git archive refuses them: ";
+    if let Some(tail) = rest.strip_prefix(DEPLOY_ARCHIVE)
+        && !tail.is_empty()
+    {
+        return Some((&rest[..DEPLOY_ARCHIVE.len()], tail, ""));
+    }
     // `tea api METHOD ENDPOINT: EXIT: <tea stderr>`
     if let Some(after) = rest.strip_prefix("tea api ") {
         let first = after.find(": ")?;
@@ -434,7 +526,8 @@ fn split_foreign_tool_tail(rest: &str) -> Option<(&str, &str, &str)> {
         let tail = &rest[split..];
         return (!tail.is_empty()).then_some((&rest[..split], tail, ""));
     }
-    // `git <subcmd...>: <git stderr>` (and `git <subcmd...>: no answer in Ns (<stderr>), stopped`).
+    // `git <subcmd...>: <git stderr>`, `git <subcmd...>: exit status N: <git stderr>`, and
+    // `git <subcmd...>: no answer in Ns (<stderr>), stopped`.
     if let Some(after) = rest.strip_prefix("git ") {
         let split = after.find(": ")?;
         let first_word = after[..split].split_whitespace().next()?;
@@ -457,6 +550,15 @@ fn split_foreign_tool_tail(rest: &str) -> Option<(&str, &str, &str)> {
                     ));
                 }
                 return None;
+            }
+            if tail.starts_with("exit status ")
+                && let Some(second) = tail.find(": ")
+            {
+                let start = base + second + 2;
+                let foreign = &rest[start..];
+                if !foreign.is_empty() {
+                    return Some((&rest[..start], foreign, ""));
+                }
             }
             return Some((&rest[..base], tail, ""));
         }
@@ -566,8 +668,9 @@ pub(crate) fn sanitize_args(raw: Vec<String>) -> (Vec<String>, Option<String>) {
                 continue;
             }
             // Unrecognized subcommand: keep the guessed name (with URL redaction unless it
-            // holds whitespace/newlines), and reduce anything after it to a foreign skeleton.
-            if arg.chars().any(char::is_whitespace) {
+            // holds whitespace/newlines or `=` outside a URL), and reduce anything after it to a
+            // foreign skeleton.
+            if is_opaque_subcommand(arg) {
                 foreign = Some(skeleton_command(&raw[i..]));
             } else {
                 out.push(redact_urls(arg));
@@ -577,11 +680,34 @@ pub(crate) fn sanitize_args(raw: Vec<String>) -> (Vec<String>, Option<String>) {
             }
             break;
         }
+        if max_positionals(cmd).is_some_and(|limit| positionals >= limit) {
+            foreign = Some(skeleton_command(&raw[i..]));
+            break;
+        }
         out.push(redact_urls(arg));
         positionals += 1;
         i += 1;
     }
     (out, foreign)
+}
+
+/// Maximum number of positional arguments `cmd` accepts before `--`, or `None` if unbounded.
+fn max_positionals(cmd: &clap::Command) -> Option<usize> {
+    let mut total: usize = 0;
+    for arg in cmd.get_positionals() {
+        if arg.is_last_set() {
+            continue;
+        }
+        if matches!(arg.get_action(), clap::ArgAction::Append) {
+            return None;
+        }
+        let max = arg.get_num_args().map_or(1, |r| r.max_values());
+        if max == usize::MAX {
+            return None;
+        }
+        total = total.checked_add(max)?;
+    }
+    Some(total)
 }
 
 /// Whether `rest` (after the first positional past `ALIAS` in `kit ssh run`) contains any
@@ -627,6 +753,11 @@ fn find_flag<'a>(cmd: &'a clap::Command, token: &'a str) -> Option<MatchedFlag<'
             arg.get_long() == Some(name)
                 || arg.get_all_aliases().into_iter().flatten().any(|alias| alias == name)
         })?;
+        // A boolean flag given `=VALUE` (such as `--until="curl -u a:b ..."`) is rejected by
+        // clap; return None so its value is redacted/skeletonized instead of stored verbatim.
+        if value.is_some() && !arg.get_action().takes_values() {
+            return None;
+        }
         let prefix = &token[..2 + name.len()];
         return Some(MatchedFlag { arg: Some(arg), prefix, inline: value.map(|val| ("=", val)) });
     }
@@ -1572,6 +1703,47 @@ mod tests {
                 "https://***@h.example/",
             ])
         );
+
+        // Boolean flags passed with `=VALUE` must NOT store VALUE verbatim.
+        let (args, foreign) =
+            sanitize_args(vec_s(&["wait", "--until=curl -u admin:hunter2 https://h.example/"]));
+        assert_eq!(foreign, None);
+        assert_eq!(args, vec_s(&["wait", "--until=***"]));
+
+        let (args, foreign) = sanitize_args(vec_s(&["--json=hunter2", "slots"]));
+        assert_eq!(foreign, None);
+        assert_eq!(args, vec_s(&["--json=***", "slots"]));
+
+        let (args, foreign) =
+            sanitize_args(vec_s(&["ssh", "run", "--sudo=hunter2", "web", "a.sh"]));
+        assert_eq!(foreign, None);
+        assert_eq!(args, vec_s(&["ssh", "run", "--sudo=***", "web", "a.sh"]));
+
+        let (args, foreign) = sanitize_args(vec_s(&["ssh", "run", "web", "--sudo=hunter2"]));
+        assert_eq!(args, vec_s(&["ssh", "run", "web"]));
+        assert!(foreign.as_deref().is_some_and(|s| !s.contains("hunter2")));
+
+        // Optional-value boolean flags (`--full=false`, `--reduced-motion=true`) still match.
+        let (args, foreign) = sanitize_args(vec_s(&[
+            "shot",
+            "--full=false",
+            "--reduced-motion=true",
+            "https://h.example/",
+        ]));
+        assert_eq!(foreign, None);
+        assert_eq!(
+            args,
+            vec_s(&["shot", "--full=false", "--reduced-motion=true", "https://h.example/"])
+        );
+
+        // Unrecognized subcommand with whitespace or `=` outside a URL is skeletonized.
+        let (args, foreign) = sanitize_args(vec_s(&["SSHPASS=hunter2 curl https://h.example/"]));
+        assert!(args.is_empty());
+        assert!(foreign.as_deref().is_some_and(|s| !s.contains("hunter2") && s.contains("curl")));
+
+        let (args, foreign) = sanitize_args(vec_s(&["SSHPASS=hunter2"]));
+        assert!(args.is_empty());
+        assert!(foreign.as_deref().is_some_and(|s| !s.contains("hunter2")));
     }
 
     #[test]
@@ -1625,6 +1797,70 @@ mod tests {
             "http://[::1]:8080/users/alice@example.com?sig=***"
         );
         assert_eq!(redact_urls("http://u:pw@[::1]:8080/path"), "http://***@[::1]:8080/path");
+
+        // Multi-line foreign tool stderr and deploy/checks prefixes reduce all lines at once.
+        let multi_git = sanitize_error_cause(
+            "git fetch origin: fatal: authentication failed\nTOKEN=hunter2 on line 2",
+        );
+        assert!(multi_git.starts_with("git fetch origin: fatal "), "{multi_git}");
+        assert!(!multi_git.contains("hunter2") && !multi_git.contains("line 2"), "{multi_git}");
+        assert!(multi_git.contains("+1 line"), "{multi_git}");
+
+        let checks_git = sanitize_error_cause(
+            "git write-tree: exit status 128: fatal: bad index for secretpath\nSECRET=s3cret",
+        );
+        assert!(checks_git.starts_with("git write-tree: exit status 128: fatal "), "{checks_git}");
+        assert!(!checks_git.contains("secretpath") && !checks_git.contains("s3cret"));
+
+        let deploy_git = sanitize_error_cause(
+            "kit.toml: [deploy] paths: git archive refuses them: fatal: pathspec 'secret' did not match",
+        );
+        assert!(
+            deploy_git.starts_with("kit.toml: [deploy] paths: git archive refuses them: fatal "),
+            "{deploy_git}"
+        );
+        assert!(!deploy_git.contains("secret"), "{deploy_git}");
+    }
+
+    #[test]
+    fn clap_error_sanitization_redacts_opaque_subcommands_and_unexpected_args() {
+        use clap::Parser;
+
+        let check = |argv: &[&str]| {
+            let err = crate::Cli::try_parse_from(argv).err().expect("clap refuses");
+            let rendered = err.render().to_string();
+            redact_urls(&sanitize_clap_error(&err, &rendered))
+        };
+
+        let pasted = check(&["kit", "SSHPASS=hunter2 curl https://h.example/"]);
+        assert!(!pasted.contains("hunter2") && !pasted.contains("SSHPASS"), "{pasted}");
+        assert!(pasted.contains("unrecognized subcommand '"), "{pasted}");
+
+        let assign_sub = check(&["kit", "SSHPASS=hunter2"]);
+        assert!(!assign_sub.contains("hunter2") && !assign_sub.contains("SSHPASS"), "{assign_sub}");
+
+        let url_sub = check(&["kit", "https://u:pw@h.example/?sig=deadbeef"]);
+        assert!(url_sub.contains("unrecognized subcommand 'https://***@h.example/?sig=***'"));
+
+        let plain_sub = check(&["kit", "nosuchcommand"]);
+        assert!(plain_sub.contains("unrecognized subcommand 'nosuchcommand'"), "{plain_sub}");
+
+        let extra_pos = check(&["kit", "probe", "https://h.example/", "DB_PASSWORD=hunter2"]);
+        assert!(
+            !extra_pos.contains("hunter2") && !extra_pos.contains("DB_PASSWORD"),
+            "{extra_pos}"
+        );
+
+        let bare_secret_pos = check(&["kit", "probe", "https://h.example/", "hunter2"]);
+        assert!(!bare_secret_pos.contains("hunter2"), "{bare_secret_pos}");
+
+        let known_flag_guess = check(&["kit", "shot", "--no-such-flag"]);
+        assert!(known_flag_guess.contains("unexpected argument '--no-such-flag'"));
+
+        assert_eq!(sanitize_clap_invalid_arg("--pw=hunter2"), "--pw=***");
+        assert_eq!(sanitize_clap_invalid_arg("-pHunter2"), "-p***");
+        assert_eq!(sanitize_clap_invalid_arg("-p"), "-p");
+        assert_eq!(sanitize_clap_invalid_arg("--no-such-flag"), "--no-such-flag");
     }
 
     #[test]

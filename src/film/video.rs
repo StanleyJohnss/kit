@@ -264,11 +264,18 @@ pub fn look(ctx: &Ctx, args: LookArgs) -> Result<()> {
             // A URL's length may be the container's, which runs past the picture when the
             // sound is longer; a file's comes from its last packet.
             let log = String::from_utf8_lossy(&output.stderr);
-            let error = match last_line(&log) {
-                "" => String::new(),
-                line => format!(", or ffmpeg: {line}"),
+            return match last_line(&log) {
+                "" => bail!("no frame at {stamp} s (past the end of the picture)"),
+                line => Err(crate::output::foreign_line(
+                    format!(
+                        "no frame at {stamp} s (past the end of the picture, or ffmpeg: {line})"
+                    ),
+                    format!(
+                        "no frame at {stamp} s (past the end of the picture, or ffmpeg: {})",
+                        crate::journal::skeleton_stderr(line)
+                    ),
+                )),
             };
-            bail!("no frame at {stamp} s (past the end of the picture{error})");
         }
         let mut frame = image::load_from_memory_with_format(&png, image::ImageFormat::Png)
             .context("reading a frame")?;
@@ -750,16 +757,18 @@ fn run_with<T: Send + 'static>(
     let stderr = stderr.join().unwrap_or_default();
     if !status.success() {
         let log = String::from_utf8_lossy(&stderr);
-        let message = format!("{name} failed ({status}): {}", last_line(&log));
-        return Err(Failed { status, message, log: log.into_owned() }.into());
+        let prefix = format!("{name} failed ({status})");
+        let message = format!("{prefix}: {}", last_line(&log));
+        return Err(Failed { status, prefix, message, log: log.into_owned() }.into());
     }
     Ok((status, stdout, stderr))
 }
 
 /// A program `run` started that ended with an error or a signal.
 #[derive(Debug)]
-pub(super) struct Failed {
+pub(crate) struct Failed {
     pub status: std::process::ExitStatus,
+    prefix: String,
     message: String,
     /// What the program logged on stderr.
     log: String,
@@ -774,6 +783,15 @@ impl std::fmt::Display for Failed {
 impl std::error::Error for Failed {}
 
 impl Failed {
+    /// Journal-safe error message: keeps kit's `name failed (status)` prefix verbatim and
+    /// reduces the program's stderr log to a closed-vocabulary skeleton plus lengths.
+    pub(crate) fn journal_message(&self) -> String {
+        if self.log.trim().is_empty() {
+            self.prefix.clone()
+        } else {
+            format!("{}: {}", self.prefix, crate::journal::skeleton_stderr(&self.log))
+        }
+    }
     /// Whether the program exited with an error of its own, as on a file it cannot read, rather
     /// than being stopped by a signal (SIGTERM, SIGINT, SIGHUP and the rest). A signal kit
     /// itself caught never gets here: `run` exits first. ffmpeg catches SIGTERM and SIGINT and
@@ -1179,6 +1197,7 @@ mod tests {
     fn bad_input_leaves_out_signals() {
         let failed = |status, log: &str| Failed {
             status: ExitStatus::from_raw(status),
+            prefix: "ffmpeg failed".into(),
             message: String::new(),
             log: log.into(),
         };
