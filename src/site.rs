@@ -18,7 +18,9 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, anyhow, bail};
 use flate2::read::MultiGzDecoder;
 use reqwest::Method;
-use reqwest::header::{ACCEPT_LANGUAGE, CONTENT_TYPE, COOKIE, HeaderMap, HeaderValue, RETRY_AFTER};
+use reqwest::header::{
+    ACCEPT_LANGUAGE, CONTENT_TYPE, COOKIE, HeaderMap, HeaderValue, LOCATION, RETRY_AFTER,
+};
 use serde::{Deserialize, Serialize};
 use url::Url;
 
@@ -1207,10 +1209,13 @@ fn fetched(
     let cookies = setup.cookies.iter().map(|(name, value)| format!("{name}={value}"));
     let cookies = cookies.collect::<Vec<_>>().join("; ");
     let cookies = (!cookies.is_empty()).then(|| HeaderValue::from_str(&cookies)).transpose()?;
-    let client = http(timeout, setup.locale.as_ref())?.build()?;
+    let client = http(timeout, setup.locale.as_ref())?
+        .redirect(reqwest::redirect::Policy::none())
+        .build()?;
     let answers = parallel(&jobs, |(url, fetch)| {
-        let http_auth = setup.http_auth.as_deref().filter(|auth| auth.allows_url(url));
-        ask(&client, url, *fetch, cookies.as_ref().filter(|_| cookied(url)), http_auth)
+        ask(&client, url, *fetch, setup.http_auth.as_deref(), |hop| {
+            cookies.as_ref().filter(|_| cookied(hop))
+        })
     });
     if process::interrupted() != 0 {
         bail!("interrupted");
@@ -1275,32 +1280,132 @@ fn fetched(
     Ok(())
 }
 
+/// Maximum redirects followed hop-by-hop by `send_following`, matching reqwest's default limit.
+const MAX_REDIRECTS: usize = 10;
+
+/// Failure from `send_following`, keeping retryable transport errors distinct from redirect errors.
+enum SendError {
+    Reqwest(reqwest::Error),
+    Redirect(&'static str),
+}
+
+impl SendError {
+    fn transient(&self) -> bool {
+        match self {
+            Self::Reqwest(error) => {
+                (error.is_connect() || error.is_request()) && !error.is_timeout()
+            }
+            Self::Redirect(_) => false,
+        }
+    }
+}
+
+impl std::fmt::Display for SendError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Reqwest(error) => write!(f, "{error}"),
+            Self::Redirect(why) => f.write_str(why),
+        }
+    }
+}
+
+impl std::fmt::Debug for SendError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(self, f)
+    }
+}
+
+impl std::error::Error for SendError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Reqwest(error) => Some(error),
+            Self::Redirect(_) => None,
+        }
+    }
+}
+
+/// Builds one HTTP hop for `url`, attaching `--http-auth` Basic Auth only when
+/// `http_auth.allows_url(url)` holds (stripping URL userinfo when `--http-auth` is active) and
+/// attaching cookies only when `cookies_for(url)` permits them for that hop.
+fn request_for<'a>(
+    client: &reqwest::blocking::Client,
+    method: Method,
+    url: &Url,
+    http_auth: Option<&page::auth::HttpAuth>,
+    cookies_for: impl Fn(&Url) -> Option<&'a HeaderValue>,
+) -> reqwest::blocking::RequestBuilder {
+    let mut target = url.clone();
+    if http_auth.is_some() {
+        let _ = target.set_username("");
+        let _ = target.set_password(None);
+    }
+    let mut request = client.request(method, target);
+    if let Some(cookies) = cookies_for(url) {
+        request = request.header(COOKIE, cookies.clone());
+    }
+    if let Some(auth) = http_auth.filter(|auth| auth.allows_url(url)) {
+        request = request.basic_auth(auth.username(), Some(auth.password()));
+    }
+    request
+}
+
+/// Sends `method` to `url` with a no-redirect `client` and follows up to `MAX_REDIRECTS`
+/// redirects (301/302/303/307/308) hop-by-hop, re-evaluating `http_auth.allows_url` and
+/// `cookies_for` on every hop so allowed `http -> https` upgrades attach Basic Auth while foreign
+/// hosts, different ports, and `https -> http` downgrades never receive credentials.
+fn send_following<'a>(
+    client: &reqwest::blocking::Client,
+    method: Method,
+    url: &Url,
+    http_auth: Option<&page::auth::HttpAuth>,
+    cookies_for: impl Fn(&Url) -> Option<&'a HeaderValue>,
+) -> std::result::Result<reqwest::blocking::Response, SendError> {
+    let mut current = url.clone();
+    for hop in 0..=MAX_REDIRECTS {
+        // reqwest's errors name the URL with its password.
+        let response = request_for(client, method.clone(), &current, http_auth, &cookies_for)
+            .send()
+            .map_err(|error| SendError::Reqwest(error.without_url()))?;
+        if !matches!(response.status().as_u16(), 301 | 302 | 303 | 307 | 308) {
+            return Ok(response);
+        }
+        let Some(location) = response
+            .headers()
+            .get(LOCATION)
+            .and_then(|value| value.to_str().ok())
+            .map(str::trim)
+            .filter(|loc| !loc.is_empty())
+        else {
+            return Ok(response);
+        };
+        if hop == MAX_REDIRECTS {
+            return Err(SendError::Redirect("too many redirects"));
+        }
+        let mut next =
+            current.join(location).map_err(|_| SendError::Redirect("invalid redirect location"))?;
+        if !matches!(next.scheme(), "http" | "https") {
+            return Err(SendError::Redirect("redirect to non-http(s) URL"));
+        }
+        next.set_fragment(None);
+        current = next;
+    }
+    Err(SendError::Redirect("too many redirects"))
+}
+
 /// The status of a request after redirects, when it answered, and what is wrong with it.
-/// `cookies` is the Cookie header for `url`, when the browser would send one.
-fn ask(
+/// `cookies_for` returns the Cookie header for each hop URL when the browser would send one.
+fn ask<'a>(
     client: &reqwest::blocking::Client,
     url: &Url,
     fetch: Fetch,
-    cookies: Option<&HeaderValue>,
     http_auth: Option<&page::auth::HttpAuth>,
+    cookies_for: impl Fn(&Url) -> Option<&'a HeaderValue>,
 ) -> (Option<u16>, Option<String>) {
-    let send = |method| {
-        let mut request = client.request(method, url.clone());
-        if let Some(cookies) = cookies {
-            request = request.header(COOKIE, cookies.clone());
-        }
-        if let Some(auth) = http_auth {
-            request = request.basic_auth(auth.username(), Some(auth.password()));
-        }
-        // reqwest's errors name the URL with its password.
-        request.send().map_err(reqwest::Error::without_url)
-    };
+    let send = |method| send_following(client, method, url, http_auth, &cookies_for);
     // A busy site, such as astro.build's on-demand pages 8 at a time, answers some with a
     // passing 500 or 429 or drops a connection, so GET asks once more after a server error, a
     // 429 (after its Retry-After of up to 5 seconds, else 1) or a transient failure; a request
     // that timed out has had its time.
-    let transient =
-        |error: &reqwest::Error| (error.is_connect() || error.is_request()) && !error.is_timeout();
     let get = || match send(Method::GET) {
         Ok(response) if response.status().is_server_error() || response.status() == 429 => {
             let after = response.headers().get(RETRY_AFTER).and_then(|value| value.to_str().ok());
@@ -1308,7 +1413,7 @@ fn ask(
             std::thread::sleep(Duration::from_secs(after.filter(|&after| after <= 5).unwrap_or(1)));
             send(Method::GET)
         }
-        Err(error) if transient(&error) => send(Method::GET),
+        Err(error) if error.transient() => send(Method::GET),
         response => response,
     };
     // Some servers refuse HEAD, answer it wrongly or hang on it, so GET follows a HEAD that
@@ -1414,15 +1519,10 @@ pub(crate) fn sitemap(
     locale: Option<&page::Locale>,
     http_auth: Option<&page::auth::HttpAuth>,
 ) -> Result<Option<(Vec<Url>, Vec<String>)>> {
-    let client = http(timeout, locale)?.build()?;
+    let client = http(timeout, locale)?.redirect(reqwest::redirect::Policy::none()).build()?;
     let fetch = |url: &Url| -> Result<Option<String>> {
-        let mut request = client.get(url.clone());
-        if let Some(auth) = http_auth.filter(|auth| auth.allows_url(url)) {
-            request = request.basic_auth(auth.username(), Some(auth.password()));
-        }
-        // reqwest's errors name the URL with its password.
-        let response = request.send().map_err(reqwest::Error::without_url);
-        let response = response.with_context(|| format!("fetching {}", bare(url)))?;
+        let response = send_following(&client, Method::GET, url, http_auth, |_| None)
+            .with_context(|| format!("fetching {}", bare(url)))?;
         if !response.status().is_success() {
             return Ok(None);
         }
@@ -1623,4 +1723,326 @@ fn print(json: bool, groups: &[(Url, Vec<Report>)]) -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::{TcpListener, TcpStream};
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex};
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+    use reqwest::Method;
+    use reqwest::header::{AUTHORIZATION, HeaderValue};
+    use url::Url;
+
+    use super::{Fetch, ask, http, request_for, sitemap};
+    use crate::page::auth::{Flag, HttpAuth, read_http_auth};
+
+    const SECRET: &str = "s3cr3t:pass";
+
+    #[derive(Clone, Debug)]
+    struct Seen {
+        method: String,
+        path: String,
+        auth: Option<String>,
+        cookie: Option<String>,
+    }
+
+    struct LocalServer {
+        port: u16,
+        seen: Arc<Mutex<Vec<Seen>>>,
+        stop: Arc<AtomicBool>,
+        thread: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl LocalServer {
+        fn start(
+            handler: impl Fn(&Seen) -> (u16, Vec<(String, String)>, String) + Send + Sync + 'static,
+        ) -> Self {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let seen = Arc::new(Mutex::new(Vec::new()));
+            let stop = Arc::new(AtomicBool::new(false));
+            let seen_bg = seen.clone();
+            let stop_bg = stop.clone();
+            let thread = std::thread::spawn(move || {
+                for stream in listener.incoming().flatten() {
+                    if stop_bg.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    let Ok(mut reader) = stream.try_clone().map(BufReader::new) else { continue };
+                    let mut req_line = String::new();
+                    if reader.read_line(&mut req_line).unwrap_or(0) == 0 {
+                        continue;
+                    }
+                    let mut parts = req_line.split_whitespace();
+                    let method = parts.next().unwrap_or_default().to_owned();
+                    let path = parts.next().unwrap_or_default().to_owned();
+                    let (mut auth, mut cookie) = (None, None);
+                    loop {
+                        let mut line = String::new();
+                        if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                            break;
+                        }
+                        let trimmed = line.trim_end_matches(['\r', '\n']);
+                        if trimmed.is_empty() {
+                            break;
+                        }
+                        if let Some((name, value)) = trimmed.split_once(':') {
+                            if name.eq_ignore_ascii_case("authorization") {
+                                auth = Some(value.trim().to_owned());
+                            } else if name.eq_ignore_ascii_case("cookie") {
+                                cookie = Some(value.trim().to_owned());
+                            }
+                        }
+                    }
+                    let record = Seen { method, path, auth, cookie };
+                    let (status, headers, body) = handler(&record);
+                    seen_bg.lock().unwrap().push(record);
+                    let mut stream = stream;
+                    let mut resp = format!(
+                        "HTTP/1.1 {status} OK\r\nContent-Length: {}\r\nConnection: close\r\n",
+                        body.len()
+                    );
+                    for (name, value) in headers {
+                        resp.push_str(&format!("{name}: {value}\r\n"));
+                    }
+                    resp.push_str("\r\n");
+                    let _ = stream.write_all(resp.as_bytes());
+                    let _ = stream.write_all(body.as_bytes());
+                    let _ = stream.flush();
+                }
+            });
+            Self { port, seen, stop, thread: Some(thread) }
+        }
+
+        fn url(&self, path: &str) -> Url {
+            Url::parse(&format!("http://127.0.0.1:{}{path}", self.port)).unwrap()
+        }
+
+        fn seen(&self) -> Vec<Seen> {
+            self.seen.lock().unwrap().clone()
+        }
+    }
+
+    impl Drop for LocalServer {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::Relaxed);
+            let _ = TcpStream::connect(("127.0.0.1", self.port));
+            if let Some(thread) = self.thread.take() {
+                let _ = thread.join();
+            }
+        }
+    }
+
+    fn temp_http_auth(tag: &str, targets: &[&str]) -> (PathBuf, HttpAuth) {
+        let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir()
+            .join(format!("kit-site-auth-{tag}-{}-{nanos}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("creds");
+        std::fs::write(&file, format!("alice:{SECRET}\n")).unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let mut auth =
+            read_http_auth(&Flag { auth: None, http_auth: Some(file) }).unwrap().unwrap();
+        auth.bind(targets.iter().copied()).unwrap();
+        (dir, auth)
+    }
+
+    #[test]
+    fn request_for_attaches_basic_auth_on_http_to_https_upgrade_and_strips_on_downgrade() {
+        let (dir, auth) = temp_http_auth(
+            "upgrade",
+            &[
+                "http://acme.example/",
+                "http://port8080.acme.example:8080/",
+                "https://secure.acme.example:8443/",
+            ],
+        );
+        let client = http(Duration::from_secs(5), None)
+            .unwrap()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap();
+
+        let has_auth = |raw: &str| {
+            let url = Url::parse(raw).unwrap();
+            let req =
+                request_for(&client, Method::GET, &url, Some(&auth), |_| None).build().unwrap();
+            req.headers().get(AUTHORIZATION).and_then(|v| v.to_str().ok()).map(str::to_owned)
+        };
+
+        assert_eq!(has_auth("http://acme.example/sitemap.xml").as_deref(), Some(auth.header()));
+        // http -> https upgrade on default and explicit ports keeps Basic Auth.
+        assert_eq!(has_auth("https://acme.example/sitemap.xml").as_deref(), Some(auth.header()));
+        assert_eq!(
+            has_auth("https://port8080.acme.example:8080/page").as_deref(),
+            Some(auth.header())
+        );
+        // Exact https target sends Basic Auth, while same-host same-port https -> http strips it.
+        assert_eq!(
+            has_auth("https://secure.acme.example:8443/page").as_deref(),
+            Some(auth.header())
+        );
+        assert_eq!(has_auth("http://secure.acme.example:8443/page"), None);
+        assert_eq!(has_auth("http://foreign.example/page"), None);
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn ask_and_sitemap_enforce_http_auth_and_cookies_per_redirect_hop() {
+        let foreign = LocalServer::start(|req| match req.path.as_str() {
+            "/trap" => (200, vec![], "foreign-ok".into()),
+            "/trap-sitemap" => (
+                200,
+                vec![("Content-Type".into(), "application/xml".into())],
+                "<urlset><url><loc>https://foreign.example/trap</loc></url></urlset>".into(),
+            ),
+            "/downgraded" => (200, vec![], "plain-ok".into()),
+            _ => (404, vec![], "missing".into()),
+        });
+        let foreign_port = foreign.port;
+
+        let expected_auth = {
+            let (dir, auth) = temp_http_auth("header", &["http://acme.example/"]);
+            let h = auth.header().to_owned();
+            std::fs::remove_dir_all(&dir).unwrap();
+            h
+        };
+        let expected_bg = expected_auth.clone();
+        let primary = LocalServer::start(move |req| {
+            let authed = req.auth.as_deref() == Some(expected_bg.as_str());
+            if !authed {
+                return (
+                    401,
+                    vec![("WWW-Authenticate".into(), "Basic realm=\"test\"".into())],
+                    "unauthorized".into(),
+                );
+            }
+            match req.path.as_str() {
+                "/sitemap.xml" => {
+                    (302, vec![("Location".into(), "/real-sitemap.xml".into())], String::new())
+                }
+                "/real-sitemap.xml" => (
+                    200,
+                    vec![("Content-Type".into(), "application/xml".into())],
+                    "<urlset><url><loc>https://acme.example/about</loc></url></urlset>".into(),
+                ),
+                "/moved" => (301, vec![("Location".into(), "/dest".into())], String::new()),
+                "/dest" => (200, vec![], "ok".into()),
+                "/to-foreign" => (
+                    302,
+                    vec![("Location".into(), format!("http://127.0.0.1:{foreign_port}/trap"))],
+                    String::new(),
+                ),
+                "/to-downgraded" => (
+                    302,
+                    vec![(
+                        "Location".into(),
+                        format!("http://127.0.0.1:{foreign_port}/downgraded"),
+                    )],
+                    String::new(),
+                ),
+                "/loop" => (302, vec![("Location".into(), "/loop".into())], String::new()),
+                _ => (404, vec![], "not found".into()),
+            }
+        });
+
+        let expected_bg2 = expected_auth.clone();
+        let sitemap_to_foreign = LocalServer::start(move |req| {
+            if req.auth.as_deref() != Some(expected_bg2.as_str()) {
+                return (401, vec![], "unauthorized".into());
+            }
+            (
+                302,
+                vec![("Location".into(), format!("http://127.0.0.1:{foreign_port}/trap-sitemap"))],
+                String::new(),
+            )
+        });
+
+        let primary_base = primary.url("/");
+        let sitemap_foreign_base = sitemap_to_foreign.url("/");
+        // Bind primary and sitemap_to_foreign as http://, and foreign's host:port as https:// so
+        // redirecting to http://127.0.0.1:foreign_port/downgraded exercises a same-host/same-port
+        // https -> http downgrade rejection in addition to cross-port foreign rejection.
+        let downgraded_https = format!("https://127.0.0.1:{foreign_port}/");
+        let (dir, auth) = temp_http_auth(
+            "redirects",
+            &[primary_base.as_str(), sitemap_foreign_base.as_str(), downgraded_https.as_str()],
+        );
+
+        // 1. sitemap() follows same-origin redirect and sends Basic Auth on both hops.
+        let (urls, _) =
+            sitemap(&primary_base, 10, Duration::from_secs(5), None, Some(&auth)).unwrap().unwrap();
+        assert_eq!(urls, vec![primary.url("/about")]);
+
+        // 2. sitemap() redirecting to a foreign/different-port host never sends Basic Auth there.
+        let _ =
+            sitemap(&sitemap_foreign_base, 10, Duration::from_secs(5), None, Some(&auth)).unwrap();
+
+        let client = http(Duration::from_secs(5), None)
+            .unwrap()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap();
+        let cookie = HeaderValue::from_static("site_consent=all");
+        let primary_port = primary.port;
+        let cookies_for = |u: &Url| (u.port() == Some(primary_port)).then_some(&cookie);
+
+        // 3. ask() follows same-origin redirect with Basic Auth and cookie on both hops.
+        assert_eq!(
+            ask(&client, &primary.url("/moved"), Fetch::Link, Some(&auth), cookies_for),
+            (Some(200), None)
+        );
+
+        // 4. ask() redirecting to foreign port strips Basic Auth and cookies on hop 1.
+        assert_eq!(
+            ask(&client, &primary.url("/to-foreign"), Fetch::Link, Some(&auth), cookies_for),
+            (Some(200), None)
+        );
+
+        // 5. ask() redirecting to https-bound host:port over plain http (downgrade) strips Basic Auth.
+        assert_eq!(
+            ask(&client, &primary.url("/to-downgraded"), Fetch::Link, Some(&auth), cookies_for),
+            (Some(200), None)
+        );
+
+        // 6. Redirect loop stops cleanly at MAX_REDIRECTS.
+        let (status, problem) =
+            ask(&client, &primary.url("/loop"), Fetch::Link, Some(&auth), cookies_for);
+        assert_eq!(status, None);
+        assert!(
+            problem.as_deref().is_some_and(|p| p.contains("too many redirects")),
+            "unexpected loop result: {problem:?}"
+        );
+
+        // Verify primary saw Basic Auth on every request, and foreign saw ZERO auth or cookie leaks.
+        let primary_seen = primary.seen();
+        assert!(primary_seen.iter().any(|r| r.method == "GET" && r.path == "/real-sitemap.xml"));
+        assert!(
+            primary_seen
+                .iter()
+                .any(|r| r.method == "HEAD" && r.path == "/dest" && r.cookie.is_some())
+        );
+        assert!(
+            primary_seen.iter().all(|r| r.auth.as_deref() == Some(expected_auth.as_str())),
+            "primary should receive Basic Auth on every hop: {primary_seen:?}"
+        );
+
+        let foreign_seen = foreign.seen();
+        assert!(foreign_seen.iter().any(|r| r.path == "/trap"));
+        assert!(foreign_seen.iter().any(|r| r.path == "/trap-sitemap"));
+        assert!(foreign_seen.iter().any(|r| r.path == "/downgraded"));
+        assert!(
+            foreign_seen.iter().all(|r| r.auth.is_none() && r.cookie.is_none()),
+            "foreign/downgraded server must never receive credentials or cookies: {foreign_seen:?}"
+        );
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }

@@ -64,7 +64,7 @@ impl Tab {
                 let id = format!("{target}/{raw_id}");
                 let url = request["url"].as_str().unwrap_or_default().to_owned();
                 let method = request["method"].as_str().unwrap_or_default();
-                let preflight = Preflight::asked(method, &request["headers"]);
+                let mut preflight = Preflight::asked(method, &request["headers"]);
                 let mut headers = request_headers(&request["headers"]);
                 let tx = route_tx.lock().unwrap().clone();
                 if let Some(tx) = tx {
@@ -74,11 +74,11 @@ impl Tab {
                         Ok(()) => continue,
                         Err(unsent) => {
                             *route_tx.lock().unwrap() = None;
+                            preflight = unsent.0.preflight;
                             headers = unsent.0.headers;
                         }
                     }
                 }
-                let preflight = Preflight::asked(method, &request["headers"]);
                 let params = continue_params(
                     &raw_id,
                     &headers,

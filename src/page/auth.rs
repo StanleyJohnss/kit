@@ -150,9 +150,8 @@ impl HttpAuth {
             return false;
         }
         self.targets.iter().any(|target| {
-            let upgraded = target.scheme() == "http" && url.scheme() == "https";
-            let same = url.host() == target.host() && url.port() == target.port();
-            url.origin() == target.origin() || (upgraded && same)
+            url.origin() == target.origin()
+                || upgraded_https(target).is_some_and(|upgraded| url.origin() == upgraded.origin())
         })
     }
 
@@ -169,13 +168,10 @@ impl HttpAuth {
             if !patterns.contains(&pattern) {
                 patterns.push(pattern);
             }
-            if target.scheme() == "http" {
-                let mut upgraded = target.clone();
-                if upgraded.set_scheme("https").is_ok() {
-                    let pattern = format!("{}/*", upgraded.origin().ascii_serialization());
-                    if !patterns.contains(&pattern) {
-                        patterns.push(pattern);
-                    }
+            if let Some(upgraded) = upgraded_https(target) {
+                let pattern = format!("{}/*", upgraded.origin().ascii_serialization());
+                if !patterns.contains(&pattern) {
+                    patterns.push(pattern);
                 }
             }
         }
@@ -193,6 +189,17 @@ impl HttpAuth {
     pub(crate) fn header(&self) -> &str {
         &self.header
     }
+}
+
+/// The `https` upgrade of an `http` target origin, using `Url::set_scheme` so `allows_url` and
+/// `patterns` agree on default and explicit ports (including `http://host:443/` -> `https://host/`).
+fn upgraded_https(target: &url::Url) -> Option<url::Url> {
+    if target.scheme() != "http" {
+        return None;
+    }
+    let mut upgraded = target.clone();
+    upgraded.set_scheme("https").ok()?;
+    Some(upgraded)
 }
 
 /// Cookie metadata for reporting: name and security flags only, structurally omitting the value.
@@ -1521,6 +1528,15 @@ mod tests {
                 "https://acme.example/*",
                 "https://secure.acme.example:8443/*",
             ]
+        );
+        // Explicit `:443` on http agrees between `allows_url` and `patterns`.
+        auth.bind(["http://port443.acme.example:443/"]).unwrap();
+        assert!(auth.allows("http://port443.acme.example:443/app"));
+        assert!(auth.allows("https://port443.acme.example/app"));
+        assert!(!auth.allows("http://port443.acme.example/app"));
+        assert_eq!(
+            auth.patterns(),
+            vec!["http://port443.acme.example:443/*", "https://port443.acme.example/*"]
         );
         std::fs::remove_dir_all(&dir).unwrap();
     }

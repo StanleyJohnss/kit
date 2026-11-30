@@ -453,7 +453,7 @@ impl Tab {
                 while tasks.try_join_next().is_some() {}
                 let fragment = event.request.url_fragment.as_deref().unwrap_or_default();
                 let url = format!("{}{fragment}", event.request.url);
-                let preflight =
+                let mut preflight =
                     Preflight::asked(&event.request.method, event.request.headers.inner());
                 let mut headers = request_headers(event.request.headers.inner());
                 let tx = route_tx.lock().unwrap().clone();
@@ -464,12 +464,11 @@ impl Tab {
                         Ok(()) => continue,
                         Err(unsent) => {
                             *route_tx.lock().unwrap() = None;
+                            preflight = unsent.0.preflight;
                             headers = unsent.0.headers;
                         }
                     }
                 }
-                let preflight =
-                    Preflight::asked(&event.request.method, event.request.headers.inner());
                 let mut params = ContinueRequestParams::new(event.request_id.clone());
                 if let Some(headers) = basic_auth_headers(&headers, &url, preflight.as_ref(), &auth)
                 {
