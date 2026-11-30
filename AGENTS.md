@@ -119,7 +119,7 @@ the affected tests. Fresh numbers come from `kit sessions`.
   `deploy`'s switch and rollback, replace's all or nothing), the secrets `issue file --last`
   masks and `--auth` keeps from output and git, the sheets' CLI coverage.
 - Only the owner runs `kit deploy`.
-- Text for outside readers (README.md, docs/install.md) follows docs/copy.md.
+- The GitHub copy and the text for outside readers follow docs/public.md.
 - Try a branch with `target/debug/kit`. Install from `main` after the merge: on box
   `cargo install --locked --path .` (`~/.cargo/bin` is on PATH), which replaces the `kit`
   every session there uses; on the Mac `CARGO_NET_GIT_FETCH_WITH_CLI=true cargo install
