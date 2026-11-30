@@ -39,7 +39,7 @@ the same session.
 
   Exclusions shape the lists, searches, maps and checks, so kit never lists an excluded file;
   a file named explicitly is read wherever it is, inside the project or outside it, as Read
-  would read it (`kit docs toc ~/.codex/docs/gitea.md`). A bad glob or an unknown key exits 2.
+  would read it (`kit docs toc ~/notes/setup.md`). A bad glob or an unknown key exits 2.
 - **A REF** names a section, lines or a file:
   - a path with an anchor, as links are written: `docs/development/setup.md#verification`; a
     whole Markdown link pasted from a doc (`[Verification](setup.md#verification)`), a

@@ -1,9 +1,8 @@
 # kit pr — Gitea pull requests
 
 Gitea goes only through `tea api --login selfhost --repo OWNER/REPO`, with the slug from
-`git remote get-url origin` (`ssh://`, `git@host:` and `https://` forms); recipes and verified
-endpoints are in `~/.codex/docs/gitea.md`. tea keeps the token, and kit never reads or prints
-it. Without tea kit exits 3, outside git or without an origin 2. tea exits 0 on HTTP errors,
+`git remote get-url origin` (`ssh://`, `git@host:` and `https://` forms). tea keeps the token, and kit never
+reads or prints it. Without tea kit exits 3, outside git or without an origin 2. tea exits 0 on HTTP errors,
 so kit reads the status line of `tea api -i` and fails with the status and Gitea's message;
 when tea itself fails, kit prints what tea wrote. A tea call that has not finished after 60
 seconds (a proxy stall) is killed. A GET is then tried once more, with a note on stderr, since a

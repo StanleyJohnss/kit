@@ -185,7 +185,7 @@ Flags, with what agents used in ~480 scratch scripts:
 - `--reduced-motion`: `prefers-reduced-motion: reduce` (agents' scripts emulated it 389
   times); `--reduced-motion=false` turns off `reduced_motion` of `[page]`.
 - `--clock ISO` fixes the page's `Date` at a moment, such as `2026-09-14T12:00Z`, and
-  `--timezone TZ` sets its time zone, such as `Europe/Moscow`, as `clock` and `timezone` of
+  `--timezone TZ` sets its time zone, such as `Europe/Berlin`, as `clock` and `timezone` of
   `[page]` do, in every mode (`--pages`, `--serve`, `--compare` and `--steps` included);
   `--clock=false` and `--timezone=false` turn the keys off. Agents shot pages at a fixed date ~114 times
   with scratch scripts (`clockshot.mjs`): acme's member Studio at `2026-09-14T12:00Z` shows
