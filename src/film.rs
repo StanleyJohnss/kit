@@ -602,28 +602,37 @@ async fn frame(
         "(async (seek) => {{
   await seek({t});
   const docs = [];
-  const collect = (doc) => {{
-    if (!doc || docs.includes(doc)) return;
-    docs.push(doc);
-    for (const el of doc.querySelectorAll('iframe')) {{
+  const seen = new Set();
+  const collect = (doc, ox, oy, visible) => {{
+    if (!doc || seen.has(doc)) return;
+    seen.add(doc);
+    docs.push({{ doc, ox, oy, visible }});
+    for (const el of doc.querySelectorAll('iframe, frame')) {{
       try {{
-        if (el.contentDocument) collect(el.contentDocument);
+        if (!el.contentDocument) continue;
+        const shown = visible && el.getClientRects().length > 0;
+        const r = el.getBoundingClientRect();
+        collect(el.contentDocument, ox + r.left, oy + r.top, shown);
       }} catch {{}}
     }}
   }};
-  collect(document);
-  const inView = (img) => {{
-    const win = img.ownerDocument && img.ownerDocument.defaultView;
-    if (!win) return true;
+  collect(document, 0, 0, true);
+  const hasSource = (img) => Boolean(
+    img.currentSrc ||
+    img.getAttribute('src') ||
+    img.getAttribute('srcset') ||
+    img.closest('picture')?.querySelector('source[srcset]')
+  );
+  const inView = (img, ox, oy, visible) => {{
+    if (!visible || img.getClientRects().length === 0) return false;
     const r = img.getBoundingClientRect();
-    return r.width > 0 && r.height > 0 && r.bottom > 0 && r.right > 0
-      && r.top < win.innerHeight && r.left < win.innerWidth;
+    return r.bottom + oy >= 0 && r.right + ox >= 0
+      && r.top + oy < window.innerHeight && r.left + ox < window.innerWidth;
   }};
-  await Promise.all(docs.flatMap((doc) => [
+  await Promise.all(docs.flatMap(({{ doc, ox, oy, visible }}) => [
     doc.fonts ? doc.fonts.ready.catch(() => {{}}) : Promise.resolve(),
     ...[...doc.images].map(async (image) => {{
-      const hasSrc = Boolean(image.currentSrc || image.getAttribute('src'));
-      if (!image.complete && hasSrc && (image.loading !== 'lazy' || inView(image))) {{
+      if (!image.complete && hasSource(image) && (image.loading !== 'lazy' || inView(image, ox, oy, visible))) {{
         await new Promise((done) => {{
           image.addEventListener('load', done, {{ once: true }});
           image.addEventListener('error', done, {{ once: true }});
@@ -711,9 +720,11 @@ fn render(ctx: &Ctx, args: RenderArgs) -> Result<()> {
             None
         } else {
             let audio = Temp::new(dir)?;
+            let _guard = video::InterruptGuard::new(&audio.0);
             mix.write(&ffmpeg, &audio.0).await?;
             Some(audio)
         };
+        let _audio_guard = audio.as_ref().map(|a| video::InterruptGuard::new(&a.0));
         let mut encoder = Encoder::start(&ffmpeg, &scene, fps, args.crf, threads, &out)?;
         let tabs = Tabs { scene: &scene, browser, jobs, total, fps, dir };
         let warnings = tabs.draw(page, &stage, &mut encoder).await?;
@@ -722,13 +733,16 @@ fn render(ctx: &Ctx, args: RenderArgs) -> Result<()> {
     })?;
     let (encoder, audio, tab_warnings) = visit.value;
     let first = Temp::new(dir)?;
+    let first_guard = video::InterruptGuard::new(&first.0);
     match audio {
         None => {
             encoder.finish(&first.0)?;
         }
         Some(audio) => {
             // The video goes to one temporary file, the video with the soundtrack to `first`.
+            let _audio_guard = video::InterruptGuard::new(&audio.0);
             let video = Temp::new(dir)?;
+            let _video_guard = video::InterruptGuard::new(&video.0);
             encoder.finish(&video.0)?;
             soundtrack::mux(&ffmpeg, &video.0, &audio.0, &first.0)?;
             if process::interrupted() != 0 {
@@ -751,7 +765,6 @@ fn render(ctx: &Ctx, args: RenderArgs) -> Result<()> {
         if process::interrupted() != 0 {
             bail!("interrupted");
         }
-        let second = Temp::new(dir)?;
         let verify_visit = scene.open_tabs(jobs, async |browser, jobs, page, _, stage| {
             if (stage.width, stage.height) != (f64::from(scene.width), f64::from(scene.height)) {
                 return Err(Stop::Failed(usage(format!(
@@ -760,13 +773,15 @@ fn render(ctx: &Ctx, args: RenderArgs) -> Result<()> {
                     scene.stage, stage.width, stage.height, scene.width, scene.height
                 ))));
             }
-            let mut encoder = Encoder::start(&ffmpeg, &scene, fps, args.crf, threads, &second.0)?;
+            let mut encoder = Encoder::start(&ffmpeg, &scene, fps, args.crf, threads, &out)?;
             let tabs = Tabs { scene: &scene, browser, jobs, total, fps, dir };
             let warnings = tabs.draw(page, &stage, &mut encoder).await?;
             encoder.end_input();
             Ok((encoder, warnings))
         })?;
         let (encoder2, tab_warnings2) = verify_visit.value;
+        let second = Temp::new(dir)?;
+        let second_guard = video::InterruptGuard::new(&second.0);
         encoder2.finish(&second.0)?;
         warnings.extend(verify_visit.warnings);
         warnings.extend(tab_warnings2);
@@ -779,6 +794,7 @@ fn render(ctx: &Ctx, args: RenderArgs) -> Result<()> {
             f64::from(fps),
             threads,
         )?;
+        drop(second_guard);
         drop(second);
         match pair.verdict() {
             Ok(note) => {
@@ -800,6 +816,7 @@ fn render(ctx: &Ctx, args: RenderArgs) -> Result<()> {
     }
     // Commit the finished MP4 even when a check found glitches so it can be inspected with `look`.
     let bytes = first.keep(&out)?;
+    drop(first_guard);
     let (width, height) = (scene.width, scene.height);
     // Every tab reports the same broken asset or page error.
     let mut seen = HashSet::new();

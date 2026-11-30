@@ -936,18 +936,49 @@ fn url_fault(log: &str) -> bool {
 /// its removal fails without harm.
 static STAGED: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
 
+/// Removes every file registered in `STAGED`. Called on signal exit from `video::interrupted`
+/// and `browser::interrupted`, where `std::process::exit` skips `Drop`.
+pub(crate) fn remove_staged() {
+    for staged in STAGED.lock().map(|mut staged| std::mem::take(&mut *staged)).unwrap_or_default() {
+        let _ = fs::remove_file(staged);
+    }
+}
+
 /// Removes `temp` and every staged file, and exits with 128 plus the signal kit caught.
 fn interrupted(temp: Option<&Path>, signal: libc::c_int) -> ! {
     if let Some(temp) = temp {
         let _ = fs::remove_file(temp);
     }
-    for staged in STAGED.lock().map(|mut staged| std::mem::take(&mut *staged)).unwrap_or_default() {
-        let _ = fs::remove_file(staged);
-    }
+    remove_staged();
     // After SIGHUP the terminal may be gone, and eprintln! would panic.
     let _ = writeln!(std::io::stderr(), "kit: interrupted");
     crate::journal::finish(128 + signal);
     std::process::exit(128 + signal);
+}
+
+/// Registers a temporary path in `STAGED` for the duration of a `video::run` call so that a
+/// signal calling `interrupted` (which exits without running `Drop`) still removes it; removes
+/// the entry from `STAGED` on `Drop` so normal runs never accumulate paths.
+pub(crate) struct InterruptGuard(PathBuf);
+
+impl InterruptGuard {
+    pub(crate) fn new(path: &Path) -> InterruptGuard {
+        let path = path.to_path_buf();
+        if let Ok(mut all) = STAGED.lock() {
+            all.push(path.clone());
+        }
+        InterruptGuard(path)
+    }
+}
+
+impl Drop for InterruptGuard {
+    fn drop(&mut self) {
+        if let Ok(mut all) = STAGED.lock()
+            && let Some(pos) = all.iter().rposition(|p| p == &self.0)
+        {
+            all.remove(pos);
+        }
+    }
 }
 
 /// Reads a child's pipe to its end on a thread of its own, so a full pipe cannot stall it.
@@ -1314,7 +1345,9 @@ impl SingleCheck {
 
 impl PairCheck {
     pub(crate) fn ok(&self) -> bool {
-        self.diffs.is_empty() && self.frames == self.other_frames
+        self.diffs.is_empty()
+            && self.frames == self.other_frames
+            && self.compared == self.frames.min(self.other_frames)
     }
 
     /// Concise verdict for `render --verify`: `Ok(note)` when clean, `Err(problem)` when differing.
@@ -1329,6 +1362,10 @@ impl PairCheck {
         let mut parts = Vec::new();
         if self.frames != self.other_frames {
             parts.push(format!("frame count differs ({} vs {})", self.frames, self.other_frames));
+        }
+        let expected = self.frames.min(self.other_frames);
+        if self.compared != expected {
+            parts.push(format!("compared {} of {expected} frames", self.compared));
         }
         if !self.diffs.is_empty() {
             let count = self.diffs.len();
@@ -1538,7 +1575,10 @@ pub(crate) fn verify_pair(
     command.arg("-i").arg(url(b));
     command.args([
         "-filter_complex",
-        "[0:v]setpts=N[a];[1:v]setpts=N[b];[a][b]psnr=eof_action=endall:stats_file=-",
+        // Normalize both streams to a shared timebase (1/1) before assigning sequential frame
+        // numbers as PTS so framesync pairs frame k with frame k even when the two containers
+        // carry different stream timescales (e.g. 1/15360 vs 1/90000).
+        "[0:v]settb=1/1,setpts=N[a];[1:v]settb=1/1,setpts=N[b];[a][b]psnr=eof_action=endall:stats_file=-",
         "-f",
         "null",
         "-",
@@ -1561,7 +1601,7 @@ fn psnr_shift(
     threads: usize,
 ) -> Result<Vec<(usize, f64)>> {
     let graph = format!(
-        "[0:v]setpts=N,split=2[a][b];\
+        "[0:v]settb=1/1,setpts=N,split=2[a][b];\
          [b]trim=start_frame={shift},setpts=PTS-STARTPTS[b1];\
          [a]setpts=PTS-STARTPTS[a1];\
          [a1][b1]psnr=eof_action=endall:stats_file=-"
@@ -1786,6 +1826,28 @@ n:3 mse_avg:850.00 mse_y:850.00 psnr_avg:18.84 psnr_y:18.84\n\
         let (min_id, diffs_id) = detect_diffs(&[(1, f64::INFINITY), (2, f64::INFINITY)], 30.0);
         assert_eq!(min_id, None);
         assert!(diffs_id.is_empty());
+
+        // Truncated comparison (`compared < min(frames, other_frames)`) must not pass silently.
+        let truncated = PairCheck {
+            frames: 15,
+            other_frames: 15,
+            compared: 3,
+            fps: 30.0,
+            min_psnr: None,
+            diffs: Vec::new(),
+        };
+        assert!(!truncated.ok());
+        assert_eq!(truncated.verdict().unwrap_err(), "compared 3 of 15 frames");
+    }
+
+    #[test]
+    fn interrupt_guard_registers_and_unregisters_staged_path() {
+        let path = PathBuf::from("/tmp/kit-interrupt-guard-test.tmp");
+        {
+            let _guard = InterruptGuard::new(&path);
+            assert!(STAGED.lock().unwrap().iter().any(|p| p == &path));
+        }
+        assert!(!STAGED.lock().unwrap().iter().any(|p| p == &path));
     }
 
     #[test]
@@ -1852,6 +1914,36 @@ n:3 mse_avg:850.00 mse_y:850.00 psnr_avg:18.84 psnr_y:18.84\n\
         assert!(!diff.ok());
         assert_eq!(diff.diffs.len(), 1, "{diff:?}");
         assert_eq!(diff.diffs[0].frame, 4);
+
+        // 4b. Two-file comparison with different stream timescales (1/15360 vs 1/90000) on an
+        //     animated stream must align all 15 frames rather than truncating or misaligning.
+        let make_timescale = |name: &str, timescale: u32| -> PathBuf {
+            let path = dir.join(name);
+            let mut cmd = Process::new(&ffmpeg);
+            cmd.args(["-hide_banner", "-nostdin", "-loglevel", "error", "-y"]);
+            cmd.args(["-f", "lavfi", "-i", "testsrc2=s=160x120:r=30:d=1"]);
+            cmd.args([
+                "-frames:v",
+                "15",
+                "-c:v",
+                "libx264",
+                "-pix_fmt",
+                "yuv420p",
+                "-video_track_timescale",
+                &timescale.to_string(),
+                "-f",
+                "mp4",
+            ])
+            .arg(url(&path));
+            run(&mut cmd, None).unwrap();
+            path
+        };
+        let ts_15360 = make_timescale("ts-15360.mp4", 15_360);
+        let ts_90000 = make_timescale("ts-90000.mp4", 90_000);
+        let ts_check = verify_pair(&ffmpeg, &ts_15360, &ts_90000, 15, 15, 30.0, 1).unwrap();
+        assert!(ts_check.ok(), "{ts_check:?}");
+        assert_eq!(ts_check.compared, 15, "{ts_check:?}");
+        assert!(ts_check.diffs.is_empty(), "{ts_check:?}");
 
         // 5. #413 real ffmpeg encode: source 228x146 (exact half 114x73 is odd) -> --size 114x74
         //    with setsar=1 produces 114x74 and SAR 1:1.
