@@ -171,6 +171,11 @@ pub fn load(path: &Path) -> Result<Config, String> {
 
 /// `kit.toml`'s text parsed, or a one-line reason with the line it is on.
 pub fn parse(text: &str) -> Result<Config, String> {
+    parse_toml(text)
+}
+
+/// A TOML file's text parsed, or a one-line reason with the line it is on.
+pub fn parse_toml<T: serde::de::DeserializeOwned>(text: &str) -> Result<T, String> {
     toml::from_str(text).map_err(|error| match error.span() {
         Some(span) => {
             let line = text[..span.start].matches('\n').count() + 1;

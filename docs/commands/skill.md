@@ -2,8 +2,9 @@
 
 `kit skill` prints the core of the `kit` skill for agents, built into the binary from
 `src/skill.md`: what kit is for, the conventions (one command per operation, output, exit
-codes, where results go, the project and `kit.toml`), the shared flags, the hatch rule, one
-line per command with its subcommands or main flags, and the names agents guess that do not
+codes, where results go, the project and `kit.toml`), the shared flags, the hatch rule (with
+the `kit issue file --repo REPO` line for what a hatch covered only when the machine settings
+set `[reports] repo`, [commands.md](../commands.md)), one line per command with its subcommands or main flags, and the names agents guess that do not
 exist. It tells the agent to run `kit skill CMD` before its first use of a command in a
 session.
 

@@ -99,6 +99,8 @@ pub enum Report {
 /// or none, the `--project` that finds it. It goes straight to stderr, so the journal entry and
 /// its ID do not hold it, and a stderr that is gone costs nothing.
 pub fn report(why: Report, written: &crate::journal::Written) {
+    // Without the machine settings' `[reports] repo` there is nowhere to file it.
+    let Some(repo) = crate::machine::reports_repo() else { return };
     let lead = match why {
         Report::Lacking => "if kit lacks what you needed, file it",
         Report::Bug => "this is a bug in kit; file it",
@@ -109,7 +111,7 @@ pub fn report(why: Report, written: &crate::journal::Written) {
     };
     let id = &written.id;
     let command =
-        format!(r#"kit {project}issue file --repo toolkit --last {id} --title "…" --body "…""#);
+        format!(r#"kit {project}issue file --repo {repo} --last {id} --title "…" --body "…""#);
     let _ = writeln!(std::io::stderr(), "kit: {lead}: {command}");
 }
 

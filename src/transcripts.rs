@@ -127,15 +127,21 @@ pub struct Item {
 }
 
 /// The transcript files modified at or after `since`: every `*.jsonl` under `projects/` of
-/// `~/.claude`, `~/.claude-2` and `CLAUDE_CONFIG_DIR`, Codex's `.jsonl` and `.jsonl.zst`, and
-/// the OpenCode sessions updated since (see `opencode`). A file or folder reached twice through
-/// symlinks is listed once.
+/// `~/.claude`, every `~/.claude-*` (one per extra Claude Code account) and
+/// `CLAUDE_CONFIG_DIR`, Codex's `.jsonl` and `.jsonl.zst`, and the OpenCode sessions updated
+/// since (see `opencode`). A file or folder reached twice through symlinks is listed once.
 pub fn sources(since: Option<SystemTime>) -> Result<Vec<Source>> {
     let home = home()?;
-    let mut roots = vec![
-        (home.join(".claude/projects"), Kind::Claude),
-        (home.join(".claude-2/projects"), Kind::Claude),
-    ];
+    let mut roots = vec![(home.join(".claude/projects"), Kind::Claude)];
+    let mut extra: Vec<PathBuf> = fs::read_dir(&home)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|entry| entry.file_name().to_str().is_some_and(|name| name.starts_with(".claude-")))
+        .map(|entry| entry.path().join("projects"))
+        .collect();
+    extra.sort();
+    roots.extend(extra.into_iter().map(|root| (root, Kind::Claude)));
     if let Some(dir) = env::var_os("CLAUDE_CONFIG_DIR").filter(|dir| !dir.is_empty()) {
         roots.push((PathBuf::from(dir).join("projects"), Kind::Claude));
     }

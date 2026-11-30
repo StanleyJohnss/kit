@@ -16,6 +16,10 @@ impl Project {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("kit.toml"), "").unwrap();
+        // The machine settings name a repository for kit's own bugs, which the pointer needs.
+        std::fs::create_dir_all(dir.join("config/kit")).unwrap();
+        let settings = "[reports]\nrepo = \"owner/toolkit\"\n";
+        std::fs::write(dir.join("config/kit/config.toml"), settings).unwrap();
         Project(dir)
     }
 
@@ -28,6 +32,7 @@ impl Project {
         Command::new(env!("CARGO_BIN_EXE_kit"))
             .args(args)
             .env("XDG_STATE_HOME", self.0.join("state"))
+            .env("XDG_CONFIG_HOME", self.0.join("config"))
             .env_remove("CLAUDE_JOB_DIR")
             .current_dir(dir)
             .output()
@@ -49,7 +54,7 @@ impl Drop for Project {
 fn pointed(output: &Output) -> String {
     let stderr = String::from_utf8_lossy(&output.stderr);
     let last = stderr.lines().last().unwrap_or_default();
-    assert!(last.contains(" issue file --repo toolkit --last "), "{stderr}");
+    assert!(last.contains(" issue file --repo owner/toolkit --last "), "{stderr}");
     let id = last.split("--last ").nth(1).unwrap().split(' ').next().unwrap();
     assert!(id.len() == 8 && id.chars().all(|c| c.is_ascii_hexdigit()), "{last}");
     id.to_owned()
@@ -69,7 +74,7 @@ fn a_refused_call_is_journaled_masked() {
     assert!(journal.contains(r#""--token","***","https://***@h.example/""#), "{journal}");
     assert!(journal.contains("unrecognized subcommand 'https://***@h.example/'"), "{journal}");
     // The pointer stays out of the entry.
-    assert!(!journal.contains("--repo toolkit"), "{journal}");
+    assert!(!journal.contains("--repo owner/toolkit"), "{journal}");
 }
 
 #[test]
@@ -102,7 +107,7 @@ fn a_call_in_another_project_points_with_its_project() {
     let refused = project.kit_in(&other.0, &["--project", root, "shot", "--no-such-flag"]);
     let id = pointed(&refused);
     let stderr = String::from_utf8_lossy(&refused.stderr);
-    let printed = format!("kit --project {root} issue file --repo toolkit --last {id} ");
+    let printed = format!("kit --project {root} issue file --repo owner/toolkit --last {id} ");
     assert!(stderr.lines().last().unwrap().contains(&printed), "{stderr}");
     let listed = project.kit_in(&other.0, &["--project", root, "issue", "file", "--last"]);
     let stdout = String::from_utf8_lossy(&listed.stdout);
