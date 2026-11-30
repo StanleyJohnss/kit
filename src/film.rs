@@ -5,12 +5,14 @@
 //! as `window.FILM`.
 
 use std::cell::{Cell, RefCell};
-use std::collections::{BTreeMap, HashSet};
-use std::fs;
+use std::collections::HashSet;
+use std::fs::{self, File, OpenOptions};
 use std::io::Write;
+use std::os::unix::fs::{FileExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::pin::pin;
 use std::process::{Child, Command as Process, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -51,6 +53,8 @@ pub enum Command {
     Look(video::LookArgs),
     /// Report an MP4's streams, loudness, black and frozen spans and freshness.
     Probe(video::ProbeArgs),
+    /// Check a video for single-frame glitches, or compare two renders frame by frame via PSNR.
+    Verify(video::VerifyArgs),
     /// Encode an MP4 for a site at a fixed size, with AAC 128k and an optional JPEG poster.
     Web(video::WebArgs),
     /// Mix the soundtrack alone to an M4A, or measure its loudness.
@@ -108,6 +112,9 @@ pub struct RenderArgs {
     /// slots. The scene must draw a frame the same whatever it drew before: see `film check`.
     #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u16).range(1..=32))]
     jobs: u16,
+    /// Render twice and compare every frame via PSNR (exit 1 on any frame under 45 dB).
+    #[arg(long)]
+    verify: bool,
     #[command(flatten)]
     music: MusicArgs,
 }
@@ -169,12 +176,18 @@ const MAX_STILLS: usize = 200;
 /// Shows the frames rendered so far after every this many.
 const PROGRESS: usize = 300;
 
-/// Chromium switches on top of `kit shot`'s. Every project renderer (Sundial, polyshop,
-/// ratecard) passes the first, so scenes read their sibling files with XHR and fetch; only
-/// Sundial and polyshop pass the second, so ratecard's frames differ slightly from its own
-/// renderer's. Unhinted glyphs match Sundial's frames pixel for pixel in chrome-headless-shell
-/// on Linux; system Chrome's new headless mode or the Mac may still draw text differently.
-pub(crate) const SWITCHES: [&str; 2] = ["allow-file-access-from-files", "font-render-hinting=none"];
+/// Chromium switches on top of `kit shot`'s. The first lets scenes read sibling files with XHR
+/// and fetch; the second disables glyph hinting for consistent text rendering; the last three keep
+/// Chromium's compositor from drawing a frame while tiles or images are still rasterizing
+/// (`browser::Shared` hashes these switches, so `film` gets its own shared Chromium without
+/// affecting `shot`, `probe`, `site` or `render`).
+pub(crate) const SWITCHES: [&str; 5] = [
+    "allow-file-access-from-files",
+    "font-render-hinting=none",
+    "run-all-compositor-stages-before-draw",
+    "disable-new-content-rendering-timeout",
+    "disable-checker-imaging",
+];
 
 pub fn run(ctx: &Ctx, command: Command) -> Result<()> {
     match command {
@@ -183,6 +196,7 @@ pub fn run(ctx: &Ctx, command: Command) -> Result<()> {
         Command::Check(args) => check(ctx, args),
         Command::Look(args) => video::look(ctx, args),
         Command::Probe(args) => video::probe(ctx, args),
+        Command::Verify(args) => video::verify(ctx, args),
         Command::Web(args) => video::web(ctx, args),
         Command::Sound(args) => sound(ctx, args),
         Command::Music(args) => music::measure(ctx, args),
@@ -396,7 +410,16 @@ impl Scene {
             wait_js: None,
             settle: page::Settle::Pause(Duration::ZERO),
             timeout: self.timeout,
-            setup: Setup { scripts: vec![format!("window.FILM = {film};")], ..Setup::default() },
+            setup: Setup {
+                scripts: vec![
+                    // Keep the native rAF before scene scripts run, in case a scene stubs
+                    // window.requestAnimationFrame for deterministic playback.
+                    "Object.defineProperty(window, '__kitRaf', { value: window.requestAnimationFrame.bind(window) });"
+                        .to_owned(),
+                    format!("window.FILM = {film};"),
+                ],
+                ..Setup::default()
+            },
         };
         let (width, height) = match self.measure_size {
             true => MEASURE_VIEW,
@@ -563,8 +586,10 @@ fn set(film: &mut Map<String, Value>, key: &str, value: Value) -> Result<()> {
     Ok(())
 }
 
-/// Draws the frame at `t` seconds with `--seek` and captures the stage once its images have
-/// loaded. The seek is a function made outside kit's, so it sees `t` and the page's globals.
+/// Draws the frame at `t` seconds with `--seek`, waits for fonts and images (including inside
+/// same-origin iframes) to load and decode, waits two animation frames so Blink commits and the
+/// compositor rasterizes all layers, and captures the stage. The seek is a function made outside
+/// kit's, so it sees `t` and the page's globals.
 async fn frame(
     page: &Page,
     scene: &Scene,
@@ -576,11 +601,41 @@ async fn frame(
     let draw = format!(
         "(async (seek) => {{
   await seek({t});
-  await Promise.all([...document.images].filter((image) => !image.complete).map((image) =>
-    new Promise((done) => {{
-      image.addEventListener('load', done, {{ once: true }});
-      image.addEventListener('error', done, {{ once: true }});
-    }})));
+  const docs = [];
+  const collect = (doc) => {{
+    if (!doc || docs.includes(doc)) return;
+    docs.push(doc);
+    for (const el of doc.querySelectorAll('iframe')) {{
+      try {{
+        if (el.contentDocument) collect(el.contentDocument);
+      }} catch {{}}
+    }}
+  }};
+  collect(document);
+  const inView = (img) => {{
+    const win = img.ownerDocument && img.ownerDocument.defaultView;
+    if (!win) return true;
+    const r = img.getBoundingClientRect();
+    return r.width > 0 && r.height > 0 && r.bottom > 0 && r.right > 0
+      && r.top < win.innerHeight && r.left < win.innerWidth;
+  }};
+  await Promise.all(docs.flatMap((doc) => [
+    doc.fonts ? doc.fonts.ready.catch(() => {{}}) : Promise.resolve(),
+    ...[...doc.images].map(async (image) => {{
+      const hasSrc = Boolean(image.currentSrc || image.getAttribute('src'));
+      if (!image.complete && hasSrc && (image.loading !== 'lazy' || inView(image))) {{
+        await new Promise((done) => {{
+          image.addEventListener('load', done, {{ once: true }});
+          image.addEventListener('error', done, {{ once: true }});
+        }});
+      }}
+      if (image.naturalWidth > 0 && typeof image.decode === 'function') {{
+        await image.decode().catch(() => {{}});
+      }}
+    }}),
+  ]));
+  const raf = window.__kitRaf || window.requestAnimationFrame.bind(window);
+  await new Promise((done) => raf(() => raf(done)));
   return true;
 }})(async (t) => ({seek}\n))"
     );
@@ -634,9 +689,9 @@ fn render(ctx: &Ctx, args: RenderArgs) -> Result<()> {
     }
     let mix = Mix::new(&scene.film, &scene.dir, &args.music, scene.duration)?;
     // The video slot before the browser's, after the measuring tab, and held until the
-    // soundtrack is in: ffmpeg encodes on after the last frame. The wait is web's and probe's
-    // at least.
-    let (threads, _video) = slot::video(scene.timeout.max(video::VIDEO_WAIT))?;
+    // soundtrack and PSNR checks finish: ffmpeg encodes on after the last frame. The wait is
+    // web's and probe's at least.
+    let (threads, video_slot) = slot::video(scene.timeout.max(video::VIDEO_WAIT))?;
     let total = (scene.duration * f64::from(fps)).round().max(1.0) as usize;
     let jobs = usize::from(args.jobs).min(total);
     let visit = scene.open_tabs(jobs, async |browser, jobs, page, _, stage| {
@@ -660,47 +715,144 @@ fn render(ctx: &Ctx, args: RenderArgs) -> Result<()> {
             Some(audio)
         };
         let mut encoder = Encoder::start(&ffmpeg, &scene, fps, args.crf, threads, &out)?;
-        let tabs = Tabs { scene: &scene, browser, jobs, total, fps };
+        let tabs = Tabs { scene: &scene, browser, jobs, total, fps, dir };
         let warnings = tabs.draw(page, &stage, &mut encoder).await?;
         encoder.end_input();
         Ok((encoder, audio, warnings))
     })?;
     let (encoder, audio, tab_warnings) = visit.value;
-    let bytes = match audio {
-        None => encoder.finish(&out)?,
+    let first = Temp::new(dir)?;
+    match audio {
+        None => {
+            encoder.finish(&first.0)?;
+        }
         Some(audio) => {
-            // The video goes to one temporary file, the video with the soundtrack to another.
-            let (video, film) = (Temp::new(dir)?, Temp::new(dir)?);
+            // The video goes to one temporary file, the video with the soundtrack to `first`.
+            let video = Temp::new(dir)?;
             encoder.finish(&video.0)?;
-            soundtrack::mux(&ffmpeg, &video.0, &audio.0, &film.0)?;
+            soundtrack::mux(&ffmpeg, &video.0, &audio.0, &first.0)?;
             if process::interrupted() != 0 {
                 bail!("interrupted");
             }
-            film.keep(&out)?
         }
-    };
-    let (width, height) = (scene.width, scene.height);
+    }
     let mut warnings = mix.warnings;
     warnings.extend(visit.warnings);
     warnings.extend(tab_warnings);
+    let mut problems = Vec::new();
+    // Automatic fast single-file PSNR check for unpainted-layer / single-frame glitches.
+    let single = video::verify_single(&ffmpeg, &first.0, total, f64::from(fps), threads)?;
+    if let Some(problem) = single.problem() {
+        warnings.push(problem.clone());
+        problems.push(problem);
+    }
+    // With `--verify`, render a second take in fresh tabs and compare frame by frame via PSNR.
+    if args.verify {
+        if process::interrupted() != 0 {
+            bail!("interrupted");
+        }
+        let second = Temp::new(dir)?;
+        let verify_visit = scene.open_tabs(jobs, async |browser, jobs, page, _, stage| {
+            if (stage.width, stage.height) != (f64::from(scene.width), f64::from(scene.height)) {
+                return Err(Stop::Failed(usage(format!(
+                    "{} covers {}x{} pixels, the film is {}x{}: it must sit on whole pixels \
+                     and have the film's size",
+                    scene.stage, stage.width, stage.height, scene.width, scene.height
+                ))));
+            }
+            let mut encoder = Encoder::start(&ffmpeg, &scene, fps, args.crf, threads, &second.0)?;
+            let tabs = Tabs { scene: &scene, browser, jobs, total, fps, dir };
+            let warnings = tabs.draw(page, &stage, &mut encoder).await?;
+            encoder.end_input();
+            Ok((encoder, warnings))
+        })?;
+        let (encoder2, tab_warnings2) = verify_visit.value;
+        encoder2.finish(&second.0)?;
+        warnings.extend(verify_visit.warnings);
+        warnings.extend(tab_warnings2);
+        let pair = video::verify_pair(
+            &ffmpeg,
+            &first.0,
+            &second.0,
+            total,
+            total,
+            f64::from(fps),
+            threads,
+        )?;
+        drop(second);
+        match pair.verdict() {
+            Ok(note) => {
+                if problems.is_empty() {
+                    warnings.push(note);
+                } else {
+                    warnings.push(note.replacen("verified", "takes match", 1));
+                }
+            }
+            Err(problem) => {
+                warnings.push(problem.clone());
+                problems.push(problem);
+            }
+        }
+    }
+    drop(video_slot);
+    if process::interrupted() != 0 {
+        bail!("interrupted");
+    }
+    // Commit the finished MP4 even when a check found glitches so it can be inspected with `look`.
+    let bytes = first.keep(&out)?;
+    let (width, height) = (scene.width, scene.height);
     // Every tab reports the same broken asset or page error.
     let mut seen = HashSet::new();
     warnings.retain(|warning| seen.insert(warning.clone()));
     let file = FileResult { path: out, width, height, bytes, warnings, timings: None };
-    print_files(ctx.json, &[file])
+    print_files(ctx.json, &[file])?;
+    if !problems.is_empty() {
+        bail!("{}", problems.join("; "));
+    }
+    Ok(())
 }
 
-/// Frames a tab may draw past the one the encoder takes next, so that finished frames do not
-/// pile up in memory behind a slow tab.
-const AHEAD: usize = 48;
+/// Frames tab 0 may draw ahead of the encoder before backpressure pauses it.
+const AHEAD: usize = 16;
 
-/// The film's frames drawn in `jobs` tabs of the scene at once.
+/// Contiguous frame range `[start, end)` assigned to `worker` of `jobs` workers for `total` frames.
+fn slice_range(total: usize, jobs: usize, worker: usize) -> std::ops::Range<usize> {
+    let start = worker * total / jobs;
+    let end = (worker + 1) * total / jobs;
+    start..end
+}
+
+/// Creates an immediately-unlinked `0o600` read/write spool file in `dir`, so non-leading tabs
+/// buffer contiguous frame slices off the heap and leave zero files behind even on `SIGKILL`.
+fn spool_file(dir: &Path) -> Result<File> {
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+    for _ in 0..100 {
+        let attempt = NEXT.fetch_add(1, Ordering::Relaxed);
+        let path = dir.join(format!(".kit-spool-{}-{attempt}.tmp", std::process::id()));
+        match OpenOptions::new().read(true).write(true).create_new(true).mode(0o600).open(&path) {
+            Ok(file) => {
+                let _ = fs::remove_file(&path);
+                return Ok(file);
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(error) => {
+                return Err(error).with_context(|| format!("creating {}", path.display()));
+            }
+        }
+    }
+    bail!("{}: no free name for a temporary spool file", dir.display())
+}
+
+/// The film's frames drawn in `jobs` tabs of the scene at once, each tab owning a contiguous range
+/// of frames so per-tab composited layer rasters never alternate between neighbouring frames.
 struct Tabs<'a> {
     scene: &'a Scene,
     browser: &'a Browser,
     jobs: usize,
     total: usize,
     fps: u32,
+    dir: &'a Path,
 }
 
 impl Tabs<'_> {
@@ -712,11 +864,17 @@ impl Tabs<'_> {
         stage: &Clip,
         encoder: &mut Encoder,
     ) -> Result<Vec<String>, Stop> {
-        let (total, fps, started) = (self.total, f64::from(self.fps), Instant::now());
-        // The next frame no tab has taken, and frames a tab took and failed to draw.
-        let (next, dropped) = (Cell::new(0), RefCell::new(Vec::new()));
-        let (written, moved) = (Cell::new(0), Notify::new());
-        let (sender, mut receiver) = mpsc::unbounded_channel::<(usize, Vec<u8>)>();
+        let (total, jobs, fps, started) =
+            (self.total, self.jobs, f64::from(self.fps), Instant::now());
+        let completed = Cell::new(0usize);
+        let note_progress = || {
+            let done = completed.get() + 1;
+            completed.set(done);
+            if done.is_multiple_of(PROGRESS) {
+                let seconds = started.elapsed().as_secs();
+                eprintln!("kit: frame {done}/{total}, {seconds}s");
+            }
+        };
         // The first error, after which every part stops. A tab stops inside its visit, which
         // closes it, so no tab outlives a failed or restarted render.
         let (failure, halt) = (RefCell::new(None::<Stop>), Notify::new());
@@ -730,54 +888,96 @@ impl Tabs<'_> {
                 notified.await;
             }
         };
-        let draw = async |page: &Page, stage: &Clip, sender: &Sender| -> Result<(), Stop> {
-            loop {
-                let index = match dropped.borrow_mut().pop() {
-                    Some(index) => index,
-                    None if next.get() == total => return Ok(()),
-                    None => next.replace(next.get() + 1),
-                };
-                while index >= written.get() + AHEAD {
-                    moved.notified().await;
-                }
-                let t = index as f64 / fps;
-                let drawn = async {
-                    let jpeg =
-                        frame(page, self.scene, stage, t, CaptureScreenshotFormat::Jpeg).await?;
-                    // A frame of a reloaded document, whose assets nobody awaited, is dropped.
-                    let ready: bool = evaluate(page, DRAWN.into()).await?;
-                    if ready { Ok(jpeg) } else { Err(Stop::Reloaded(None)) }
-                };
-                match drawn.await {
-                    Ok(jpeg) => drop(sender.send((index, jpeg))),
-                    Err(stop) => {
-                        // A tab that starts over after a reload draws it again.
-                        dropped.borrow_mut().push(index);
-                        return Err(stop);
+
+        // Tab 0 streams its contiguous prefix directly over a bounded channel to `encoder`.
+        let range0 = slice_range(total, jobs, 0);
+        let (tx0, mut rx0) = mpsc::channel::<Vec<u8>>(AHEAD);
+
+        // Tabs 1..jobs each write their contiguous slice to an unlinked spool file so they run
+        // concurrently without stalling on tab 0 and without holding hundreds of frames in RAM.
+        let mut spools_write = Vec::with_capacity(jobs.saturating_sub(1));
+        let mut spools_read = Vec::with_capacity(jobs.saturating_sub(1));
+        for worker in 1..jobs {
+            let range = slice_range(total, jobs, worker);
+            let writer = spool_file(self.dir).map_err(Stop::Failed)?;
+            let reader = writer.try_clone().context("cloning spool file").map_err(Stop::Failed)?;
+            let (tx, rx) = mpsc::unbounded_channel::<(u64, usize)>();
+            spools_write.push((range.clone(), writer, tx));
+            spools_read.push((range, reader, rx));
+        }
+
+        let draw_one = async |page: &Page, stage: &Clip, index: usize| -> Result<Vec<u8>, Stop> {
+            let t = index as f64 / fps;
+            let jpeg = frame(page, self.scene, stage, t, CaptureScreenshotFormat::Jpeg).await?;
+            // A frame of a reloaded document, whose assets nobody awaited, is dropped.
+            let ready: bool = evaluate(page, DRAWN.into()).await?;
+            if ready { Ok(jpeg) } else { Err(Stop::Reloaded(None)) }
+        };
+
+        let first = async {
+            let tx0 = tx0;
+            let work = async {
+                for index in range0.clone() {
+                    let jpeg = draw_one(page, stage, index).await?;
+                    note_progress();
+                    if tx0.send(jpeg).await.is_err() {
+                        return Err(Stop::Failed(anyhow!("another part of the render failed")));
                     }
                 }
-            }
-        };
-        let tab = async |page: &Page, stage: &Clip, sender: &Sender| -> Result<(), Stop> {
-            let (draw, halted) = (pin!(draw(page, stage, sender)), pin!(halted()));
-            match futures::future::select(draw, halted).await {
+                Ok(())
+            };
+            let result = match futures::future::select(pin!(work), pin!(halted())).await {
                 Either::Left((result, _)) => result,
                 Either::Right(_) => Err(Stop::Failed(anyhow!("another part of the render failed"))),
+            };
+            if let Err(stop) = result {
+                fail(stop);
             }
         };
+
         let warnings = RefCell::new(Vec::new());
-        let (tab, warnings_ref) = (&tab, &warnings);
-        let others: Vec<_> = (1..self.jobs)
-            .map(|_| {
-                let sender = sender.clone();
-                async move {
+        let warnings_ref = &warnings;
+        let others: Vec<_> = spools_write
+            .into_iter()
+            .map(|(range, writer, tx)| async move {
+                // Keep `cursor` and `write_pos` outside `visit` so a tab that reloads resumes
+                // from the failed frame without duplicating earlier spooled frames.
+                let cursor = Cell::new(range.start);
+                let write_pos = Cell::new(0u64);
+                let tx = tx;
+                let result = async {
                     let visit = self.scene.visit(self.browser, async |other, _, box_| {
                         if box_ != *stage {
                             let stage = &self.scene.stage;
                             let message = format!("{stage} moved to {box_:?} in another tab");
                             return Err(Stop::Failed(anyhow!(message)));
                         }
-                        tab(other, stage, &sender).await
+                        let work = async {
+                            while cursor.get() < range.end {
+                                let index = cursor.get();
+                                let jpeg = draw_one(other, stage, index).await?;
+                                let offset = write_pos.get();
+                                writer
+                                    .write_all_at(&jpeg, offset)
+                                    .context("writing spooled frame")
+                                    .map_err(Stop::Failed)?;
+                                write_pos.set(offset + jpeg.len() as u64);
+                                cursor.set(index + 1);
+                                note_progress();
+                                if tx.send((offset, jpeg.len())).is_err() {
+                                    return Err(Stop::Failed(anyhow!(
+                                        "another part of the render failed"
+                                    )));
+                                }
+                            }
+                            Ok(())
+                        };
+                        match futures::future::select(pin!(work), pin!(halted())).await {
+                            Either::Left((result, _)) => result,
+                            Either::Right(_) => {
+                                Err(Stop::Failed(anyhow!("another part of the render failed")))
+                            }
+                        }
                     });
                     let visit = visit.await.map_err(Stop::Failed)?;
                     warnings_ref
@@ -785,53 +985,48 @@ impl Tabs<'_> {
                         .extend(visit.warnings.into_iter().chain(visit.errors));
                     Ok::<_, Stop>(())
                 }
+                .await;
+                if let Err(stop) = result {
+                    fail(stop);
+                }
             })
             .collect();
-        let first = async {
-            let sender = sender;
-            tab(page, stage, &sender).await
-        };
+
         let write = async {
-            let mut waiting = BTreeMap::new();
-            for index in 0..total {
-                let jpeg = loop {
-                    if let Some(jpeg) = waiting.remove(&index) {
-                        break jpeg;
-                    }
-                    let Some((drawn, jpeg)) = receiver.recv().await else {
-                        let message = format!("the tabs stopped before frame {index}");
-                        return Err(Stop::Failed(anyhow!(message)));
+            let work = async {
+                for index in range0.clone() {
+                    let Some(jpeg) = rx0.recv().await else {
+                        return Err(Stop::Failed(anyhow!("the tabs stopped before frame {index}")));
                     };
-                    waiting.insert(drawn, jpeg);
-                };
-                encoder.write(&jpeg).await?;
-                written.set(index + 1);
-                moved.notify_waiters();
-                if (index + 1) % PROGRESS == 0 {
-                    let seconds = started.elapsed().as_secs();
-                    eprintln!("kit: frame {}/{total}, {seconds}s", index + 1);
+                    encoder.write(&jpeg).await?;
                 }
+                let mut buf = Vec::new();
+                for (range, reader, mut rx) in spools_read {
+                    for index in range {
+                        let Some((offset, len)) = rx.recv().await else {
+                            return Err(Stop::Failed(anyhow!(
+                                "the tabs stopped before frame {index}"
+                            )));
+                        };
+                        buf.resize(len, 0);
+                        reader
+                            .read_exact_at(&mut buf, offset)
+                            .context("reading spooled frame")
+                            .map_err(Stop::Failed)?;
+                        encoder.write(&buf).await?;
+                    }
+                    drop(reader);
+                }
+                Ok::<_, Stop>(())
+            };
+            let (work, halted) = (pin!(work), pin!(halted()));
+            if let Either::Left((Err(stop), _)) = futures::future::select(work, halted).await {
+                fail(stop);
             }
-            Ok(())
         };
+
         // Every part runs to its end, so the other tabs close before a reload restarts the
         // render; the writer stops waiting for frames once a part failed.
-        let write = async {
-            let (write, halted) = (pin!(write), pin!(halted()));
-            if let Either::Left((Err(stop), _)) = futures::future::select(write, halted).await {
-                fail(stop);
-            }
-        };
-        let first = async {
-            if let Err(stop) = first.await {
-                fail(stop);
-            }
-        };
-        let others = others.into_iter().map(|other| async {
-            if let Err(stop) = other.await {
-                fail(stop);
-            }
-        });
         futures::join!(write, first, futures::future::join_all(others));
         match failure.into_inner() {
             Some(stop) => Err(stop),
@@ -839,8 +1034,6 @@ impl Tabs<'_> {
         }
     }
 }
-
-type Sender = mpsc::UnboundedSender<(usize, Vec<u8>)>;
 
 /// ffmpeg encoding the JPEG frames piped to it into a temporary file next to the MP4. Dropped
 /// before `finish`, it kills ffmpeg and removes the file, so a failed render leaves the old MP4.
@@ -1244,4 +1437,38 @@ fn print_line(mut line: String, warnings: &[String]) -> Result<()> {
     }
     println!("{line}");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn slice_range_partitions_contiguously() {
+        for (total, jobs) in [(1, 1), (10, 1), (10, 2), (11, 2), (10, 3), (10, 4), (5, 5), (451, 2)]
+        {
+            let mut covered = Vec::new();
+            for worker in 0..jobs {
+                let range = slice_range(total, jobs, worker);
+                assert!(!range.is_empty(), "total={total} jobs={jobs} worker={worker}");
+                covered.extend(range);
+            }
+            assert_eq!(covered, (0..total).collect::<Vec<_>>(), "total={total} jobs={jobs}");
+        }
+    }
+
+    #[test]
+    fn spool_file_is_unlinked_and_readable() {
+        let dir = std::env::temp_dir().join(format!("kit-film-spool-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let file = spool_file(&dir).unwrap();
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 0, "unlinked immediately");
+        file.write_all_at(b"frame-a", 0).unwrap();
+        file.write_all_at(b"frame-b!", 7).unwrap();
+        let reader = file.try_clone().unwrap();
+        let mut buf = [0u8; 8];
+        reader.read_exact_at(&mut buf, 7).unwrap();
+        assert_eq!(&buf, b"frame-b!");
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

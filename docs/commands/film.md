@@ -59,7 +59,7 @@ A URL has no film.json, so `FILM` holds the flags alone and the music comes from
 `/render/abc/`, with a hash of the query and the fragment when it has either
 (`render-abc-1f2e3d4c`), and the music and sfx.json are looked up from the current directory.
 
-**`kit film render FILM [--out F.mp4] [--fps N] [--crf 18] [--jobs N] [--scale S] [--param K=V]
+**`kit film render FILM [--out F.mp4] [--fps N] [--crf 18] [--jobs N] [--verify] [--scale S] [--param K=V]
 [--seek EXPR] [--stage CSS] [--duration EXPR] [--no-captions] [--music F | --no-music]`**
 renders the film with its soundtrack:
 
@@ -69,7 +69,9 @@ $ kit film render ~/dev/polyshop/design/video/films/mac-demo --param duration=3
 ```
 
 - for each frame `i` of `round(duration × fps)` it runs `--seek` with `t = i / fps`, waits for
-  the images still loading and takes a JPEG q95 screenshot of the stage;
+  fonts and images (including inside same-origin iframes) to load and decode, waits two native
+  animation frames so Blink commits and the compositor finishes rasterizing all layers, and takes
+  a JPEG q95 screenshot of the stage;
 - the frames go through a pipe to `ffmpeg -f image2pipe -c:v mjpeg -i -` and libx264 with
   `-preset slow -crf 18 -pix_fmt yuv420p -profile:v high -fps_mode cfr -movflags +faststart`;
   `scale=out_color_matrix=bt709:out_range=tv,setparams=color_primaries=bt709:color_trc=bt709`
@@ -109,14 +111,21 @@ $ kit film render ~/dev/polyshop/design/video/films/mac-demo --param duration=3
   effects only; a missing `--music` file, bad `music` values, a cue sfx.json does not name and
   cues without sfx.json exit with 2. Of the `music` values only `limit` is checked when no
   music plays, since the limiter finishes the effects too;
-- `--jobs N` (1 to 32) draws the frames in N tabs of the shared browser side by side, each a
+- `--jobs N` (1 to 32) draws the frames in N tabs of the film browser side by side, each a
   scene loaded on its own and taking a browser slot; N is at most the machine's slots and the
-  film's frames. Each tab takes the next frame nobody has drawn and waits while it is 48
-  frames past the one the encoder takes next, so finished frames do not pile up in memory, and
-  the frames reach ffmpeg in order. A tab draws a frame after a different run of frames than
-  one tab would, so the video matches the one-tab render only for a scene `film check --pure`
-  passes. Four tabs took mac-demo's first 4 s from 7.1 s to 4.2 s on the Mac; a scene that
-  keeps no state rendered byte-identical. The page errors of all tabs are printed once each;
+  film's frames. Each tab owns a contiguous slice of frames (`k * total / N .. (k + 1) * total / N`)
+  rather than alternating frames with other tabs, so per-tab composited layer rasters never
+  oscillate between neighbouring frames. Tab 0 streams straight to ffmpeg while tabs `1..N` spool
+  their slices into immediately-unlinked temporary files beside `--out`, keeping memory bounded
+  and leaving no files behind on crash. A scene still needs to pass `film check --pure` for tabs
+  starting mid-film to match a one-tab render. The page errors of all tabs are printed once each;
+- at the end of every render (still holding the video slot), kit runs a fast single-file ffmpeg
+  `psnr` check comparing frame `n` against `n+1` and `n+2`: any frame `n+1` where
+  `psnr(n, n+1) < 45 dB` while `psnr(n, n+2) >= 50 dB` is flagged as a single-frame glitch
+  (videos shorter than 3 frames pass without a check). `--verify` also renders a second take in
+  fresh tabs and compares every frame via ffmpeg `psnr`, flagging any frame under 45 dB. When
+  either check finds problems, kit still commits `--out` (so `kit film look` can inspect the
+  flagged times), lists the frames in warnings and exits with 1;
 - the default output is `film/NAME.mp4` in kit's output directory, NAME being the film's
   directory, or `DIR-STEM` when FILM is an HTML file other than `scene.html`, STEM being its
   name without `.html`, so the scenes of one directory get files of their own, or a URL's path
@@ -166,11 +175,11 @@ $ kit film check ~/dev/polyshop/design/video/films/mac-demo --pure 2,3.5
 kit: 2 of 2 frames changed when drawn again
 ```
 
-The next three commands take a finished MP4, the film's or any other, and need ffmpeg and
+The next four commands take a finished MP4, the film's or any other, and need ffmpeg and
 ffprobe (exit 3 without them). A missing file and one ffprobe exits with an error on exit
 with 2; ffprobe failing to start or killed by a signal (SIGTERM, SIGINT, SIGHUP or another)
-exits with 1. `look` also takes a URL, `probe` and `web` read a local file and exit with 2 on
-a URL (`web` also reads frames, below). Like `render` and `sound`, they pass every file to ffmpeg as `file:PATH`, so a name
+exits with 1. `look` also takes a URL, `probe`, `verify` and `web` read a local file and exit with
+2 on a URL (`web` also reads frames, below). Like `render` and `sound`, they pass every file to ffmpeg as `file:PATH`, so a name
 that starts with `-` or holds a colon stays a file name. The video's size is the picture's after the stream's rotation, as ffmpeg
 decodes it, so a phone's portrait video is 1080x1920. Its length is the video stream's, up to
 the end of its last frame, even when the sound runs longer. Interrupted by Ctrl-C, SIGTERM or
@@ -245,6 +254,28 @@ Black and frozen spans, the loudness and the range warning are facts for the age
 since a fade from black or a held title card is often intended, so they do not change the exit
 code.
 
+**`kit film verify VIDEO [OTHER] [--timeout S]`** is a read-only PSNR check on finished local
+video files (writes nothing to disk, runs in a video slot waiting up to `--timeout` seconds,
+600 by default):
+
+- with one file (`kit film verify VIDEO`), compares frame `n` against `n+1` and `n+2` via
+  ffmpeg's `psnr` filter and flags any frame `n+1` where `psnr(n, n+1) < 45 dB` while
+  `psnr(n, n+2) >= 50 dB` (catching unpainted-layer flashes and alternating-tab flicker; videos
+  shorter than 3 frames pass cleanly). Prints frame indices, timestamps and dB values and exits 1
+  when glitches are found. `--json` prints `{ mode: "single", path, frames, fps, ok, glitches }`;
+- with two files (`kit film verify A.mp4 B.mp4`), compares the two renders frame by frame via
+  ffmpeg's `psnr` filter, flagging any frame under 45 dB and any frame-count mismatch (exit 1);
+  different dimensions exit 2 before decoding. `--json` prints
+  `{ mode: "compare", path, other, frames, other_frames, compared, fps, min_psnr, ok, diffs }`
+  (`min_psnr` and `skip_psnr` are `null` when identical/`inf`).
+
+```
+$ kit film verify /tmp/kit/film/demo.mp4
+/tmp/kit/film/demo.mp4 450 frames ok
+$ kit film verify /tmp/kit/film/take1.mp4 /tmp/kit/film/take2.mp4
+/tmp/kit/film/take1.mp4 vs /tmp/kit/film/take2.mp4: 450 frames ok (min PSNR 61.4 dB)
+```
+
 **`kit film web MP4|FRAMES --profile 16x9|9x16|clip | --size WxH [--crf N] [--max-kb KB]
 [--fps N] [--bg COLOR] [--loop] [--poster T [--poster-out F.jpg]] [--out F.mp4] [--timeout S]`**
 encodes a video, or a sequence of PNG or JPEG frames, for a site or a profile, the step
@@ -263,10 +294,11 @@ $ kit film web avatar/%04d.png --size 800x800 --fps 24 --max-kb 2048 --loop
   any size with even sides up to 4096, such as Sundial's 1280x720, at crf 26; `--crf`
   overrides either;
 - the video goes through `scale=W:H:flags=lanczos` with `render`'s conversion to
-  limited-range BT.709 and its color flags, libx264 `-preset slow -pix_fmt yuv420p -movflags
-  +faststart` and AAC 128k, so a full-range or BT.601 source comes out as limited-range
-  BT.709. An untagged source is taken as BT.709 and only gets the tags. A BT.2020 or HDR (PQ,
-  HLG) source is scaled with its own matrix and tags and a warning, as kit does not tone-map;
+  limited-range BT.709, `setsar=1` (keeping square pixels) and its color flags, libx264
+  `-preset slow -pix_fmt yuv420p -movflags +faststart` and AAC 128k, so a full-range or BT.601
+  source comes out as limited-range BT.709. An untagged source is taken as BT.709 and only gets
+  the tags. A BT.2020 or HDR (PQ, HLG) source is scaled with its own matrix, `setsar=1`, and tags
+  and a warning, as kit does not tone-map;
 - `--max-kb KB` keeps the best quality that fits in KB kilobytes (1024 bytes), for either
   input: it encodes at the crf (the profile's or `--crf`), then halves the range of crf values
   down to 16 when that fits, or up to 51 when it does not, as the size falls with the crf, so
@@ -297,7 +329,9 @@ $ kit film web avatar/%04d.png --size 800x800 --fps 24 --max-kb 2048 --loop
   with 2 naming the flag and the frame. kit reads the alpha from the PNG, palette
   transparency included, and opens only the frames that have an alpha channel unless
   `--loop` reads them all. JPEG has no alpha: `--bg` with JPEG frames does nothing and says
-  so in the result's warnings. kit reads only a JPEG frame's header unless `--loop` reads them all;
+  so in the result's warnings. Without `--loop`, kit reads only a JPEG frame's SOF header (so
+  lossless SOF3, 12-bit and over-512-MiB JPEGs that ffmpeg decodes directly are accepted); with
+  `--loop`, kit decodes all frames in memory;
 - `--loop` says the frames are a loop. kit takes the mean absolute RGB difference of
   consecutive frames (after flattening), the last to the first included, and exits with 1
   after writing the video when the last frame repeats the first (a difference under 0.01 of
@@ -309,9 +343,12 @@ $ kit film web avatar/%04d.png --size 800x800 --fps 24 --max-kb 2048 --loop
   or to `--poster-out F`, through `-ss T -frames:v 1 -q:v 3` at the same size, like a frame of
   `look`; from frames, the source frame number `T × fps` (flattened onto `--bg`) is scaled,
   not a frame of the lossy MP4;
-- a video whose aspect ratio is not the profile's or the size's, an odd or malformed size, a
-  poster time at or past the end, `--poster-out` without `--poster` or without `.jpg` or
-  `.jpeg`, and an `--out` without `.mp4` exit with 2. So do, before the encode, an MP4 or
+- a video whose aspect ratio does not match the profile's or the size's — exact, or within
+  rounding one target side to the nearest even pixel (at most 1 px from the exact aspect value
+  and at most 2% relative aspect change, so an odd half-height such as `2268x1474` downscales to
+  `1134x738` or `1134x736` with `setsar=1`, while real aspect distortions are still refused) — an
+  odd or malformed size, a poster time at or past the end, `--poster-out` without `--poster` or
+  without `.jpg` or `.jpeg`, and an `--out` without `.mp4` exit with 2. So do, before the encode, an MP4 or
   poster path that is a directory, and a poster that is the input or the MP4 (through a
   symlink or a hard link, or where a write through the user's symlink would land). The MP4
   may be the input: both files are staged before the encode, which fails first when a
@@ -397,8 +434,11 @@ runtime/music/travis-scott-dumbo.m4a bpm 137, drop 13.74 s (low +45.1 dB, mix +1
   strongest candidate was the recorded drop in 22 tracks, and 7 more list it after `also`. A
   4-minute track takes about 1 s.
 
-The film commands share a Chromium started with the switches of `kit shot` plus
-`--allow-file-access-from-files` and `--font-render-hinting=none`. Every project renderer
+The film commands share a Chromium of their own started with the switches of `kit shot` plus
+`--allow-file-access-from-files`, `--font-render-hinting=none`,
+`--run-all-compositor-stages-before-draw`, `--disable-new-content-rendering-timeout` and
+`--disable-checker-imaging`, so frames wait for full tile rasterization and image decode without
+affecting the shared Chromium used by `shot`, `probe`, `site` and `render`. Every project renderer
 (Sundial, polyshop, ratecard) passes the first, so a scene can read its sibling files; only
 Sundial and polyshop pass the second, so ratecard's frames differ by a hair at glyph edges
 from its own renderer's. In chrome-headless-shell on Linux a Sundial still matches render.mjs's

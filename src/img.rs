@@ -1327,13 +1327,17 @@ fn name_results(
 /// directory sets no format, so without `--format` a second line says the results keep the
 /// formats of `files`, an SVG's becoming PNG, unless those are already the one `out` names.
 fn out_dir_form(out: &Path, files: &[PathBuf]) -> String {
-    let dir = crate::shell::word(&out.with_extension("").to_string_lossy());
-    let mut words = vec!["kit".to_owned()];
     let typed: Vec<String> =
         std::env::args_os().skip(1).map(|arg| arg.to_string_lossy().into_owned()).collect();
+    out_dir_form_for(&typed, out, files)
+}
+
+fn out_dir_form_for(typed: &[String], out: &Path, files: &[PathBuf]) -> String {
+    let dir = crate::shell::word(&out.with_extension("").to_string_lossy());
+    let mut words = vec!["kit".to_owned()];
     let format = Format::of_path(out).ok().flatten();
     let asked = typed.iter().any(|arg| arg == "--format" || arg.starts_with("--format="));
-    let mut args = typed.into_iter();
+    let mut args = typed.iter();
     while let Some(arg) = args.next() {
         if arg == "--out" || arg.starts_with("--out=") {
             if arg == "--out" {
@@ -1341,16 +1345,14 @@ fn out_dir_form(out: &Path, files: &[PathBuf]) -> String {
             }
             words.push(format!("--out {dir}"));
         } else {
-            words.push(crate::shell::word(&arg));
+            words.push(crate::shell::word(arg));
         }
     }
     let mut form = words.join(" ");
-    let kept = |file: &PathBuf| match svg::is_svg(file) {
-        true => Some(Format::Png),
-        false => Format::of_path(file).ok().flatten(),
-    };
     let same = |format: &Format| {
-        files.iter().all(|file| kept(file).is_some_and(|k| k.extension() == format.extension()))
+        files
+            .iter()
+            .all(|file| detected_format(file).is_some_and(|k| k.extension() == format.extension()))
     };
     if let Some(format) = format.filter(|format| !asked && !same(format)) {
         let name = format.name();
@@ -1363,6 +1365,23 @@ fn out_dir_form(out: &Path, files: &[PathBuf]) -> String {
         ));
     }
     form
+}
+
+/// The format a result keeps for `path`, matching `Input::open` by inspecting the file's magic
+/// bytes rather than trusting its extension alone (so GIF, BMP or renamed files are not mistaken
+/// for PNG/JPEG/WebP).
+fn detected_format(path: &Path) -> Option<Format> {
+    if svg::is_svg(path) {
+        return Some(Format::Png);
+    }
+    let file = File::open(path).ok()?;
+    let reader = ImageReader::new(BufReader::new(file)).with_guessed_format().ok()?;
+    match reader.format()? {
+        ImageFormat::Png => Some(Format::Png),
+        ImageFormat::Jpeg => Some(Format::Jpeg(90)),
+        ImageFormat::WebP => Some(Format::Webp(None)),
+        _ => None,
+    }
 }
 
 /// Refuses an `--out` directory that is a file or lies under one, before anything is written.
@@ -1864,4 +1883,66 @@ fn stem(path: &Path) -> String {
 
 pub(crate) fn parent(path: &Path) -> PathBuf {
     path.parent().filter(|dir| !dir.as_os_str().is_empty()).unwrap_or(Path::new(".")).to_path_buf()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn out_dir_form_inspects_magic_bytes_not_extension() {
+        let dir = std::env::temp_dir().join(format!("kit-img-ready-form-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let pixel = RgbImage::from_pixel(2, 2, Rgb([10, 20, 30]));
+        // Real JPEG named .png: must NOT be treated as PNG.
+        let jpeg_as_png = dir.join("photo.png");
+        pixel.save_with_format(&jpeg_as_png, ImageFormat::Jpeg).unwrap();
+        // Real PNG named .gif and .bmp: actual format is PNG.
+        let png_as_gif = dir.join("frame.gif");
+        pixel.save_with_format(&png_as_gif, ImageFormat::Png).unwrap();
+        let png_as_bmp = dir.join("frame.bmp");
+        pixel.save_with_format(&png_as_bmp, ImageFormat::Png).unwrap();
+        // Real GIF and BMP bytes named .png: must NOT be treated as PNG.
+        let real_gif = dir.join("anim.png");
+        fs::write(&real_gif, b"GIF89a\x01\x00\x01\x00\x00\x00\x00;").unwrap();
+        let real_bmp = dir.join("bitmap.png");
+        fs::write(&real_bmp, b"BM\x3a\x00\x00\x00\x00\x00\x00\x00\x36\x00\x00\x00").unwrap();
+
+        assert!(matches!(detected_format(&jpeg_as_png), Some(Format::Jpeg(_))));
+        assert!(matches!(detected_format(&png_as_gif), Some(Format::Png)));
+        assert!(matches!(detected_format(&png_as_bmp), Some(Format::Png)));
+        assert!(detected_format(&real_gif).is_none());
+        assert!(detected_format(&real_bmp).is_none());
+
+        let args = |out: &str| {
+            ["img", "zoom", "a", "b", "--scale", "2", "--out", out]
+                .into_iter()
+                .map(str::to_owned)
+                .collect::<Vec<_>>()
+        };
+
+        // JPEG bytes named .png with --out out.png: keeps JPEG, so must include the format note.
+        let form = out_dir_form_for(
+            &args("out.png"),
+            Path::new("out.png"),
+            &[jpeg_as_png.clone(), jpeg_as_png.clone()],
+        );
+        assert!(form.contains("keep their inputs' formats"), "{form}");
+
+        // PNG bytes named .gif/.bmp with --out out.png: actual inputs are PNG, so omit the note.
+        let form = out_dir_form_for(
+            &args("out.png"),
+            Path::new("out.png"),
+            &[png_as_gif.clone(), png_as_bmp.clone()],
+        );
+        assert!(!form.contains("keep their inputs' formats"), "{form}");
+
+        // Real GIF/BMP bytes named .png with --out out.png: not PNG, so do not claim they match.
+        let form = out_dir_form_for(&args("out.png"), Path::new("out.png"), &[real_gif, real_bmp]);
+        assert!(form.contains("keep their inputs' formats"), "{form}");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }
