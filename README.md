@@ -113,6 +113,7 @@ the dev server, test stages, deploy and database targets. What differs per machi
 - Linux x86_64 and macOS, built with a stable Rust toolchain.
 - The pull request, issue and task commands speak to Gitea through `tea`, not to GitHub.
   Everything else works wherever your code is hosted.
+- This repository is a published copy; development happens on the maintainer's own Git server.
 - The docs are a working specification written for the agents that build kit. Their examples
   name `box`, the maintainer's Linux dev server, and `the Mac`.
 

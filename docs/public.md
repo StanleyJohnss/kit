@@ -1,4 +1,31 @@
-# Copy rules
+# The public copy
+
+kit is developed in the maintainer's own Gitea. `github.com/StanleyJohnss/kit` is a published
+copy of its `main`, and this page holds the rules that keep the copy clean and its texts
+consistent.
+
+## Publishing
+
+The maintainer's `kit-publish` script rebuilds the whole history for GitHub: every commit gets
+the GitHub account's no-reply address and UTC time, and every private name in file contents
+and commit messages is replaced by a neutral one from a table kept outside this repository.
+The rewrite gives the same commit ids on every run, so a publication only adds new commits.
+`kit-publish` builds and verifies the copy; `kit-publish --push` also pushes it, and the owner
+decides when.
+
+What this asks of everyone who commits here:
+
+- Keep private details out of files, commit messages and PR titles, which become merge commit
+  messages: the maintainer's other projects, hosts and addresses, home directories, account
+  names, and the ids of real sessions and jobs. Everything committed is published.
+- An example that needs such a detail uses a neutral one: a project named `acme` or `folio`,
+  the host `gitea.example.com`, the repository `owner/toolkit`, the path `/Users/me`.
+- When `kit-publish` reports text left in the history, or a tree that differs from Gitea's,
+  a row goes into its table and the same replacement into the tree here, in that order of
+  merging: the copy must come out with the tree of `main`.
+- Never push this repository's history to GitHub directly, and never force-push there.
+
+## Copy rules
 
 These rules cover the text an outside reader sees: README.md, docs/install.md and the
 repository description.
