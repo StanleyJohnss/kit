@@ -14,7 +14,8 @@ env:
 
 jobs:
   check:
-    # Gitea Actions also reads .github/workflows; the job runs only on github.com.
+    # Gitea Actions skips this folder while .gitea/workflows exists (see its README); should it
+    # read it anyway, the job still runs only on github.com.
     if: github.server_url == 'https://github.com'
     runs-on: ubuntu-latest
     steps:
