@@ -115,7 +115,7 @@ transcript study AGENTS.md describes.
       `kit shot`, `kit probe` and `kit site check` turns it on, `--reduced-motion=false` off;
     - `clock`, the moment the page's `Date` stands at, as Playwright's `clock.setFixedTime`
       fixes it: `2026-09-14`, `2026-09-14T12:00`, `2026-09-14T12:00:30.5` or the same with `Z`
-      or an offset such as `+03:00`. A time without an offset, and a date alone at midnight,
+      or an offset such as `+01:00`. A time without an offset, and a date alone at midnight,
       are local to the page's time zone. `Date.now()`, `new Date()` and `Intl.DateTimeFormat`
       without a date return that moment for good, while timers, `requestAnimationFrame` and
       `performance.now()` run on. The clock is Playwright 1.63's own script
@@ -124,7 +124,7 @@ transcript study AGENTS.md describes.
       response status. `--clock ISO` of `kit shot`, `kit probe` and `kit site check` overrides
       the key, `--clock=false` turns it off;
     - `timezone`, the page's time zone instead of the machine's, a name of the tz database
-      such as `Europe/Moscow` or `UTC`, as Playwright's `timezoneId` sets it; `--timezone TZ`
+      such as `Europe/Berlin` or `UTC`, as Playwright's `timezoneId` sets it; `--timezone TZ`
       overrides it, `--timezone=false` turns it off. Unlike `TZ=`, it keeps the shared Chromium;
     - `locale`, the page's locale instead of the browser's, a BCP 47 tag such as `de-DE` or
       `ar`, as Playwright's `locale` sets it: `navigator.language` and `navigator.languages`,
@@ -189,7 +189,7 @@ transcript study AGENTS.md describes.
     cookies = { site_consent = "all" }
     reduced_motion = true
     clock = "2026-09-14T12:00Z"
-    timezone = "Europe/Moscow"
+    timezone = "Europe/Berlin"
     locale = "de-DE"
     init = "localStorage.setItem('theme', kit.scheme)"
     setup = [

@@ -118,7 +118,7 @@ day          count  errors    time  median     p90  project
 ```
 $ kit sessions scripts --since 7d --limit 3 --all
  files   runs  name  newest
-    74     74  edit  /Users/me/.claude-2/jobs/3a7c91e5/tmp/toolkit-kit-shot-serve/edit.py
+    74     74  edit  /Users/me/.claude/jobs/3a7c91e5/tmp/toolkit-kit-shot-serve/edit.py
     59    150  probe  /tmp/review-fu-966df6e2/bin/probe.py
     41     85  split  /Users/me/dev/acme-dashboard/.claude/worktrees/brand-horned-star/runtime/codex-brand-horned-star/scripts/split.py
 2168 scripts run 5420 times, 1393 files read, all projects; 1160 more names, raise --limit

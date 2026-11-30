@@ -38,7 +38,7 @@ pub struct Time {
     /// clock.setFixedTime does; timers run on. --clock=false turns off kit.toml's [page] clock.
     #[arg(long, value_name = "ISO", value_parser = clock_flag)]
     pub clock: Option<Flag<Clock>>,
-    /// The page's time zone, such as Europe/Moscow [default: [page] timezone, else the
+    /// The page's time zone, such as Europe/Berlin [default: [page] timezone, else the
     /// machine's]. --timezone=false turns off kit.toml's [page] timezone.
     #[arg(long, value_name = "TZ", value_parser = zone_flag)]
     pub timezone: Option<Flag<String>>,
@@ -108,7 +108,7 @@ pub fn parse(text: &str) -> Result<Clock, String> {
     if minutes && seconds && fraction && zone { Ok(Clock(text.to_owned())) } else { Err(wrong()) }
 }
 
-/// A time zone name the machine's tz database has, such as Europe/Moscow or UTC. With no
+/// A time zone name the machine's tz database has, such as Europe/Berlin or UTC. With no
 /// database at all, Chromium's own check is the only one.
 pub fn zone(name: &str) -> Result<String, String> {
     let dirs: &[&str] = if cfg!(target_os = "macos") {

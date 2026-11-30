@@ -166,7 +166,7 @@ is 50, or 5 journal entries for each `--status` unit:
   `kit: PATH: No such file or directory` and exits 1. Any other error, also of awk, sed or sort that
   shape the output, is printed and exits 1.
 - `--status U`, repeated for more units, runs `systemctl [--user] show` once for all of them
-  and prints a line for each unit: `nginx active (running) since 2026-10-30 09:00:01 MSK, pid
+  and prints a line for each unit: `nginx active (running) since 2026-10-30 07:00:01 CET, pid
   811, 42M, 0 restarts`, the ActiveState and SubState, since when (the time an active or
   reloading unit became active, or an inactive or failed one inactive, on the host's clock),
   the main pid, the memory, the restarts and a LoadState other than `loaded` (`masked`), each
@@ -226,8 +226,8 @@ $ kit ssh read web --disk
 memory 7.8G, 1.5G used, 6.3G available; swap 4.0G, 588M used
 web read exit 0 after 0.9s: 2 lines, 87 B in $CLAUDE_JOB_DIR/tmp/kit/ssh/web-20261030-204728.log
 $ kit ssh read web --status ssh --status nosuch --lines 1
-ssh active (running) since 2026-10-15 06:39:53 MSK, pid 381473, 22M, 0 restarts
-  2026-10-30T22:28:48+0300 web sshd[1245126]: pam_unix(sshd:session): session opened for user deploy(uid=1000) by (uid=0)
+ssh active (running) since 2026-10-15 04:39:53 CET, pid 381473, 22M, 0 restarts
+  2026-10-30T20:28:48+0100 web sshd[1245126]: pam_unix(sshd:session): session opened for user deploy(uid=1000) by (uid=0)
 nosuch not-found
 kit: not active: nosuch
 web read exit 4 after 0.9s: 4 lines, 254 B in $CLAUDE_JOB_DIR/tmp/kit/ssh/web-20261030-212847.log
