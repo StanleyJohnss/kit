@@ -41,9 +41,8 @@ repository description.
   time come first. Paragraphs are one to three sentences. Claims are bold and in plain words,
   and each rests on a fact from the transcript study or the code: no invented numbers or
   guarantees, no emoji, no words such as "blazing" or "supercharge". The limits (platforms,
-  Gitea only, the version) go into one short block at the end. One sentence in "Sharpened in use"
-  says that the repository is a published copy (owner's decision, 2026-12-01): it explains the
-  single author and the missing pull requests to a reader who looks at the history.
+  Gitea only, the version) go into one short block at the end. The README does not say where
+  kit is developed or that the repository is a copy (owner's decision, 2026-12-01).
 - **Numbers:** the README's "Measured" section quotes docs/measured.md, which holds the adoption
   count and the A/B run with their method and what each does not show. A new number goes into
   docs/measured.md first.
