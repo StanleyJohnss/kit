@@ -122,8 +122,8 @@ the affected tests. Fresh numbers come from `kit sessions`.
 - Try a branch with `target/debug/kit`. Install from `main` after the merge: on box
   `cargo install --locked --path .` (`~/.cargo/bin` is on PATH), which replaces the `kit`
   every session there uses; on the Mac `CARGO_NET_GIT_FETCH_WITH_CLI=true cargo install
-  --locked --git ssh://git@gitea.example.com:2222/owner/toolkit.git --branch main kit` (needs
-  rustup), since Cargo's own git client finds no ssh key for Gitea there.
+  --locked --git ORIGIN --branch main kit` (needs rustup; ORIGIN is what
+  `git remote get-url origin` prints), since Cargo's own git client finds no ssh key for Gitea there.
 - docs/commands.md holds what the commands share and an index of docs/commands/, one file per
   command. A doc stays under 40,000 bytes and this file under 10,000 (`kit test` stage `docs`):
   split a doc by topic rather than raise a limit.
