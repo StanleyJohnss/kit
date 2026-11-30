@@ -195,6 +195,7 @@ pub fn run<T>(
 pub(crate) fn interrupted(code: i32) -> ! {
     dev::stop_served();
     task::remove_temporary();
+    crate::film::video::remove_staged();
     // After SIGHUP the terminal may be gone, and eprintln! would panic.
     let _ = writeln!(std::io::stderr(), "kit: interrupted");
     crate::journal::finish(code);

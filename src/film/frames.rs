@@ -314,21 +314,15 @@ fn is_jpeg(path: &Path) -> bool {
 }
 
 /// A JPEG's size from its frame header (SOF), read without the rest of the file: the image
-/// crate's JPEG decoder reads the whole file before it gives the size. A file the header scan
-/// cannot follow (bytes between segments, which the decoder skips), a frame the decoder does not
-/// read (lossless, hierarchical or arithmetic-coded) and a size that may pass the allocation limit
-/// go to the decoder, which reads such a file or refuses it with its own message.
+/// crate's JPEG decoder reads the whole file before it gives the size. Without `--loop`, kit does
+/// not decode JPEG pixels (ffmpeg reads them directly), so lossless (SOF3), 12-bit and over-512-MiB
+/// JPEG frames are accepted from their SOF header here. A file the header scan cannot follow
+/// (bytes between segments, which the decoder skips, or a non-JPEG file) falls back to the
+/// decoder, which reads such a file or refuses it with its own message.
 fn jpeg_size(path: &Path) -> Result<(u32, u32)> {
-    let max = Limits::default().max_alloc.unwrap_or(u64::MAX);
     match jpeg_header(path) {
-        // SOF0 to SOF2, baseline, extended and progressive, are what zune-jpeg decodes; at most
-        // four bytes a pixel.
-        Some((marker, width, height))
-            if marker <= 0xC2 && u64::from(width) * u64::from(height) * 4 <= max =>
-        {
-            Ok((width, height))
-        }
-        _ => Ok(decoder(path)?.dimensions()),
+        Some((_, width, height)) => Ok((width, height)),
+        None => Ok(decoder(path)?.dimensions()),
     }
 }
 
@@ -356,17 +350,24 @@ fn jpeg_header(path: &Path) -> Option<(u8, u32, u32)> {
         if matches!(marker, 0x01 | 0xD0..=0xD8) {
             continue;
         }
-        if marker == 0xD9 {
+        // End of image or start of scan before any frame header.
+        if matches!(marker, 0xD9 | 0xDA) {
             return None;
         }
         let length = u16::from_be_bytes([byte(&mut reader)?, byte(&mut reader)?]);
-        // Start of frame, baseline to lossless; C4 (DHT), C8 (JPG) and CC (DAC) are not.
+        // Start of frame, baseline to lossless (SOF0..=SOF15); C4 (DHT), C8 (JPG) and CC (DAC) are
+        // not frame headers. ITU-T T.81 B.2.2: Lf = 8 + 3 * Nf, precision 2..=16, Nf >= 1.
         if matches!(marker, 0xC0..=0xCF) && !matches!(marker, 0xC4 | 0xC8 | 0xCC) {
-            let mut header = [0u8; 5];
+            let mut header = [0u8; 6];
             reader.read_exact(&mut header).ok()?;
+            let precision = header[0];
             let height = u32::from(u16::from_be_bytes([header[1], header[2]]));
             let width = u32::from(u16::from_be_bytes([header[3], header[4]]));
-            return (width > 0 && height > 0).then_some((marker, width, height));
+            let components = header[5];
+            let valid_len = components >= 1 && length == 8 + 3 * u16::from(components);
+            let valid_bits = (2..=16).contains(&precision);
+            return (valid_len && valid_bits && width > 0 && height > 0)
+                .then_some((marker, width, height));
         }
         reader.seek_relative(i64::from(length.checked_sub(2)?)).ok()?;
     }
@@ -543,5 +544,51 @@ mod tests {
         fs::remove_file(&path).unwrap();
         assert!(scanned.is_none());
         assert_eq!(size.unwrap(), (7, 5));
+    }
+
+    /// Minimal JPEG with the given SOF marker, bit precision and dimensions.
+    fn minimal_sof_jpeg(marker: u8, precision: u8, width: u16, height: u16) -> Vec<u8> {
+        let [hh, hl] = height.to_be_bytes();
+        let [wh, wl] = width.to_be_bytes();
+        // SOI, SOF (Lf = 8 + 3*3 = 17), 3 component specs, EOI.
+        vec![
+            0xFF, 0xD8, 0xFF, marker, 0x00, 17, precision, hh, hl, wh, wl, 3, 1, 0x11, 0, 2, 0x11,
+            0, 3, 0x11, 0, 0xFF, 0xD9,
+        ]
+    }
+
+    /// Lossless (SOF3), 12-bit and over-512-MiB JPEGs are accepted without `--loop`, where ffmpeg
+    /// reads them directly, while `--loop` still refuses frames the Rust decoder cannot decode.
+    #[test]
+    fn jpeg_lossless_12bit_and_huge_accepted_without_loop() {
+        let dir = std::env::temp_dir().join(format!("kit-jpeg-variants-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let cases = [
+            ("sof3.jpg", minimal_sof_jpeg(0xC3, 8, 640, 480), (640, 480)),
+            ("12bit.jpg", minimal_sof_jpeg(0xC1, 12, 800, 600), (800, 600)),
+            ("huge.jpg", minimal_sof_jpeg(0xC0, 8, 16_000, 12_000), (16_000, 12_000)),
+        ];
+        for (name, bytes, expected) in cases {
+            let path = dir.join(name);
+            fs::write(&path, bytes).unwrap();
+            assert_eq!(dimensions(&path).unwrap(), expected, "{name} dimensions");
+            let scanned = scan(std::slice::from_ref(&path), expected, None, false).unwrap();
+            assert!(!scanned.transparent);
+            assert!(scanned.seam.is_none());
+            // With `--loop`, decoding must refuse unsupported/oversized JPEGs cleanly with exit 2.
+            let err = scan(&[path.clone(), path], expected, None, true).err().unwrap();
+            assert!(crate::output::is_usage(&err), "{name} with --loop: {err:#}");
+        }
+
+        // A PNG renamed .jpg is still refused as not a JPEG frame.
+        let fake = dir.join("fake.jpg");
+        let png_img = image::RgbImage::from_pixel(4, 4, image::Rgb([1, 2, 3]));
+        png_img.save_with_format(&fake, image::ImageFormat::Png).unwrap();
+        let err = dimensions(&fake).unwrap_err();
+        assert!(crate::output::is_usage(&err), "fake jpg: {err:#}");
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

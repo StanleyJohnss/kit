@@ -71,6 +71,19 @@ pub struct ProbeArgs {
 }
 
 #[derive(clap::Args)]
+pub struct VerifyArgs {
+    /// A finished video file to check for single-frame glitches, or the first of two renders to
+    /// compare frame by frame.
+    video: PathBuf,
+    /// A second video file to compare against VIDEO frame by frame with ffmpeg's psnr filter.
+    other: Option<PathBuf>,
+    /// Seconds to wait for a video slot for the decoding pass.
+    #[arg(long, default_value_t = VIDEO_WAIT.as_secs())]
+    #[arg(value_parser = clap::value_parser!(u64).range(1..))]
+    timeout: u64,
+}
+
+#[derive(clap::Args)]
 #[command(group(clap::ArgGroup::new("shape").required(true).args(["profile", "size"])))]
 pub struct WebArgs {
     /// An MP4, or the PNG or JPEG frames of one: a folder, played in name order with numbers
@@ -175,6 +188,9 @@ pub(crate) struct Media {
     /// When the last frame starts: a time between it and `duration` shows that frame.
     #[serde(skip)]
     last: f64,
+    /// Number of video packets from ffprobe (0 in quick/URL mode).
+    #[serde(skip)]
+    pub(crate) frames: usize,
     codec: String,
     pix_fmt: String,
     /// "tv" for the limited range players expect, "pc" for the full range.
@@ -392,11 +408,35 @@ pub fn web(ctx: &Ctx, args: WebArgs) -> Result<()> {
     let mut skipped = None;
     let result = encode_web(ctx, args, &mut skipped);
     match (result, skipped) {
-        (Err(error), Some(note)) => {
-            Err(crate::output::reworded(&error, format!("{error:#} ({note})")))
-        }
+        (Err(error), Some(note)) => Err(with_skipped_note(error, &note)),
         (result, _) => result,
     }
+}
+
+/// Appends the skipped-frames note to `error`, preserving exit code, `Bug` marks (via
+/// `output::reworded`), and `Failed`'s skeletonized journal message.
+fn with_skipped_note(error: anyhow::Error, note: &str) -> anyhow::Error {
+    if let Some(failed) = error.downcast_ref::<Failed>() {
+        return crate::output::foreign_line(
+            format!("{error:#} ({note})"),
+            format!("{} ({note})", failed.journal_message()),
+        );
+    }
+    crate::output::reworded(&error, format!("{error:#} ({note})"))
+}
+
+/// Whether `(tw, th)` (even sides) keeps `(sw, sh)`'s aspect ratio: exact, or within rounding one
+/// target side to the nearest even pixel (at most 1 px off the exact value for the other side, and
+/// at most 2% relative aspect change so tiny sizes still reject real distortions).
+fn aspect_matches((sw, sh): (u32, u32), (tw, th): (u32, u32)) -> bool {
+    let lhs = u64::from(sw) * u64::from(th);
+    let rhs = u64::from(sh) * u64::from(tw);
+    let diff = lhs.abs_diff(rhs);
+    if diff == 0 {
+        return true;
+    }
+    // |th - tw * sh / sw| <= 1 <=> diff <= sw; |tw - th * sw / sh| <= 1 <=> diff <= sh.
+    diff <= u64::from(sw.max(sh)) && diff.saturating_mul(50) <= lhs.min(rhs)
 }
 
 fn encode_web(ctx: &Ctx, args: WebArgs, skipped_note: &mut Option<String>) -> Result<()> {
@@ -441,7 +481,7 @@ fn encode_web(ctx: &Ctx, args: WebArgs, skipped_note: &mut Option<String>) -> Re
             (name.to_string(), width, height, crf)
         }
     };
-    if u64::from(source_width) * u64::from(height) != u64::from(source_height) * u64::from(width) {
+    if !aspect_matches((source_width, source_height), (width, height)) {
         let (w, h) = (source_width, source_height);
         let shape = if args.size.is_some() { "--size" } else { "--profile" };
         let what = if is_frames { "frames" } else { "video" };
@@ -474,6 +514,7 @@ fn encode_web(ctx: &Ctx, args: WebArgs, skipped_note: &mut Option<String>) -> Re
     // full-range BT.601, which ffmpeg reads from their pixel format, so frames only need the
     // conversion.
     let scale = format!("scale={width}:{height}:flags=lanczos");
+    let poster_scale = format!("{scale},setsar=1");
     let color = match &source {
         Source::Video(media) => media.color.clone(),
         Source::Frames { .. } => [None, None, None],
@@ -483,10 +524,10 @@ fn encode_web(ctx: &Ctx, args: WebArgs, skipped_note: &mut Option<String>) -> Re
         [matrix, primaries].iter().any(|tag| tag.is_some_and(|tag| tag.starts_with("bt2020")))
             || matches!(transfer, Some("smpte2084" | "arib-std-b67"));
     let video_scale = match matrix {
-        _ if wide => scale.clone(),
-        None if is_frames => format!("{scale}:{TO_BT709}"),
-        None => format!("{scale}:in_color_matrix=bt709:{TO_BT709}"),
-        Some(_) => format!("{scale}:{TO_BT709}"),
+        _ if wide => format!("{scale},setsar=1"),
+        None if is_frames => format!("{scale}:{TO_BT709},setsar=1"),
+        None => format!("{scale}:in_color_matrix=bt709:{TO_BT709},setsar=1"),
+        Some(_) => format!("{scale}:{TO_BT709},setsar=1"),
     };
     let flags: &[&str] = if wide { &[] } else { &BT709 };
     let start = args.crf.unwrap_or(crf);
@@ -577,7 +618,7 @@ fn encode_web(ctx: &Ctx, args: WebArgs, skipped_note: &mut Option<String>) -> Re
             match &source {
                 Source::Video(media) => {
                     command.args(["-ss", &media.seek(t), "-i"]).arg(url(&args.input));
-                    command.args(["-vf", &scale]);
+                    command.args(["-vf", &poster_scale]);
                 }
                 Source::Frames { paths, size, fps } => {
                     // A time on a frame boundary picks that frame: 0.7 * 30 is 20.999...
@@ -585,7 +626,7 @@ fn encode_web(ctx: &Ctx, args: WebArgs, skipped_note: &mut Option<String>) -> Re
                     // A `%d` in the folder's path is no sequence pattern.
                     command.args(["-pattern_type", "none", "-i"]).arg(url(&paths[index]));
                     let flat = bg.filter(|_| transparent);
-                    let (flag, graph) = frames::graph(flat, *size, None, &scale);
+                    let (flag, graph) = frames::graph(flat, *size, None, &poster_scale);
                     command.args([flag, &graph]);
                 }
             }
@@ -895,18 +936,49 @@ fn url_fault(log: &str) -> bool {
 /// its removal fails without harm.
 static STAGED: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
 
+/// Removes every file registered in `STAGED`. Called on signal exit from `video::interrupted`
+/// and `browser::interrupted`, where `std::process::exit` skips `Drop`.
+pub(crate) fn remove_staged() {
+    for staged in STAGED.lock().map(|mut staged| std::mem::take(&mut *staged)).unwrap_or_default() {
+        let _ = fs::remove_file(staged);
+    }
+}
+
 /// Removes `temp` and every staged file, and exits with 128 plus the signal kit caught.
 fn interrupted(temp: Option<&Path>, signal: libc::c_int) -> ! {
     if let Some(temp) = temp {
         let _ = fs::remove_file(temp);
     }
-    for staged in STAGED.lock().map(|mut staged| std::mem::take(&mut *staged)).unwrap_or_default() {
-        let _ = fs::remove_file(staged);
-    }
+    remove_staged();
     // After SIGHUP the terminal may be gone, and eprintln! would panic.
     let _ = writeln!(std::io::stderr(), "kit: interrupted");
     crate::journal::finish(128 + signal);
     std::process::exit(128 + signal);
+}
+
+/// Registers a temporary path in `STAGED` for the duration of a `video::run` call so that a
+/// signal calling `interrupted` (which exits without running `Drop`) still removes it; removes
+/// the entry from `STAGED` on `Drop` so normal runs never accumulate paths.
+pub(crate) struct InterruptGuard(PathBuf);
+
+impl InterruptGuard {
+    pub(crate) fn new(path: &Path) -> InterruptGuard {
+        let path = path.to_path_buf();
+        if let Ok(mut all) = STAGED.lock() {
+            all.push(path.clone());
+        }
+        InterruptGuard(path)
+    }
+}
+
+impl Drop for InterruptGuard {
+    fn drop(&mut self) {
+        if let Ok(mut all) = STAGED.lock()
+            && let Some(pos) = all.iter().rposition(|p| p == &self.0)
+        {
+            all.remove(pos);
+        }
+    }
 }
 
 /// Reads a child's pipe to its end on a thread of its own, so a full pipe cannot stall it.
@@ -1030,13 +1102,13 @@ fn media(path: &Path, remote: Option<&Remote>, quick: bool) -> Result<Media> {
         })
         .filter(|fps| fps.is_finite())
         .unwrap_or(0.0);
-    let (last, duration) = if timeout.is_some() || quick {
+    let (last, duration, frames) = if timeout.is_some() || quick {
         // Reading every packet of a URL would fetch the whole video, so its length is the
         // stream's, or the container's, and its last frame starts one frame before that.
         let duration = number(&video["duration"])
             .or_else(|| number(&json["format"]["duration"]))
             .unwrap_or(0.0);
-        (if fps > 0.0 { duration - 1.0 / fps } else { duration }, duration)
+        (if fps > 0.0 { duration - 1.0 / fps } else { duration }, duration, 0)
     } else {
         // The video's own end and its last frame come from its packets, as the sound can run
         // longer than the picture and the container's duration is the longer of the two.
@@ -1049,20 +1121,29 @@ fn media(path: &Path, remote: Option<&Remote>, quick: bool) -> Result<Media> {
             "packet=pts_time,duration_time",
         ])?;
         let start = number(&json["format"]["start_time"]).unwrap_or(0.0);
-        let last = String::from_utf8_lossy(&packets.stdout)
-            .lines()
-            .filter_map(|line| {
-                let mut fields = line.split(',');
-                let pts = fields.next()?.trim().parse::<f64>().ok()?;
-                let span = fields.next().and_then(|span| span.trim().parse::<f64>().ok());
-                Some((pts - start, span.unwrap_or(0.0)))
-            })
-            .max_by(|a, b| a.0.total_cmp(&b.0));
+        let mut count = 0usize;
+        let mut last: Option<(f64, f64)> = None;
+        for line in String::from_utf8_lossy(&packets.stdout).lines() {
+            if line.trim().is_empty() {
+                continue;
+            }
+            count += 1;
+            let mut fields = line.split(',');
+            let Some(pts) = fields.next().and_then(|s| s.trim().parse::<f64>().ok()) else {
+                continue;
+            };
+            let span =
+                fields.next().and_then(|span| span.trim().parse::<f64>().ok()).unwrap_or(0.0);
+            let pair = (pts - start, span);
+            if last.is_none_or(|cur| pair.0.total_cmp(&cur.0).is_gt()) {
+                last = Some(pair);
+            }
+        }
         match last {
-            Some((last, span)) => (last, last + span),
+            Some((last, span)) => (last, last + span, count),
             None => {
                 let duration = number(&json["format"]["duration"]).unwrap_or(0.0);
-                (duration, duration)
+                (duration, duration, count)
             }
         }
     };
@@ -1082,6 +1163,7 @@ fn media(path: &Path, remote: Option<&Remote>, quick: bool) -> Result<Media> {
         fps,
         duration,
         last,
+        frames,
         codec: text(&video["codec_name"]),
         pix_fmt: text(&video["pix_fmt"]),
         color_range: video["color_range"].as_str().map(str::to_owned),
@@ -1185,12 +1267,437 @@ fn stem(path: &Path, url: Option<&::url::Url>) -> String {
     }
 }
 
+/// PSNR thresholds (dB) for glitch detection and two-render verification:
+/// - In a single video, frame `n + 1` is a glitch when `psnr(n, n + 1) < 45 dB` while
+///   `psnr(n, n + 2) >= 50 dB` (a one-frame unpainted tile or alternating-tab flicker).
+/// - Across two renders of the same film, clean takes stay above ~55 dB; frames under 45 dB differ.
+pub(crate) const GLITCH_DIFF_DB: f64 = 45.0;
+pub(crate) const GLITCH_MATCH_DB: f64 = 50.0;
+pub(crate) const COMPARE_DIFF_DB: f64 = 45.0;
+
+/// How many offending frames text output prints in full before summarizing the tail.
+const VERIFY_LINES: usize = 20;
+const SUMMARY_FRAMES: usize = 5;
+
+#[derive(Debug, Clone, Serialize, PartialEq)]
+pub(crate) struct Glitch {
+    /// 0-based frame index of the glitched frame (`n + 1` where `n` matched `n + 2`).
+    pub frame: usize,
+    /// Timestamp in seconds (`frame / fps`), rounded to milliseconds.
+    pub t: f64,
+    /// `psnr_avg` between frame `frame - 1` and `frame` (dB).
+    pub psnr: f64,
+    /// `psnr_avg` between frame `frame - 1` and `frame + 1` (dB), or `None` when identical (`inf`).
+    pub skip_psnr: Option<f64>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct SingleCheck {
+    pub frames: usize,
+    pub fps: f64,
+    pub glitches: Vec<Glitch>,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq)]
+pub(crate) struct FrameDiff {
+    /// 0-based frame index that differed between the two videos.
+    pub frame: usize,
+    /// Timestamp in seconds (`frame / fps`), rounded to milliseconds.
+    pub t: f64,
+    /// `psnr_avg` between the two frames (dB).
+    pub psnr: f64,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct PairCheck {
+    pub frames: usize,
+    pub other_frames: usize,
+    pub compared: usize,
+    pub fps: f64,
+    /// Minimum finite `psnr_avg` across all compared frames (`None` when all frames are identical).
+    pub min_psnr: Option<f64>,
+    pub diffs: Vec<FrameDiff>,
+}
+
+impl SingleCheck {
+    pub(crate) fn ok(&self) -> bool {
+        self.glitches.is_empty()
+    }
+
+    /// One-line summary for `render` warnings and error messages when glitches were found.
+    pub(crate) fn problem(&self) -> Option<String> {
+        let count = self.glitches.len();
+        if count == 0 {
+            return None;
+        }
+        let shown: Vec<String> = self
+            .glitches
+            .iter()
+            .take(SUMMARY_FRAMES)
+            .map(|g| format!("#{} ({:.2}s, {:.1} dB)", g.frame, g.t, g.psnr))
+            .collect();
+        let more = count.saturating_sub(SUMMARY_FRAMES);
+        let tail = if more > 0 { format!(" (+{more} more)") } else { String::new() };
+        let noun = if count == 1 { "glitch frame" } else { "glitch frames" };
+        Some(format!("{count} {noun}: {}{tail}", shown.join(", ")))
+    }
+}
+
+impl PairCheck {
+    pub(crate) fn ok(&self) -> bool {
+        self.diffs.is_empty()
+            && self.frames == self.other_frames
+            && self.compared == self.frames.min(self.other_frames)
+    }
+
+    /// Concise verdict for `render --verify`: `Ok(note)` when clean, `Err(problem)` when differing.
+    pub(crate) fn verdict(&self) -> Result<String, String> {
+        if self.ok() {
+            let floor = match self.min_psnr {
+                Some(min) => format!("min PSNR {min:.1} dB"),
+                None => "identical".to_owned(),
+            };
+            return Ok(format!("verified ({} frames, {floor})", self.compared));
+        }
+        let mut parts = Vec::new();
+        if self.frames != self.other_frames {
+            parts.push(format!("frame count differs ({} vs {})", self.frames, self.other_frames));
+        }
+        let expected = self.frames.min(self.other_frames);
+        if self.compared != expected {
+            parts.push(format!("compared {} of {expected} frames", self.compared));
+        }
+        if !self.diffs.is_empty() {
+            let count = self.diffs.len();
+            let shown: Vec<String> = self
+                .diffs
+                .iter()
+                .take(SUMMARY_FRAMES)
+                .map(|d| format!("#{} ({:.2}s, {:.1} dB)", d.frame, d.t, d.psnr))
+                .collect();
+            let more = count.saturating_sub(SUMMARY_FRAMES);
+            let tail = if more > 0 { format!(" (+{more} more)") } else { String::new() };
+            let verb = if count == 1 { "frame differs" } else { "frames differ" };
+            parts.push(format!(
+                "{count} of {} {verb} below {COMPARE_DIFF_DB:.0} dB: {}{tail}",
+                self.compared,
+                shown.join(", ")
+            ));
+        }
+        Err(parts.join("; "))
+    }
+}
+
+#[derive(Serialize)]
+struct SingleReport<'a> {
+    mode: &'static str,
+    path: &'a Path,
+    frames: usize,
+    fps: f64,
+    ok: bool,
+    glitches: &'a [Glitch],
+}
+
+#[derive(Serialize)]
+struct CompareReport<'a> {
+    mode: &'static str,
+    path: &'a Path,
+    other: &'a Path,
+    frames: usize,
+    other_frames: usize,
+    compared: usize,
+    fps: f64,
+    min_psnr: Option<f64>,
+    ok: bool,
+    diffs: &'a [FrameDiff],
+}
+
+/// Read-only verification of a finished video (`kit film verify VIDEO [OTHER]`).
+/// With one file, flags single-frame glitches (`psnr(n, n+1) < 45 dB` while `psnr(n, n+2) >= 50 dB`).
+/// With two files, compares them frame by frame and flags frames under 45 dB or differing lengths.
+pub fn verify(ctx: &Ctx, args: VerifyArgs) -> Result<()> {
+    let ffmpeg = program("ffmpeg")?;
+    let first = media(&args.video, None, false)?;
+    let Some(other_path) = args.other else {
+        let (threads, slot) = slot::video(Duration::from_secs(args.timeout))?;
+        let check = verify_single(&ffmpeg, &args.video, first.frames, first.fps, threads)?;
+        drop(slot);
+        if ctx.json {
+            print_json(&SingleReport {
+                mode: "single",
+                path: &args.video,
+                frames: check.frames,
+                fps: check.fps,
+                ok: check.ok(),
+                glitches: &check.glitches,
+            })?;
+        } else {
+            print_single_verify(&args.video, &check);
+        }
+        if let Some(problem) = check.problem() {
+            bail!("{}: {problem}", args.video.display());
+        }
+        return Ok(());
+    };
+    let second = media(&other_path, None, false)?;
+    if (first.width, first.height) != (second.width, second.height) {
+        return Err(usage(format!(
+            "{} is {}x{}, {} is {}x{}: both videos must have the same size",
+            args.video.display(),
+            first.width,
+            first.height,
+            other_path.display(),
+            second.width,
+            second.height
+        )));
+    }
+    let (threads, slot) = slot::video(Duration::from_secs(args.timeout))?;
+    let check = verify_pair(
+        &ffmpeg,
+        &args.video,
+        &other_path,
+        first.frames,
+        second.frames,
+        first.fps,
+        threads,
+    )?;
+    drop(slot);
+    if ctx.json {
+        print_json(&CompareReport {
+            mode: "compare",
+            path: &args.video,
+            other: &other_path,
+            frames: check.frames,
+            other_frames: check.other_frames,
+            compared: check.compared,
+            fps: check.fps,
+            min_psnr: check.min_psnr,
+            ok: check.ok(),
+            diffs: &check.diffs,
+        })?;
+    } else {
+        print_pair_verify(&args.video, &other_path, &check);
+    }
+    if let Err(problem) = check.verdict() {
+        bail!("{problem}");
+    }
+    Ok(())
+}
+
+fn print_single_verify(path: &Path, check: &SingleCheck) {
+    let shown = path.display();
+    if check.ok() {
+        let note = if check.frames < 3 { " (fewer than 3 frames)" } else { "" };
+        println!("{shown} {} frames ok{note}", check.frames);
+        return;
+    }
+    let noun = if check.glitches.len() == 1 { "glitch" } else { "glitches" };
+    println!("{shown} {} frames, {} {noun}", check.frames, check.glitches.len());
+    for g in check.glitches.iter().take(VERIFY_LINES) {
+        let skip = match g.skip_psnr {
+            Some(v) => format!("{v:.1} dB"),
+            None => "inf".to_owned(),
+        };
+        println!(
+            "frame {} ({:.2}s): psnr(n-1,n) {:.1} dB, psnr(n-1,n+1) {skip}",
+            g.frame, g.t, g.psnr
+        );
+    }
+    if check.glitches.len() > VERIFY_LINES {
+        println!("... and {} more (use --json for all)", check.glitches.len() - VERIFY_LINES);
+    }
+}
+
+fn print_pair_verify(a: &Path, b: &Path, check: &PairCheck) {
+    let floor = match check.min_psnr {
+        Some(min) => format!("min PSNR {min:.1} dB"),
+        None => "identical".to_owned(),
+    };
+    if check.ok() {
+        println!("{} vs {}: {} frames ok ({floor})", a.display(), b.display(), check.compared);
+        return;
+    }
+    println!(
+        "{} vs {}: {} compared, {} differ ({floor})",
+        a.display(),
+        b.display(),
+        check.compared,
+        check.diffs.len()
+    );
+    if check.frames != check.other_frames {
+        println!("frame count differs: {} vs {}", check.frames, check.other_frames);
+    }
+    for d in check.diffs.iter().take(VERIFY_LINES) {
+        println!("frame {} ({:.2}s): {:.1} dB", d.frame, d.t, d.psnr);
+    }
+    if check.diffs.len() > VERIFY_LINES {
+        println!("... and {} more (use --json for all)", check.diffs.len() - VERIFY_LINES);
+    }
+}
+
+/// Runs ffmpeg's `psnr` filter comparing frame `n` vs `n+1` and `n` vs `n+2` of `video`.
+/// Videos shorter than 3 frames have no `n+2` pair and return cleanly with 0 glitches.
+pub(crate) fn verify_single(
+    ffmpeg: &Path,
+    video: &Path,
+    known_frames: usize,
+    fps: f64,
+    threads: usize,
+) -> Result<SingleCheck> {
+    if known_frames > 0 && known_frames < 3 {
+        return Ok(SingleCheck { frames: known_frames, fps, glitches: Vec::new() });
+    }
+    let next = psnr_shift(ffmpeg, video, 1, threads)?;
+    let frames = if known_frames > 0 { known_frames } else { next.len().saturating_add(1) };
+    if next.len() < 2 {
+        return Ok(SingleCheck { frames, fps, glitches: Vec::new() });
+    }
+    let skip = psnr_shift(ffmpeg, video, 2, threads)?;
+    let glitches = detect_glitches(&next, &skip, fps);
+    Ok(SingleCheck { frames, fps, glitches })
+}
+
+/// Runs ffmpeg's `psnr` filter comparing `a` and `b` frame by frame.
+pub(crate) fn verify_pair(
+    ffmpeg: &Path,
+    a: &Path,
+    b: &Path,
+    frames: usize,
+    other_frames: usize,
+    fps: f64,
+    threads: usize,
+) -> Result<PairCheck> {
+    let mut command = Process::new(ffmpeg);
+    command.args(["-hide_banner", "-nostdin", "-loglevel", "error"]);
+    limit_threads(&mut command, threads);
+    command.arg("-i").arg(url(a));
+    command.args(["-threads", &threads.to_string()]);
+    command.arg("-i").arg(url(b));
+    command.args([
+        "-filter_complex",
+        // Normalize both streams to a shared timebase (1/1) before assigning sequential frame
+        // numbers as PTS so framesync pairs frame k with frame k even when the two containers
+        // carry different stream timescales (e.g. 1/15360 vs 1/90000).
+        "[0:v]settb=1/1,setpts=N[a];[1:v]settb=1/1,setpts=N[b];[a][b]psnr=eof_action=endall:stats_file=-",
+        "-f",
+        "null",
+        "-",
+    ]);
+    let output = run(&mut command, None)?;
+    let text = String::from_utf8_lossy(&output.stdout);
+    let pairs = parse_psnr_stats(&text)?;
+    let compared = pairs.len();
+    let (min_psnr, diffs) = detect_diffs(&pairs, fps);
+    let frames = if frames > 0 { frames } else { compared };
+    let other_frames = if other_frames > 0 { other_frames } else { compared };
+    Ok(PairCheck { frames, other_frames, compared, fps, min_psnr, diffs })
+}
+
+/// Runs ffmpeg's `psnr` filter comparing frame `n` with frame `n + shift` of `video`.
+fn psnr_shift(
+    ffmpeg: &Path,
+    video: &Path,
+    shift: usize,
+    threads: usize,
+) -> Result<Vec<(usize, f64)>> {
+    let graph = format!(
+        "[0:v]settb=1/1,setpts=N,split=2[a][b];\
+         [b]trim=start_frame={shift},setpts=PTS-STARTPTS[b1];\
+         [a]setpts=PTS-STARTPTS[a1];\
+         [a1][b1]psnr=eof_action=endall:stats_file=-"
+    );
+    let mut command = Process::new(ffmpeg);
+    command.args(["-hide_banner", "-nostdin", "-loglevel", "error"]);
+    limit_threads(&mut command, threads);
+    command.arg("-i").arg(url(video));
+    command.args(["-filter_complex", &graph, "-f", "null", "-"]);
+    let output = run(&mut command, None)?;
+    let text = String::from_utf8_lossy(&output.stdout);
+    parse_psnr_stats(&text)
+}
+
+/// Parses ffmpeg `psnr` `stats_file` lines (`n:<1-based> ... psnr_avg:<dB|inf>`).
+fn parse_psnr_stats(text: &str) -> Result<Vec<(usize, f64)>> {
+    let mut rows = Vec::new();
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let mut frame_n = None;
+        let mut psnr_avg = None;
+        for token in line.split_whitespace() {
+            if let Some(val) = token.strip_prefix("n:") {
+                frame_n = val.parse::<usize>().ok().filter(|&n| n >= 1);
+            } else if let Some(val) = token.strip_prefix("psnr_avg:") {
+                let parsed = if val.eq_ignore_ascii_case("inf") {
+                    Some(f64::INFINITY)
+                } else {
+                    val.parse::<f64>().ok().filter(|v| v.is_finite() && *v >= 0.0)
+                };
+                psnr_avg = parsed;
+            }
+        }
+        match (frame_n, psnr_avg) {
+            (Some(n), Some(psnr)) => rows.push((n, psnr)),
+            _ => bail!("unexpected line from ffmpeg psnr filter"),
+        }
+    }
+    Ok(rows)
+}
+
+/// Timestamp in seconds for 0-based `frame` at `fps`, rounded to milliseconds.
+fn frame_time(frame: usize, fps: f64) -> f64 {
+    if fps > 0.0 && fps.is_finite() {
+        ((frame as f64 / fps) * 1000.0).round() / 1000.0
+    } else {
+        0.0
+    }
+}
+
+/// Flags every frame `n + 1` (0-based, which equals 1-based `n` from ffmpeg) where
+/// `psnr(n, n + 1) < GLITCH_DIFF_DB` while `psnr(n, n + 2) >= GLITCH_MATCH_DB`.
+fn detect_glitches(next: &[(usize, f64)], skip: &[(usize, f64)], fps: f64) -> Vec<Glitch> {
+    let next_map: std::collections::HashMap<usize, f64> = next.iter().copied().collect();
+    let mut glitches = Vec::new();
+    for &(n, skip_psnr) in skip {
+        let Some(&next_psnr) = next_map.get(&n) else { continue };
+        if next_psnr < GLITCH_DIFF_DB && skip_psnr >= GLITCH_MATCH_DB {
+            // 1-based pair `n` compares 0-based frame `n - 1` against `n` (`next`) and `n + 1`
+            // (`skip`), so the offending frame is 0-based index `n`.
+            glitches.push(Glitch {
+                frame: n,
+                t: frame_time(n, fps),
+                psnr: next_psnr,
+                skip_psnr: skip_psnr.is_finite().then_some(skip_psnr),
+            });
+        }
+    }
+    glitches
+}
+
+/// Finds the minimum finite PSNR and every frame (0-based `n - 1`) under `COMPARE_DIFF_DB`.
+fn detect_diffs(pairs: &[(usize, f64)], fps: f64) -> (Option<f64>, Vec<FrameDiff>) {
+    let mut min_psnr: Option<f64> = None;
+    let mut diffs = Vec::new();
+    for &(n, psnr) in pairs {
+        if psnr.is_finite() {
+            min_psnr = Some(min_psnr.map_or(psnr, |cur| cur.min(psnr)));
+        }
+        if psnr < COMPARE_DIFF_DB {
+            let frame = n.saturating_sub(1);
+            diffs.push(FrameDiff { frame, t: frame_time(frame, fps), psnr });
+        }
+    }
+    (min_psnr, diffs)
+}
+
 #[cfg(test)]
 mod tests {
     use std::os::unix::process::ExitStatusExt;
     use std::process::ExitStatus;
 
-    use super::Failed;
+    use super::*;
 
     /// ffmpeg exits with 255 after SIGTERM, which is no bad file (#93).
     #[test]
@@ -1207,5 +1714,278 @@ mod tests {
         assert!(!failed(255 << 8, "").bad_input());
         assert!(!failed(255 << 8, "Exiting normally, received signal 15.\n").bad_input());
         assert!(!failed(libc::SIGTERM, "").bad_input());
+    }
+
+    #[test]
+    fn with_skipped_note_preserves_bug_usage_and_failed_journal() {
+        let bug_err = with_skipped_note(crate::output::bug("invariant broken"), "1 JPEG skipped");
+        assert!(bug_err.is::<crate::output::Bug>());
+        assert_eq!(format!("{bug_err:#}"), "invariant broken (1 JPEG skipped)");
+
+        let usage_err = with_skipped_note(usage("bad frame"), "1 JPEG skipped");
+        assert!(crate::output::is_usage(&usage_err));
+        assert_eq!(format!("{usage_err:#}"), "bad frame (1 JPEG skipped)");
+
+        let failed: anyhow::Error = Failed {
+            status: ExitStatus::from_raw(1 << 8),
+            prefix: "ffmpeg failed (exit status: 1)".into(),
+            message: "ffmpeg failed (exit status: 1): SECRET_PATH error".into(),
+            log: "SECRET_PATH error\n".into(),
+        }
+        .into();
+        let wrapped = with_skipped_note(failed, "1 JPEG skipped");
+        assert!(wrapped.is::<crate::output::Foreign>());
+        assert!(format!("{wrapped:#}").contains("SECRET_PATH error (1 JPEG skipped)"));
+    }
+
+    #[test]
+    fn aspect_matches_accepts_even_rounding_and_rejects_distortion() {
+        // Exact matches.
+        assert!(aspect_matches((1920, 1080), (1280, 720)));
+        assert!(aspect_matches((1920, 1080), (960, 540)));
+        assert!(aspect_matches((804, 1748), (402, 874)));
+
+        // Issue #413: 2268x1474 exact half is 1134x737 (odd); nearest even heights 738 and 736 pass.
+        assert!(aspect_matches((2268, 1474), (1134, 738)));
+        assert!(aspect_matches((2268, 1474), (1134, 736)));
+        // Portrait equivalent: 1474x2268 exact half is 737x1134 -> 738x1134 and 736x1134 pass.
+        assert!(aspect_matches((1474, 2268), (738, 1134)));
+        assert!(aspect_matches((1474, 2268), (736, 1134)));
+        // Other nearest-even downscale: 2268x1474 at width 1000 -> exact height 649.91 -> 650 passes.
+        assert!(aspect_matches((2268, 1474), (1000, 650)));
+        // Odd source frames rounded by 1 px to even profile.
+        assert!(aspect_matches((1920, 1081), (1920, 1080)));
+
+        // Reject off-by-more-than-rounding even when close in percent.
+        assert!(!aspect_matches((2268, 1474), (1134, 740)));
+        assert!(!aspect_matches((2268, 1474), (1134, 734)));
+        assert!(!aspect_matches((2268, 1474), (1000, 648)));
+        assert!(!aspect_matches((1920, 1080), (1280, 722)));
+        assert!(!aspect_matches((1920, 1080), (1280, 718)));
+        assert!(!aspect_matches((1920, 1080), (1282, 720)));
+        assert!(!aspect_matches((1000, 1000), (500, 502)));
+
+        // Reject real aspect distortions (16:9 -> 4:3, 16:9 -> 16:10, tiny 16:9 -> 1:1 / 2:1).
+        assert!(!aspect_matches((1920, 1080), (1440, 1080)));
+        assert!(!aspect_matches((1920, 1080), (1920, 1200)));
+        assert!(!aspect_matches((2268, 1474), (1920, 1080)));
+        assert!(!aspect_matches((1920, 1080), (2, 2)));
+        assert!(!aspect_matches((1920, 1080), (4, 2)));
+        assert!(!aspect_matches((1920, 1080), (16, 10)));
+    }
+
+    #[test]
+    fn psnr_parsing_and_detection_unit() {
+        let stats = "\
+n:1 mse_avg:0.00 mse_y:0.00 psnr_avg:inf psnr_y:inf\n\
+n:2 mse_avg:0.01 mse_y:0.01 psnr_avg:68.12 psnr_y:68.12\n\
+n:3 mse_avg:850.00 mse_y:850.00 psnr_avg:18.84 psnr_y:18.84\n\
+";
+        let rows = parse_psnr_stats(stats).unwrap();
+        assert_eq!(rows.len(), 3);
+        assert!(rows[0].1.is_infinite());
+        assert!((rows[1].1 - 68.12).abs() < 1e-9);
+        assert!((rows[2].1 - 18.84).abs() < 1e-9);
+
+        assert!(parse_psnr_stats("").unwrap().is_empty());
+        assert!(parse_psnr_stats("n:1 psnr_avg:nan").is_err());
+        assert!(parse_psnr_stats("garbage line").is_err());
+
+        // Single-frame glitch at 0-based frame 2:
+        // frames = [A, A, GLITCH, A, A]
+        // next: n=1 (0,1)=inf, n=2 (1,2)=20.0, n=3 (2,3)=20.0, n=4 (3,4)=inf
+        // skip: n=1 (0,2)=20.0, n=2 (1,3)=inf, n=3 (2,4)=20.0
+        let next = vec![(1, f64::INFINITY), (2, 20.0), (3, 20.0), (4, f64::INFINITY)];
+        let skip = vec![(1, 20.0), (2, f64::INFINITY), (3, 20.0)];
+        let glitches = detect_glitches(&next, &skip, 30.0);
+        assert_eq!(glitches.len(), 1);
+        assert_eq!(glitches[0].frame, 2);
+        assert_eq!(glitches[0].t, 0.067);
+        assert_eq!(glitches[0].psnr, 20.0);
+        assert_eq!(glitches[0].skip_psnr, None);
+
+        // Hard scene cut [A, A, B, B]: n=2 has next=15.0, skip=15.0 -> NOT a glitch.
+        let cut_next = vec![(1, f64::INFINITY), (2, 15.0), (3, f64::INFINITY)];
+        let cut_skip = vec![(1, 15.0), (2, 15.0)];
+        assert!(detect_glitches(&cut_next, &cut_skip, 30.0).is_empty());
+
+        // Alternating frames [A, B, A, B, A]: flags frames 1, 2, 3.
+        let alt_next = vec![(1, 30.0), (2, 30.0), (3, 30.0), (4, 30.0)];
+        let alt_skip = vec![(1, 60.0), (2, 60.0), (3, 60.0)];
+        let alt = detect_glitches(&alt_next, &alt_skip, 30.0);
+        assert_eq!(alt.iter().map(|g| g.frame).collect::<Vec<_>>(), vec![1, 2, 3]);
+
+        // Two-file diff detection: 1-based n=3 is 0-based frame 2.
+        let (min_psnr, diffs) = detect_diffs(&rows, 30.0);
+        assert_eq!(min_psnr, Some(18.84));
+        assert_eq!(diffs.len(), 1);
+        assert_eq!(diffs[0].frame, 2);
+        assert_eq!(diffs[0].psnr, 18.84);
+
+        // Identical files -> min_psnr is None, diffs empty.
+        let (min_id, diffs_id) = detect_diffs(&[(1, f64::INFINITY), (2, f64::INFINITY)], 30.0);
+        assert_eq!(min_id, None);
+        assert!(diffs_id.is_empty());
+
+        // Truncated comparison (`compared < min(frames, other_frames)`) must not pass silently.
+        let truncated = PairCheck {
+            frames: 15,
+            other_frames: 15,
+            compared: 3,
+            fps: 30.0,
+            min_psnr: None,
+            diffs: Vec::new(),
+        };
+        assert!(!truncated.ok());
+        assert_eq!(truncated.verdict().unwrap_err(), "compared 3 of 15 frames");
+    }
+
+    #[test]
+    fn interrupt_guard_registers_and_unregisters_staged_path() {
+        let path = PathBuf::from("/tmp/kit-interrupt-guard-test.tmp");
+        {
+            let _guard = InterruptGuard::new(&path);
+            assert!(STAGED.lock().unwrap().iter().any(|p| p == &path));
+        }
+        assert!(!STAGED.lock().unwrap().iter().any(|p| p == &path));
+    }
+
+    #[test]
+    fn ffmpeg_psnr_and_odd_half_height_web_integration() {
+        let Some(ffmpeg) = tools::on_path("ffmpeg") else { return };
+        let Some(ffprobe) = tools::on_path("ffprobe") else { return };
+
+        let dir = std::env::temp_dir().join(format!("kit-film-video-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let make = |name: &str, filter: &str, frames: u32, size: &str| -> PathBuf {
+            let path = dir.join(name);
+            let mut cmd = Process::new(&ffmpeg);
+            cmd.args(["-hide_banner", "-nostdin", "-loglevel", "error", "-y"]);
+            cmd.args(["-f", "lavfi", "-i", &format!("color=c=0x224466:s={size}:r=30:d=1")]);
+            if !filter.is_empty() {
+                cmd.args(["-vf", filter]);
+            }
+            cmd.args([
+                "-frames:v",
+                &frames.to_string(),
+                "-c:v",
+                "libx264",
+                "-pix_fmt",
+                "yuv420p",
+                "-f",
+                "mp4",
+            ])
+            .arg(url(&path));
+            run(&mut cmd, None).unwrap();
+            path
+        };
+
+        // 1. Clean 10-frame video -> 0 glitches.
+        let clean = make("clean.mp4", "", 10, "160x120");
+        let check = verify_single(&ffmpeg, &clean, 10, 30.0, 1).unwrap();
+        assert!(check.ok(), "{check:?}");
+
+        // 2. Single-frame glitch on 0-based frame 4 -> flagged at frame 4.
+        let glitch = make(
+            "glitch.mp4",
+            "drawbox=x=20:y=20:w=80:h=60:color=red:t=fill:enable='eq(n,4)'",
+            10,
+            "160x120",
+        );
+        let check = verify_single(&ffmpeg, &glitch, 10, 30.0, 1).unwrap();
+        assert_eq!(check.glitches.len(), 1, "{check:?}");
+        assert_eq!(check.glitches[0].frame, 4);
+        assert!(check.glitches[0].psnr < GLITCH_DIFF_DB);
+
+        // 3. Short 2-frame video -> handled cleanly with 0 glitches.
+        let short = make("short.mp4", "", 2, "160x120");
+        let check = verify_single(&ffmpeg, &short, 2, 30.0, 1).unwrap();
+        assert!(check.ok(), "{check:?}");
+        assert_eq!(check.frames, 2);
+
+        // 4. Two-file comparison: clean vs clean (ok), clean vs glitch (flags frame 4).
+        let same = verify_pair(&ffmpeg, &clean, &clean, 10, 10, 30.0, 1).unwrap();
+        assert!(same.ok(), "{same:?}");
+        assert_eq!(same.min_psnr, None);
+
+        let diff = verify_pair(&ffmpeg, &clean, &glitch, 10, 10, 30.0, 1).unwrap();
+        assert!(!diff.ok());
+        assert_eq!(diff.diffs.len(), 1, "{diff:?}");
+        assert_eq!(diff.diffs[0].frame, 4);
+
+        // 4b. Two-file comparison with different stream timescales (1/15360 vs 1/90000) on an
+        //     animated stream must align all 15 frames rather than truncating or misaligning.
+        let make_timescale = |name: &str, timescale: u32| -> PathBuf {
+            let path = dir.join(name);
+            let mut cmd = Process::new(&ffmpeg);
+            cmd.args(["-hide_banner", "-nostdin", "-loglevel", "error", "-y"]);
+            cmd.args(["-f", "lavfi", "-i", "testsrc2=s=160x120:r=30:d=1"]);
+            cmd.args([
+                "-frames:v",
+                "15",
+                "-c:v",
+                "libx264",
+                "-pix_fmt",
+                "yuv420p",
+                "-video_track_timescale",
+                &timescale.to_string(),
+                "-f",
+                "mp4",
+            ])
+            .arg(url(&path));
+            run(&mut cmd, None).unwrap();
+            path
+        };
+        let ts_15360 = make_timescale("ts-15360.mp4", 15_360);
+        let ts_90000 = make_timescale("ts-90000.mp4", 90_000);
+        let ts_check = verify_pair(&ffmpeg, &ts_15360, &ts_90000, 15, 15, 30.0, 1).unwrap();
+        assert!(ts_check.ok(), "{ts_check:?}");
+        assert_eq!(ts_check.compared, 15, "{ts_check:?}");
+        assert!(ts_check.diffs.is_empty(), "{ts_check:?}");
+
+        // 5. #413 real ffmpeg encode: source 228x146 (exact half 114x73 is odd) -> --size 114x74
+        //    with setsar=1 produces 114x74 and SAR 1:1.
+        let odd_half = make("odd-half.mp4", "", 6, "228x146");
+        let scaled = dir.join("odd-half-114x74.mp4");
+        let ctx = Ctx { json: false, project: None, start: dir.clone() };
+        web(
+            &ctx,
+            WebArgs {
+                input: odd_half,
+                profile: None,
+                size: Some((114, 74)),
+                crf: Some(26),
+                max_kb: None,
+                fps: None,
+                bg: None,
+                looped: false,
+                poster: None,
+                poster_out: None,
+                out: Some(scaled.clone()),
+                timeout: 60,
+            },
+        )
+        .unwrap();
+        let probe_out = Process::new(&ffprobe)
+            .args([
+                "-v",
+                "error",
+                "-select_streams",
+                "v:0",
+                "-show_entries",
+                "stream=width,height,sample_aspect_ratio",
+                "-of",
+                "csv=p=0",
+            ])
+            .arg(url(&scaled))
+            .output()
+            .unwrap();
+        assert!(probe_out.status.success());
+        let line = String::from_utf8_lossy(&probe_out.stdout);
+        assert_eq!(line.trim(), "114,74,1:1");
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
