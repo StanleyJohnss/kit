@@ -1,5 +1,5 @@
-//! Gitea through `tea api --login selfhost`, for the repository of origin, and the git commands
-//! around it. tea keeps the token; kit never reads or prints it.
+//! Gitea through `tea api`, with the login of the machine settings' `[gitea] login` or tea's
+//! default, for the repository of origin, and the git commands around it. tea keeps the token; kit never reads or prints it.
 
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -21,6 +21,8 @@ pub struct Repo {
     pub slug: String,
     pub root: PathBuf,
     tea: PathBuf,
+    /// The tea login every call names, or None for tea's default.
+    login: Option<&'static str>,
     /// When set, no request runs past it: a stalled one is killed then and not tried again.
     deadline: Option<Instant>,
 }
@@ -50,12 +52,13 @@ impl Repo {
         Repo::new(slug, root)
     }
 
-    /// `slug` through tea run in `root`; exits 3 without tea.
+    /// `slug` through tea run in `root`; exits 3 without tea, 2 on a broken machine file.
     pub(crate) fn new(slug: String, root: PathBuf) -> Result<Repo> {
         let tea = tools::on_path("tea").ok_or_else(|| {
-            missing("tea is not on PATH: install it and set up the selfhost login (kit doctor)")
+            missing("tea is not on PATH: install it and add a Gitea login (kit doctor)")
         })?;
-        Ok(Repo { slug, root, tea, deadline: None })
+        let login = crate::machine::login()?;
+        Ok(Repo { slug, root, tea, login, deadline: None })
     }
 
     /// The repository with every request ending by `deadline`.
@@ -184,7 +187,11 @@ impl Repo {
     /// and was killed. The body goes as JSON on stdin, so text keeps its type and newlines.
     fn tea(&self, method: &str, endpoint: &str, body: Option<&Value>) -> Result<Option<Answer>> {
         let mut command = Command::new(&self.tea);
-        command.args(["api", "--login", "selfhost", "--repo", &self.slug, "-i", "-X", method]);
+        command.arg("api");
+        if let Some(login) = self.login {
+            command.args(["--login", login]);
+        }
+        command.args(["--repo", &self.slug, "-i", "-X", method]);
         if body.is_some() {
             command.args(["--data", "@-"]);
         }
@@ -276,7 +283,7 @@ pub fn name_part(part: &str) -> bool {
 
 /// The slug `--repo NAME` names: `OWNER/REPO`, or `REPO` under the owner of `origin`, each
 /// part passing `name_part`.
-fn slug(name: &str, origin: Option<&str>) -> Result<String> {
+pub(crate) fn slug(name: &str, origin: Option<&str>) -> Result<String> {
     match name.split_once('/') {
         Some((owner, repo)) if name_part(owner) && name_part(repo) => Ok(name.to_owned()),
         None if name_part(name) => {

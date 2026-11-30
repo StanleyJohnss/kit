@@ -47,7 +47,25 @@ const SHEETS: &[(&str, &str)] = &[
 
 #[derive(Serialize)]
 struct Core {
-    text: &'static str,
+    text: String,
+}
+
+/// The core's line that says where to file what a hatch covered, with `--repo REPORTS`.
+const FILING: &str = "File what it covered with `kit issue file --repo REPORTS ";
+
+/// The core as printed: the filing line names the machine settings' `[reports] repo`, and
+/// without one it is left out, so kit names no tracker of its own.
+fn core() -> String {
+    let repo = crate::machine::reports_repo();
+    let mut text = String::with_capacity(CORE.len());
+    for line in CORE.split_inclusive('\n') {
+        match (line.starts_with(FILING), repo) {
+            (false, _) => text.push_str(line),
+            (true, Some(repo)) => text.push_str(&line.replacen("REPORTS", repo, 1)),
+            (true, None) => {}
+        }
+    }
+    text
 }
 
 #[derive(Serialize)]
@@ -103,10 +121,11 @@ pub fn command_at(args: impl IntoIterator<Item = OsString>) -> Option<(usize, &'
 /// one.
 pub fn run(json: bool, name: Option<&str>) -> Result<()> {
     let Some(name) = name else {
+        let text = core();
         if json {
-            return print_json(&Core { text: CORE });
+            return print_json(&Core { text });
         }
-        print!("{CORE}");
+        print!("{text}");
         return Ok(());
     };
     // The usage error's pointer lists the sheets.
@@ -215,7 +234,7 @@ mod tests {
         let mut found: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
         for line in text.lines() {
             // Only a list item documents, so a mention in prose, as the header's
-            // `kit issue file --repo toolkit …`, does not stand in for the command's own item.
+            // `kit issue file --repo REPORTS …`, does not stand in for the command's own item.
             let Some(item) = line.trim_start().strip_prefix("- ") else { continue };
             let mut usage = false;
             for span in spans(item) {

@@ -156,14 +156,15 @@ kit: similar open issues in owner/toolkit: 1; comment on one with --to N, or fil
   origin) and the full SHA of its HEAD; `Filed with kit issue file from NAME.` in a project
   that is not a git repository or has no commits; or `Filed with kit issue file outside any
   project.`
-- An issue or comment for kit's own repository (the slug `owner/toolkit`, any case: `--repo
-  toolkit` under that owner, `--repo owner/toolkit`, or origin's in a toolkit checkout;
-  `--to N` too) gets a list above the footer, so its reader knows which kit hit the bug
+- An issue or comment for kit's own repository, the slug the machine settings' `[reports]
+  repo` names ([commands.md](../commands.md), "Common flags and files"), in any case
+  (`--repo toolkit` under that owner, `--repo owner/toolkit`, or origin's in a toolkit
+  checkout; `--to N` too), gets a list above the footer, so its reader knows which kit hit the bug
   without reproducing it: `kit:` the version line of `kit --version` (the commit kit was built
   from, `dirty` when its sources differed; [doctor.md](doctor.md)), `system:` the OS and
   architecture, `host:` the host name and `project:` the name and root of the project the call
   ran in, or `none`. Any other repository, another owner's `toolkit` included, gets no list at
-  all. kit prints it after the result line as `appended: kit …; system …; host …; project …`,
+  all, and so does every repository while `[reports] repo` is unset. kit prints it after the result line as `appended: kit …; system …; host …; project …`,
   and `--json` adds it as the `appended` object.
 - `kit issue file --last`, without an ID, files nothing: it prints the three newest entries of
   the current project on this machine, kit calls that failed (exited other than 0), newest
@@ -186,10 +187,11 @@ kit: similar open issues in owner/toolkit: 1; comment on one with --to N, or fil
   `stderr`). Outside a project, or with no failed call recorded, `--last` exits
   2.
 - A failed call that may be kit's own gap or bug ends with a line that gives the command
-  filing it, with the ID of its journal entry, so the agent files it in one call at the
-  failure; kit sends nothing by itself. After an unknown subcommand or argument it follows the
+  filing it in the repository of `[reports] repo`, with the ID of its journal entry, so the
+  agent files it in one call at the failure; kit sends nothing by itself, and with the key
+  unset prints no such line. After an unknown subcommand or argument it follows the
   `kit: see kit skill CMD` pointer: `kit: if kit lacks what you needed, file it: kit issue file
-  --repo toolkit --last ID --title "…" --body "…"`. After a panic, and after an error that can
+  --repo owner/toolkit --last ID --title "…" --body "…"`. After a panic, and after an error that can
   only be kit's own, such as a `kit test` stage's thread that panicked or a PR Gitea accepted
   to merge but did not merge: `kit: this is a bug in kit; file it: …`. When the current
   directory is in another project than the call's, or in none, the command starts with

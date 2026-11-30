@@ -26,8 +26,11 @@ deploy` its git version.
 WebKit's version is the build number from its directory's name, because running `pw_run.sh`
 starts a browser. Then the
 project (name, root, Gitea slug, `kit.toml`; `sub-project of TOPLEVEL` and `sub_project_of` in
-`--json` for a sub-project), the output directory and why it was chosen, the state directory
-and the proxy. A missing program gets a line with what to install, and the command exits with
+`--json` for a sub-project), the machine settings' file (`machine`: its path, `no PATH:
+defaults` when there is none, or `PATH is broken: ERROR`; `path`, `found` and `error` in
+`--json`; [commands.md](../commands.md), "Common flags and files"), the output directory and
+why it was chosen, the state directory and the proxy. A broken machine file, like a broken
+`kit.toml`, makes the command exit 2 after the report. A missing program gets a line with what to install, and the command exits with
 3. WebKit, psql and docker are optional: a missing one gets `missing (optional)` and
 `"optional": true` in `--json` but no exit 3; a command that needs it exits 3 itself. A
 `KIT_WEBKIT` that is set but names no executable file is missing WebKit, with exit 3.

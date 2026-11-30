@@ -79,7 +79,7 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
     };
     let local = Local::read(&dir)?;
 
-    // Gitea: the owner is the login of tea's selfhost user. tea reads a `--repo` value that
+    // Gitea: the owner is the user of the tea login kit calls with. tea reads a `--repo` value that
     // names a folder as a local repository, and with no value the repository around its cwd,
     // so the first call names none and runs in /.
     let mut repo = Repo::new(String::new(), PathBuf::from("/"))?;
@@ -161,7 +161,7 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
         let text = match file {
             "AGENTS.md" => agents(name),
             "CLAUDE.md" => "@AGENTS.md\n".to_owned(),
-            "kit.toml" => KIT_TOML.to_owned(),
+            "kit.toml" => kit_toml(),
             _ => IGNORED.iter().map(|line| format!("{line}\n")).collect(),
         };
         if !path.exists() {
@@ -512,22 +512,32 @@ fn url(remote: &Value, slug: &str) -> String {
     }
 }
 
+/// Where the templates point for kit's docs: the repository of the machine settings'
+/// `[reports] repo` and its docs/commands.md, else `kit skill`.
+fn kit_docs() -> String {
+    match crate::machine::reports_repo() {
+        Some(repo) => format!("{repo}, docs/commands.md"),
+        None => "`kit skill`".to_owned(),
+    }
+}
+
 fn agents(name: &str) -> String {
     format!(
         "# {name}\n\nCodex and Claude Code both read this file on top of their global \
          instructions.\n\nFor screenshots, layout, images, Gitea PRs and issues, task worktrees, \
-         dev servers, test stages and deploys use `kit` ({repo}, docs/commands.md); \
+         dev servers, test stages and deploys use `kit` ({docs}); \
          its settings are in kit.toml.\n",
-        repo = kit_repo!()
+        docs = kit_docs()
     )
 }
 
-const KIT_TOML: &str = concat!(
-    "# Settings of kit, the shared dev CLI (",
-    kit_repo!(),
-    ", docs/commands.md).\n# No [dev] yet: kit dev start guesses the server from package.json or \
-     index.html.\n"
-);
+fn kit_toml() -> String {
+    format!(
+        "# Settings of kit, the shared dev CLI ({docs}).\n# No [dev] yet: kit dev start guesses \
+         the server from package.json or index.html.\n",
+        docs = kit_docs()
+    )
+}
 
 /// Appends the lines of `IGNORED` that `.gitignore` lacks, with or without their slashes, and
 /// returns them.

@@ -1,7 +1,7 @@
 # kit init — a new project
 
 **`kit init NAME [--dir DIR] [--public] [--no-box]`** starts a project: the folder `~/dev/NAME`
-(or DIR), a git repository on `main`, a first commit, a Gitea repository of the selfhost login's
+(or DIR), a git repository on `main`, a first commit, a Gitea repository of the tea login's
 user as its origin, NAME's line in `~/.local/share/claude-launchers/projects`, and on box a
 clone in `~/dev/NAME` that Claude Code trusts. NAME is up to 100 ASCII letters, digits, `-`, `_`
 and `.`, starts with a letter, digit or `_`, and does not end with `.git`, `.wiki`, `.rss` or
@@ -38,7 +38,7 @@ kit checks everything that can refuse before it writes anything; each refusal ex
   origin's user and host on box, whose ssh config the clone uses, not the Mac's; a box that does not
   answer refuses nothing.
 
-Without tea kit exits 3; a tea without the selfhost login fails with what tea said. The owner
+Without tea kit exits 3; a tea without the login kit names fails with what tea said. The owner
 is the login of `GET user`.
 
 Then come the steps, one line each, `created`, `added` or `exists` for what was already there,
@@ -62,8 +62,9 @@ added Claude Code trust of the projects in box:~/dev
 ```
 
 - The folder and `git init -b main`, unless DIR is a repository already.
-- AGENTS.md (`# NAME`, that Codex and Claude Code read it, a pointer to `kit`), CLAUDE.md
-  (`@AGENTS.md`), kit.toml (a header comment only) and .gitignore (`.claude/` and `runtime/`).
+- AGENTS.md (`# NAME`, that Codex and Claude Code read it, a pointer to `kit`: the repository
+  of the machine settings' `[reports] repo` and its docs/commands.md, else `kit skill`),
+  CLAUDE.md (`@AGENTS.md`), kit.toml (a header comment only, with the same pointer) and .gitignore (`.claude/` and `runtime/`).
   A file that exists is never overwritten; an existing .gitignore only gets the two lines it
   lacks, with or without their slashes, appended (`added .gitignore: runtime/`). A file git
   ignores is skipped (`skipped kit.toml: ignored by git`).
