@@ -1,10 +1,11 @@
 //! `kit init NAME`: a new project in `~/dev/NAME` with a private Gitea repository as its origin,
-//! a first commit of AGENTS.md, CLAUDE.md, .gitignore and kit.toml, its line in the Claude
-//! launchers' project list, and the project on box: a clone there and Claude Code's trust of
-//! it (`remote`). Every step skips what is already there, so a rerun finishes a run that
-//! stopped halfway and also covers a folder with files and no origin. A project whose origin is
-//! already Gitea's repository with commits keeps its git as it is: a rerun only adds what the
-//! launchers and box lack. Everything that could refuse is checked before the first write.
+//! a first commit of AGENTS.md, CLAUDE.md, .gitignore and kit.toml, and the push. The machine
+//! settings' `[init]` may add the project's line in a launchers' list and the project on a dev
+//! server: a clone there and Claude Code's trust of it (`remote`). Every step skips what is
+//! already there, so a rerun finishes a run that stopped halfway and also covers a folder with
+//! files and no origin. A project whose origin is already Gitea's repository with commits keeps
+//! its git as it is: a rerun only adds what the `[init]` steps lack. Everything that could
+//! refuse is checked before the first write.
 
 mod remote;
 
@@ -31,13 +32,11 @@ pub struct Args {
     /// Make the Gitea repository public; it is private by default.
     #[arg(long)]
     public: bool,
-    /// Skip the steps on box: the clone there and Claude Code's trust of the folder.
-    #[arg(long)]
-    no_box: bool,
+    /// Skip the steps of the machine settings' `[init] remote` and `trust`: the clone on the
+    /// dev server and Claude Code's trust of the folder.
+    #[arg(long, alias = "no-box")]
+    no_remote: bool,
 }
-
-/// The launchers' project list, one name per line.
-const LAUNCHERS: &str = ".local/share/claude-launchers/projects";
 
 /// The four files of the first commit, in the order they are written.
 const FILES: [&str; 4] = ["AGENTS.md", "CLAUDE.md", "kit.toml", ".gitignore"];
@@ -78,6 +77,7 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
         None => home.join("dev").join(name),
     };
     let local = Local::read(&dir)?;
+    let init = &crate::machine::settings()?.init;
 
     // Gitea: the owner is the user of the tea login kit calls with. tea reads a `--repo` value that
     // names a folder as a local repository, and with no value the repository around its cwd,
@@ -123,10 +123,10 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
             local.check_commits(&repo.slug, branch, sha)?;
         }
     }
-    // The launchers and box know a project by its name, as ~/dev/NAME.
+    // The launchers and the dev server know a project by its name, as ~/dev/NAME.
     let in_dev = real(&dir) == real(&home.join("dev").join(name));
-    let mut on_box = remote::OnBox::plan(args.no_box, in_dev, name, &dir);
-    on_box.check(name, &repo.slug, remote.as_ref())?;
+    let mut server = remote::Remote::plan(init, args.no_remote, in_dev, name, &dir);
+    server.check(name, &repo.slug, remote.as_ref())?;
 
     // Nothing refused: the writes.
     let mut steps = Steps { json: ctx.json, done: Vec::new() };
@@ -227,27 +227,33 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
         steps.add("pushed", format!("main {}", git(&dir, &["rev-parse", "main"])?));
     }
 
-    let launchers = home.join(LAUNCHERS);
-    let shown = launchers.display();
-    if !in_dev {
-        steps.add(
-            "skipped",
-            format!(
-                "{name} in {shown}: the launchers open a name as ~/dev/{name}, not {}",
-                dir.display()
-            ),
-        );
-    } else if launcher(&launchers, name)? {
-        steps.add("added", format!("{name} to {shown}"));
-    } else {
-        steps.add("exists", format!("{name} in {shown}"));
+    if let Some(list) = &init.launchers {
+        let launchers = match list.strip_prefix("~/") {
+            Some(rest) => home.join(rest),
+            None => PathBuf::from(list),
+        };
+        let shown = launchers.display();
+        if !in_dev {
+            steps.add(
+                "skipped",
+                format!(
+                    "{name} in {shown}: the launchers open a name as ~/dev/{name}, not {}",
+                    dir.display()
+                ),
+            );
+        } else if launcher(&launchers, name)? {
+            steps.add("added", format!("{name} to {shown}"));
+        } else {
+            steps.add("exists", format!("{name} in {shown}"));
+        }
     }
-    on_box.run(&mut steps, &home, name, ssh_url)?;
+    let place = server.place();
+    server.run(&mut steps, &home, name, ssh_url)?;
     if ctx.json {
         print_json(&steps.done)?;
     }
     if steps.done.iter().any(|step| step.action == "failed") {
-        bail!("a step on box failed; once its cause is gone, kit init {name} does the rest");
+        bail!("a step on {place} failed; once its cause is gone, kit init {name} does the rest");
     }
     Ok(())
 }
@@ -351,7 +357,7 @@ impl Local {
             let shown = self.dir.display();
             return Err(usage(format!(
                 "{slug} already has commits that {shown} lacks ({branch} at {sha}): clone it \
-                 instead, and kit init on the clone adds only the launchers line and box"
+                 instead, and kit init on the clone adds only the steps of [init]"
             )));
         }
         Ok(())

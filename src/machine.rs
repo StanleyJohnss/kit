@@ -21,6 +21,8 @@ pub struct Settings {
     pub gitea: Gitea,
     #[serde(default)]
     pub reports: Reports,
+    #[serde(default)]
+    pub init: Init,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -36,6 +38,21 @@ pub struct Reports {
     /// The Gitea repository, `OWNER/REPO`, where kit's own bugs are filed; unset, kit names no
     /// tracker for them.
     pub repo: Option<String>,
+}
+
+/// The optional steps of `kit init` after its push; each runs only when its key is set.
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Init {
+    /// A file of project names, one per line, such as a launcher's list, that gets NAME;
+    /// absolute or starting with `~/`.
+    pub launchers: Option<String>,
+    /// The ssh alias of a dev server that gets a clone of the project in its `~/dev/NAME`.
+    pub remote: Option<String>,
+    /// A shell command that makes Claude Code trust the new folder, run by `sh -c` on `remote`
+    /// when it is set, else here. It prints a line for each change and exits non-zero on a
+    /// problem.
+    pub trust: Option<String>,
 }
 
 /// The file as kit found it.
@@ -95,6 +112,20 @@ fn parse(text: &str) -> Result<Settings, String> {
         && crate::gitea::slug(repo, None).is_err()
     {
         return Err(format!("[reports] repo {repo:?}: expected OWNER/REPO"));
+    }
+    let init = &settings.init;
+    if let Some(list) = &init.launchers
+        && !(list.starts_with('/') || list.starts_with("~/"))
+    {
+        return Err(format!("[init] launchers {list:?}: expected an absolute path or ~/PATH"));
+    }
+    if let Some(remote) = &init.remote
+        && !crate::ssh::host_name(remote)
+    {
+        return Err(format!("[init] remote {remote:?}: expected an ssh alias"));
+    }
+    if init.trust.as_deref().is_some_and(|trust| trust.trim().is_empty()) {
+        return Err("[init] trust: empty".into());
     }
     Ok(settings)
 }

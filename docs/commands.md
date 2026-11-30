@@ -237,7 +237,15 @@ transcript study AGENTS.md describes.
     Unset, kit names no tracker for them: a failed call prints no `kit issue file` line,
     `kit issue file` appends kit's build and host to no issue ([issue.md](commands/issue.md)),
     `kit skill` leaves out where to file what a hatch covered, and `kit init` writes no
-    repository into the new project's AGENTS.md and kit.toml.
+    repository into the new project's AGENTS.md and kit.toml;
+  - `[init] launchers`: a file of project names, one per line, that `kit init` appends NAME to,
+    absolute or `~/PATH`, such as `~/.local/share/launcher/projects`;
+  - `[init] remote`: the ssh alias of a dev server, such as `box`, where `kit init` clones the
+    project into `~/dev/NAME`;
+  - `[init] trust`: a shell command that makes Claude Code trust the new folder, run by `sh -c`
+    on `remote` after the clone, or on this machine without `remote`; it prints a line for each
+    change and exits non-zero on a problem
+    ([init.md](commands/init.md)).
 - `--auth FILE` (also `--cookies` and `--storage-state`) on `kit shot`, `kit probe` and
   `kit site check` opens the pages signed in, in every mode (`--steps`, `--serve`, `--pages`,
   both sides of `--compare`), in both engines and in every browser tab of a call. kit tells
