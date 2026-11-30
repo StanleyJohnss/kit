@@ -39,8 +39,8 @@ the affected tests. Fresh numbers come from `kit sessions`.
 - Gitea commands live in `kit`, not in box.
 - `kit` runs on box (Linux x86_64) and on the owner's Mac.
 - Rust: one binary, light and fast.
-- Box works on its own: the owner drives it from the Telegram Mini App with the Mac switched off,
-  so no feature on box may need the Mac, reach it or wait for it (2026-10-30).
+- Box works on its own, with the Mac switched off, so no feature on box may need the Mac,
+  reach it or wait for it (2026-10-30).
 - Browser engines: Chromium by default, and WebKit. No Safari, which runs only on Apple systems,
   and no Firefox (2026-10-30).
 
@@ -70,8 +70,7 @@ the affected tests. Fresh numbers come from `kit sessions`.
    `db query --host`).
 6. **Results** go to `--out`. The default is:
    - `$CLAUDE_JOB_DIR/tmp/kit/` when the variable is set;
-   - otherwise the project's `runtime/kit/` when `runtime/` is in `.gitignore` (so in box,
-     acme-dashboard, folio, polyshop, Sundial, ratecard, acme-mascot);
+   - otherwise the project's `runtime/kit/` when `runtime/` is in `.gitignore`;
    - otherwise the system temporary directory.
 
    Without an explicit `--out`, `kit` never writes into files under git. The exceptions are
@@ -119,6 +118,7 @@ the affected tests. Fresh numbers come from `kit sessions`.
   `deploy`'s switch and rollback, replace's all or nothing), the secrets `issue file --last`
   masks and `--auth` keeps from output and git, the sheets' CLI coverage.
 - Only the owner runs `kit deploy`.
+- Text for outside readers (README.md, docs/install.md) follows docs/copy.md.
 - Try a branch with `target/debug/kit`. Install from `main` after the merge: on box
   `cargo install --locked --path .` (`~/.cargo/bin` is on PATH), which replaces the `kit`
   every session there uses; on the Mac `CARGO_NET_GIT_FETCH_WITH_CLI=true cargo install
