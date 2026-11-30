@@ -40,7 +40,7 @@ pub struct FindArgs {
 /// A part of a file a result can be: a section, the text before the first heading, or a
 /// paragraph of a section too large to print.
 #[derive(Clone)]
-struct Unit {
+pub(super) struct Unit {
     doc: usize,
     heading: Option<usize>,
     from: usize,
@@ -50,8 +50,8 @@ struct Unit {
 }
 
 /// A unit that holds every word, with what ranks it.
-struct Hit {
-    unit: Unit,
+pub(super) struct Hit {
+    pub(super) unit: Unit,
     /// Words in its own heading, and in the headings it sits under, its own included.
     own: usize,
     chain: usize,
@@ -60,6 +60,14 @@ struct Hit {
     points: bool,
     /// Matches per square root of its KB, in halves of powers of two, so close weights tie.
     weight: i64,
+}
+
+/// Ranked results of searching a set of docs for a query, shared by `find` and `show --search`.
+pub(super) struct Search {
+    pub(super) words: Vec<(String, Regex)>,
+    pub(super) hits: Vec<Hit>,
+    pub(super) closest: Vec<String>,
+    pub(super) missing: Vec<String>,
 }
 
 #[derive(Serialize)]
@@ -94,10 +102,13 @@ struct FindReport {
     shown: Option<Report>,
 }
 
-pub fn run(ctx: &Ctx, args: FindArgs) -> Result<()> {
-    let docs = Docs::new(ctx, &args.common)?;
-    let words: Vec<(String, Regex)> = args
-        .query
+pub(super) fn search(
+    docs: &Docs,
+    library: &Library,
+    files: &[usize],
+    query: &[String],
+) -> Result<Search> {
+    let words: Vec<(String, Regex)> = query
         .iter()
         .flat_map(|part| part.split_whitespace())
         .map(|word| Ok((word.to_owned(), pattern(word)?)))
@@ -105,26 +116,10 @@ pub fn run(ctx: &Ctx, args: FindArgs) -> Result<()> {
     if words.is_empty() {
         return Err(usage("QUERY: no words"));
     }
-    let mut library = Library::default();
-    let files = match args.within.is_empty() {
-        true => library.everything(&docs)?,
-        false => {
-            let mut files = Vec::new();
-            for path in &args.within {
-                for loc in docs.named(path)? {
-                    let index = library.load(&docs, &loc)?;
-                    if !files.contains(&index) {
-                        files.push(index);
-                    }
-                }
-            }
-            files
-        }
-    };
     let limit = docs.limit as usize;
     let regexes: Vec<&Regex> = words.iter().map(|(_, regex)| regex).collect();
     let mut hits: Vec<Hit> = Vec::new();
-    for &file in &files {
+    for &file in files {
         let doc = &library.docs[file];
         let matching: Vec<Unit> =
             units(doc, file).into_iter().filter(|unit| holds(doc, unit, &regexes, true)).collect();
@@ -142,7 +137,7 @@ pub fn run(ctx: &Ctx, args: FindArgs) -> Result<()> {
             }
         }
     }
-    let points: Vec<bool> = hits.iter().map(|hit| points(&library, hit, &hits)).collect();
+    let points: Vec<bool> = hits.iter().map(|hit| points(library, hit, &hits)).collect();
     for (hit, points) in hits.iter_mut().zip(points) {
         hit.points = points;
     }
@@ -153,15 +148,54 @@ pub fn run(ctx: &Ctx, args: FindArgs) -> Result<()> {
         };
         (key(a), a.unit.doc, a.unit.from).cmp(&(key(b), b.unit.doc, b.unit.from))
     });
+    let (closest, missing) = match hits.len() {
+        0 => near(library, files, &words),
+        _ => (Vec::new(), Vec::new()),
+    };
+    Ok(Search { words, hits, closest, missing })
+}
+
+pub(super) fn no_match_line(
+    words: &[(String, Regex)],
+    missing: &[String],
+    closest: &[String],
+) -> String {
+    let query: Vec<&str> = words.iter().map(|(word, _)| word.as_str()).collect();
+    let mut line = format!("no section holds all of: {}", query.join(" "));
+    if !missing.is_empty() {
+        line.push_str(&format!("; no file holds: {}", missing.join(" ")));
+    }
+    if !closest.is_empty() {
+        line.push_str(&format!("; closest headings: {}", closest.join(", ")));
+    }
+    line
+}
+
+pub fn run(ctx: &Ctx, args: FindArgs) -> Result<()> {
+    let docs = Docs::new(ctx, &args.common)?;
+    let mut library = Library::default();
+    let files = match args.within.is_empty() {
+        true => library.everything(&docs)?,
+        false => {
+            let mut files = Vec::new();
+            for path in &args.within {
+                for loc in docs.named(path)? {
+                    let index = library.load(&docs, &loc)?;
+                    if !files.contains(&index) {
+                        files.push(index);
+                    }
+                }
+            }
+            files
+        }
+    };
+    let Search { words, hits, closest, missing } = search(&docs, &library, &files, &args.query)?;
+    let regexes: Vec<&Regex> = words.iter().map(|(_, regex)| regex).collect();
     let matched = hits.len();
     let in_files = hits.iter().map(|hit| hit.unit.doc).collect::<HashSet<_>>().len();
     let shown_count = (args.limit as usize).min(matched);
     let results: Vec<Found> =
         hits.iter().take(shown_count).map(|hit| found(&library, &hit.unit, &regexes)).collect();
-    let (closest, missing) = match matched {
-        0 => near(&library, &files, &words),
-        _ => (Vec::new(), Vec::new()),
-    };
     let targets: Vec<Target> =
         hits.iter().take(args.show.unwrap_or(0) as usize).map(|hit| target(&hit.unit)).collect();
     if !ctx.json {
@@ -176,15 +210,7 @@ pub fn run(ctx: &Ctx, args: FindArgs) -> Result<()> {
             }
         }
         if matched == 0 {
-            let query: Vec<&str> = words.iter().map(|(word, _)| word.as_str()).collect();
-            let mut line = format!("no section holds all of: {}", query.join(" "));
-            if !missing.is_empty() {
-                line.push_str(&format!("; no file holds: {}", missing.join(" ")));
-            }
-            if !closest.is_empty() {
-                line.push_str(&format!("; closest headings: {}", closest.join(", ")));
-            }
-            println!("{line}");
+            println!("{}", no_match_line(&words, &missing, &closest));
         } else {
             let plural = |n: usize, one: &str, many: &str| match n {
                 1 => format!("{n} {one}"),
@@ -414,7 +440,7 @@ fn reference(doc: &Doc, unit: &Unit) -> String {
     }
 }
 
-fn target(unit: &Unit) -> Target {
+pub(super) fn target(unit: &Unit) -> Target {
     match unit.heading {
         Some(at) => Target::Section(unit.doc, at),
         None => Target::Lines(unit.doc, unit.first, unit.last),

@@ -25,7 +25,7 @@ use serde_json::Value;
 
 use crate::project::home;
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum Kind {
     Claude,
     Codex,
@@ -82,7 +82,7 @@ impl Session {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, clap::ValueEnum)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, clap::ValueEnum)]
 #[serde(rename_all = "lowercase")]
 pub enum Role {
     /// What the user typed.
@@ -127,13 +127,34 @@ pub struct Item {
 }
 
 /// The transcript files modified at or after `since`: every `*.jsonl` under `projects/` of
-/// `~/.claude`, every `~/.claude-*` (one per extra Claude Code account) and
-/// `CLAUDE_CONFIG_DIR`, Codex's `.jsonl` and `.jsonl.zst`, and the OpenCode sessions updated
-/// since (see `opencode`). A file or folder reached twice through symlinks is listed once.
+/// `~/.claude`, `CLAUDE_CONFIG_DIR` and every `~/.claude-*` (one per extra Claude Code account),
+/// Codex's `.jsonl` and `.jsonl.zst`, and the OpenCode sessions updated since (see `opencode`).
+/// A file or folder reached twice through symlinks is listed once, and copies of the same
+/// session id across folders (such as a `~/.claude-backup` copy) keep only the largest file (on
+/// a tie, the first root wins).
 pub fn sources(since: Option<SystemTime>) -> Result<Vec<Source>> {
     let home = home()?;
+    let config_dir =
+        env::var_os("CLAUDE_CONFIG_DIR").filter(|dir| !dir.is_empty()).map(PathBuf::from);
+    let mut found = sources_in(&home, config_dir.as_deref(), since);
+    found.extend(opencode(since));
+    // The largest first, so that no thread is left with a big file at the end.
+    found.sort_by_key(|source| std::cmp::Reverse(source.size));
+    Ok(found)
+}
+
+/// Discovers Claude and Codex transcript files under `home` and an optional `claude_config_dir`,
+/// deduplicated by real path and by session id (keeping the largest copy, earliest root on tie).
+fn sources_in(
+    home: &Path,
+    claude_config_dir: Option<&Path>,
+    since: Option<SystemTime>,
+) -> Vec<Source> {
     let mut roots = vec![(home.join(".claude/projects"), Kind::Claude)];
-    let mut extra: Vec<PathBuf> = fs::read_dir(&home)
+    if let Some(dir) = claude_config_dir {
+        roots.push((dir.join("projects"), Kind::Claude));
+    }
+    let mut extra: Vec<PathBuf> = fs::read_dir(home)
         .into_iter()
         .flatten()
         .flatten()
@@ -142,19 +163,51 @@ pub fn sources(since: Option<SystemTime>) -> Result<Vec<Source>> {
         .collect();
     extra.sort();
     roots.extend(extra.into_iter().map(|root| (root, Kind::Claude)));
-    if let Some(dir) = env::var_os("CLAUDE_CONFIG_DIR").filter(|dir| !dir.is_empty()) {
-        roots.push((PathBuf::from(dir).join("projects"), Kind::Claude));
-    }
     roots.push((home.join(".codex/sessions"), Kind::Codex));
     let mut seen = HashSet::new();
-    let mut found = Vec::new();
+    let mut raw = Vec::new();
     for (root, kind) in roots {
-        walk(&root, kind, since, &mut seen, &mut found);
+        walk(&root, kind, since, &mut seen, &mut raw);
     }
-    found.extend(opencode(since));
-    // The largest first, so that no thread is left with a big file at the end.
-    found.sort_by_key(|source| std::cmp::Reverse(source.size));
-    Ok(found)
+    let mut by_id: HashMap<(Kind, Option<String>, String), usize> = HashMap::new();
+    let mut found: Vec<Source> = Vec::with_capacity(raw.len());
+    for source in raw {
+        let Some(key) = source_key(&source.path, source.kind) else {
+            found.push(source);
+            continue;
+        };
+        match by_id.get(&key).copied() {
+            Some(at) => {
+                if source.size > found[at].size {
+                    found[at] = source;
+                }
+            }
+            None => {
+                by_id.insert(key, found.len());
+                found.push(source);
+            }
+        }
+    }
+    found
+}
+
+/// The deduplication key of a transcript file: its kind, the parent session folder for a Claude
+/// subagent under `subagents/`, and its session or agent id. None when the file name carries no
+/// id.
+fn source_key(path: &Path, kind: Kind) -> Option<(Kind, Option<String>, String)> {
+    let id = crate::sessions::session_id(path);
+    if id.is_empty() {
+        return None;
+    }
+    let parent = (kind == Kind::Claude)
+        .then(|| {
+            let mut dirs = path.ancestors().skip(1);
+            let subagents = dirs.find(|dir| dir.file_name().is_some_and(|n| n == "subagents"))?;
+            let folder = subagents.parent()?.file_name()?;
+            Some(folder.to_string_lossy().into_owned())
+        })
+        .flatten();
+    Some((kind, parent, id.to_owned()))
 }
 
 /// One transcript file named by its path: Codex's when its name starts with `rollout-`, it is
@@ -351,6 +404,9 @@ fn read(
         reader.read_until(b'\n', &mut line)? > 0
     } {
         if skipped(&line, &CONVERSATION)
+            || (!is_codex
+                && line.starts_with(b"{\"type\":\"attachment\"")
+                && memmem::find(&line, b"queued_command").is_none())
             || named.as_ref().is_some_and(|name| name.find(&line).is_none())
         {
             continue;
@@ -701,8 +757,10 @@ impl Read for Zstd {
     }
 }
 
-/// The line types `read` keeps: the conversation's.
-const CONVERSATION: [&[u8]; 4] = [b"user\"", b"assistant\"", b"response_item\"", b"session_meta\""];
+/// The line types `read` keeps: the conversation's, plus `attachment` for `queued_command`
+/// prompts.
+const CONVERSATION: [&[u8]; 5] =
+    [b"user\"", b"assistant\"", b"attachment\"", b"response_item\"", b"session_meta\""];
 
 /// Lines Claude starts with a `type` other than those `kept` (each with its closing quote),
 /// such as `api-request-blob`, which repeats the whole request: they are left unparsed.
@@ -711,11 +769,17 @@ pub(crate) fn skipped(line: &[u8], kept: &[&[u8]]) -> bool {
     !kept.iter().any(|kind| rest.starts_with(kind))
 }
 
-/// A Claude line's items.
+/// A Claude line's items: `user` prompts and tool results, `assistant` replies and tool calls,
+/// and `attachment` entries whose `attachment.type` is `"queued_command"` (messages the user
+/// typed while the agent was busy).
 fn claude(line: &Value, home: &str, emit: &mut impl FnMut(Item)) {
-    let user = match line["type"].as_str() {
+    let kind = line["type"].as_str();
+    let queued =
+        kind == Some("attachment") && line["attachment"]["type"].as_str() == Some("queued_command");
+    let user = match kind {
         Some("user") => true,
         Some("assistant") => false,
+        Some("attachment") if queued => true,
         _ => return,
     };
     if line["isMeta"] == true || line["isCompactSummary"] == true {
@@ -726,7 +790,10 @@ fn claude(line: &Value, home: &str, emit: &mut impl FnMut(Item)) {
     if cwd.is_empty() {
         return;
     }
-    let uuid = text(&line["uuid"]);
+    let uuid = match text(&line["uuid"]) {
+        "" if queued => text(&line["attachment"]["source_uuid"]),
+        uuid => uuid,
+    };
     let at = Line {
         time: text(&line["timestamp"]),
         project: project(cwd, home),
@@ -734,9 +801,12 @@ fn claude(line: &Value, home: &str, emit: &mut impl FnMut(Item)) {
     };
     let item =
         |role, key, tool: Option<&str>, text| at.item(role, key, tool.map(str::to_owned), text);
-    let content = &line["message"]["content"];
+    let content = if queued { &line["attachment"]["prompt"] } else { &line["message"]["content"] };
     if let Some(prompt) = content.as_str() {
-        return emit(item(Role::Prompt, uuid.to_owned(), None, prompt.to_owned()));
+        if !queued || !prompt.is_empty() {
+            emit(item(Role::Prompt, uuid.to_owned(), None, prompt.to_owned()));
+        }
+        return;
     }
     for (index, block) in content.as_array().into_iter().flatten().enumerate() {
         match block["type"].as_str() {
@@ -744,7 +814,7 @@ fn claude(line: &Value, home: &str, emit: &mut impl FnMut(Item)) {
                 let role = if user { Role::Prompt } else { Role::Reply };
                 emit(item(role, format!("{uuid}:{index}"), None, text(&block["text"]).to_owned()));
             }
-            Some("tool_use") => {
+            Some("tool_use") if !queued => {
                 let name = text(&block["name"]);
                 let command = arguments(&block["input"], "command");
                 let mut call =
@@ -754,7 +824,7 @@ fn claude(line: &Value, home: &str, emit: &mut impl FnMut(Item)) {
                 call.turn = text(&line["message"]["id"]).to_owned();
                 emit(call);
             }
-            Some("tool_result") => {
+            Some("tool_result") if !queued => {
                 let output = output(&block["content"]);
                 let mut result =
                     item(Role::Output, text(&block["tool_use_id"]).to_owned(), None, output);
@@ -1202,4 +1272,115 @@ pub fn project(cwd: &str, home: &str) -> String {
         None => root.rsplit('/').next(),
     };
     name.unwrap_or_default().to_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let dir = env::temp_dir().join(format!(
+            "kit-transcripts-{tag}-{}-{}",
+            std::process::id(),
+            SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn queued_command_attachments_parse_as_prompt_entries() {
+        let dir = temp_dir("queued");
+        let file = dir.join("11111111-1111-1111-1111-111111111111.jsonl");
+        let jsonl = [
+            r#"{"parentUuid":null,"type":"user","uuid":"u1","sessionId":"11111111-1111-1111-1111-111111111111","cwd":"/Users/me/dev/acme","timestamp":"2026-11-17T11:00:00.000Z","message":{"role":"user","content":"first prompt"}}"#,
+            r#"{"parentUuid":"u1","type":"assistant","uuid":"a1","sessionId":"11111111-1111-1111-1111-111111111111","cwd":"/Users/me/dev/acme","timestamp":"2026-11-17T11:01:00.000Z","message":{"role":"assistant","content":[{"type":"text","text":"working on it"}]}}"#,
+            r#"{"parentUuid":"a1","type":"attachment","uuid":"q1","sessionId":"11111111-1111-1111-1111-111111111111","cwd":"/Users/me/dev/acme","timestamp":"2026-11-17T11:02:00.000Z","attachment":{"type":"queued_command","commandMode":"prompt","prompt":"mid-turn steering note"}}"#,
+            r#"{"type":"attachment","uuid":"q2","sessionId":"11111111-1111-1111-1111-111111111111","cwd":"/Users/me/dev/acme","timestamp":"2026-11-17T11:03:00.000Z","attachment":{"type":"queued_command","prompt":[{"type":"image","source":{}},{"type":"text","text":"second queued block"}]}}"#,
+            r#"{"type":"attachment","uuid":"other1","sessionId":"11111111-1111-1111-1111-111111111111","cwd":"/Users/me/dev/acme","timestamp":"2026-11-17T11:04:00.000Z","attachment":{"type":"file","content":"ignored file body"}}"#,
+            r#"{"type":"attachment","isMeta":true,"uuid":"meta1","sessionId":"11111111-1111-1111-1111-111111111111","cwd":"/Users/me/dev/acme","timestamp":"2026-11-17T11:05:00.000Z","attachment":{"type":"queued_command","prompt":"ignored meta"}}"#,
+            r#"{"parentUuid":"q2","type":"attachment","uuid":"","sessionId":"11111111-1111-1111-1111-111111111111","cwd":"/Users/me/dev/acme","timestamp":"2026-11-17T11:06:00.000Z","attachment":{"type":"queued_command","source_uuid":"src-q3","prompt":"fallback key prompt"}}"#,
+        ]
+        .join("\n");
+        fs::write(&file, format!("{jsonl}\n")).unwrap();
+
+        let src = source(&file).unwrap();
+        let mut items = Vec::new();
+        read(&src, &[], "/Users/me", None, &mut |item| {
+            items.push(item);
+            true
+        })
+        .unwrap();
+
+        assert_eq!(items.len(), 5);
+        assert_eq!(
+            (items[0].role, items[0].key.as_str(), items[0].text.as_str()),
+            (Role::Prompt, "u1", "first prompt")
+        );
+        assert_eq!((items[1].role, items[1].text.as_str()), (Role::Reply, "working on it"));
+        assert_eq!(
+            (items[2].role, items[2].key.as_str(), items[2].time.as_str(), items[2].text.as_str()),
+            (Role::Prompt, "q1", "2026-11-17T11:02:00.000Z", "mid-turn steering note")
+        );
+        assert_eq!(
+            (items[3].role, items[3].key.as_str(), items[3].time.as_str(), items[3].text.as_str()),
+            (Role::Prompt, "q2:1", "2026-11-17T11:03:00.000Z", "second queued block")
+        );
+        assert_eq!(
+            (items[4].role, items[4].key.as_str(), items[4].text.as_str()),
+            (Role::Prompt, "src-q3", "fallback key prompt")
+        );
+        assert_eq!(items[2].project, "acme");
+
+        // Needle-filtered scan (as `sessions grep --in prompts` uses) finds queued prompts too.
+        let hits = scan(&[src], Some("steering note"), None, |_, item| {
+            (item.role == Role::Prompt).then_some((item.key, item.text))
+        });
+        assert_eq!(hits, vec![("q1".to_owned(), "mid-turn steering note".to_owned())]);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sources_deduplicates_sessions_across_claude_backup_dirs() {
+        let home = temp_dir("dedup");
+        let main_proj = home.join(".claude/projects/-Users-me-dev-acme");
+        let backup_proj = home.join(".claude-backup/projects/-Users-me-dev-acme");
+        let work_proj = home.join(".claude-work/projects/-Users-me-dev-acme");
+        fs::create_dir_all(main_proj.join("11111111-1111-1111-1111-111111111111/subagents"))
+            .unwrap();
+        fs::create_dir_all(backup_proj.join("11111111-1111-1111-1111-111111111111/subagents"))
+            .unwrap();
+        fs::create_dir_all(&work_proj).unwrap();
+
+        // Identical copy of session 11111111 in ~/.claude and ~/.claude-backup: ~/.claude wins.
+        let main_s1 = main_proj.join("11111111-1111-1111-1111-111111111111.jsonl");
+        let backup_s1 = backup_proj.join("11111111-1111-1111-1111-111111111111.jsonl");
+        fs::write(&main_s1, "{\"a\":1}\n").unwrap();
+        fs::write(&backup_s1, "{\"a\":1}\n").unwrap();
+
+        // Identical subagent copy in both folders: counted once.
+        let main_sub =
+            main_proj.join("11111111-1111-1111-1111-111111111111/subagents/agent-aaaa1111.jsonl");
+        let backup_sub =
+            backup_proj.join("11111111-1111-1111-1111-111111111111/subagents/agent-aaaa1111.jsonl");
+        fs::write(&main_sub, "{\"sub\":1}\n").unwrap();
+        fs::write(&backup_sub, "{\"sub\":1}\n").unwrap();
+
+        // Session 22222222 is stale in ~/.claude-backup (which sorts before ~/.claude-work) and
+        // larger in ~/.claude-work: the larger live copy in ~/.claude-work must win.
+        let backup_s2 = backup_proj.join("22222222-2222-2222-2222-222222222222.jsonl");
+        let work_s2 = work_proj.join("22222222-2222-2222-2222-222222222222.jsonl");
+        fs::write(&backup_s2, "{\"old\":1}\n").unwrap();
+        fs::write(&work_s2, "{\"old\":1}\n{\"new\":2,\"extra\":\"continued\"}\n").unwrap();
+
+        let found = sources_in(&home, None, None);
+        let paths: Vec<PathBuf> = found.into_iter().map(|s| s.path).collect();
+        assert_eq!(paths.len(), 3, "got: {paths:?}");
+        assert!(paths.contains(&fs::canonicalize(&main_s1).unwrap()));
+        assert!(paths.contains(&fs::canonicalize(&main_sub).unwrap()));
+        assert!(paths.contains(&fs::canonicalize(&work_s2).unwrap()));
+
+        let _ = fs::remove_dir_all(&home);
+    }
 }

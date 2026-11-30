@@ -105,6 +105,57 @@ pub fn resolve(docs: &Docs, library: &mut Library, raw: &str) -> Result<Target> 
     by_heading(docs, library, text, None, raw)
 }
 
+/// Resolves a `--section` selector (heading line, `#anchor`, heading title, anchor slug, or
+/// section number) within `files`, or across all project docs when `files` is None. Without
+/// `files`, a selector holding `PATH#anchor` resolves as a full REF.
+pub fn resolve_section(
+    docs: &Docs,
+    library: &mut Library,
+    files: Option<&[usize]>,
+    raw: &str,
+) -> Result<Target> {
+    let text = raw.trim();
+    if text.is_empty() {
+        return Err(usage("--section: no section text"));
+    }
+    if files.is_none() && !text.starts_with('#') && text.contains('#') {
+        return resolve(docs, library, raw);
+    }
+    let scope = match files {
+        Some(files) => files.to_vec(),
+        None => library.everything(docs)?,
+    };
+    if let Some((title, level)) = heading_ref(text) {
+        if title.is_empty() {
+            return Err(usage(format!("{raw}: no heading text")));
+        }
+        let found = matches(library, &scope, titled(title, Some(level)));
+        return pick(library, &scope, found, raw, title, |heading| heading.title.clone());
+    }
+    if let Some(anchor) = text.strip_prefix('#') {
+        let anchor = percent_decode_str(anchor).decode_utf8_lossy();
+        if anchor.is_empty() {
+            return Err(usage(format!("{raw}: no anchor text")));
+        }
+        let found = anchor_tests(&anchor)
+            .into_iter()
+            .map(|test| matches(library, &scope, test))
+            .find(|found| !found.is_empty())
+            .unwrap_or_default();
+        return pick(library, &scope, found, raw, &anchor, |heading| heading.slug.clone());
+    }
+    let mut found = matches(library, &scope, titled(text, None));
+    if found.is_empty() {
+        let decoded = percent_decode_str(text).decode_utf8_lossy();
+        found = anchor_tests(&decoded)
+            .into_iter()
+            .map(|test| matches(library, &scope, test))
+            .find(|found| !found.is_empty())
+            .unwrap_or_default();
+    }
+    pick(library, &scope, found, raw, text, |heading| heading.title.clone())
+}
+
 /// The path and anchor of a link pasted whole, `<target>`, `target "title"` or a Gitea URL;
 /// anything else as it is.
 fn target(text: &str) -> String {
