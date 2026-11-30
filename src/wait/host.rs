@@ -207,6 +207,14 @@ impl Remote {
         format!("{}: {what}", self.host)
     }
 
+    /// The journal-safe label when waiting on a foreign `--until` command on the host.
+    pub fn journal_label(&self) -> Option<String> {
+        let Check::Until(words) = &self.check else { return None };
+        let words: Vec<String> =
+            words.iter().map(|word| word.to_string_lossy().into_owned()).collect();
+        Some(format!("{}: {}", self.host, crate::journal::skeleton_command(&words)))
+    }
+
     /// A marker as `--json` gives it, the text as given or `/REGEX/`, with its kind.
     pub fn marker(&self, index: usize) -> Option<(String, &'static str)> {
         let Check::File { markers, .. } = &self.check else { return None };

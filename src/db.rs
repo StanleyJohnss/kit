@@ -574,10 +574,17 @@ fn stem(text: &str, fallback: &str) -> String {
 fn unreached(host: &str, last: &str, refusal: ssh::Refusal) -> anyhow::Error {
     match (refusal, refusal.text()) {
         (ssh::Refusal::Twice, Some(text)) => anyhow::anyhow!("{host}: ssh exited with 255: {text}"),
-        (_, Some(text)) => {
-            anyhow::anyhow!("{host}: ssh exited with 255: no connection or login: {last}; {text}")
-        }
-        (_, None) => anyhow::anyhow!("{host}: ssh exited with 255: no connection or login: {last}"),
+        (_, Some(text)) => crate::output::foreign_line(
+            format!("{host}: ssh exited with 255: no connection or login: {last}; {text}"),
+            format!(
+                "{host}: ssh exited with 255: no connection or login: {}; {text}",
+                crate::journal::skeleton_stderr(last)
+            ),
+        ),
+        (_, None) => crate::output::foreign(
+            format!("{host}: ssh exited with 255: no connection or login"),
+            last,
+        ),
     }
 }
 
@@ -812,7 +819,10 @@ fn host_checks(
         if let Some(error) = not_found(code, last, host, &PSQL_NAMES) {
             return Err(error);
         }
-        bail!("{host}: psql --version exited with {code}: {last}");
+        return Err(crate::output::foreign(
+            format!("{host}: psql --version exited with {code}"),
+            last,
+        ));
     };
     check_version(&format!("psql on {host}"), rest.first().copied().unwrap_or(""))?;
     let step = at_role.map_or(&[][..], |at| &lines[at + 1..]);

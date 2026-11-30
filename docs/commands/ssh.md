@@ -87,7 +87,12 @@ web read exit 0 after 0.6s: 122 lines, 2 KB in $CLAUDE_JOB_DIR/tmp/kit/ssh/web-2
   next kit call does not stop a `--write` ssh that a killed kit left.
 - The exit code is 0 when the script or program exits 0, else 1 with its code on stderr
   (`the script exited with N`, `the command exited with N`); ssh's 255 means no connection or
-  login, or a script that exited 255 (see "A refused connection" below). `--json` prints `host`, `script` or `command` (the quoted
+  login, or a script that exited 255 (see "A refused connection" below). When the host's shown
+  output includes a remote kit's failure pointer (`kit [--project P] issue file --repo REPO
+  --last ID`), `ssh run` keeps it as it came and prints a note on stderr saying that ID lives in
+  ALIAS's journal and giving the command that files it there (`kit ssh run ALIAS [--dir DIR]
+  [--sudo] -- kit [--project P] issue file --repo REPO --last ID`, with the call's `--dir` and
+  `--sudo`). `--json` prints `host`, `script` or `command` (the quoted
   words of PROGRAM and ARGS), `dir` with `--dir`, `interpreter`, `write`, `sudo`, `exit`,
   `timed_out`, `seconds`, `output`, `lines`, `bytes` and the `shown` lines.
 - `--sudo` runs the script or program as root: the remote command becomes

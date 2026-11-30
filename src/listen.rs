@@ -283,7 +283,7 @@ fn sockets(port: Option<u16>) -> Result<Vec<Socket>> {
 /// none and only warnings, counts; any other failure is an error.
 #[cfg(target_os = "macos")]
 fn lsof(args: &[&str]) -> Result<String> {
-    use anyhow::{Context, bail};
+    use anyhow::Context;
     use std::process::{Command, Stdio};
 
     let output =
@@ -293,7 +293,10 @@ fn lsof(args: &[&str]) -> Result<String> {
     let warned = error.lines().all(|line| line.trim().is_empty() || line.contains("WARNING"));
     let found = !output.stdout.is_empty() || warned;
     if !output.status.success() && !(output.status.code() == Some(1) && found) {
-        bail!("lsof: {}: {}", output.status, crate::output::short(error.trim()));
+        return Err(crate::output::foreign(
+            format!("lsof: {}", output.status),
+            crate::output::short(error.trim()),
+        ));
     }
     Ok(String::from_utf8_lossy(&output.stdout).into_owned())
 }

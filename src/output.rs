@@ -16,8 +16,9 @@ use crate::process;
 #[derive(Debug)]
 pub enum Fail {
     /// Exit 2: bad arguments, or a file or setting they point to; `sheet` says where the
-    /// pointer after the message leads.
-    Usage { message: String, sheet: Sheet },
+    /// pointer after the message leads. `journal`, when set, replaces `message` in the failure
+    /// journal (used when `message` embeds foreign stderr).
+    Usage { message: String, journal: Option<String>, sheet: Sheet },
     /// Exit 3: a program kit needs is missing.
     Missing(String),
     /// Exit with this code: a detached run's, which `kit wait --run` passes on, or its 124 for
@@ -49,18 +50,36 @@ impl fmt::Display for Fail {
 impl std::error::Error for Fail {}
 
 pub fn usage(message: impl Into<String>) -> anyhow::Error {
-    Fail::Usage { message: message.into(), sheet: Sheet::Command }.into()
+    Fail::Usage { message: message.into(), journal: None, sheet: Sheet::Command }.into()
+}
+
+/// A usage error (exit 2) whose tail came from a foreign program (such as `git ls-files` or
+/// `git show`): terminal stderr prints both, while the journal stores `prefix` verbatim and a
+/// closed-vocabulary skeleton plus lengths for `foreign`.
+pub fn foreign_usage(prefix: impl Into<String>, foreign: impl Into<String>) -> anyhow::Error {
+    let prefix = prefix.into();
+    let foreign = foreign.into();
+    if foreign.is_empty() {
+        return usage(prefix);
+    }
+    let message = format!("{prefix}: {foreign}");
+    let journal = format!(
+        "{}: {}",
+        crate::journal::sanitize_kit_text(&prefix),
+        crate::journal::skeleton_stderr(&foreign)
+    );
+    Fail::Usage { message, journal: Some(journal), sheet: Sheet::Command }.into()
 }
 
 /// A usage error about a steps file: the pointer after it names `kit skill steps`, not the
 /// sheet of the command typed.
 pub fn usage_steps(message: impl Into<String>) -> anyhow::Error {
-    Fail::Usage { message: message.into(), sheet: Sheet::Steps }.into()
+    Fail::Usage { message: message.into(), journal: None, sheet: Sheet::Steps }.into()
 }
 
 /// A usage error about the project or its kit.toml, which ends with no pointer.
 pub fn usage_project(message: impl Into<String>) -> anyhow::Error {
-    Fail::Usage { message: message.into(), sheet: Sheet::Project }.into()
+    Fail::Usage { message: message.into(), journal: None, sheet: Sheet::Project }.into()
 }
 
 pub fn missing(message: impl Into<String>) -> anyhow::Error {
@@ -85,6 +104,47 @@ pub fn bug(message: impl Into<String>) -> anyhow::Error {
     Bug(message.into()).into()
 }
 
+/// An error carrying text relayed from a foreign program (stderr, logs, or a relayed command):
+/// terminal stderr prints `shown` verbatim, while the failure journal keeps `journal` (kit's own
+/// prefix verbatim plus a closed-vocabulary skeleton of the foreign part).
+#[derive(Debug)]
+pub struct Foreign {
+    shown: String,
+    journal: String,
+}
+
+impl fmt::Display for Foreign {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.shown)
+    }
+}
+
+impl std::error::Error for Foreign {}
+
+/// An error of kit's `prefix` followed by `foreign` output from another program: terminal stderr
+/// prints both, while the journal stores `prefix` verbatim and a closed-vocabulary skeleton plus
+/// lengths for `foreign`.
+pub fn foreign(prefix: impl Into<String>, foreign: impl Into<String>) -> anyhow::Error {
+    let prefix = prefix.into();
+    let foreign = foreign.into();
+    if foreign.is_empty() {
+        return anyhow::anyhow!(prefix);
+    }
+    let shown = format!("{prefix}: {foreign}");
+    let journal = format!(
+        "{}: {}",
+        crate::journal::sanitize_kit_text(&prefix),
+        crate::journal::skeleton_stderr(&foreign)
+    );
+    Foreign { shown, journal }.into()
+}
+
+/// An error whose terminal text `shown` and already-sanitized `journal` text differ (such as
+/// `kit wait --until`, where both the command label and the last output line are foreign).
+pub fn foreign_line(shown: impl Into<String>, journal: impl Into<String>) -> anyhow::Error {
+    Foreign { shown: shown.into(), journal: journal.into() }.into()
+}
+
 /// Why a failed call may be kit's own gap or bug, which `report` points at `kit issue file`.
 #[derive(Clone, Copy)]
 pub enum Report {
@@ -93,6 +153,10 @@ pub enum Report {
     /// kit panicked, or failed with a `bug`.
     Bug,
 }
+
+/// The start of `report`'s command before `<repo> --last <id>`, which `kit ssh run` looks for
+/// in a host's output.
+pub const FILE_POINTER: &str = "issue file --repo ";
 
 /// The line after a failed call's last line that gives the command to file it, `written`, the
 /// call's entry in the journal: its ID and, when the current directory is in another project
@@ -111,7 +175,7 @@ pub fn report(why: Report, written: &crate::journal::Written) {
     };
     let id = &written.id;
     let command =
-        format!(r#"kit {project}issue file --repo {repo} --last {id} --title "…" --body "…""#);
+        format!(r#"kit {project}{FILE_POINTER}{repo} --last {id} --title "…" --body "…""#);
     let _ = writeln!(std::io::stderr(), "kit: {lead}: {command}");
 }
 
@@ -121,12 +185,16 @@ pub fn is_usage(error: &anyhow::Error) -> bool {
     matches!(error.downcast_ref(), Some(Fail::Usage { .. }))
 }
 
-/// An error saying `message` in place of `error`, with its exit code and pointer.
+/// An error saying `message` in place of `error`, with its exit code and pointer, and still a
+/// `bug` when `error` was one.
 pub fn reworded(error: &anyhow::Error, message: String) -> anyhow::Error {
     match error.downcast_ref() {
-        Some(Fail::Usage { sheet, .. }) => Fail::Usage { message, sheet: *sheet }.into(),
+        Some(Fail::Usage { sheet, .. }) => {
+            Fail::Usage { message, journal: None, sheet: *sheet }.into()
+        }
         Some(Fail::Missing(_)) => missing(message),
         Some(Fail::Exit(code, _)) => Fail::Exit(*code, message).into(),
+        None if error.is::<Bug>() => bug(message),
         None => anyhow::anyhow!(message),
     }
 }
@@ -186,7 +254,8 @@ pub fn exit(result: anyhow::Result<()>, sheet: Option<&str>) -> ExitCode {
             let quiet =
                 matches!(error.downcast_ref(), Some(Fail::Exit(_, message)) if message.is_empty());
             if !quiet {
-                eprintln!("kit: {error:#}");
+                let _ = writeln!(std::io::stderr(), "kit: {error:#}");
+                crate::journal::keep_raw(&journal_error(&error));
             }
             // A --field that reached nothing, after the command's own error.
             if let Some(failure) = take_field_failure() {
@@ -353,4 +422,118 @@ pub fn regex_error(error: regex::Error) -> String {
     let error = error.to_string();
     let what = error.lines().rfind(|line| !line.trim().is_empty()).unwrap_or_default().trim();
     what.strip_prefix("error: ").unwrap_or(what).to_owned()
+}
+
+/// Formats `error`'s chain cause-by-cause for the failure journal: `Foreign`, `Fail::Usage`
+/// with a journal string, and `film::video::Failed` use their pre-sanitized journal text; every
+/// other cause runs `journal::sanitize_error_cause` across the whole cause string before any
+/// line splitting, so multi-line foreign stderr and `.context(...)` wrappers never leak.
+fn journal_error(error: &anyhow::Error) -> String {
+    let parts: Vec<String> = error
+        .chain()
+        .map(|cause| {
+            if let Some(foreign) = cause.downcast_ref::<Foreign>() {
+                foreign.journal.clone()
+            } else if let Some(Fail::Usage { journal: Some(journal), .. }) =
+                cause.downcast_ref::<Fail>()
+            {
+                journal.clone()
+            } else if let Some(failed) = cause.downcast_ref::<crate::film::video::Failed>() {
+                failed.journal_message()
+            } else {
+                crate::journal::sanitize_error_cause(&cause.to_string())
+            }
+        })
+        .collect();
+    format!("kit: {}", parts.join(": "))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reworded_keeps_bug_mark_and_exit_variants() {
+        let plain_bug = bug("original bug");
+        let reworded_bug = reworded(&plain_bug, "new bug text".into());
+        assert!(reworded_bug.is::<Bug>());
+        assert_eq!(reworded_bug.to_string(), "new bug text");
+
+        let wrapped_bug = bug("inner bug").context("outer context");
+        let reworded_wrapped = reworded(&wrapped_bug, "rewritten".into());
+        assert!(reworded_wrapped.is::<Bug>());
+        assert_eq!(reworded_wrapped.to_string(), "rewritten");
+
+        let plain = anyhow::anyhow!("plain error");
+        let reworded_plain = reworded(&plain, "other".into());
+        assert!(!reworded_plain.is::<Bug>());
+        assert_eq!(reworded_plain.to_string(), "other");
+
+        let usage_steps_err = usage_steps("bad step");
+        let reworded_steps = reworded(&usage_steps_err, "rewritten step".into());
+        assert!(matches!(
+            reworded_steps.downcast_ref::<Fail>(),
+            Some(Fail::Usage { message, sheet: Sheet::Steps, .. }) if message == "rewritten step"
+        ));
+
+        let usage_proj_err = usage_project("bad project");
+        let reworded_proj = reworded(&usage_proj_err, "rewritten project".into());
+        assert!(matches!(
+            reworded_proj.downcast_ref::<Fail>(),
+            Some(Fail::Usage { message, sheet: Sheet::Project, .. }) if message == "rewritten project"
+        ));
+
+        let miss = missing("no prog");
+        let reworded_miss = reworded(&miss, "missing prog".into());
+        assert!(matches!(
+            reworded_miss.downcast_ref::<Fail>(),
+            Some(Fail::Missing(message)) if message == "missing prog"
+        ));
+
+        let exit_err: anyhow::Error = Fail::Exit(4, "stopped".into()).into();
+        let reworded_exit = reworded(&exit_err, "still stopped".into());
+        assert!(matches!(
+            reworded_exit.downcast_ref::<Fail>(),
+            Some(Fail::Exit(4, message)) if message == "still stopped"
+        ));
+    }
+
+    #[test]
+    fn foreign_error_keeps_terminal_text_and_skeletonizes_journal_text() {
+        let err = foreign(
+            "docker start exited with 1",
+            "FATAL: password authentication failed for secretuser\nTOKEN=hunter2",
+        )
+        .context("starting scratch db");
+        assert_eq!(
+            format!("{err:#}"),
+            "starting scratch db: docker start exited with 1: FATAL: password authentication failed for secretuser\nTOKEN=hunter2"
+        );
+        let journal = journal_error(&err);
+        assert!(journal.starts_with("kit: starting scratch db: docker start exited with 1: "));
+        assert!(!journal.contains("secretuser") && !journal.contains("hunter2"), "{journal}");
+        assert!(journal.contains("fatal") && journal.contains("+1 line"), "{journal}");
+
+        // `.context(...)` wrapping a multi-line `git` stderr error sanitizes all lines of the
+        // cause structurally.
+        let wrapped_git = anyhow::anyhow!(
+            "git fetch origin: fatal: could not read Username\nTOKEN=s3cret on line 2"
+        )
+        .context("updating remote");
+        let journal_git = journal_error(&wrapped_git);
+        assert!(journal_git.starts_with("kit: updating remote: git fetch origin: fatal "));
+        assert!(
+            !journal_git.contains("s3cret") && !journal_git.contains("line 2"),
+            "{journal_git}"
+        );
+        assert!(journal_git.contains("+1 line"), "{journal_git}");
+
+        // `foreign_usage` keeps exit 2 (`is_usage`) while skeletonizing the foreign tail.
+        let fu = foreign_usage("src: git ls-files", "fatal: secret_path\nTOKEN=hunter2");
+        assert!(is_usage(&fu));
+        assert_eq!(format!("{fu:#}"), "src: git ls-files: fatal: secret_path\nTOKEN=hunter2");
+        let journal_fu = journal_error(&fu);
+        assert!(journal_fu.starts_with("kit: src: git ls-files: fatal "));
+        assert!(!journal_fu.contains("secret_path") && !journal_fu.contains("hunter2"));
+    }
 }

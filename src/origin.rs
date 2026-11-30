@@ -83,8 +83,16 @@ impl Origin {
                 let name = HeaderName::from_bytes(name.trim().as_bytes()).ok()?;
                 Some((name, HeaderValue::from_str(value.trim()).ok()?))
             });
-            let (name, value) =
-                parsed.ok_or_else(|| usage(format!("--header {header}: not 'Name: value'")))?;
+            // Never echo the header value in the error: `--header` often carries credentials.
+            let (name, value) = parsed.ok_or_else(|| {
+                let reason = match header.split_once(':') {
+                    Some((name, _)) if HeaderName::from_bytes(name.trim().as_bytes()).is_ok() => {
+                        format!("--header {}: invalid header value", name.trim())
+                    }
+                    _ => "--header: not 'Name: value'".to_owned(),
+                };
+                usage(reason)
+            })?;
             map.append(name, value);
         }
         let provider = Arc::new(rustls::crypto::ring::default_provider());

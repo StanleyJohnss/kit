@@ -262,7 +262,7 @@ fn read(ctx: &Ctx, source: &str) -> Result<(String, String)> {
     if !output.status.success() {
         let error = String::from_utf8_lossy(&output.stderr);
         let error = error.lines().next().unwrap_or("git show failed").trim_start_matches("fatal: ");
-        return Err(usage(format!("{rev}:{inner}: {error}")));
+        return Err(output::foreign_usage(format!("{rev}:{inner}"), error));
     }
     let text =
         String::from_utf8(output.stdout).map_err(|_| usage(format!("{source}: not UTF-8")))?;

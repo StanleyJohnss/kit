@@ -9,7 +9,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command as Process, Stdio};
 
-use anyhow::{Result, anyhow};
+use anyhow::Result;
 use globset::GlobSet;
 use serde::{Deserialize, Serialize};
 
@@ -519,7 +519,7 @@ fn git_output(dir: &Path, args: &[&str]) -> Result<Vec<u8>> {
         .map_err(|_| missing("git is not on PATH"))?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(anyhow!("git {}: {}", args.join(" "), stderr.trim()));
+        return Err(crate::output::foreign(format!("git {}", args.join(" ")), stderr.trim()));
     }
     Ok(output.stdout)
 }

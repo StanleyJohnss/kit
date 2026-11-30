@@ -213,7 +213,7 @@ pub fn run(ctx: &Ctx, args: DiffArgs) -> Result<()> {
     let failed =
         answer.stdout.split(|&byte| byte == 0).find_map(|record| record.strip_prefix(b"kit:fail "));
     if let (Some(error), false) = (failed, answer.code == 255) {
-        bail!("{at}: {}", String::from_utf8_lossy(error));
+        return Err(crate::output::foreign(at, String::from_utf8_lossy(error)));
     }
     match answer.code {
         0 => {}
@@ -227,7 +227,7 @@ pub fn run(ctx: &Ctx, args: DiffArgs) -> Result<()> {
             bail!("{at}: ssh exited with 255: no connection or login");
         }
         code => match errors.last() {
-            Some(error) => bail!("{at}: {error}"),
+            Some(error) => return Err(crate::output::foreign(at, *error)),
             None => bail!("{at}: the host's script exited with {code}"),
         },
     }

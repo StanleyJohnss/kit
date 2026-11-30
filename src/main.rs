@@ -253,7 +253,7 @@ fn quiet_broken_pipe() {
             STDOUT_GONE.store(true, Ordering::Relaxed);
             return;
         }
-        journal::keep(&info.to_string());
+        journal::keep_panic(&info.to_string());
         // A wait's check that panicked is reported in one line by the wait itself.
         if std::thread::current().name() == Some(dev::CHECKER) {
             return;
@@ -426,7 +426,7 @@ fn refused(error: clap::Error, sheet: Option<&str>) -> ExitCode {
         .is_some_and(|(at, name)| name == "issue" && args.get(at + 1).is_some_and(|w| w == "file"));
     if guessed && !filing {
         journal::start(refused_project(&args).as_ref());
-        journal::keep(&rendered);
+        journal::keep_clap(&error, &rendered);
     }
     let code = error.exit_code();
     let exit = output::clap_exit(error, sheet);

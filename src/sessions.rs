@@ -272,7 +272,7 @@ fn remote(
         _ => io::stdout().write_all(&answer.stdout)?,
     }
     for line in String::from_utf8_lossy(&answer.stderr).lines() {
-        eprintln!("{line}");
+        crate::journal::eprint_foreign(line);
     }
     if answer.code == 0
         && let Some(Err(error)) = parsed
