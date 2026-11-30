@@ -1852,8 +1852,11 @@ n:3 mse_avg:850.00 mse_y:850.00 psnr_avg:18.84 psnr_y:18.84\n\
 
     #[test]
     fn ffmpeg_psnr_and_odd_half_height_web_integration() {
-        let Some(ffmpeg) = tools::on_path("ffmpeg") else { return };
-        let Some(ffprobe) = tools::on_path("ffprobe") else { return };
+        let (Some(ffmpeg), Some(ffprobe)) = (tools::on_path("ffmpeg"), tools::on_path("ffprobe"))
+        else {
+            eprintln!("skipped: no ffmpeg or ffprobe on PATH");
+            return;
+        };
 
         let dir = std::env::temp_dir().join(format!("kit-film-video-test-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
