@@ -88,9 +88,9 @@ day          count  errors    time  median     p90  project
 2026-10-29      34    8.8%   51.0s    1.2s    2.9s  acme-dashboard
 2026-10-29      14   21.4%   20.3s    1.1s    2.4s  box
 2026-10-29      11    0.0%   13.9s    1.0s    2.0s  toolkit
-2026-10-29 16:25 toolkit a5a71fe7 #388: tea api --login selfhost --repo owner/toolkit repos/owner/toolkit/pulls/37
-2026-10-29 16:12 toolkit a5a71fe7/agent-a784cf71 #57: tea api --login selfhost repos/owner/vaultly/pulls/4
-2026-10-29 16:09 toolkit a5a71fe7 #371: tea api -i --login selfhost --repo owner/toolkit repos/{owner}/{repo}/pulls/999999
+2026-10-29 16:25 toolkit a5a71fe7 #388: tea api --login gitea --repo owner/toolkit repos/owner/toolkit/pulls/37
+2026-10-29 16:12 toolkit a5a71fe7/agent-a784cf71 #57: tea api --login gitea repos/owner/vaultly/pulls/4
+2026-10-29 16:09 toolkit a5a71fe7 #371: tea api -i --login gitea --repo owner/toolkit repos/{owner}/{repo}/pulls/999999
 408 commands in 289 calls, 732 files read, all projects; 18 more rows, raise --limit
 ```
 
@@ -198,11 +198,13 @@ command, and the rows of the adoption check (#234):
   project out as the baseline did, take its rows from `--project toolkit` and subtract:
   `--json` lists every project of a row.
 - The added classes are `curl` of Gitea's `/api/v1/` and scripts that call the Gitea API or
-  `tea api` (kit pr and issue): a `/api/v1/` call or script counts only when the URL's host,
-  any port, is a Gitea host: a URL or SSH host of tea's logins (`tea login list`), or the
-  project's origin host (an ssh alias too, resolved with `ssh -G`) when it is one of them. So
-  crates.io's or a project's own `/api/v1/` does not count, a GitHub origin adds no host, and
-  neither does a host kept in a shell variable (`$GITEA/api/v1/`); `git -C` on a `worktrees/` path for `status` (kit task ls); `sed -n A,Bp` on a
+  `tea api` (kit pr and issue): a `/api/v1/` call or script counts when the URL's host,
+  any port, is a Gitea host — directly or through a base-URL variable assigned a Gitea host (or
+  a Gitea-named variable such as `$GITEA/api/v1/`). Gitea hosts come from tea's logins
+  (`tea login list`), plus the project's origin host (an ssh alias too, resolved with `ssh -G`)
+  when it is one of them, or as a fallback when tea has no logins and origin is not a known
+  non-Gitea forge (GitHub, GitLab, Bitbucket, Azure DevOps). So
+  crates.io's or a project's own `/api/v1/` does not count and a GitHub origin adds no host; `git -C` on a `worktrees/` path for `status` (kit task ls); `sed -n A,Bp` on a
   Markdown file (kit docs show); `git show REV:FILE`, piped or not (kit code show); commands and scripts that read the transcripts of Claude
   Code, Codex or OpenCode (kit sessions); and four classes of scripts told by their content,
   not their name: a browser driven (`playwright`, `puppeteer`, `chromium.launch`,

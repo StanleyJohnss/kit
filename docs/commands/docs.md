@@ -116,10 +116,20 @@ what there is, where and how large, so an agent picks a section instead of readi
 
 ## kit docs show REF...
 
-**`kit docs show REF... [--no-sub] [--at REF] [--max-bytes N]`** prints sections. An agent runs
+**`kit docs show [REF...] [--section SECTION]... [--search QUERY] [--no-sub] [--at REF] [--max-bytes N]`** prints sections. An agent runs
 it when AGENTS.md, a doc, a brief or a search points at a section: one call instead of a
 heading scan and a guessed `sed -n` range.
 
+- `--section SECTION` (repeatable, conflicts with `--search`) selects a section by heading
+  title, heading line (`## Verification`), `#anchor`, anchor slug or section number (`7`,
+  `2.1`). Given one or more file or folder PATHs as positional arguments, it looks inside
+  those files; without positional arguments, it searches all project docs (and accepts
+  `PATH#anchor`).
+- `--search QUERY` (conflicts with `--section`) finds sections holding every word of QUERY,
+  using the same prefix/`a|b` matching, ranking and oversized-section paragraph splitting as
+  `kit docs find`, scoped to the given file or folder PATHs or all project docs, and prints
+  the matching sections under `--max-bytes`. When nothing matches it prints the same
+  no-match line as `find` (empty `sections` in `--json`) and exits 0.
 - Each section opens with one line: the ref, its lines, its size and, when it has
   subsections, its own text's size and its direct subsections' anchors and sizes. Its text
   follows as it is in the file, without the blank lines and spaces at its end:

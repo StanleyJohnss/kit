@@ -3,17 +3,30 @@
 use anyhow::Result;
 use serde::Serialize;
 
+use super::find;
 use super::refs::{self, Library, Target};
 use super::{Common, Doc, Docs, LIMIT, size};
 use crate::Ctx;
-use crate::output::print_json;
+use crate::output::{print_json, usage};
 
 #[derive(clap::Args)]
+#[command(group(
+    clap::ArgGroup::new("what").required(true).multiple(true).args(["refs", "section", "search"])
+))]
 pub struct ShowArgs {
     /// What to print: PATH#ANCHOR or a link, #ANCHOR, a heading such as '## Verification',
-    /// PATH:LINE, PATH:FROM-TO or PATH.
-    #[arg(required = true, value_name = "REF")]
+    /// PATH:LINE, PATH:FROM-TO or PATH. With --section or --search, limits the lookup to these
+    /// Markdown files or folders.
+    #[arg(value_name = "REF")]
     refs: Vec<String>,
+    /// Print this section (heading, anchor or section number) from the given PATHs or all docs;
+    /// repeatable.
+    #[arg(long, value_name = "SECTION", conflicts_with = "search")]
+    section: Vec<String>,
+    /// Find sections holding every word of QUERY (as `kit docs find` does) in the given PATHs or
+    /// all docs, and print the matches under --max-bytes.
+    #[arg(long, value_name = "QUERY", conflicts_with = "section")]
+    search: Option<String>,
     /// Print each section's own text, up to its first subheading.
     #[arg(long)]
     no_sub: bool,
@@ -71,19 +84,87 @@ pub struct Report {
 
 pub fn run(ctx: &Ctx, args: ShowArgs) -> Result<()> {
     let docs = Docs::new(ctx, &args.common)?;
-    let mut library = Library::default();
-    let mut targets: Vec<Target> = Vec::new();
-    for raw in &args.refs {
-        let target = refs::resolve(&docs, &mut library, raw)?;
-        if !targets.contains(&target) {
-            targets.push(target);
-        }
-    }
-    let report = emit(&docs, &library, &targets, args.no_sub, !ctx.json)?;
+    let (report, no_match) = execute(&docs, &args, !ctx.json)?;
     if ctx.json {
         return print_json(&report);
     }
+    if let Some(line) = no_match {
+        println!("{line}");
+    }
     Ok(())
+}
+
+/// Resolves `args` against `docs` and formats/prints them under `docs.limit`; returns the report
+/// and, when `--search` found nothing, the diagnostic line to print in text mode.
+fn execute(docs: &Docs, args: &ShowArgs, print: bool) -> Result<(Report, Option<String>)> {
+    let mut library = Library::default();
+    let mut targets: Vec<Target> = Vec::new();
+    if !args.section.is_empty() {
+        let files = match args.refs.is_empty() {
+            true => None,
+            false => Some(load_paths(docs, &mut library, &args.refs, "--section")?),
+        };
+        for raw in &args.section {
+            let target = refs::resolve_section(docs, &mut library, files.as_deref(), raw)?;
+            if !targets.contains(&target) {
+                targets.push(target);
+            }
+        }
+    } else if let Some(query) = &args.search {
+        let files = match args.refs.is_empty() {
+            true => library.everything(docs)?,
+            false => load_paths(docs, &mut library, &args.refs, "--search")?,
+        };
+        let found = find::search(docs, &library, &files, std::slice::from_ref(query))?;
+        if found.hits.is_empty() {
+            let line = find::no_match_line(&found.words, &found.missing, &found.closest);
+            let empty = Report { sections: Vec::new(), rest: None, left_bytes: 0 };
+            return Ok((empty, Some(line)));
+        }
+        for hit in &found.hits {
+            let target = find::target(&hit.unit);
+            if !targets.contains(&target) {
+                targets.push(target);
+            }
+        }
+    } else {
+        for raw in &args.refs {
+            let target = refs::resolve(docs, &mut library, raw)?;
+            if !targets.contains(&target) {
+                targets.push(target);
+            }
+        }
+    }
+    let report = emit(docs, &library, &targets, args.no_sub, print)?;
+    Ok((report, None))
+}
+
+/// Loads Markdown files named by `paths` (files or folders) into `library`, once each.
+fn load_paths(
+    docs: &Docs,
+    library: &mut Library,
+    paths: &[String],
+    flag: &str,
+) -> Result<Vec<usize>> {
+    let mut files = Vec::new();
+    for path in paths {
+        let locs = docs.named(path).map_err(|error| {
+            if path.contains(['#', ':']) {
+                usage(format!(
+                    "{path}: with {flag}, name files or folders (not a section or line range)"
+                ))
+            } else {
+                error
+            }
+        })?;
+        for loc in locs {
+            let index = library.load(docs, &loc)?;
+            if !files.contains(&index) {
+                files.push(index);
+            }
+        }
+    }
+    Ok(files)
 }
 
 /// Prints the texts `targets` name under the limit, unless `quiet`, and returns them as
@@ -358,5 +439,178 @@ pub fn quote(word: &str) -> String {
     match !word.is_empty() && !expands && word.chars().all(safe) {
         true => word,
         false => format!("'{}'", word.replace('\'', r"'\''")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::path::PathBuf;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    use clap::Parser;
+    use globset::GlobSet;
+
+    use super::*;
+
+    fn temp_docs() -> (PathBuf, Docs) {
+        let root = std::env::temp_dir().join(format!(
+            "kit-docs-show-{}-{}",
+            std::process::id(),
+            SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos()
+        ));
+        fs::create_dir_all(root.join("docs")).unwrap();
+        fs::write(
+            root.join("docs/guide.md"),
+            "# Guide\n\n## Verification\n\nRun checks before merging.\n\n### Fast checks\n\nUse cargo fmt.\n\n## 7. Rollback\n\nSwitch the release symlink back.\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("docs/notes.md"),
+            "# Notes\n\n## Caching\n\nKeep the cache warm across runs.\n\n## Duplicate\n\nFirst copy.\n\n### Duplicate\n\nSecond copy.\n",
+        )
+        .unwrap();
+        let docs = Docs {
+            root: root.clone(),
+            start: root.clone(),
+            cwd: root.clone(),
+            git: false,
+            at: None,
+            paths: vec!["docs".to_owned()],
+            exclude: GlobSet::empty(),
+            limit: LIMIT,
+        };
+        (root, docs)
+    }
+
+    fn args(refs: &[&str], section: &[&str], search: Option<&str>, no_sub: bool) -> ShowArgs {
+        ShowArgs {
+            refs: refs.iter().map(|s| (*s).to_owned()).collect(),
+            section: section.iter().map(|s| (*s).to_owned()).collect(),
+            search: search.map(str::to_owned),
+            no_sub,
+            common: Common { at: None, max_bytes: LIMIT },
+        }
+    }
+
+    #[test]
+    fn cli_accepts_section_and_search_and_rejects_invalid_combos() {
+        assert!(crate::Cli::try_parse_from(["kit", "docs", "show"]).is_err());
+        assert!(
+            crate::Cli::try_parse_from([
+                "kit",
+                "docs",
+                "show",
+                "--section",
+                "Foo",
+                "--search",
+                "bar",
+            ])
+            .is_err()
+        );
+        assert!(
+            crate::Cli::try_parse_from([
+                "kit",
+                "docs",
+                "show",
+                "docs/guide.md",
+                "--section",
+                "Verification",
+                "--section",
+                "7",
+            ])
+            .is_ok()
+        );
+        assert!(
+            crate::Cli::try_parse_from(["kit", "docs", "show", "--search", "rollback symlink"])
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn show_section_resolves_titles_anchors_numbers_and_scopes() {
+        let (root, docs) = temp_docs();
+
+        // Scoped to one file by title, with --no-sub.
+        let (report, no_match) =
+            execute(&docs, &args(&["docs/guide.md"], &["Verification"], None, true), false)
+                .unwrap();
+        assert!(no_match.is_none());
+        assert_eq!(report.sections.len(), 1);
+        assert_eq!(report.sections[0].reference, "docs/guide.md#verification");
+        assert!(report.sections[0].text.contains("Run checks before merging."));
+        assert!(!report.sections[0].text.contains("Use cargo fmt."));
+
+        // Repeatable --section with section number and heading level syntax.
+        let (report, _) = execute(
+            &docs,
+            &args(&["docs/guide.md"], &["### Fast checks", "7"], None, false),
+            false,
+        )
+        .unwrap();
+        assert_eq!(report.sections.len(), 2);
+        assert_eq!(report.sections[0].reference, "docs/guide.md#fast-checks");
+        assert_eq!(report.sections[1].reference, "docs/guide.md#7-rollback");
+
+        // Without positional PATH, looks up across all docs; PATH#anchor also works.
+        let (report, _) =
+            execute(&docs, &args(&[], &["Caching", "guide.md#7"], None, false), false).unwrap();
+        assert_eq!(report.sections.len(), 2);
+        assert_eq!(report.sections[0].reference, "docs/notes.md#caching");
+        assert_eq!(report.sections[1].reference, "docs/guide.md#7-rollback");
+
+        // Repeated heading name errors; exact repeated slug `-1` selects the second copy.
+        assert!(
+            execute(&docs, &args(&["docs/notes.md"], &["Duplicate"], None, false), false).is_err()
+        );
+        let (report, _) =
+            execute(&docs, &args(&["docs/notes.md"], &["duplicate-1"], None, false), false)
+                .unwrap();
+        assert_eq!(report.sections[0].reference, "docs/notes.md#duplicate-1");
+        assert!(report.sections[0].text.contains("Second copy."));
+
+        // Positional section ref with --section fails with a clear usage error.
+        let err = execute(
+            &docs,
+            &args(&["docs/guide.md#verification"], &["Fast checks"], None, false),
+            false,
+        )
+        .err()
+        .expect("should reject section ref as path");
+        assert!(err.to_string().contains("name files or folders"), "{err}");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn show_search_finds_and_prints_matching_sections_and_handles_no_match() {
+        let (root, docs) = temp_docs();
+
+        // Search across all docs.
+        let (report, no_match) =
+            execute(&docs, &args(&[], &[], Some("rollback symlink"), false), false).unwrap();
+        assert!(no_match.is_none());
+        assert_eq!(report.sections.len(), 1);
+        assert_eq!(report.sections[0].reference, "docs/guide.md#7-rollback");
+        assert!(report.sections[0].text.contains("Switch the release symlink back."));
+
+        // Search scoped to a file excludes matches in other files.
+        let (report, no_match) =
+            execute(&docs, &args(&["docs/guide.md"], &[], Some("cache warm"), false), false)
+                .unwrap();
+        assert!(report.sections.is_empty());
+        assert!(no_match.as_deref().unwrap_or_default().starts_with("no section holds all of:"));
+
+        // Same search scoped to the folder finds docs/notes.md#caching.
+        let (report, no_match) =
+            execute(&docs, &args(&["docs"], &[], Some("cache warm"), false), false).unwrap();
+        assert!(no_match.is_none());
+        assert_eq!(report.sections.len(), 1);
+        assert_eq!(report.sections[0].reference, "docs/notes.md#caching");
+
+        // Empty query exits with a usage error.
+        assert!(execute(&docs, &args(&[], &[], Some("   "), false), false).is_err());
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

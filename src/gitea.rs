@@ -450,19 +450,39 @@ impl Done {
 /// The names of the Gitea servers kit reaches, lowercase and without ports: the URL and SSH
 /// hosts of tea's logins (`tea login list`, which prints no token), and the host of the
 /// project's origin, an ssh alias's as well, when it or what `ssh -G` resolves it to is one of
-/// them. Empty without tea's logins.
+/// them. Without tea or any tea logins, falls back to the project's origin unless it is a known
+/// non-Gitea forge (GitHub, GitLab, Bitbucket, Azure DevOps).
 pub fn hosts(ctx: &Ctx) -> Vec<String> {
-    let tea = tools::on_path("tea").and_then(|tea| {
-        let mut list = Command::new(tea);
-        list.args(["login", "list", "--output", "simple"]);
-        list.stdin(Stdio::null()).stderr(Stdio::null()).output().ok()
+    let listed = tools::on_path("tea").and_then(|tea| {
+        for format in ["json", "tsv", "simple"] {
+            let output = Command::new(&tea)
+                .args(["login", "list", "--output", format])
+                .stdin(Stdio::null())
+                .stderr(Stdio::null())
+                .output()
+                .ok()?;
+            if output.status.success() {
+                return Some(String::from_utf8_lossy(&output.stdout).into_owned());
+            }
+        }
+        None
     });
-    let listed = tea.map(|out| String::from_utf8_lossy(&out.stdout).into_owned());
-    let mut hosts = login_hosts(listed.as_deref().unwrap_or_default());
+    let tea_hosts = login_hosts(listed.as_deref().unwrap_or_default());
     let root = ctx.project.as_ref().map(|project| project.repo_root());
     let origin = root.and_then(|root| git(root, &["remote", "get-url", "origin"]).ok());
     let origin = origin.as_deref().map(crate::init::origin_hosts).unwrap_or_default();
-    if origin.iter().any(|host| hosts.contains(host)) {
+    resolve_hosts(tea_hosts, origin)
+}
+
+/// Combines tea's login hosts with the project's origin hosts: with tea logins, origin counts
+/// only when it matches one of them; without tea logins, origin serves as a fallback unless it
+/// belongs to a known non-Gitea forge.
+fn resolve_hosts(mut hosts: Vec<String>, origin: Vec<String>) -> Vec<String> {
+    if hosts.is_empty() {
+        if !origin.is_empty() && !origin.iter().any(|host| is_non_gitea_forge(host)) {
+            hosts.extend(origin);
+        }
+    } else if origin.iter().any(|host| hosts.contains(host)) {
         hosts.extend(origin);
     }
     hosts.sort();
@@ -470,19 +490,77 @@ pub fn hosts(ctx: &Ctx) -> Vec<String> {
     hosts
 }
 
-/// The hosts of `tea login list --output simple`'s lines, `NAME URL SSHHOST USER DEFAULT`: the
-/// URL's and the SSH host's (`host:2222`, `host`, empty), lowercase and without ports.
+fn is_non_gitea_forge(host: &str) -> bool {
+    const FORGES: [&str; 4] = ["github.com", "gitlab.com", "bitbucket.org", "dev.azure.com"];
+    FORGES.iter().any(|forge| {
+        host == *forge || host.strip_suffix(forge).is_some_and(|prefix| prefix.ends_with('.'))
+    })
+}
+
+/// A login row as `tea login list --output json` prints it (no token).
+#[derive(Deserialize)]
+struct TeaLogin {
+    url: Option<String>,
+    ssh_host: Option<String>,
+}
+
+/// The hosts of `tea login list` (`json`, `tsv` or `simple`), lowercase and without ports: each
+/// login's URL host and SSH host (`host:2222`, `host`, `[::1]:2222`, empty). Login names with
+/// spaces never shift the columns.
 fn login_hosts(listed: &str) -> Vec<String> {
     let mut hosts = Vec::new();
+    let trimmed = listed.trim();
+    if trimmed.is_empty() {
+        return hosts;
+    }
+    let push_pair = |hosts: &mut Vec<String>, url: &str, ssh: &str| {
+        if url.contains("://") {
+            hosts.extend(crate::init::url_host(url));
+        }
+        let ssh = ssh.trim();
+        if !ssh.is_empty() {
+            let ssh = if ssh.contains("://") {
+                ssh.to_owned()
+            } else if ssh.matches(':').count() > 1 && !ssh.starts_with('[') {
+                format!("ssh://[{ssh}]")
+            } else {
+                format!("ssh://{ssh}")
+            };
+            hosts.extend(crate::init::url_host(&ssh));
+        }
+    };
+    if trimmed == "null" || trimmed.starts_with('[') {
+        if let Ok(Some(logins)) = serde_json::from_str::<Option<Vec<TeaLogin>>>(trimmed) {
+            for login in logins {
+                push_pair(
+                    &mut hosts,
+                    login.url.as_deref().unwrap_or_default(),
+                    login.ssh_host.as_deref().unwrap_or_default(),
+                );
+            }
+        }
+        return hosts;
+    }
+    if listed.contains('\t') {
+        for line in listed.lines() {
+            let cols: Vec<&str> = line.split('\t').collect();
+            if cols.get(1).is_some_and(|col| col.eq_ignore_ascii_case("url")) {
+                continue;
+            }
+            push_pair(
+                &mut hosts,
+                cols.get(1).copied().unwrap_or_default(),
+                cols.get(2).copied().unwrap_or_default(),
+            );
+        }
+        return hosts;
+    }
     for line in listed.lines() {
-        let mut columns = line.split(' ').skip(1);
-        let (url, ssh) = (columns.next().unwrap_or_default(), columns.next().unwrap_or_default());
-        hosts.extend(url.contains("://").then(|| crate::init::url_host(url)).flatten());
-        let ssh = match ssh.contains("://") {
-            true => ssh.to_owned(),
-            false => format!("ssh://{ssh}"),
-        };
-        hosts.extend(crate::init::url_host(&ssh));
+        let cols: Vec<&str> = line.split(' ').collect();
+        let Some(url_at) = cols.iter().position(|col| col.contains("://")) else { continue };
+        let url = cols[url_at];
+        let ssh = cols.get(url_at + 1).copied().unwrap_or_default();
+        push_pair(&mut hosts, url, ssh);
     }
     hosts
 }
@@ -836,5 +914,54 @@ mod tests {
         assert_eq!(replace("b\nc", "x\ny").unwrap(), "a\r\nx\r\ny\nd\n");
         assert_eq!(replace("c\r\nd", "x\ny").unwrap(), "a\r\nb\r\nx\ny\n");
         assert!(replace("b\nd", "x").is_err());
+    }
+
+    #[test]
+    fn login_hosts_handles_spaces_in_login_name() {
+        let json = r#"[
+            {"name":"my gitea server","url":"https://gitea.example.com","ssh_host":"192.0.2.10:2222","user":"alice","default":true},
+            {"name":"ipv6 login","url":"https://[2001:db8::1]:3000","ssh_host":"2001:db8::2","user":"bob","default":false},
+            {"name":"no ssh","url":"https://git.acme.test","ssh_host":"","user":"carol","default":false}
+        ]"#;
+        let mut hosts = login_hosts(json);
+        hosts.sort();
+        assert_eq!(
+            hosts,
+            vec!["192.0.2.10", "2001:db8::1", "2001:db8::2", "git.acme.test", "gitea.example.com"]
+        );
+
+        let tsv = "Name\tURL\tSSHHost\tUser\tDefault\nmy gitea server\thttps://gitea.example.com\t192.0.2.10:2222\talice\ttrue\n";
+        assert_eq!(login_hosts(tsv), vec!["gitea.example.com", "192.0.2.10"]);
+
+        let simple = "my gitea server https://gitea.example.com 192.0.2.10:2222 alice true\n\
+                      another space name https://git.acme.test  bob false\n";
+        assert_eq!(login_hosts(simple), vec!["gitea.example.com", "192.0.2.10", "git.acme.test"]);
+
+        assert!(login_hosts("null").is_empty());
+        assert!(login_hosts("[]").is_empty());
+    }
+
+    #[test]
+    fn resolve_hosts_falls_back_to_origin_without_tea() {
+        // Without tea logins, a self-hosted origin serves as fallback.
+        assert_eq!(
+            resolve_hosts(vec![], vec!["gitea-ssh".into(), "gitea.example.com".into()]),
+            vec!["gitea-ssh", "gitea.example.com"]
+        );
+        // Without tea logins, GitHub/GitLab/Bitbucket/Azure origins still add nothing.
+        assert!(resolve_hosts(vec![], vec!["github.com".into()]).is_empty());
+        assert!(resolve_hosts(vec![], vec!["ssh.github.com".into()]).is_empty());
+        assert!(resolve_hosts(vec![], vec!["gitlab.com".into()]).is_empty());
+        assert!(resolve_hosts(vec![], vec!["bitbucket.org".into()]).is_empty());
+        assert!(resolve_hosts(vec![], vec!["dev.azure.com".into()]).is_empty());
+        // With tea logins, an unrelated origin adds nothing; a matching alias adds itself.
+        assert_eq!(
+            resolve_hosts(vec!["gitea.example.com".into()], vec!["github.com".into()]),
+            vec!["gitea.example.com"]
+        );
+        assert_eq!(
+            resolve_hosts(vec!["192.0.2.10".into()], vec!["gitea-ssh".into(), "192.0.2.10".into()]),
+            vec!["192.0.2.10", "gitea-ssh"]
+        );
     }
 }

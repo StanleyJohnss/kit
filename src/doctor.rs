@@ -168,12 +168,16 @@ fn program(name: &'static str) -> Result<(PathBuf, Option<String>), String> {
 }
 
 pub fn install_hint(name: &str) -> String {
+    install_hint_for(name, tools::MAC)
+}
+
+fn install_hint_for(name: &str, mac: bool) -> String {
     match name {
-        "ffmpeg" | "ffprobe" if tools::MAC => "brew install ffmpeg".into(),
+        "ffmpeg" | "ffprobe" if mac => "brew install ffmpeg".into(),
         "ffmpeg" | "ffprobe" => "sudo apt install ffmpeg".into(),
-        "tea" if tools::MAC => "brew install tea, then add a Gitea login (tea login add)".into(),
+        "tea" if mac => "brew install tea, then add a Gitea login (tea login add)".into(),
         "tea" => "install tea, then add a Gitea login (tea login add)".into(),
-        "psql" if tools::MAC => "brew install libpq && brew link --force libpq".into(),
+        "psql" if mac => "brew install libpq && brew link --force libpq".into(),
         "psql" => "sudo apt install postgresql-client".into(),
         _ => format!("install {name}"),
     }
@@ -215,23 +219,27 @@ fn tool(
     }
 }
 
+fn format_tool_line(tool: &Tool) -> String {
+    match (&tool.path, &tool.missing) {
+        (Some(path), _) => {
+            let version = tool.version.as_deref().unwrap_or("version unknown");
+            let source =
+                tool.source.as_ref().map(|source| format!(" ({source})")).unwrap_or_default();
+            format!("{:<9} {version} {}{source}", tool.name, path.display())
+        }
+        (None, hint) => {
+            let optional = if tool.optional { " (optional)" } else { "" };
+            let hint = hint.as_deref().unwrap_or("");
+            format!("{:<9} missing{optional}: {hint}", tool.name)
+        }
+    }
+}
+
 fn print_text(report: &Report) {
     let path = report.kit.path.as_ref().map(|path| format!(" {}", path.display()));
     println!("{:<9} {}{}", "kit", crate::VERSION, path.unwrap_or_default());
     for tool in &report.tools {
-        match (&tool.path, &tool.missing) {
-            (Some(path), _) => {
-                let version = tool.version.as_deref().unwrap_or("version unknown");
-                let source =
-                    tool.source.as_ref().map(|source| format!(" ({source})")).unwrap_or_default();
-                println!("{:<9} {version} {}{source}", tool.name, path.display());
-            }
-            (None, hint) => {
-                let optional = if tool.optional { " (optional)" } else { "" };
-                let hint = hint.as_deref().unwrap_or("");
-                println!("{:<9} missing{optional}: {hint}", tool.name);
-            }
-        }
+        println!("{}", format_tool_line(tool));
     }
     match &report.project {
         Some(project) => {
@@ -272,5 +280,48 @@ fn print_text(report: &Report) {
             println!("{:<9} {url} ({from}), no_proxy: {bypass}", "proxy");
         }
         _ => println!("{:<9} none", "proxy"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn linux_install_hints() {
+        assert_eq!(install_hint_for("ffmpeg", false), "sudo apt install ffmpeg");
+        assert_eq!(install_hint_for("ffprobe", false), "sudo apt install ffmpeg");
+        assert_eq!(install_hint_for("psql", false), "sudo apt install postgresql-client");
+        assert_eq!(
+            install_hint_for("tea", false),
+            "install tea, then add a Gitea login (tea login add)"
+        );
+        assert_eq!(install_hint_for("git", false), "install git");
+        assert_eq!(install_hint_for("docker", false), "install docker");
+
+        // Verify the rendered missing tool lines for Linux required and optional programs.
+        let ffmpeg =
+            tool("ffmpeg", Err(install_hint_for("ffmpeg", false)), Version::Arg("-version"));
+        assert!(!ffmpeg.optional);
+        assert_eq!(format_tool_line(&ffmpeg), "ffmpeg    missing: sudo apt install ffmpeg");
+
+        let psql = tool("psql", Err(install_hint_for("psql", false)), Version::Arg("--version"));
+        assert!(psql.optional);
+        assert_eq!(
+            format_tool_line(&psql),
+            "psql      missing (optional): sudo apt install postgresql-client"
+        );
+    }
+
+    #[test]
+    fn macos_install_hints() {
+        assert_eq!(install_hint_for("ffmpeg", true), "brew install ffmpeg");
+        assert_eq!(install_hint_for("ffprobe", true), "brew install ffmpeg");
+        assert_eq!(install_hint_for("psql", true), "brew install libpq && brew link --force libpq");
+        assert_eq!(
+            install_hint_for("tea", true),
+            "brew install tea, then add a Gitea login (tea login add)"
+        );
+        assert_eq!(install_hint_for("git", true), "install git");
     }
 }

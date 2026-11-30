@@ -72,8 +72,8 @@ pub struct ShowArgs {
     #[arg(long, visible_alias = "tail", default_value_t = 50,
         value_parser = clap::value_parser!(u64).range(1..))]
     limit: u64,
-    /// Start at entry N or at a UTC time (2026-10-29 11:37).
-    #[arg(long, value_name = "N|TIME", value_parser = start, conflicts_with = "entry")]
+    /// Start at entry N or at a UTC time (2026-10-29 11:37). Ignored when --entry is set.
+    #[arg(long, value_name = "N|TIME", value_parser = start)]
     from: Option<Start>,
     /// Print entry N whole.
     #[arg(long, value_name = "N", value_parser = clap::value_parser!(u64).range(1..),
@@ -265,10 +265,11 @@ fn remote(
         true => Some(serde_json::from_slice::<Value>(&answer.stdout)),
         false => None,
     };
-    let cut = matches!(command, Command::Show(args) if args.last) && !ctx.json;
+    let cut =
+        matches!(command, Command::Show(args) if args.last && args.max_bytes > 0) && !ctx.json;
     match &parsed {
         Some(Ok(value)) => print_json(value)?,
-        _ if cut => io::stdout().write_all(with_host(&answer.stdout, host).as_bytes())?,
+        _ if cut => io::stdout().write_all(&with_host(&answer.stdout, host))?,
         _ => io::stdout().write_all(&answer.stdout)?,
     }
     for line in String::from_utf8_lossy(&answer.stderr).lines() {
@@ -292,27 +293,55 @@ fn remote(
 }
 
 /// The other kit's `--subagents --final` output with `--host HOST` added to each cut line's
-/// call (`  … 9486 bytes cut: kit sessions show agent-ID --entry 59`), which ends its reply, so
-/// the call reads the same host. A cut line is the last indented one of its block, which tells
-/// it from a reply's own line.
-fn with_host(stdout: &[u8], host: &str) -> String {
-    let text = String::from_utf8_lossy(stdout);
-    let lines = text.split_inclusive('\n').collect::<Vec<_>>();
-    let mut out = String::with_capacity(text.len());
-    for (at, line) in lines.iter().enumerate() {
-        let last = lines.get(at + 1).is_none_or(|next| !next.starts_with("  "));
-        let body = line.trim_end_matches('\n');
-        let hint = body.starts_with("  … ") && body.contains(" bytes cut: kit sessions show ");
-        let entry = body
-            .rsplit_once(" --entry ")
-            .is_some_and(|(_, n)| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
-        out.push_str(body);
-        if last && hint && entry {
-            out.push_str(&format!(" --host {host}"));
+/// call (`… 9486 bytes cut: kit sessions show agent-ID --entry 59`), so the call reads the same
+/// host. Reply lines are indented two spaces while a real cut hint starts at column 0, so a
+/// reply's own line is never rewritten; non-UTF-8 bytes pass through untouched.
+fn with_host(stdout: &[u8], host: &str) -> Vec<u8> {
+    let mut out = Vec::with_capacity(stdout.len());
+    let mut current_agent: Option<String> = None;
+    for line in stdout.split_inclusive(|&byte| byte == b'\n') {
+        let body = line.strip_suffix(b"\n").unwrap_or(line);
+        let body = body.strip_suffix(b"\r").unwrap_or(body);
+        let tail = &line[body.len()..];
+        let is_hint = is_cut_hint(body, current_agent.as_deref());
+        if is_hint {
+            current_agent = None;
+        } else if !body.starts_with(b"  ") {
+            current_agent = subagent_header_id(body).map(str::to_owned);
         }
-        out.push_str(&line[body.len()..]);
+        out.extend_from_slice(body);
+        if is_hint {
+            out.extend_from_slice(b" --host ");
+            out.extend_from_slice(host.as_bytes());
+        }
+        out.extend_from_slice(tail);
     }
     out
+}
+
+/// The subagent id on a `{id} {kind} {entries} entries "..."` line, if `body` is one.
+fn subagent_header_id(body: &[u8]) -> Option<&str> {
+    let text = std::str::from_utf8(body).ok()?;
+    let (id, rest) = text.split_once(' ')?;
+    if id.is_empty() || id == "session" || !rest.contains(" entries \"") {
+        return None;
+    }
+    Some(id)
+}
+
+/// Whether `body` is a column-0 cut hint produced by `print_reply` for the current subagent.
+fn is_cut_hint(body: &[u8], current_agent: Option<&str>) -> bool {
+    let Some(expected) = current_agent else { return false };
+    let Ok(text) = std::str::from_utf8(body) else { return false };
+    let Some(rest) = text.strip_prefix("… ") else { return false };
+    let Some((left, rest)) = rest.split_once(" bytes cut: kit sessions show ") else {
+        return false;
+    };
+    if !left.parse::<u64>().is_ok_and(|n| n > 0) {
+        return false;
+    }
+    let Some((agent, n)) = rest.rsplit_once(" --entry ") else { return false };
+    agent == expected && n.parse::<u64>().is_ok_and(|n| n > 0)
 }
 
 /// A part's name as `--in` takes it: `prompts`, `commands`.
@@ -388,15 +417,16 @@ fn remote_words(json: bool, command: &Command, project: Option<&str>) -> Vec<Str
         }
         Command::Show(args) => {
             words.push("show".to_owned());
-            // --limit conflicts with --entry and --subagents, so it goes only without them, as
-            // --tail, which a kit from before --limit takes as well.
+            // --limit conflicts with --entry and --subagents, and --entry takes precedence over
+            // --from (omitting --from here keeps --host working against an older remote kit too).
+            // --limit goes as --tail, which a kit from before --limit takes as well.
             if args.entry.is_none() && !args.subagents {
                 words.push(format!("--tail={}", args.limit));
+                words.extend(args.from.iter().map(|from| match from {
+                    Start::Entry(n) => format!("--from={n}"),
+                    Start::Time(time) => format!("--from={time}"),
+                }));
             }
-            words.extend(args.from.iter().map(|from| match from {
-                Start::Entry(n) => format!("--from={n}"),
-                Start::Time(time) => format!("--from={time}"),
-            }));
             words.extend(args.entry.iter().map(|n| format!("--entry={n}")));
             parts(&mut words, &args.parts);
             if args.subagents {
@@ -1855,30 +1885,57 @@ fn show(ctx: &Ctx, args: ShowArgs) -> Result<()> {
         }));
     }
     // What the limit left out comes first, so a reader that takes the top lines sees it.
-    if earlier + later > 0 {
-        let names = args.parts.iter().map(part_name).collect::<Vec<_>>();
-        let of = if names.is_empty() { String::new() } else { format!(" {}", names.join(",")) };
-        let (left, all, first) = (earlier + later, picked.len(), picked[0].n);
-        let parts =
-            if names.is_empty() { String::new() } else { format!(" --in {}", names.join(",")) };
-        println!("{left} of {all}{of} entries not shown: --from {first} --limit {all}{parts}");
+    let (not_shown, earlier_hint, later_hint) =
+        paging_hints(&args.parts, &picked, start, end, limit);
+    if let Some(line) = not_shown {
+        println!("{line}");
     }
     println!("{header}");
     for entry in shown {
         print_entry(entry, false);
     }
-    if earlier > 0 {
-        println!("{earlier} earlier entries: --from {}", picked[start.saturating_sub(limit)].n);
+    if let Some(line) = earlier_hint {
+        println!("{line}");
     }
-    if later > 0 {
-        println!("{later} later entries: --from {}", picked[end].n);
+    if let Some(line) = later_hint {
+        println!("{line}");
     }
     Ok(())
 }
 
+/// The paging hint lines for `show` (top `not shown`, bottom `earlier`, bottom `later`),
+/// carrying `--in PARTS` whenever `--in` narrowed the view.
+fn paging_hints(
+    parts: &[Role],
+    picked: &[&Entry],
+    start: usize,
+    end: usize,
+    limit: usize,
+) -> (Option<String>, Option<String>, Option<String>) {
+    let earlier = start;
+    let later = picked.len().saturating_sub(end);
+    let names = parts.iter().map(part_name).collect::<Vec<_>>();
+    let of = if names.is_empty() { String::new() } else { format!(" {}", names.join(",")) };
+    let filter =
+        if names.is_empty() { String::new() } else { format!(" --in {}", names.join(",")) };
+    let not_shown = (earlier + later > 0).then(|| {
+        let (left, all, first) = (earlier + later, picked.len(), picked[0].n);
+        format!("{left} of {all}{of} entries not shown: --from {first} --limit {all}{filter}")
+    });
+    let earlier_hint = (earlier > 0).then(|| {
+        format!(
+            "{earlier} earlier entries: --from {}{filter}",
+            picked[start.saturating_sub(limit)].n
+        )
+    });
+    let later_hint =
+        (later > 0).then(|| format!("{later} later entries: --from {}{filter}", picked[end].n));
+    (not_shown, earlier_hint, later_hint)
+}
+
 /// A subagent's last reply indented two spaces, without control characters but newline and
 /// tab, up to `max_bytes` (0 for all) at a line end, the first line at least in part, then a
-/// line with the bytes left and the call that prints the entry whole.
+/// column-0 line with the bytes left and the call that prints the entry whole.
 fn print_reply(agent: &str, reply: &Reply, max_bytes: u64) {
     let text = reply.text.chars().filter(|&c| !c.is_control() || c == '\n' || c == '\t');
     let text = text.collect::<String>();
@@ -1895,7 +1952,7 @@ fn print_reply(agent: &str, reply: &Reply, max_bytes: u64) {
     text[..end].lines().for_each(|line| println!("  {line}"));
     if end < text.len() {
         let (left, n) = (text.len() - end, reply.n);
-        println!("  … {left} bytes cut: kit sessions show {agent} --entry {n}");
+        println!("… {left} bytes cut: kit sessions show {agent} --entry {n}");
     }
 }
 
@@ -2137,7 +2194,16 @@ fn subagents(
             *first = time;
         }
         match (role, text) {
-            (Role::Prompt, text) if prompt.is_none() => *prompt = text,
+            (Role::Prompt, text) => {
+                if prompt.is_none() {
+                    *prompt = text;
+                }
+                // A later prompt resumes the subagent, so an earlier StructuredOutput answer does
+                // not block replies from the resumed turn.
+                if let Some((_, sticky)) = reply {
+                    *sticky = false;
+                }
+            }
             (Role::Reply, Some(text)) if answer || !reply.as_ref().is_some_and(|(_, a)| *a) => {
                 *reply = Some((Reply { n: *entries, text }, answer));
             }
@@ -2290,4 +2356,246 @@ pub(crate) fn seconds(time: &str) -> Option<u64> {
     }
     let clock = number(11..13)? * 3_600 + number(14..16)? * 60 + number(17..19)?;
     u64::try_from(days * 86_400 + clock).ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use clap::Parser;
+
+    use super::*;
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let dir = env::temp_dir().join(format!(
+            "kit-sessions-{tag}-{}-{}",
+            std::process::id(),
+            SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn show_accepts_from_with_entry_and_remote_words_omits_from() {
+        let cli = crate::Cli::try_parse_from([
+            "kit", "sessions", "show", "11111111", "--from", "10", "--entry", "12",
+        ])
+        .expect("--from with --entry should parse");
+        let crate::Command::Sessions(cmd) = cli.command else { panic!("expected sessions") };
+        let words = remote_words(false, &cmd, None);
+        assert!(words.contains(&"--entry=12".to_owned()), "words={words:?}");
+        assert!(!words.iter().any(|w| w.starts_with("--from=")), "words={words:?}");
+        assert!(!words.iter().any(|w| w.starts_with("--tail=")), "words={words:?}");
+
+        // Timestamp --from with --entry also parses cleanly.
+        assert!(
+            crate::Cli::try_parse_from([
+                "kit",
+                "sessions",
+                "show",
+                "11111111",
+                "--from",
+                "2026-11-17 11:00",
+                "--entry",
+                "5",
+            ])
+            .is_ok()
+        );
+
+        // --entry with --limit still conflicts.
+        assert!(
+            crate::Cli::try_parse_from([
+                "kit", "sessions", "show", "11111111", "--limit", "5", "--entry", "3",
+            ])
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn paging_hints_include_in_parts_on_earlier_and_later() {
+        let entry = |n: u64, role: Role| Entry {
+            n,
+            time: "2026-11-17T11:00:00Z".into(),
+            role,
+            tool: None,
+            key: format!("k{n}"),
+            error: false,
+            text: format!("text {n}"),
+        };
+        let entries = [
+            entry(2, Role::Prompt),
+            entry(5, Role::Reply),
+            entry(9, Role::Prompt),
+            entry(12, Role::Reply),
+            entry(17, Role::Prompt),
+        ];
+        let picked: Vec<&Entry> = entries.iter().collect();
+
+        let (top, earlier, later) = paging_hints(&[Role::Prompt, Role::Reply], &picked, 2, 3, 1);
+        assert_eq!(
+            top.as_deref(),
+            Some(
+                "4 of 5 prompts,replies entries not shown: --from 2 --limit 5 --in prompts,replies"
+            )
+        );
+        assert_eq!(earlier.as_deref(), Some("2 earlier entries: --from 5 --in prompts,replies"));
+        assert_eq!(later.as_deref(), Some("2 later entries: --from 12 --in prompts,replies"));
+
+        // Without --in, no --in suffix is added.
+        let (top, earlier, later) = paging_hints(&[], &picked, 2, 3, 1);
+        assert_eq!(top.as_deref(), Some("4 of 5 entries not shown: --from 2 --limit 5"));
+        assert_eq!(earlier.as_deref(), Some("2 earlier entries: --from 5"));
+        assert_eq!(later.as_deref(), Some("2 later entries: --from 12"));
+    }
+
+    #[test]
+    fn subagents_structured_output_keeps_same_turn_and_yields_to_resumed_reply() {
+        let dir = temp_dir("subagents");
+        let parent = dir.join("11111111-1111-1111-1111-111111111111.jsonl");
+        let sub_dir = dir.join("11111111-1111-1111-1111-111111111111/subagents");
+        fs::create_dir_all(&sub_dir).unwrap();
+        fs::write(
+            &parent,
+            concat!(
+                r#"{"type":"user","uuid":"p0","sessionId":"11111111-1111-1111-1111-111111111111","cwd":"/Users/me/dev/acme","timestamp":"2026-11-17T10:00:00Z","message":{"role":"user","content":"start"}}"#,
+                "\n"
+            ),
+        )
+        .unwrap();
+
+        // Agent 1: StructuredOutput followed by closing "Done." in the same turn -> StructuredOutput wins.
+        let agent1 = sub_dir.join("agent-aaaa1111.jsonl");
+        let a1 = [
+            r#"{"type":"user","uuid":"u1","sessionId":"11111111-1111-1111-1111-111111111111","cwd":"/Users/me/dev/acme","timestamp":"2026-11-17T10:01:00Z","message":{"role":"user","content":"review task"}}"#,
+            r#"{"type":"assistant","uuid":"a1","sessionId":"11111111-1111-1111-1111-111111111111","cwd":"/Users/me/dev/acme","timestamp":"2026-11-17T10:02:00Z","message":{"id":"m1","role":"assistant","content":[{"type":"tool_use","id":"t1","name":"StructuredOutput","input":{"verdict":"clean"}}]}}"#,
+            r#"{"type":"user","uuid":"u2","sessionId":"11111111-1111-1111-1111-111111111111","cwd":"/Users/me/dev/acme","timestamp":"2026-11-17T10:02:01Z","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","content":"ok"}]}}"#,
+            r#"{"type":"assistant","uuid":"a2","sessionId":"11111111-1111-1111-1111-111111111111","cwd":"/Users/me/dev/acme","timestamp":"2026-11-17T10:02:02Z","message":{"id":"m2","role":"assistant","content":[{"type":"text","text":"Done."}]}}"#,
+        ]
+        .join("\n");
+        fs::write(&agent1, format!("{a1}\n")).unwrap();
+
+        // Agent 2: StructuredOutput, then resumed with a new Prompt, then a text reply -> later reply wins.
+        let agent2 = sub_dir.join("agent-bbbb2222.jsonl");
+        let a2 = [
+            r#"{"type":"user","uuid":"u1","sessionId":"11111111-1111-1111-1111-111111111111","cwd":"/Users/me/dev/acme","timestamp":"2026-11-17T10:03:00Z","message":{"role":"user","content":"initial review"}}"#,
+            r#"{"type":"assistant","uuid":"a1","sessionId":"11111111-1111-1111-1111-111111111111","cwd":"/Users/me/dev/acme","timestamp":"2026-11-17T10:04:00Z","message":{"id":"m1","role":"assistant","content":[{"type":"tool_use","id":"t1","name":"StructuredOutput","input":{"verdict":"first pass"}}]}}"#,
+            r#"{"type":"assistant","uuid":"a2","sessionId":"11111111-1111-1111-1111-111111111111","cwd":"/Users/me/dev/acme","timestamp":"2026-11-17T10:04:01Z","message":{"id":"m2","role":"assistant","content":[{"type":"text","text":"Done."}]}}"#,
+            r#"{"type":"user","uuid":"u2","sessionId":"11111111-1111-1111-1111-111111111111","cwd":"/Users/me/dev/acme","timestamp":"2026-11-17T10:05:00Z","message":{"role":"user","content":"now check edge cases too"}}"#,
+            r#"{"type":"assistant","uuid":"a3","sessionId":"11111111-1111-1111-1111-111111111111","cwd":"/Users/me/dev/acme","timestamp":"2026-11-17T10:06:00Z","message":{"id":"m3","role":"assistant","content":[{"type":"text","text":"Resumed final answer."}]}}"#,
+        ]
+        .join("\n");
+        fs::write(&agent2, format!("{a2}\n")).unwrap();
+
+        let source = transcripts::source(&parent).unwrap();
+        let list = subagents(&source, Vec::new(), true);
+        assert_eq!(list.len(), 2);
+
+        let first = list.iter().find(|a| a.id == "agent-aaaa1111").unwrap();
+        let first_reply = first.last.as_ref().unwrap().as_ref().unwrap();
+        assert_eq!(first_reply.n, 2);
+        assert_eq!(first_reply.text, "clean");
+
+        let second = list.iter().find(|a| a.id == "agent-bbbb2222").unwrap();
+        let second_reply = second.last.as_ref().unwrap().as_ref().unwrap();
+        assert_eq!(second_reply.n, 5);
+        assert_eq!(second_reply.text, "Resumed final answer.");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn with_host_preserves_bytes_and_ignores_reply_cut_hint_lookalike() {
+        let mut raw = Vec::new();
+        raw.extend_from_slice(
+            b"session 11111111, project acme, 10 entries: /Users/me/.claude/projects/acme/11111111.jsonl\n",
+        );
+        // Subagent 1: real cut hint at column 0 gets `--host remote`, non-UTF-8 bytes survive verbatim.
+        raw.extend_from_slice(b"agent-aaaa1111 general 59 entries \"work\": do work\n");
+        raw.extend_from_slice(b"  binary byte: \xff\xfe ok\n");
+        raw.extend_from_slice(
+            "… 9486 bytes cut: kit sessions show agent-aaaa1111 --entry 59\n".as_bytes(),
+        );
+        // Subagent 2: reply's own last line looks like a cut hint (indented two spaces) -> untouched.
+        raw.extend_from_slice(b"agent-bbbb2222 general 12 entries \"quote\": quote hint\n");
+        raw.extend_from_slice(b"  Quoted output:\n");
+        raw.extend_from_slice(
+            "  … 9486 bytes cut: kit sessions show agent-bbbb2222 --entry 12\n".as_bytes(),
+        );
+        raw.extend_from_slice(b"2 subagents\n");
+
+        let got = with_host(&raw, "devbox");
+
+        let mut expected = Vec::new();
+        expected.extend_from_slice(
+            b"session 11111111, project acme, 10 entries: /Users/me/.claude/projects/acme/11111111.jsonl\n",
+        );
+        expected.extend_from_slice(b"agent-aaaa1111 general 59 entries \"work\": do work\n");
+        expected.extend_from_slice(b"  binary byte: \xff\xfe ok\n");
+        expected.extend_from_slice(
+            "… 9486 bytes cut: kit sessions show agent-aaaa1111 --entry 59 --host devbox\n"
+                .as_bytes(),
+        );
+        expected.extend_from_slice(b"agent-bbbb2222 general 12 entries \"quote\": quote hint\n");
+        expected.extend_from_slice(b"  Quoted output:\n");
+        expected.extend_from_slice(
+            "  … 9486 bytes cut: kit sessions show agent-bbbb2222 --entry 12\n".as_bytes(),
+        );
+        expected.extend_from_slice(b"2 subagents\n");
+
+        assert_eq!(got, expected);
+    }
+
+    #[test]
+    fn show_handles_queued_command_and_from_with_entry() {
+        let dir = temp_dir("show-queued");
+        let file = dir.join("11111111-1111-1111-1111-111111111111.jsonl");
+        let jsonl = [
+            r#"{"parentUuid":null,"type":"user","uuid":"u1","sessionId":"11111111-1111-1111-1111-111111111111","cwd":"/Users/me/dev/acme","timestamp":"2026-11-17T11:00:00Z","message":{"role":"user","content":"first prompt"}}"#,
+            r#"{"parentUuid":"u1","type":"assistant","uuid":"a1","sessionId":"11111111-1111-1111-1111-111111111111","cwd":"/Users/me/dev/acme","timestamp":"2026-11-17T11:01:00Z","message":{"role":"assistant","content":[{"type":"text","text":"reply text"}]}}"#,
+            r#"{"parentUuid":"a1","type":"attachment","uuid":"q1","sessionId":"11111111-1111-1111-1111-111111111111","cwd":"/Users/me/dev/acme","timestamp":"2026-11-17T11:02:00Z","attachment":{"type":"queued_command","commandMode":"prompt","prompt":"queued prompt text"}}"#,
+        ]
+        .join("\n");
+        fs::write(&file, format!("{jsonl}\n")).unwrap();
+
+        let src = transcripts::source(&file).unwrap();
+        let mut entries = Vec::new();
+        let mut total = 0;
+        transcripts::each(&src, &mut |item| {
+            total += 1;
+            entries.push(Entry {
+                n: total,
+                time: item.time,
+                role: item.role,
+                tool: item.tool,
+                key: item.key,
+                error: item.error,
+                text: item.text,
+            });
+        })
+        .unwrap();
+
+        let prompts: Vec<&Entry> = entries.iter().filter(|e| e.role == Role::Prompt).collect();
+        assert_eq!(prompts.len(), 2);
+        assert_eq!((prompts[0].n, prompts[0].text.as_str()), (1, "first prompt"));
+        assert_eq!(
+            (prompts[1].n, prompts[1].time.as_str(), prompts[1].text.as_str()),
+            (3, "2026-11-17T11:02:00Z", "queued prompt text")
+        );
+
+        // `show` succeeds when `--from` is combined with `--entry` pointing at the queued prompt.
+        let ctx = Ctx { json: false, project: None, start: dir.clone() };
+        let args = ShowArgs {
+            session: file.to_string_lossy().into_owned(),
+            remote: Remote { host: None, timeout: 600 },
+            limit: 50,
+            from: Some(Start::Entry(1)),
+            entry: Some(3),
+            parts: vec![Role::Prompt],
+            subagents: false,
+            last: false,
+            max_bytes: 2000,
+        };
+        assert!(show(&ctx, args).is_ok());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

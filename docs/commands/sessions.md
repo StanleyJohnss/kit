@@ -57,10 +57,11 @@ prints the transcript entries that hold PATTERN, newest first:
   `.claude/worktrees/` belongs to its repository. A folder is named by the same rule, from the
   repository root of the project kit finds there, also in a sub-project, else from the folder
   itself; the current directory, from its repository root.
-- `--in` limits the search to `prompts` (what the user or the launching agent typed),
+- `--in` limits the search to `prompts` (what the user or the launching agent typed, including
+  Claude Code's `queued_command` attachments typed while the agent was busy),
   `replies` (the agent's text), `commands` (a shell call's command, or the text arguments of
   another tool, such as Write's path and content) and `output` (what a call returned);
-  attachment lines are in no part. A Codex
+  other attachment lines are in no part. A Codex
   `exec` call, JavaScript that runs shell commands, is searched as its commands, unescaped and
   one per line, when each `cmd` is a lone string literal. A `cmd` built another way
   (`"cat "+p`, a template literal, a variable) leaves the whole JavaScript to search. kit reads
@@ -126,8 +127,9 @@ its own:
   the entries of the `--in` parts and gives the flags that print them all:
   `120 of 170 prompts,replies entries not shown: --from 3 --limit 170 --in prompts,replies`,
   `--from` the first entry of those parts. The last lines count
-  the entries left out before and after, with the `--from` that shows them. `--entry N`
-  prints one entry whole and takes no `--limit` or `--from`; with
+  the entries left out before and after, with the `--from` (and `--in` when given) that shows
+  them. `--entry N` prints one entry whole, taking precedence over `--from` when both are
+  given, and takes no `--limit`; with
   `--in` it prints the entry when it is of one of those parts, else the line `entry 161 is of
   part commands, not of --in prompts`, and exits 0 either way; its `--json` adds `filtered`,
   the entry's part when `--in` left it out, else null.
@@ -141,10 +143,11 @@ its own:
   the session that started it, in one call instead of one `show agent-ID --limit 1 --in
   replies` per agent. A workflow's subagent answers with a `StructuredOutput` call, which
   counts as a reply here. The text is indented two spaces and stops at `--max-bytes` (2000 by
-  default, 0 for all) at a line end, followed by `… 9486 bytes cut: kit sessions show
+  default, 0 for all) at a line end, followed at column 0 by `… 9486 bytes cut: kit sessions show
   agent-acb27b10eaa2a4ae2 --entry 59` (with `--host ALIAS` when the listing ran through it); an
   agent without a reply gets `(no reply)`. A `StructuredOutput` answer stays the last reply
-  when text replies follow it (a closing "Done.").
+  when text replies follow it in the same turn (a closing "Done."), until a later prompt resumes
+  the agent.
 - `--json` prints `session`, `agent` (`null` for a session), `project`, `file`, `total` and
   `entries` (`n`, `time`, `role`,
   `tool`, `key`, `error` and the whole `text`), with `earlier` and `later`; with `--subagents`,
@@ -177,9 +180,11 @@ transcripts, as the Mac reads box's (box never needs the Mac):
 in a debug build on 16 cores; `cmds --since 7d` takes 2 s and 105 MB of memory.
 
 The sources are every `*.jsonl` under `projects/` of each Claude Code folder (`~/.claude`,
-every `~/.claude-*` beside it, one per extra account, and `CLAUDE_CONFIG_DIR`), session
+`CLAUDE_CONFIG_DIR`, and every `~/.claude-*` beside it, one per extra account), session
 subfolders (`subagents/`) included and a file or folder reached through symlinks read once (an
-extra account's `projects` may be a symlink to `~/.claude/projects`), and `~/.codex/sessions/**/*.jsonl` and `.jsonl.zst`, decoded in Rust
+extra account's `projects` may be a symlink to `~/.claude/projects`), deduplicated by session
+id (keeping the largest copy, and the first root on a tie, so a backup copy such as
+`~/.claude-backup` is not counted twice), and `~/.codex/sessions/**/*.jsonl` and `.jsonl.zst`, decoded in Rust
 (box has no `.zst` files, the Mac has), and OpenCode's database,
 `$XDG_DATA_HOME/opencode/opencode.db`, else `~/.local/share/opencode/opencode.db`. kit opens
 the database read-only with the SQLite built into it, while OpenCode's service keeps writing to
@@ -204,12 +209,14 @@ per project for the launcher, while `cost` splits each tool's turns by what agen
 
 The formats, as of October 2026:
 
-- Claude's conversation lines start with `{"parentUuid":` and have `type` `user` or
-  `assistant`, `uuid`, `sessionId`, `cwd` and `timestamp`. Lines that start with
+- Claude's conversation lines start with `{"parentUuid":` and have `type` `user`, `assistant`
+  or `attachment`, `uuid`, `sessionId`, `cwd` and `timestamp`. Lines that start with
   `{"type":"...` (`api-request-blob`, which repeats the whole request, `queue-operation`,
-  `last-prompt` and others) hold no conversation and are skipped unparsed, and so are user lines
-  with `isMeta` or `isCompactSummary`. A prompt is `message.content` as a string or `text`
-  blocks. Assistant lines hold `text` and `tool_use` (`id`, `name`, `input`), user lines
+  `last-prompt` and non-`queued_command` attachments) hold no conversation and are skipped
+  unparsed, and so are user or attachment lines
+  with `isMeta` or `isCompactSummary`. A prompt is a `user` line's `message.content` (or an
+  `attachment` line whose `attachment.type` is `queued_command`, with `attachment.prompt`) as a
+  string or `text` blocks. Assistant lines hold `text` and `tool_use` (`id`, `name`, `input`), user lines
   `tool_result` (`tool_use_id`, `content` as a string or blocks, `is_error`). After a resume the
   same line can appear in several files.
 - Codex lines are `{"timestamp":...,"ordinal":N,"type":...,"payload":...}`. The first

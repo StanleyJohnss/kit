@@ -71,7 +71,8 @@ const FFMPEG: usize = 4;
 const TRANSCRIPTS: usize = 5;
 
 /// What a script's text must hold to fall in a class by content. `REWRITE` is `rewrites`; `API`
-/// also takes `/api/v1/` right after a Gitea host and port (see `Patterns::gitea_api`).
+/// also takes `/api/v1/` on a Gitea host, directly or through a base-URL variable (see
+/// `Patterns::gitea_api`).
 const CONTENT: [&str; 6] = [
     r"(?i)playwright|puppeteer|chromium\.launch|webkit\.launch|addCookies|selenium",
     r"\b(from|import) PIL\b|\bImage\.open\(|\bimport cv2\b|require\(.sharp.\)|from .sharp.",
@@ -315,18 +316,32 @@ const SHELL_SKIP: [&str; 30] = [
     ".", "rm", "cat", "ln", "cp", "mv", "chmod",
 ];
 
+/// Variable names in a script or shell call assigned a Gitea base URL.
+#[derive(Default)]
+struct GiteaVars {
+    /// Variables assigned a Gitea host URL (e.g. `BASE="https://gitea.example.com"`).
+    hosts: Vec<String>,
+    /// Variables assigned a Gitea `/api/v1` base URL (e.g. `API="https://gitea.example.com/api/v1"`).
+    api: Vec<String>,
+}
+
 /// The compiled patterns: the commands of the classes and of their kit commands in one set, the
 /// contents, and the imports.
 struct Patterns {
     set: RegexSet,
     /// The class of each command pattern; the patterns after them are the kit commands'.
     owner: Vec<usize>,
+    /// The pattern index in `set` of the `curl` Gitea `/api/v1` row.
+    api_command: Option<usize>,
     /// The index in `set` of each class's kit command.
     cover: Vec<usize>,
     content: Vec<Regex>,
-    /// A Gitea host (`gitea::hosts`) as a whole name, an optional port, then `/api/v1/`; None
-    /// without any host, so no `/api/v1/` call is Gitea's.
+    /// A Gitea host (`gitea::hosts`) as a whole name, an optional port, then `/api/v1`; None
+    /// without any host.
     gitea: Option<Regex>,
+    /// A variable assigned a Gitea host URL (optionally ending in `/api/v1`); None without any
+    /// host.
+    gitea_assign: Option<Regex>,
     writes: Regex,
     stdio: Regex,
     /// A name set to quoted text, or to a `Path` of it: `p = 'a.md'`.
@@ -342,8 +357,12 @@ impl Patterns {
     fn new(hosts: &[String]) -> Patterns {
         let mut list = Vec::new();
         let mut owner = Vec::new();
+        let mut api_command = None;
         for (at, class) in CLASSES.iter().enumerate() {
             if let Some(pattern) = class.command {
+                if class.content == Some(API) {
+                    api_command = Some(list.len());
+                }
                 list.push(pattern);
                 owner.push(at);
             }
@@ -361,15 +380,29 @@ impl Patterns {
         }
         let compile = |pattern: &str| Regex::new(pattern).expect("a fixed pattern");
         let import = |pattern: &str| compile(&format!("(?m){pattern}"));
+        let (gitea, gitea_assign) = if hosts.is_empty() {
+            (None, None)
+        } else {
+            let names = hosts.iter().map(|host| regex::escape(host)).collect::<Vec<_>>().join("|");
+            let url = format!(
+                r#"(?:https?://)?\[?(?:{names})\]?(?::\d+)?(/api/v1(?:/[^\s'"`}});,|&]*)?)?/?"#
+            );
+            let direct = compile(&format!(
+                r#"(?i)(^|[^\w.-])\[?(?:{names})\]?(:\d+)?/api/v1(?:/|['"\s`}}|;,)]|$)"#
+            ));
+            let assign = compile(&format!(
+                r#"(?i)\b([A-Za-z_]\w*)[ \t]*=[ \t]*(?:['"`]?(?:\$\{{[A-Za-z_]\w*:?-)?|(?:os\.environ\.get|os\.getenv)\([^)\n#]*,\s*['"]|process\.env\.[A-Za-z_]\w*\s*(?:\|\||\?\?)\s*['"`]){url}(?:['"`\}}\s;,)&|]|$)"#
+            ));
+            (Some(direct), Some(assign))
+        };
         Patterns {
             set: RegexSet::new(&list).expect("fixed patterns"),
             owner,
+            api_command,
             cover,
             content: CONTENT.iter().map(|pattern| compile(pattern)).collect(),
-            gitea: (!hosts.is_empty()).then(|| {
-                let names = hosts.iter().map(|host| regex::escape(host)).collect::<Vec<_>>();
-                compile(&format!(r"(?i)(^|[^\w.-])\[?({})\]?(:\d+)?/api/v1/", names.join("|")))
-            }),
+            gitea,
+            gitea_assign,
             writes: compile(WRITES),
             stdio: compile(STDIO),
             literals: compile(LITERALS),
@@ -391,7 +424,7 @@ impl Patterns {
         for (bit, pattern) in self.content.iter().enumerate() {
             let found = match bit {
                 REWRITE => self.rewrites(text),
-                API => pattern.is_match(text) || self.gitea_api(text),
+                API => pattern.is_match(text) || self.gitea_api(text, &self.gitea_vars(text)),
                 _ => pattern.is_match(text),
             };
             mask |= u32::from(found) << bit;
@@ -444,24 +477,76 @@ impl Patterns {
     }
 
     /// A command's text from its program on (see `from_program`) and the patterns of the set it
-    /// matches, each class's check passed; None for a command without a program.
-    fn matched(&self, command: &shell::Simple) -> Option<(String, Vec<usize>)> {
+    /// matches, each class's check passed; None for a command without a program. `vars` holds
+    /// Gitea base-URL variables assigned in the enclosing shell call.
+    fn matched(&self, command: &shell::Simple, vars: &GiteaVars) -> Option<(String, Vec<usize>)> {
         let (program, text) = from_program(command)?;
-        let found = self.set.matches(&text).into_iter().filter(|at| {
-            let Some(class) = self.owner.get(*at).map(|class| &CLASSES[*class]) else {
-                return true;
-            };
-            let gitea = class.content != Some(API) || self.gitea_api(&text);
-            gitea && class.check.is_none_or(|check| check(&program, &command.words))
-        });
-        let found = found.collect();
+        let mut found: Vec<usize> = self
+            .set
+            .matches(&text)
+            .into_iter()
+            .filter(|at| {
+                let Some(class) = self.owner.get(*at).map(|class| &CLASSES[*class]) else {
+                    return true;
+                };
+                let gitea = class.content != Some(API) || self.gitea_api(&text, vars);
+                gitea && class.check.is_none_or(|check| check(&program, &command.words))
+            })
+            .collect();
+        // `API=https://gitea.example.com/api/v1 && curl "$API/repos/..."`: `/api/v1` sits in the
+        // variable assignment rather than the curl command itself.
+        if program == "curl"
+            && let Some(api_at) = self.api_command
+            && !found.contains(&api_at)
+            && uses_api_var(&text, &vars.api)
+        {
+            found.push(api_at);
+        }
         Some((text, found))
     }
 
-    /// Whether a text calls `/api/v1/` of a Gitea host: crates.io's or a project's own API is
-    /// not Gitea's.
-    fn gitea_api(&self, text: &str) -> bool {
-        self.gitea.as_ref().is_some_and(|api| api.is_match(text))
+    /// Variables assigned a Gitea base URL (or `/api/v1` base URL) in `text`.
+    fn gitea_vars(&self, text: &str) -> GiteaVars {
+        let mut vars = GiteaVars::default();
+        let Some(assign) = &self.gitea_assign else { return vars };
+        for found in assign.captures_iter(text) {
+            let name = found[1].to_owned();
+            if found.get(2).is_some() {
+                if !vars.api.contains(&name) {
+                    vars.api.push(name);
+                }
+            } else if !vars.hosts.contains(&name) {
+                vars.hosts.push(name);
+            }
+        }
+        vars
+    }
+
+    /// Whether a text calls `/api/v1/` of a Gitea host — directly, through a variable assigned a
+    /// Gitea base URL, or through a Gitea-named variable (`$GITEA/api/v1/`). Crates.io's or a
+    /// project's own API does not match.
+    fn gitea_api(&self, text: &str, vars: &GiteaVars) -> bool {
+        if self.gitea.as_ref().is_some_and(|api| api.is_match(text)) {
+            return true;
+        }
+        for (at, _) in text.match_indices("api/v1") {
+            let after = text.as_bytes().get(at + 6).copied();
+            if after.is_some_and(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-') {
+                continue;
+            }
+            let (before, slashed) = if at > 0 && text.as_bytes()[at - 1] == b'/' {
+                (&text[..at - 1], true)
+            } else {
+                (&text[..at], false)
+            };
+            if let Some(var) = var_before(before, slashed)
+                && (vars.hosts.iter().any(|known| known == var)
+                    || var.to_ascii_lowercase().contains("gitea"))
+            {
+                return true;
+            }
+        }
+        uses_api_var(text, &vars.api)
     }
 
     /// Whether a script reads a file, replaces text in it and writes back a path it read, or one
@@ -840,6 +925,7 @@ pub(super) fn run(ctx: &Ctx, args: Args, scope: &Scope) -> Result<()> {
         let mut counts: Vec<(usize, u64, String)> = Vec::new();
         let mut inline_mask = 0;
         if item.shell {
+            let call_vars = patterns.gitea_vars(&item.text);
             let commands = shell::split(&item.text);
             // The heredoc that feeds the command, itself or through a pipe.
             let mut fed: Option<&str> = None;
@@ -852,7 +938,7 @@ pub(super) fn run(ctx: &Ctx, args: Args, scope: &Scope) -> Result<()> {
                 if let Some(script) = inline(command, fed) {
                     inline_mask |= patterns.content(&script, "").mask;
                 }
-                let Some((text, found)) = patterns.matched(command) else { continue };
+                let Some((text, found)) = patterns.matched(command, &call_vars) else { continue };
                 for at in found {
                     match counts.iter_mut().find(|found| found.0 == at) {
                         Some(found) => found.1 += 1,
@@ -1136,6 +1222,75 @@ fn change(row: &Row) -> String {
     format!("{text:>6}")
 }
 
+/// Whether `text` uses any variable already holding `<gitea>/api/v1...`: either followed by `/`
+/// (`$API/repos/...`, `API + "/..."`) or as a shell URL argument (`$URL`, `${URL}`).
+fn uses_api_var(text: &str, api_vars: &[String]) -> bool {
+    if api_vars.is_empty() {
+        return false;
+    }
+    if text.match_indices('/').any(|(at, _)| {
+        var_before(&text[..at], true).is_some_and(|var| api_vars.iter().any(|v| v == var))
+    }) {
+        return true;
+    }
+    api_vars.iter().any(|var| {
+        let plain = format!("${var}");
+        let braced = format!("${{{var}}}");
+        text.contains(&braced)
+            || text.match_indices(&plain).any(|(at, _)| {
+                let after = text.as_bytes().get(at + plain.len()).copied();
+                !after.is_some_and(|b| b.is_ascii_alphanumeric() || b == b'_')
+            })
+    })
+}
+
+/// The identifier at the end of `text` (must start with a letter or `_`).
+fn trailing_ident(text: &str) -> Option<&str> {
+    let trimmed = text.trim_end_matches(|c: char| c.is_ascii_alphanumeric() || c == '_');
+    let name = &text[trimmed.len()..];
+    name.bytes().next().is_some_and(|b| b.is_ascii_alphabetic() || b == b'_').then_some(name)
+}
+
+/// The variable name immediately before a URL suffix (`/` or `api/v1`):
+/// `$VAR`, `${VAR}`, `${VAR%/}`, `${VAR}:3000`, `{VAR}`, `#{VAR}`, `VAR + "`, `VAR, "`, or
+/// `VAR.rstrip(...) + "`. Without a leading slash (`slashed == false`), only braced
+/// interpolation (`${VAR}api/v1`) and string concatenation (`VAR + "api/v1`) qualify.
+fn var_before(before: &str, slashed: bool) -> Option<&str> {
+    let mut s = before.trim_end();
+    // Strip an explicit `:PORT` after a host variable (`https://${HOST}:3000/api/v1/`).
+    if slashed
+        && let Some((head, port)) = s.rsplit_once(':')
+        && !port.is_empty()
+        && port.bytes().all(|b| b.is_ascii_digit())
+    {
+        s = head;
+    }
+    if let Some(rest) = s.strip_suffix(['"', '\'', '`']) {
+        let rest = rest.trim_end();
+        let rest = rest.strip_suffix(['+', ','])?.trim_end();
+        let rest = if rest.ends_with(')')
+            && let Some(dot) = rest.rfind('.')
+        {
+            rest[..dot].trim_end()
+        } else {
+            rest
+        };
+        return trailing_ident(rest);
+    }
+    if let Some(rest) = s.strip_suffix('}') {
+        let rest = rest.trim_end_matches(['/', '%']);
+        let name = trailing_ident(rest)?;
+        let pre = &rest[..rest.len() - name.len()];
+        return pre.ends_with('{').then_some(name);
+    }
+    if slashed {
+        let name = trailing_ident(s)?;
+        let pre = &s[..s.len() - name.len()];
+        return pre.ends_with('$').then_some(name);
+    }
+    None
+}
+
 /// The top projects and the newest example of a row.
 fn tail(row: &Row) -> String {
     let projects = row.projects.iter().take(3);
@@ -1147,4 +1302,83 @@ fn tail(row: &Row) -> String {
         line = format!("{line} | {time} {at}");
     }
     line
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn patterns() -> Patterns {
+        Patterns::new(&["gitea.example.com".to_owned(), "192.0.2.10".to_owned()])
+    }
+
+    fn matches_curl_api(p: &Patterns, shell_text: &str) -> bool {
+        let vars = p.gitea_vars(shell_text);
+        let api_at = p.api_command.expect("api command pattern");
+        shell::split(shell_text)
+            .iter()
+            .filter_map(|cmd| p.matched(cmd, &vars))
+            .any(|(_, found)| found.contains(&api_at))
+    }
+
+    #[test]
+    fn gitea_api_counts_base_url_in_variable_without_regressing() {
+        let p = patterns();
+
+        // Direct Gitea URL still counts; non-Gitea /api/v1/ does not.
+        assert!(matches_curl_api(&p, "curl -s https://gitea.example.com/api/v1/repos/o/r/pulls"));
+        assert!(!matches_curl_api(&p, "curl -s https://crates.io/api/v1/crates/serde"));
+        assert!(!matches_curl_api(&p, "curl -s http://127.0.0.1:8000/api/v1/users"));
+
+        // Shell variable assigned a Gitea base URL (separate command, env prefix, or /api/v1).
+        assert!(matches_curl_api(
+            &p,
+            "BASE=https://gitea.example.com && curl -s \"$BASE/api/v1/repos/o/r/pulls\""
+        ));
+        assert!(matches_curl_api(
+            &p,
+            "BASE=https://gitea.example.com curl -s \"${BASE}/api/v1/repos/o/r/pulls\""
+        ));
+        assert!(matches_curl_api(
+            &p,
+            "API=https://gitea.example.com/api/v1 && curl -s \"$API/repos/o/r/pulls\""
+        ));
+        assert!(matches_curl_api(
+            &p,
+            "URL=https://gitea.example.com/api/v1/repos/o/r/pulls && curl -s \"$URL\""
+        ));
+        assert!(matches_curl_api(
+            &p,
+            "HOST=gitea.example.com && curl -s \"https://${HOST}:3000/api/v1/repos/o/r/pulls\""
+        ));
+        // Unassigned Gitea-named env var.
+        assert!(matches_curl_api(&p, "curl -s \"$GITEA/api/v1/repos/o/r/pulls\""));
+        assert!(matches_curl_api(&p, "curl -s \"${GITEA_URL}/api/v1/repos/o/r/pulls\""));
+
+        // Unrelated APP variable or comment mentioning Gitea must NOT count.
+        assert!(!matches_curl_api(
+            &p,
+            "GITEA=https://gitea.example.com; APP=http://127.0.0.1:8000; curl -s \"$APP/api/v1/users\""
+        ));
+        assert!(!matches_curl_api(&p, "curl -s \"$APP_URL/api/v1/users\""));
+
+        // Python and JS scripts with base URL in a variable.
+        let py =
+            "BASE = 'https://gitea.example.com'\nrequests.get(f'{BASE}/api/v1/repos/o/r/pulls')\n";
+        assert_ne!(p.content(py, "check.py").mask & (1 << API), 0);
+
+        let js =
+            "const base = 'https://gitea.example.com:3000';\nfetch(`${base}/api/v1/repos/o/r`);\n";
+        assert_ne!(p.content(js, "check.mjs").mask & (1 << API), 0);
+
+        let py_concat =
+            "BASE = 'https://gitea.example.com/'\nurl = BASE.rstrip('/') + '/api/v1/repos/o/r'\n";
+        assert_ne!(p.content(py_concat, "check.py").mask & (1 << API), 0);
+
+        // Script mentioning Gitea in a comment while calling a local /api/v1/ must NOT count.
+        let non_gitea = "# repo: https://gitea.example.com/owner/app\n\
+                         APP = 'http://127.0.0.1:8000'\n\
+                         requests.get(f'{APP}/api/v1/health')\n";
+        assert_eq!(p.content(non_gitea, "check.py").mask & (1 << API), 0);
+    }
 }
