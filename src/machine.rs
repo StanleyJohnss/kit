@@ -45,13 +45,14 @@ pub struct Reports {
 #[serde(deny_unknown_fields)]
 pub struct Init {
     /// A file of project names, one per line, such as a launcher's list, that gets NAME;
-    /// absolute or starting with `~/`.
+    /// absolute or starting with `~/`, and not ending with `/`.
     pub launchers: Option<String>,
     /// The ssh alias of a dev server that gets a clone of the project in its `~/dev/NAME`.
     pub remote: Option<String>,
     /// A shell command that makes Claude Code trust the new folder, run by `sh -c` on `remote`
-    /// when it is set, else here. It prints a line for each change and exits non-zero on a
-    /// problem.
+    /// when it is set, else here, with the project in its environment: `KIT_INIT_NAME`, its
+    /// name, and `KIT_INIT_DIR`, its folder on the machine the command runs on. It prints a
+    /// line for each change and exits non-zero on a problem.
     pub trust: Option<String>,
 }
 
@@ -115,9 +116,9 @@ fn parse(text: &str) -> Result<Settings, String> {
     }
     let init = &settings.init;
     if let Some(list) = &init.launchers
-        && !(list.starts_with('/') || list.starts_with("~/"))
+        && (!(list.starts_with('/') || list.starts_with("~/")) || list.ends_with('/'))
     {
-        return Err(format!("[init] launchers {list:?}: expected an absolute path or ~/PATH"));
+        return Err(format!("[init] launchers {list:?}: expected a file, /PATH or ~/PATH"));
     }
     if let Some(remote) = &init.remote
         && !crate::ssh::host_name(remote)

@@ -125,6 +125,14 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
     }
     // The launchers and the dev server know a project by its name, as ~/dev/NAME.
     let in_dev = real(&dir) == real(&home.join("dev").join(name));
+    let launchers = init.launchers.as_deref().map(|list| match list.strip_prefix("~/") {
+        Some(rest) => home.join(rest),
+        None => PathBuf::from(list),
+    });
+    if let Some(launchers) = launchers.as_ref().filter(|list| in_dev && list.is_dir()) {
+        let shown = launchers.display();
+        return Err(usage(format!("[init] launchers {shown}: a folder, not a file")));
+    }
     let mut server = remote::Remote::plan(init, args.no_remote, in_dev, name, &dir);
     server.check(name, &repo.slug, remote.as_ref())?;
 
@@ -227,11 +235,9 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
         steps.add("pushed", format!("main {}", git(&dir, &["rev-parse", "main"])?));
     }
 
-    if let Some(list) = &init.launchers {
-        let launchers = match list.strip_prefix("~/") {
-            Some(rest) => home.join(rest),
-            None => PathBuf::from(list),
-        };
+    // A launcher step that fails is a `failed` line, and the steps on the server still run.
+    let mut failed_here = false;
+    if let Some(launchers) = &launchers {
         let shown = launchers.display();
         if !in_dev {
             steps.add(
@@ -241,21 +247,31 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
                     dir.display()
                 ),
             );
-        } else if launcher(&launchers, name)? {
-            steps.add("added", format!("{name} to {shown}"));
         } else {
-            steps.add("exists", format!("{name} in {shown}"));
+            match launcher(launchers, name) {
+                Ok(true) => steps.add("added", format!("{name} to {shown}")),
+                Ok(false) => steps.add("exists", format!("{name} in {shown}")),
+                Err(error) => {
+                    steps.add("failed", format!("{name} in {shown}: {error:#}"));
+                    failed_here = true;
+                }
+            }
         }
     }
     let place = server.place();
-    server.run(&mut steps, &home, name, ssh_url)?;
+    let before = steps.done.len();
+    server.run(&mut steps, &home, name, &dir, ssh_url)?;
     if ctx.json {
         print_json(&steps.done)?;
     }
-    if steps.done.iter().any(|step| step.action == "failed") {
-        bail!("a step on {place} failed; once its cause is gone, kit init {name} does the rest");
-    }
-    Ok(())
+    let failed_there = steps.done[before..].iter().any(|step| step.action == "failed");
+    let place = match (failed_here, failed_there) {
+        (true, true) if place != "this machine" => format!("this machine and on {place}"),
+        (true, _) => "this machine".to_owned(),
+        (false, true) => place,
+        (false, false) => return Ok(()),
+    };
+    bail!("a step on {place} failed; once its cause is gone, kit init {name} does the rest")
 }
 
 /// `dir` through symlinks: its nearest existing ancestor resolved, with the rest of the path.
@@ -518,31 +534,19 @@ fn url(remote: &Value, slug: &str) -> String {
     }
 }
 
-/// Where the templates point for kit's docs: the repository of the machine settings'
-/// `[reports] repo` and its docs/commands.md, else `kit skill`.
-fn kit_docs() -> String {
-    match crate::machine::reports_repo() {
-        Some(repo) => format!("{repo}, docs/commands.md"),
-        None => "`kit skill`".to_owned(),
-    }
-}
-
 fn agents(name: &str) -> String {
     format!(
         "# {name}\n\nCodex and Claude Code both read this file on top of their global \
          instructions.\n\nFor screenshots, layout, images, Gitea PRs and issues, task worktrees, \
-         dev servers, test stages and deploys use `kit` ({docs}); \
-         its settings are in kit.toml.\n",
-        docs = kit_docs()
+         dev servers, test stages and deploys use `kit` (`kit skill`); \
+         its settings are in kit.toml.\n"
     )
 }
 
 fn kit_toml() -> String {
-    format!(
-        "# Settings of kit, the shared dev CLI ({docs}).\n# No [dev] yet: kit dev start guesses \
-         the server from package.json or index.html.\n",
-        docs = kit_docs()
-    )
+    "# Settings of kit, the shared dev CLI (`kit skill`).\n# No [dev] yet: kit dev start guesses \
+     the server from package.json or index.html.\n"
+        .to_owned()
 }
 
 /// Appends the lines of `IGNORED` that `.gitignore` lacks, with or without their slashes, and

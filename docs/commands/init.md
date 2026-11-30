@@ -65,8 +65,8 @@ added Claude Code trust of the projects in box:~/dev
 ```
 
 - The folder and `git init -b main`, unless DIR is a repository already.
-- AGENTS.md (`# NAME`, that Codex and Claude Code read it, a pointer to `kit`: the repository
-  of the machine settings' `[reports] repo` and its docs/commands.md, else `kit skill`),
+- AGENTS.md (`# NAME`, that Codex and Claude Code read it, a pointer to `kit` and
+  `kit skill`),
   CLAUDE.md (`@AGENTS.md`), kit.toml (a header comment only, with the same pointer) and .gitignore (`.claude/` and `runtime/`).
   A file that exists is never overwritten; an existing .gitignore only gets the two lines it
   lacks, with or without their slashes, appended (`added .gitignore: runtime/`). A file git
@@ -79,19 +79,21 @@ added Claude Code trust of the projects in box:~/dev
   one; `git push -u origin main`.
 - With `[init] launchers`, NAME appended to that list unless a line holds it. With a DIR other
   than `~/dev/NAME` (both resolved through symlinks) kit skips it and says so (`skipped NAME in
-  …`): the launchers open a name as `~/dev/NAME`.
+  …`): the launchers open a name as `~/dev/NAME`. A list that is a folder stops kit before
+  the first write (exit 2); one kit cannot write is a `failed` line, and the steps on the
+  server still run.
 - With `[init] remote`, over that ssh alias: a `git clone` of the repository's `ssh_url` into
   the server's `~/dev/NAME` unless a repository is there (`exists ALIAS:~/dev/NAME`), then, with
-  `[init] trust`, that command run there by `sh -c`. It is what makes Claude Code trust the
-  folder, without which `claude --bg` there stops at the trust dialog; kit never writes
-  `.claude.json` itself. kit says `added` when the command printed something, `exists` when
+  `[init] trust`, that command run there by `sh -c`, with `KIT_INIT_NAME` set to NAME and
+  `KIT_INIT_DIR` to the folder on the machine it runs on; a command that trusts every folder
+  under `~/dev` may ignore them. It is what makes Claude Code trust the folder, without which
+  `claude --bg` there stops at the trust dialog; kit never writes `.claude.json` itself. kit says `added` when the command printed something, `exists` when
   not, and `failed` when it exited non-zero. Without `remote`, `trust` runs on this machine, in
   the home directory, for 60 seconds at most: the server's own machine file sets `trust` alone.
 
-`--no-remote` (also `--no-box`), a DIR other than `~/dev/NAME`, or a machine without ssh or
-without a `Host` entry for the alias (`ssh -G ALIAS` names no other hostname) skip these steps
-(`skipped ALIAS: …`, or `skipped trust: …` without `remote`). When ssh cannot reach the server
-(exit 255), or the clone or the trust fails, the line says `failed` and why: the steps before
-it stay done, kit exits 1, and a rerun does the rest once the cause is gone.
+`--no-remote` (also `--no-box`), a DIR other than `~/dev/NAME`, or a machine without ssh skip
+these steps (`skipped ALIAS: …`, or `skipped Claude Code trust of NAME: …` without `remote`).
+When ssh cannot reach the server or resolve its name (exit 255), or the clone or the trust
+fails, the line says `failed` and why: the steps before it stay done, kit exits 1, and a rerun does the rest once the cause is gone.
 
 `--json` prints the steps as an array of `{action, what}` at the end, `failed` ones included.

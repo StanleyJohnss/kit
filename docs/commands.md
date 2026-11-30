@@ -236,15 +236,15 @@ transcript study AGENTS.md describes.
   - `[reports] repo`: `OWNER/REPO`, the Gitea repository where kit's own bugs are filed.
     Unset, kit names no tracker for them: a failed call prints no `kit issue file` line,
     `kit issue file` appends kit's build and host to no issue ([issue.md](commands/issue.md)),
-    `kit skill` leaves out where to file what a hatch covered, and `kit init` writes no
-    repository into the new project's AGENTS.md and kit.toml;
+    and `kit skill` leaves out where to file what a hatch covered;
   - `[init] launchers`: a file of project names, one per line, that `kit init` appends NAME to,
-    absolute or `~/PATH`, such as `~/.local/share/launcher/projects`;
+    absolute or `~/PATH` and not a folder, such as `~/.local/share/launcher/projects`;
   - `[init] remote`: the ssh alias of a dev server, such as `box`, where `kit init` clones the
     project into `~/dev/NAME`;
   - `[init] trust`: a shell command that makes Claude Code trust the new folder, run by `sh -c`
-    on `remote` after the clone, or on this machine without `remote`; it prints a line for each
-    change and exits non-zero on a problem
+    on `remote` after the clone, or on this machine without `remote`, with `KIT_INIT_NAME` set
+    to the project's name and `KIT_INIT_DIR` to its folder on the machine it runs on; it prints
+    a line for each change and exits non-zero on a problem
     ([init.md](commands/init.md)).
 - `--auth FILE` (also `--cookies` and `--storage-state`) on `kit shot`, `kit probe` and
   `kit site check` opens the pages signed in, in every mode (`--steps`, `--serve`, `--pages`,

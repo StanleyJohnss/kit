@@ -4,7 +4,7 @@
 - NAME is ASCII letters, digits, `-`, `_` and `.`, starting with a letter, digit or `_`, up to 100 characters. `--dir DIR` puts the folder elsewhere; `--public` makes the repository public; `--no-remote` (also `--no-box`) skips the clone on the dev server and the trust command.
 - kit checks everything that can refuse before it writes, and a refusal exits 2: a bad NAME, a DIR that is a file or inside another git repository, a Gitea repository with commits that local `main` lacks (clone it instead).
 - A rerun is safe: a project whose Gitea repository has commits already is left as it is, and only the `[init]` steps it lacks are done.
-- It writes AGENTS.md, CLAUDE.md, `kit.toml` and `.gitignore` (never over a file that exists), commits and pushes `main`. With `[init] remote` it clones the project there over ssh and runs `[init] trust` there; with `trust` alone the command runs here. Each step prints a line (`created`, `added`, `exists`, `failed`); a failed step exits 1 and a rerun finishes the rest.
+- It writes AGENTS.md, CLAUDE.md, `kit.toml` and `.gitignore` (never over a file that exists), commits and pushes `main`. With `[init] remote` it clones the project there over ssh and runs `[init] trust` there; with `trust` alone the command runs here. The command gets `KIT_INIT_NAME` (NAME) and `KIT_INIT_DIR` (the folder on the machine it runs on) in its environment. Each step prints a line (`created`, `added`, `exists`, `failed`); a failed step exits 1 and a rerun finishes the rest.
 
 Invocations:
 

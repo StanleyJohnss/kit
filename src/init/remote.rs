@@ -12,7 +12,7 @@ use std::time::Duration;
 use anyhow::Result;
 use serde_json::Value;
 
-use super::{Steps, parse_g, same_repo, ssh_target};
+use super::{Steps, parse_g, same_repo};
 use crate::machine::Init;
 use crate::output::usage;
 use crate::shell::quote;
@@ -79,9 +79,9 @@ else
   exit 0
 fi"#;
 
-/// The trust command `$c` after the clone: `kit:trust added|exists|failed`, `added` when it
-/// printed something.
-const TRUST_SCRIPT: &str = r#"if changed=$(sh -c "$c"); then
+/// The trust command `$c` after the clone, given the project as `KIT_INIT_NAME` (`$n`) and
+/// `KIT_INIT_DIR` (`$d`): `kit:trust added|exists|failed`, `added` when it printed something.
+const TRUST_SCRIPT: &str = r#"if changed=$(KIT_INIT_NAME="$n" KIT_INIT_DIR="$d" sh -c "$c"); then
   if [ -n "$changed" ]; then echo kit:trust added; else echo kit:trust exists; fi
 else
   echo kit:trust failed
@@ -100,21 +100,27 @@ pub(super) enum Remote {
 
 impl Remote {
     /// The steps `init` asks for: none with `--no-remote` (`skip`) or for a folder other than
-    /// ~/dev/NAME (`in_dev`), and none over ssh without ssh or the alias.
+    /// ~/dev/NAME (`in_dev`), and none over ssh without ssh. A server ssh cannot reach is the
+    /// check's to report.
     pub(super) fn plan(init: &Init, skip: bool, in_dev: bool, name: &str, dir: &Path) -> Remote {
-        let label = match (&init.remote, &init.trust) {
+        let shown = dir.display();
+        match (&init.remote, &init.trust) {
             (None, None) => return Remote::Off,
-            (Some(host), _) => host.as_str(),
-            (None, Some(_)) => "trust",
-        };
-        if skip {
-            return Remote::Skipped(format!("{label}: --no-remote"));
-        }
-        if !in_dev {
-            let dir = dir.display();
-            return Remote::Skipped(format!(
-                "{label}: {label} keeps a project as ~/dev/{name}, not {dir}"
-            ));
+            (Some(host), _) if skip => return Remote::Skipped(format!("{host}: --no-remote")),
+            (Some(host), _) if !in_dev => {
+                return Remote::Skipped(format!(
+                    "{host}: {host} keeps a project as ~/dev/{name}, not {shown}"
+                ));
+            }
+            (None, Some(_)) if skip => {
+                return Remote::Skipped(format!("Claude Code trust of {name}: --no-remote"));
+            }
+            (None, Some(_)) if !in_dev => {
+                return Remote::Skipped(format!(
+                    "Claude Code trust of {name}: [init] trust runs for ~/dev/{name}, not {shown}"
+                ));
+            }
+            _ => {}
         }
         let (Some(host), trust) = (&init.remote, &init.trust) else {
             return Remote::Here(init.trust.clone().unwrap_or_default());
@@ -122,10 +128,6 @@ impl Remote {
         let Some(ssh) = tools::on_path("ssh") else {
             return Remote::Skipped(format!("{host}: no ssh on PATH"));
         };
-        // Without a Host entry `ssh -G` names the host itself.
-        if !ssh_target(host).is_some_and(|(name, _)| name != *host) {
-            return Remote::Skipped(format!("{host}: no ssh alias {host}"));
-        }
         Remote::Ssh { ssh, host: host.clone(), trust: trust.clone(), failed: None }
     }
 
@@ -197,8 +199,15 @@ impl Remote {
     }
 
     /// The steps after the push: over ssh the clone of `url` and the trust command there, else
-    /// the trust command here. A step that fails is a `failed` line.
-    pub(super) fn run(self, steps: &mut Steps, home: &Path, name: &str, url: &str) -> Result<()> {
+    /// the trust command here, for the project folder `dir`. A step that fails is a `failed` line.
+    pub(super) fn run(
+        self,
+        steps: &mut Steps,
+        home: &Path,
+        name: &str,
+        dir: &Path,
+        url: &str,
+    ) -> Result<()> {
         let (ssh, host, trust) = match self {
             Remote::Off => return Ok(()),
             Remote::Skipped(why) => {
@@ -206,7 +215,7 @@ impl Remote {
                 return Ok(());
             }
             Remote::Here(trust) => {
-                trust_here(steps, home, &trust);
+                trust_here(steps, home, name, dir, &trust);
                 return Ok(());
             }
             Remote::Ssh { host, failed: Some(why), .. } => {
@@ -218,7 +227,7 @@ impl Remote {
         let shown = format!("{host}:~/dev/{name}");
         let mut script = format!("{}\nu={}\n{CLONE_SCRIPT}", folder(name), quote(url));
         if let Some(trust) = &trust {
-            script.push_str(&format!("\nc={}\n{TRUST_SCRIPT}", quote(trust)));
+            script.push_str(&format!("\nn={}\nc={}\n{TRUST_SCRIPT}", quote(name), quote(trust)));
         }
         // The steps clone and edit files there: they run once, also after a refused connection.
         let lines = match call(&ssh, &host, &script, ssh::OnRefusal::Report, CLONE)? {
@@ -296,11 +305,13 @@ fn said(lines: &[String]) -> String {
     line.unwrap_or("nothing").to_owned()
 }
 
-/// The trust command here, run by `sh -c` in the home directory.
-fn trust_here(steps: &mut Steps, home: &Path, trust_command: &str) {
+/// The trust command here, run by `sh -c` in the home directory with the project as
+/// `KIT_INIT_NAME` and `KIT_INIT_DIR`.
+fn trust_here(steps: &mut Steps, home: &Path, name: &str, dir: &Path, trust_command: &str) {
     let trust = "Claude Code trust of the projects in ~/dev".to_owned();
     let mut command = Command::new("sh");
     command.arg("-c").arg(trust_command).current_dir(home);
+    command.env("KIT_INIT_NAME", name).env("KIT_INIT_DIR", dir);
     match process::run_bounded(&mut command, TRUST_HERE) {
         Err(error) => steps.add("failed", format!("{trust}: sh: {error}")),
         Ok(run) => match run.status {
