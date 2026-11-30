@@ -336,6 +336,6 @@ poster. It exits 2 too when it cannot read that user (`GET user`, which a token 
 
 28 PRs needed several attempts.
 
-The auto-mode rules in `~/dev/box/setup/files/claude/settings.json` ("Solo Gitea Merges",
+The auto-mode rules in box's Claude Code settings ("Solo Gitea Merges",
 "Read-Only Inspection", "Finished Branch Cleanup") are written for `tea` and `git`. `kit` needs
 rules of its own, in a separate box PR.

@@ -3,6 +3,9 @@ name = "kit"
 version = "0.1.0"
 edition = "2024"
 description = "Development tools for Claude and Codex agents"
+license = "MIT"
+repository = "https://github.com/StanleyJohnss/kit"
+readme = "README.md"
 publish = false
 
 [dependencies]
