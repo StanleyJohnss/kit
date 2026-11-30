@@ -4,11 +4,14 @@
 //! Session files hold secrets: no type here derives Debug, and every message names a file, a
 //! line or an index, never a cookie's name or value.
 
+use std::io::Read;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Result, anyhow};
+use base64::Engine as _;
 use serde_json::{Map, Value};
 
 use super::{
@@ -17,13 +20,281 @@ use super::{
 };
 use crate::output::usage;
 
-/// `--auth FILE`, also taken as `--cookies` and `--storage-state`.
+/// `--auth FILE` (also taken as `--cookies` and `--storage-state`) and `--http-auth FILE`.
 #[derive(clap::Args, Clone, Default)]
 pub struct Flag {
     /// Open the pages signed in: a session file of cookies, a JSON object of names and values,
     /// Playwright's storage state or a Netscape cookie file (curl -c), kept where git ignores it
     #[arg(long, value_name = "FILE", alias = "cookies", alias = "storage-state")]
     pub auth: Option<PathBuf>,
+    /// HTTP basic authentication credentials for the target origin(s): a mode-0600 file holding
+    /// a single `user:password` line, kept where git ignores it
+    #[arg(long, value_name = "FILE")]
+    pub http_auth: Option<PathBuf>,
+}
+
+/// HTTP basic authentication credentials read from `--http-auth FILE`, bound to the run's targets.
+/// Neither this type nor its errors ever print the username, password, or encoded header value.
+pub struct HttpAuth {
+    /// The file as given, for messages.
+    file: String,
+    username: String,
+    password: String,
+    /// Pre-encoded `Basic <base64(user:password)>` header value.
+    header: String,
+    /// Normalized origins of the run's browsed targets (path `/`, no query/fragment/userinfo).
+    targets: Vec<url::Url>,
+}
+
+/// Reads `--http-auth FILE`, or None without it. Refuses files git does not ignore inside a
+/// repository, non-regular files, permissions wider than 0600/0400, and malformed content
+/// (all exit 2, or 3 when git is missing), never quoting credentials in errors.
+pub fn read_http_auth(flag: &Flag) -> Result<Option<HttpAuth>> {
+    let Some(path) = &flag.http_auth else { return Ok(None) };
+    if path
+        .to_str()
+        .and_then(|text| text.split_once(':'))
+        .is_some_and(|(before, _)| !before.contains('/'))
+        && !path.exists()
+    {
+        return Err(usage(
+            "--http-auth takes a mode-0600 file path holding user:password, not inline credentials",
+        ));
+    }
+    let file = path.display().to_string();
+    let fail = |what: &str| usage(format!("--http-auth {file}: {what}"));
+    ignored(path).map_err(|why| why.fail(format!("--http-auth {file}: {why}")))?;
+    let mut opened = std::fs::File::open(path).map_err(|error| fail(&error.to_string()))?;
+    let meta = opened.metadata().map_err(|error| fail(&error.to_string()))?;
+    if !meta.is_file() {
+        return Err(fail("not a regular file"));
+    }
+    let mode = meta.permissions().mode() & 0o7777;
+    if !matches!(mode, 0o600 | 0o400) {
+        return Err(fail(&format!("mode {mode:04o} is too open; set it to 0600 (chmod 600)")));
+    }
+    let mut text = String::new();
+    opened.read_to_string(&mut text).map_err(|error| fail(&error.to_string()))?;
+    let (username, password) = parse_http_auth(&text).map_err(fail)?;
+    let encoded =
+        base64::engine::general_purpose::STANDARD.encode(format!("{username}:{password}"));
+    Ok(Some(HttpAuth {
+        file,
+        username,
+        password,
+        header: format!("Basic {encoded}"),
+        targets: Vec::new(),
+    }))
+}
+
+/// Parses a single `user:password` line (splitting at the first `:`, stripping one trailing
+/// `\r\n` or `\n`). Errors are static strings and never echo any part of the file.
+fn parse_http_auth(text: &str) -> Result<(String, String), &'static str> {
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    let line = text.strip_suffix("\r\n").or_else(|| text.strip_suffix('\n')).unwrap_or(text);
+    if line.contains(['\r', '\n']) {
+        return Err("expected a single user:password line");
+    }
+    if line.contains('\0') {
+        return Err("credentials must not contain NUL bytes");
+    }
+    let Some((username, password)) = line.split_once(':') else {
+        return Err("expected user:password");
+    };
+    if username.is_empty() {
+        return Err("username must not be empty");
+    }
+    if username.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return Err("username must not contain control characters");
+    }
+    if password.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return Err("password must not contain control characters");
+    }
+    Ok((username.to_owned(), password.to_owned()))
+}
+
+impl HttpAuth {
+    /// Binds the credentials to the origins of `targets`. Any target that is not http or https
+    /// exits 2.
+    pub fn bind<'a>(&mut self, targets: impl IntoIterator<Item = &'a str>) -> Result<()> {
+        self.targets.clear();
+        for target in targets {
+            let url = url::Url::parse(target).ok();
+            let url = url.filter(|url| matches!(url.scheme(), "http" | "https"));
+            let Some(mut url) = url else {
+                let file = &self.file;
+                return Err(usage(format!(
+                    "--http-auth {file}: {target}: HTTP authentication needs an http or https page"
+                )));
+            };
+            url.set_path("/");
+            url.set_query(None);
+            url.set_fragment(None);
+            let _ = url.set_username("");
+            let _ = url.set_password(None);
+            if !self.targets.contains(&url) {
+                self.targets.push(url);
+            }
+        }
+        Ok(())
+    }
+
+    pub fn ready(self) -> Arc<HttpAuth> {
+        Arc::new(self)
+    }
+
+    /// Whether credentials may be sent to `url`: exact target origin, or the same host and port
+    /// upgraded from http to https. Never foreign hosts, different ports, or https-to-http.
+    pub fn allows_url(&self, url: &url::Url) -> bool {
+        if !matches!(url.scheme(), "http" | "https") {
+            return false;
+        }
+        self.targets.iter().any(|target| {
+            let upgraded = target.scheme() == "http" && url.scheme() == "https";
+            let same = url.host() == target.host() && url.port() == target.port();
+            url.origin() == target.origin() || (upgraded && same)
+        })
+    }
+
+    pub fn allows(&self, url: &str) -> bool {
+        url::Url::parse(url).is_ok_and(|url| self.allows_url(&url))
+    }
+
+    /// Origin patterns (`scheme://host[:port]/*`) for Chromium `Fetch.enable` when no routes are
+    /// active, including http-to-https upgrades of http targets.
+    pub(crate) fn patterns(&self) -> Vec<String> {
+        let mut patterns = Vec::new();
+        for target in &self.targets {
+            let pattern = format!("{}/*", target.origin().ascii_serialization());
+            if !patterns.contains(&pattern) {
+                patterns.push(pattern);
+            }
+            if target.scheme() == "http" {
+                let mut upgraded = target.clone();
+                if upgraded.set_scheme("https").is_ok() {
+                    let pattern = format!("{}/*", upgraded.origin().ascii_serialization());
+                    if !patterns.contains(&pattern) {
+                        patterns.push(pattern);
+                    }
+                }
+            }
+        }
+        patterns
+    }
+
+    pub(crate) fn username(&self) -> &str {
+        &self.username
+    }
+
+    pub(crate) fn password(&self) -> &str {
+        &self.password
+    }
+
+    pub(crate) fn header(&self) -> &str {
+        &self.header
+    }
+}
+
+/// Cookie metadata for reporting: name and security flags only, structurally omitting the value.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+pub struct CookieInfo {
+    pub name: String,
+    pub domain: String,
+    pub host_only: bool,
+    pub path: String,
+    pub secure: bool,
+    pub http_only: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub same_site: Option<&'static str>,
+    pub session: bool,
+}
+
+impl CookieInfo {
+    /// One-line summary of the cookie's name and security flags (never its value).
+    pub fn line(&self) -> String {
+        let mut flags = Vec::new();
+        if self.secure {
+            flags.push("Secure".to_owned());
+        }
+        if self.http_only {
+            flags.push("HttpOnly".to_owned());
+        }
+        if let Some(same_site) = self.same_site {
+            flags.push(format!("SameSite={same_site}"));
+        }
+        flags.push(format!("path={}", self.path));
+        flags.push(format!("domain={}", self.domain));
+        if self.host_only {
+            flags.push("host-only".to_owned());
+        }
+        format!("{} ({})", self.name, flags.join(", "))
+    }
+}
+
+/// Extracts cookie names and security flags for `hosts` from a browser's cookie list, never
+/// reading or storing any cookie value. Sorted deterministically by `(name, domain, path)`.
+pub fn cookie_flags(cookies: &Value, engine: Engine, hosts: &[String]) -> Result<Vec<CookieInfo>> {
+    let Some(cookies) = cookies.as_array() else {
+        return Err(anyhow!("{} listed no cookies", engine.name()));
+    };
+    if hosts.is_empty() {
+        return Ok(Vec::new());
+    }
+    let sessions = || hosts.iter().map(String::as_str);
+    let mut kept: Vec<(CookieInfo, bool)> = Vec::new();
+    for (index, cookie) in cookies.iter().enumerate() {
+        let text = |key: &str| cookie.get(key).and_then(Value::as_str).map(str::to_owned);
+        let flag = |key: &str| cookie.get(key).and_then(Value::as_bool).unwrap_or(false);
+        let (Some(name), Some(domain)) = (text("name"), text("domain")) else {
+            return Err(anyhow!(
+                "{} listed cookie {index} without a name or domain",
+                engine.name()
+            ));
+        };
+        let key = cookie.get("partitionKey").filter(|key| !key.is_null());
+        let own = key.is_none_or(|key| {
+            let site = key.as_str().or_else(|| key["topLevelSite"].as_str());
+            let site = site.and_then(|site| url::Url::parse(site).ok());
+            key["hasCrossSiteAncestor"].as_bool() != Some(true)
+                && site.is_some_and(|site| {
+                    site.host_str().is_some_and(|site| sessions().any(|own| own_site(own, site)))
+                })
+        });
+        let sent = Auth::sends_to(sessions(), &domain);
+        if !own || flag("partitionKeyOpaque") || !sent {
+            continue;
+        }
+        let secure = flag("secure");
+        let same_site = match cookie.get("sameSite").and_then(Value::as_str) {
+            Some("Strict") => Some("Strict"),
+            Some("None") if secure => Some("None"),
+            Some("Lax") => Some("Lax"),
+            _ => None,
+        };
+        let expires =
+            cookie.get("expires").and_then(Value::as_f64).filter(|expires| *expires > 0.0);
+        let info = CookieInfo {
+            host_only: !domain.starts_with('.'),
+            name,
+            domain,
+            path: text("path").unwrap_or_else(|| "/".into()),
+            secure,
+            http_only: flag("httpOnly"),
+            same_site,
+            session: flag("session") || expires.is_none(),
+        };
+        let same = |(other, _): &(CookieInfo, bool)| {
+            (&other.name, &other.domain, &other.path) == (&info.name, &info.domain, &info.path)
+        };
+        match kept.iter().position(same) {
+            Some(at) if kept[at].1 && key.is_none() => kept[at] = (info, false),
+            Some(_) => {}
+            None => kept.push((info, key.is_some())),
+        }
+    }
+    let mut infos: Vec<CookieInfo> = kept.into_iter().map(|(info, _)| info).collect();
+    infos.sort_by(|a, b| (&a.name, &a.domain, &a.path).cmp(&(&b.name, &b.domain, &b.path)));
+    Ok(infos)
 }
 
 /// A cookie that names its own domain: Playwright's or Netscape's.
@@ -941,7 +1212,7 @@ mod tests {
     fn read_text(dir: &Path, text: &str) -> Result<Option<Auth>> {
         let path = dir.join("session");
         std::fs::write(&path, text).unwrap();
-        read(&Flag { auth: Some(path) })
+        read(&Flag { auth: Some(path), http_auth: None })
     }
 
     #[test]
@@ -1039,7 +1310,7 @@ mod tests {
         write(&path, &saved).unwrap();
         let mode = std::fs::metadata(&path).unwrap().permissions().mode();
         assert_eq!(mode & 0o777, 0o600);
-        let saved = read(&Flag { auth: Some(path) }).unwrap().unwrap();
+        let saved = read(&Flag { auth: Some(path), http_auth: None }).unwrap().unwrap();
         assert_eq!(saved.stored.len() + saved.storage.len(), 2);
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
         std::fs::remove_dir_all(&dir).unwrap();
@@ -1057,7 +1328,7 @@ mod tests {
         // A leading `:` would make git read the name as a pathspec, `session` here.
         let magic = dir.join(":session");
         std::fs::write(&magic, r#"{"sid": "v"}"#).unwrap();
-        assert!(read(&Flag { auth: Some(magic) }).is_err());
+        assert!(read(&Flag { auth: Some(magic), http_auth: None }).is_err());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -1115,7 +1386,7 @@ mod tests {
         assert_eq!(saved.line, "no cookies, localStorage of https://a.test");
         write(&path, &saved).unwrap();
 
-        let mut auth = read(&Flag { auth: Some(path) }).unwrap().unwrap();
+        let mut auth = read(&Flag { auth: Some(path), http_auth: None }).unwrap().unwrap();
         auth.bind(["https://a.test/"], &[Engine::Chromium, Engine::Webkit]).unwrap();
         assert!(auth.cookies(Engine::Chromium).unwrap().is_empty());
         assert!(auth.cookies(Engine::Webkit).unwrap().is_empty());
@@ -1124,5 +1395,191 @@ mod tests {
         assert_eq!(seeds[0].0, "https://a.test");
         assert!(seeds[0].1.contains("localStorage.setItem"));
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    fn write_http_auth_file(dir: &Path, name: &str, text: &str, mode: u32) -> PathBuf {
+        let path = dir.join(name);
+        std::fs::write(&path, text).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+        path
+    }
+
+    #[test]
+    fn http_auth_reads_valid_0600_and_0400_files_preserving_colons_and_spaces() {
+        let dir = folder("http-valid");
+        let path = write_http_auth_file(&dir, "creds", "alice:p@ss:with:colons\r\n", 0o600);
+        let auth = read_http_auth(&Flag { auth: None, http_auth: Some(path) }).unwrap().unwrap();
+        assert_eq!(auth.username(), "alice");
+        assert_eq!(auth.password(), "p@ss:with:colons");
+        assert_eq!(
+            auth.header(),
+            format!(
+                "Basic {}",
+                base64::engine::general_purpose::STANDARD.encode("alice:p@ss:with:colons")
+            )
+        );
+
+        let spaced = write_http_auth_file(&dir, "spaced", "bob: padded pass \n", 0o400);
+        let auth = read_http_auth(&Flag { auth: None, http_auth: Some(spaced) }).unwrap().unwrap();
+        assert_eq!(auth.username(), "bob");
+        assert_eq!(auth.password(), " padded pass ");
+
+        let empty_pass = write_http_auth_file(&dir, "token", "api-token:", 0o600);
+        let auth =
+            read_http_auth(&Flag { auth: None, http_auth: Some(empty_pass) }).unwrap().unwrap();
+        assert_eq!(auth.username(), "api-token");
+        assert_eq!(auth.password(), "");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn http_auth_rejects_bad_modes_formats_and_git_tracked_files_without_leaking_secrets() {
+        let dir = folder("http-bad");
+        for mode in [0o644, 0o640, 0o604, 0o700, 0o755] {
+            let path = write_http_auth_file(
+                &dir,
+                &format!("m-{mode:o}"),
+                &format!("alice:{SECRET}\n"),
+                mode,
+            );
+            let error = read_http_auth(&Flag { auth: None, http_auth: Some(path) }).err().unwrap();
+            let shown = format!("{error:#} {error:?}");
+            assert!(error.downcast_ref::<crate::output::Fail>().is_some(), "{shown}");
+            assert!(shown.contains("chmod 600"), "{shown}");
+            assert!(!shown.contains(SECRET) && !shown.contains("alice"), "{shown}");
+        }
+
+        let bad_contents = [
+            SECRET.to_string(),
+            format!(":{SECRET}\n"),
+            format!("alice:{SECRET}\nextra:line\n"),
+            format!("alice:{SECRET}\n\n"),
+            format!("alice:{SECRET}\0x"),
+            format!("al\x07ice:{SECRET}"),
+            format!("alice:{SECRET}\x1b"),
+        ];
+        for (i, text) in bad_contents.iter().enumerate() {
+            let path = write_http_auth_file(&dir, &format!("bad-{i}"), text, 0o600);
+            let error = read_http_auth(&Flag { auth: None, http_auth: Some(path) }).err().unwrap();
+            let shown = format!("{error:#} {error:?}");
+            assert!(error.downcast_ref::<crate::output::Fail>().is_some(), "{shown}");
+            assert!(!shown.contains(SECRET) && !shown.contains("alice"), "{shown}");
+        }
+
+        // Inline credentials mistakenly passed instead of a file path must exit 2 without echoing,
+        // even when the password contains `/` or `:`.
+        for inline in [format!("alice:{SECRET}"), format!("alice:{SECRET}/slash:part")] {
+            let error =
+                read_http_auth(&Flag { auth: None, http_auth: Some(PathBuf::from(inline)) })
+                    .err()
+                    .unwrap();
+            let shown = format!("{error:#} {error:?}");
+            assert!(error.downcast_ref::<crate::output::Fail>().is_some(), "{shown}");
+            assert!(!shown.contains(SECRET) && !shown.contains("alice"), "{shown}");
+        }
+
+        // A directory is refused.
+        let error =
+            read_http_auth(&Flag { auth: None, http_auth: Some(dir.clone()) }).err().unwrap();
+        assert!(error.downcast_ref::<crate::output::Fail>().is_some());
+
+        // Inside a git repository, an unignored credentials file exits 2.
+        let repo = folder("http-git");
+        crate::gitea::git(&repo, &["init", "-q"]).unwrap();
+        let tracked = write_http_auth_file(&repo, "creds", &format!("alice:{SECRET}\n"), 0o600);
+        let error =
+            read_http_auth(&Flag { auth: None, http_auth: Some(tracked.clone()) }).err().unwrap();
+        assert!(error.downcast_ref::<crate::output::Fail>().is_some());
+        assert!(!format!("{error:#}").contains(SECRET));
+        std::fs::write(repo.join(".gitignore"), "creds\n").unwrap();
+        assert!(read_http_auth(&Flag { auth: None, http_auth: Some(tracked) }).unwrap().is_some());
+
+        std::fs::remove_dir_all(&dir).unwrap();
+        std::fs::remove_dir_all(&repo).unwrap();
+    }
+
+    #[test]
+    fn http_auth_scopes_origins_and_blocks_downgrade_and_foreign_hosts() {
+        let dir = folder("http-scope");
+        let path = write_http_auth_file(&dir, "creds", &format!("alice:{SECRET}\n"), 0o600);
+        let mut auth =
+            read_http_auth(&Flag { auth: None, http_auth: Some(path) }).unwrap().unwrap();
+        assert!(auth.bind(["file:///tmp/page.html"]).is_err());
+
+        auth.bind(["http://acme.example/app", "https://secure.acme.example:8443/"]).unwrap();
+        assert!(auth.allows("http://acme.example/other"));
+        assert!(auth.allows("https://acme.example/upgraded"));
+        assert!(auth.allows("https://secure.acme.example:8443/api"));
+        assert!(!auth.allows("http://secure.acme.example:8443/downgrade"));
+        assert!(!auth.allows("http://acme.example:8080/other-port"));
+        assert!(!auth.allows("https://other.acme.example/"));
+        assert!(!auth.allows("https://foreign.example/"));
+        assert_eq!(
+            auth.patterns(),
+            vec![
+                "http://acme.example/*",
+                "https://acme.example/*",
+                "https://secure.acme.example:8443/*",
+            ]
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn cookie_flags_reports_metadata_only_and_never_values() {
+        let cookies = serde_json::json!([
+            {
+                "name": "sid",
+                "value": SECRET,
+                "domain": "app.acme.example",
+                "path": "/",
+                "secure": true,
+                "httpOnly": true,
+                "sameSite": "Strict",
+                "session": true
+            },
+            {
+                "name": "prefs",
+                "value": SECRET,
+                "domain": ".acme.example",
+                "path": "/settings",
+                "secure": false,
+                "httpOnly": false,
+                "sameSite": "None",
+                "expires": 1_900_000_000.0
+            },
+            {
+                "name": "other",
+                "value": SECRET,
+                "domain": "foreign.example",
+                "path": "/",
+                "secure": true,
+                "httpOnly": true
+            }
+        ]);
+        let hosts = vec!["app.acme.example".to_owned()];
+        let listed = cookie_flags(&cookies, Engine::Webkit, &hosts).unwrap();
+        assert_eq!(listed.len(), 2);
+        assert_eq!(listed[0].name, "prefs");
+        assert!(!listed[0].host_only);
+        assert!(!listed[0].session);
+        assert_eq!(listed[0].same_site, None);
+        assert_eq!(listed[0].line(), "prefs (path=/settings, domain=.acme.example)");
+
+        assert_eq!(listed[1].name, "sid");
+        assert!(listed[1].host_only);
+        assert!(listed[1].secure);
+        assert!(listed[1].http_only);
+        assert!(listed[1].session);
+        assert_eq!(listed[1].same_site, Some("Strict"));
+        assert_eq!(
+            listed[1].line(),
+            "sid (Secure, HttpOnly, SameSite=Strict, path=/, domain=app.acme.example, host-only)"
+        );
+
+        let serialized = serde_json::to_string(&listed).unwrap();
+        let debugged = format!("{listed:?}");
+        assert!(!serialized.contains(SECRET) && !serialized.contains("value"), "{serialized}");
+        assert!(!debugged.contains(SECRET), "{debugged}");
     }
 }

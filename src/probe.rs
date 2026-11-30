@@ -102,6 +102,10 @@ pub struct Args {
     /// cumulative layout shift; above 0.1 is a problem.
     #[arg(long)]
     cls: bool,
+    /// Print the page's cookies by name and security flags only (Secure, HttpOnly, SameSite,
+    /// path, domain, host-only), never values.
+    #[arg(long)]
+    cookie_flags: bool,
     /// Wait until an element that matches a CSS selector is visible.
     #[arg(long, value_name = "CSS")]
     wait_for: Option<String>,
@@ -171,6 +175,9 @@ struct Report {
     /// The `--cls` shifts and score.
     #[serde(skip_deserializing, skip_serializing_if = "Option::is_none")]
     cls: Option<cls::Cls>,
+    /// `--cookie-flags`: cookies by name and security flags only, never values.
+    #[serde(skip_deserializing, skip_serializing_if = "Option::is_none")]
+    cookies: Option<Vec<page::auth::CookieInfo>>,
     /// The page's width and height and its scroll, x and y.
     #[serde(skip_serializing)]
     frame: [f64; 4],
@@ -453,6 +460,10 @@ pub fn run(ctx: &Ctx, mut args: Args) -> Result<()> {
     if let Some(auth) = &mut auth {
         auth.bind([target.as_str()], &engines)?;
     }
+    let mut http_auth = page::auth::read_http_auth(&args.auth)?;
+    if let Some(http_auth) = &mut http_auth {
+        http_auth.bind([target.as_str()])?;
+    }
     let mut asks = page::Asks { views: views.clone(), ..Default::default() };
     let only = [(args.ax, "--ax"), (args.ax_root.is_some(), "--ax-root"), (args.cls, "--cls")];
     asks.chromium_only =
@@ -488,7 +499,21 @@ pub fn run(ctx: &Ctx, mut args: Args) -> Result<()> {
         auth.bind([url.as_str()], &engines)?;
         auth.opens(steps.iter().flat_map(|steps| steps.urls()));
     }
+    if let Some(http_auth) = &mut http_auth {
+        http_auth.bind([url.as_str()])?;
+    }
     setup.auth = auth.map(page::auth::Auth::ready);
+    setup.http_auth = http_auth.map(page::auth::HttpAuth::ready);
+    let mut cookie_hosts: Vec<String> = steps
+        .iter()
+        .flat_map(|steps| steps.urls())
+        .chain([url.as_str()])
+        .filter_map(|u| url::Url::parse(u).ok())
+        .filter(|u| matches!(u.scheme(), "http" | "https"))
+        .filter_map(|u| u.host_str().map(str::to_owned))
+        .collect();
+    cookie_hosts.sort();
+    cookie_hosts.dedup();
     let load = Load {
         url,
         wait_for: args.wait_for.clone(),
@@ -506,6 +531,7 @@ pub fn run(ctx: &Ctx, mut args: Args) -> Result<()> {
         shown,
         stem: &stem,
         timeout: load.timeout,
+        cookie_hosts: &cookie_hosts,
     };
     if let Some(steps) = &steps {
         let (jobs, _) = steps.jobs(args.jobs, true);
@@ -643,6 +669,8 @@ struct Measure<'a> {
     stem: &'a str,
     /// `--timeout`, which each width's load gets, and with `--steps` its measuring.
     timeout: Duration,
+    /// Browsed hosts used by `--cookie-flags` to scope cookie metadata.
+    cookie_hosts: &'a [String],
 }
 
 /// What one view's measuring gives: the report, its warnings and how long it took.
@@ -700,6 +728,20 @@ impl Measure<'_> {
             let (cls, warnings) = cls::measure(page, deadline, early).await?;
             report.cls = cls;
             failed.extend(warnings);
+        }
+        if args.cookie_flags {
+            let mut hosts = self.cookie_hosts.to_vec();
+            if let Some(host) = page
+                .url()
+                .await
+                .and_then(|u| url::Url::parse(&u).ok())
+                .filter(|u| matches!(u.scheme(), "http" | "https"))
+                .and_then(|u| u.host_str().map(str::to_owned))
+                && !hosts.contains(&host)
+            {
+                hosts.push(host);
+            }
+            report.cookies = Some(page.cookie_flags(&hosts).await.map_err(Stop::Failed)?);
         }
         Ok((report, failed, started.elapsed()))
     }
@@ -1215,10 +1257,25 @@ fn print(
     let mut warned = HashSet::new();
     // The widths whose tree printed whole, with the tree.
     let mut trees: Vec<(&str, &Vec<ax::Node>, bool)> = Vec::new();
+    // The widths whose cookies printed whole, with the cookie list.
+    let mut listed_cookies: Vec<(&str, &Vec<page::auth::CookieInfo>)> = Vec::new();
     for probe in probes {
         let width = probe.label.as_str();
         for line in probe.report.lines(styles) {
             println!("{width} {line}");
+        }
+        if let Some(cookies) = &probe.report.cookies {
+            let same = listed_cookies.iter().find(|(_, earlier)| *earlier == cookies);
+            if cookies.is_empty() {
+                println!("{width} cookies: none");
+            } else if let Some((earlier, _)) = same {
+                println!("{width} cookies: as at {earlier}");
+            } else {
+                listed_cookies.push((width, cookies));
+                for cookie in cookies {
+                    println!("{width} cookie: {}", cookie.line());
+                }
+            }
         }
         if let Some(tree) = &probe.report.ax {
             let cut = probe.report.ax_cut;

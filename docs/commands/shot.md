@@ -194,6 +194,10 @@ Flags, with what agents used in ~480 scratch scripts:
   localStorage, as "Common flags and files" in docs/commands.md describes. Agents loaded
   acme's panel session into six Playwright scripts with `context.addCookies` before it
   (#286).
+- `--http-auth FILE` sends HTTP Basic Auth from a mode-`0600` (or `0400`) git-ignored
+  `user:password` file in every mode (`--steps`, `--serve`, `--pages`, `--compare`), scoped
+  to the target origin and compatible with `--auth` and `--save-auth`, as "Common flags and
+  files" in docs/commands.md describes.
 - `--locale TAG` sets the page's locale, such as `de-DE` or `ar`, as `locale` of `[page]`
   does, in every mode: `navigator.language`, `Intl` and `Accept-Language` follow it, for
   pages that pick their language from the browser, such as verifio's Arabic redirect.
@@ -430,7 +434,8 @@ Each capture:
    changes inside shadow roots or iframes, of which only the host's or frame's box counts;
 4. starts over, up to three times, when the dev server reloads the page in between.
 
-The warnings on a file's line are page errors, console errors, horizontal overflow, a network
+The warnings on a file's line are page errors, console errors, CSP `securitypolicyviolation`
+events (`csp violation:` and `csp report-only:`), horizontal overflow, a network
 still busy at the timeout, fonts still loading then (kit gives them at least 5 seconds), lazy
 images still loading at the deadline and a
 page that stopped answering after the captures, or whose call there did not finish though

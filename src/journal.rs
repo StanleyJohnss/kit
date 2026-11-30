@@ -808,6 +808,23 @@ fn is_secret_header_flag(arg: Option<&clap::Arg>) -> bool {
     arg.is_some_and(|arg| arg.get_id() == "header")
 }
 
+/// Whether `arg` is `--http-auth`, whose normal value is a file path but might accidentally carry
+/// inline `user:password` credentials if misused.
+fn is_http_auth_flag(arg: Option<&clap::Arg>) -> bool {
+    arg.is_some_and(|arg| arg.get_id() == "http_auth")
+}
+
+/// Sanitizes `--http-auth`'s value: keeps normal file paths intact (like `--auth`), while
+/// redacting inline `user:password` values (containing `:` with no `/` before the first `:`,
+/// so passwords with `/` or `:` are still redacted).
+fn sanitize_http_auth_arg(val: &str) -> String {
+    if val.split_once(':').is_some_and(|(before, _)| !before.contains('/')) {
+        "***".into()
+    } else {
+        redact_urls(val)
+    }
+}
+
 /// Emits a known kit flag and any following values it consumes, returning the next index in `raw`.
 fn emit_known_flag(
     out: &mut Vec<String>,
@@ -815,9 +832,17 @@ fn emit_known_flag(
     i: usize,
     matched: MatchedFlag<'_>,
 ) -> usize {
-    let secret_header = is_secret_header_flag(matched.arg);
+    let sanitize_val = |val: &str| {
+        if is_secret_header_flag(matched.arg) {
+            redact_header(val)
+        } else if is_http_auth_flag(matched.arg) {
+            sanitize_http_auth_arg(val)
+        } else {
+            redact_urls(val)
+        }
+    };
     if let Some((sep, val)) = matched.inline {
-        let sanitized = if secret_header { redact_header(val) } else { redact_urls(val) };
+        let sanitized = sanitize_val(val);
         out.push(format!("{}{sep}{sanitized}", matched.prefix));
         return i + 1;
     }
@@ -844,7 +869,7 @@ fn emit_known_flag(
         if taken >= min && val.starts_with('-') {
             break;
         }
-        out.push(if secret_header { redact_header(val) } else { redact_urls(val) });
+        out.push(sanitize_val(val));
         next += 1;
     }
     next
@@ -1658,11 +1683,14 @@ mod tests {
             ])
         );
 
-        // Kit's own non-secret flags (`--auth FILE`, `--title`, etc.) stay intact.
+        // Kit's own non-secret flags (`--auth FILE`, `--http-auth FILE`, `--title`, etc.) stay
+        // intact, while accidental inline `user:pass` on `--http-auth` is redacted.
         let (args, foreign) = sanitize_args(vec_s(&[
             "shot",
             "--auth",
             "runtime/auth.json",
+            "--http-auth",
+            "runtime/http-auth.txt",
             "--width",
             "1440",
             "http://localhost:4321/?scenario=main",
@@ -1674,10 +1702,24 @@ mod tests {
                 "shot",
                 "--auth",
                 "runtime/auth.json",
+                "--http-auth",
+                "runtime/http-auth.txt",
                 "--width",
                 "1440",
                 "http://localhost:4321/?scenario=***",
             ])
+        );
+        let (args, foreign) = sanitize_args(vec_s(&[
+            "shot",
+            "--http-auth",
+            "alice:s3cr3t/with/slash",
+            "--http-auth=bob:hunter2:more",
+            "https://acme.example/",
+        ]));
+        assert_eq!(foreign, None);
+        assert_eq!(
+            args,
+            vec_s(&["shot", "--http-auth", "***", "--http-auth=***", "https://acme.example/",])
         );
 
         // Unknown/guessed flags redact values (including multi-line and short-attached values).

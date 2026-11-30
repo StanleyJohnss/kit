@@ -690,9 +690,19 @@ fn plan(ctx: &Ctx, args: Args) -> Result<Plan> {
     }
     let most = args.max_pages.map_or(site::MAX_PAGES, |most| most as usize);
     let timeout = Duration::from_secs(args.timeout);
+    // Read and validate --http-auth before fetching a sitemap so protected sitemaps can
+    // authenticate and bad credentials files fail fast with exit 2.
+    let targets = || target_urls.iter().skip(1).map(|(_, url, _)| url.as_str());
+    let mut http_auth = page::auth::read_http_auth(&args.auth)?;
+    if let Some(http_auth) = &mut http_auth {
+        http_auth.bind([url.as_str()].into_iter().chain(targets()))?;
+    }
     // The paths of --pages on `base`, which is `real` unless it is the stand-in.
-    let page_list = |base: &str, real: bool| match &source {
-        Some((pages, _)) => page_paths(pages, base, real, most, timeout, locale.as_ref()),
+    let page_list = |base: &str, real: bool, http_auth: Option<&page::auth::HttpAuth>| match &source
+    {
+        Some((pages, _)) => {
+            page_paths(pages, base, real, most, timeout, locale.as_ref(), http_auth)
+        }
         None => Ok(Vec::new()),
     };
     // The files are named after `url`, and the steps start on `open`. The steps file is read
@@ -724,7 +734,7 @@ fn plan(ctx: &Ctx, args: Args) -> Result<Plan> {
         Ok((steps, paths, pages))
     };
     // A sitemap is read on the real site: on --base now, on the server once it answers.
-    let mut wanted = page_list(&url, args.serve.is_none())?;
+    let mut wanted = page_list(&url, args.serve.is_none(), http_auth.as_ref())?;
     let (mut steps, paths, mut pages) = resolve(&url, &open, &wanted)?;
     if let Some(steps) = &steps {
         if steps.saves_auth && !args.save_auth {
@@ -768,7 +778,6 @@ fn plan(ctx: &Ctx, args: Args) -> Result<Plan> {
     }
     // A session goes to the targets' origins, the server's once it starts. `url` already holds
     // the first target's URL, so only the remaining targets are chained.
-    let targets = || target_urls.iter().skip(1).map(|(_, url, _)| url.as_str());
     let mut auth = page::auth::read(&args.auth)?;
     if let Some(auth) = &mut auth {
         auth.bind([url.as_str()].into_iter().chain(targets()), &engines)?;
@@ -807,7 +816,10 @@ fn plan(ctx: &Ctx, args: Args) -> Result<Plan> {
     // pages are known now.
     let url = match &server {
         Some(server) => {
-            wanted = page_list(&server.url, true)?;
+            if let Some(http_auth) = &mut http_auth {
+                http_auth.bind([server.url.as_str()].into_iter().chain(targets()))?;
+            }
+            wanted = page_list(&server.url, true, http_auth.as_ref())?;
             (steps, _, pages) = resolve(&server.url, &server.url, &wanted)?;
             server.url.clone()
         }
@@ -831,7 +843,16 @@ fn plan(ctx: &Ctx, args: Args) -> Result<Plan> {
         )?;
         auth.opens(steps.iter().flat_map(|steps| steps.urls()));
     }
+    if let Some(http_auth) = &mut http_auth {
+        http_auth.bind(
+            [url.as_str()]
+                .into_iter()
+                .chain(other.as_ref().map(|o| o.url.as_str()))
+                .chain(targets()),
+        )?;
+    }
     setup.auth = auth.map(page::auth::Auth::ready);
+    setup.http_auth = http_auth.map(page::auth::HttpAuth::ready);
     let load = Load {
         url,
         wait_for: args.wait_for,
@@ -973,6 +994,7 @@ fn page_paths(
     most: usize,
     timeout: Duration,
     locale: Option<&page::Locale>,
+    http_auth: Option<&page::auth::HttpAuth>,
 ) -> Result<Vec<(String, String)>> {
     let page::Pages::Sitemap = pages else {
         return Ok(pages.listed().iter().map(|path| (path.clone(), String::new())).collect());
@@ -981,7 +1003,7 @@ fn page_paths(
         return Ok(Vec::new());
     }
     let base = url::Url::parse(base)?;
-    let Some((urls, _)) = site::sitemap(&base, most, timeout, locale)? else {
+    let Some((urls, _)) = site::sitemap(&base, most, timeout, locale, http_auth)? else {
         bail!("--pages: pages = \"sitemap\", and {} has no sitemap", site::bare(&base));
     };
     let mut taken = HashSet::new();

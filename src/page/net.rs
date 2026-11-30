@@ -10,6 +10,97 @@ use tokio::task::JoinHandle;
 /// How long no request may have been in flight for the network to be idle.
 pub const QUIET: Duration = Duration::from_millis(500);
 
+/// Sentinel first argument of `console.debug` emitted by `CSP_SCRIPT` for each
+/// `securitypolicyviolation` event.
+pub(crate) const CSP_MARKER: &str = "__kit_csp_v1__";
+
+/// Init script injected before page scripts in both Chromium and WebKit to capture every
+/// `securitypolicyviolation` event from the start of document loading (capture phase on window).
+/// Captures `console.debug` and `JSON.stringify` before page scripts can replace them.
+pub(crate) const CSP_SCRIPT: &str = r#"(() => {
+  const emit = console.debug.bind(console);
+  const stringify = JSON.stringify;
+  addEventListener('securitypolicyviolation', (event) => {
+    try {
+      emit('__kit_csp_v1__', stringify({
+        directive: String(event.effectiveDirective || event.violatedDirective || ''),
+        blocked: String(event.blockedURI || ''),
+        disposition: String(event.disposition || 'enforce'),
+        source: String(event.sourceFile || ''),
+        line: Number(event.lineNumber) || 0,
+        column: Number(event.columnNumber) || 0,
+      }));
+    } catch {}
+  }, true);
+})()"#;
+
+/// A `securitypolicyviolation` event captured from the page.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+pub struct CspViolation {
+    #[serde(default)]
+    pub directive: String,
+    #[serde(default)]
+    pub blocked: String,
+    #[serde(default = "enforce")]
+    pub disposition: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub source: String,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub line: u32,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub column: u32,
+}
+
+fn enforce() -> String {
+    "enforce".to_owned()
+}
+
+fn is_zero(n: &u32) -> bool {
+    *n == 0
+}
+
+/// Strips URL userinfo if `uri` parses as a URL, so credentials never appear in CSP reports.
+fn bare_uri(uri: &str) -> String {
+    let Ok(mut url) = url::Url::parse(uri) else {
+        return uri.to_owned();
+    };
+    if !url.username().is_empty() || url.password().is_some() {
+        let _ = url.set_username("");
+        let _ = url.set_password(None);
+        return url.into();
+    }
+    uri.to_owned()
+}
+
+impl CspViolation {
+    /// Parses the JSON payload emitted by `CSP_SCRIPT`, stripping any URL userinfo.
+    pub(crate) fn from_payload(payload: &str) -> Option<CspViolation> {
+        let mut violation: CspViolation = serde_json::from_str(payload).ok()?;
+        violation.blocked = bare_uri(&violation.blocked);
+        violation.source = bare_uri(&violation.source);
+        Some(violation)
+    }
+
+    pub fn is_report_only(&self) -> bool {
+        self.disposition.eq_ignore_ascii_case("report")
+    }
+
+    /// Formats the violation as a single line fitting `page error: ...` and `console error: ...`.
+    pub fn line(&self) -> String {
+        let kind = if self.is_report_only() { "csp report-only" } else { "csp violation" };
+        let directive = if self.directive.is_empty() { "unknown" } else { self.directive.as_str() };
+        let blocked = if self.blocked.is_empty() { "inline" } else { self.blocked.as_str() };
+        let at = if self.source.is_empty() {
+            String::new()
+        } else if self.line > 0 {
+            format!(" ({}:{})", self.source, self.line)
+        } else {
+            format!(" ({})", self.source)
+        };
+        format!("{kind}: {directive} blocked {blocked}{at}")
+    }
+}
+
 /// What an engine reports about the page an open follows. The reports of different kinds may
 /// arrive in any order, so a request's end may come before its start.
 pub enum Event {
@@ -51,6 +142,8 @@ pub enum Event {
     },
     /// A line of the visit's errors: `page error: …` or `console error: …`.
     Error(String),
+    /// A `securitypolicyviolation` event captured from the page.
+    Csp(CspViolation),
     /// The response to a request of one of the page's frames came, with its URL and status.
     Response {
         url: String,
@@ -90,6 +183,8 @@ pub struct Net {
     /// The requests that ended, since their end may come before their start.
     ended: HashSet<String>,
     errors: Vec<String>,
+    /// Non-failing page warnings captured from events (e.g. report-only CSP violations).
+    warnings: Vec<String>,
     /// The responses, with their URL and status and when they came.
     responses: Vec<(String, u16, Instant)>,
     /// When the main frame last announced it is leaving, until its document request starts.
@@ -160,6 +255,14 @@ impl Net {
                 self.end(id);
             }
             Event::Error(line) => self.errors.push(line),
+            Event::Csp(violation) => {
+                let line = violation.line();
+                if violation.is_report_only() {
+                    self.warnings.push(line);
+                } else {
+                    self.errors.push(line);
+                }
+            }
             Event::Response { url, status } => self.responses.push((url, status, Instant::now())),
             // A leave that never sent a request must not date a later one.
             Event::Leaving(true) => self.leaving = Some(Instant::now()),
@@ -332,9 +435,14 @@ impl Net {
         last
     }
 
-    /// The page errors and console errors, in the order they came.
+    /// The page errors, console errors and enforced CSP violations, in the order they came.
     pub fn errors(&self) -> &[String] {
         &self.errors
+    }
+
+    /// Event-sourced warnings (such as report-only CSP violations), in the order they came.
+    pub fn warnings(&self) -> &[String] {
+        &self.warnings
     }
 }
 
@@ -377,5 +485,39 @@ mod tests {
         net.apply(request("c"));
         net.apply(Event::Document("c".into()));
         assert_eq!(net.failure(0), None);
+    }
+
+    #[test]
+    fn csp_violations_format_cleanly_strip_userinfo_and_route_by_disposition() {
+        let mut net = Net::default();
+        let enforced = CspViolation::from_payload(
+            r#"{"directive":"script-src-elem","blocked":"inline","disposition":"enforce","source":"https://alice:s3cr3t@acme.example/app","line":14,"column":5}"#,
+        )
+        .unwrap();
+        let report_only = CspViolation::from_payload(
+            r#"{"directive":"img-src","blocked":"https://bob:pw@cdn.example/x.png","disposition":"report","source":"","line":0,"column":0}"#,
+        )
+        .unwrap();
+        let fallback = CspViolation::from_payload(r#"{"directive":"","blocked":""}"#).unwrap();
+
+        assert_eq!(
+            enforced.line(),
+            "csp violation: script-src-elem blocked inline (https://acme.example/app:14)"
+        );
+        assert!(!enforced.line().contains("s3cr3t"));
+        assert_eq!(
+            report_only.line(),
+            "csp report-only: img-src blocked https://cdn.example/x.png"
+        );
+        assert!(!report_only.line().contains("pw"));
+        assert_eq!(fallback.line(), "csp violation: unknown blocked inline");
+
+        net.apply(Event::Csp(enforced));
+        net.apply(Event::Csp(report_only));
+        assert_eq!(
+            net.errors(),
+            ["csp violation: script-src-elem blocked inline (https://acme.example/app:14)"]
+        );
+        assert_eq!(net.warnings(), ["csp report-only: img-src blocked https://cdn.example/x.png"]);
     }
 }

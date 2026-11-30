@@ -129,12 +129,14 @@ impl Reply {
 }
 
 /// A request the engine paused: its id for the answer, the id `Net` counts it by, when the
-/// engine gives one, its URL with the #fragment, and what it asks when it is a CORS preflight.
+/// engine gives one, its URL with the #fragment, what it asks when it is a CORS preflight,
+/// and its original headers (for Chromium's `--http-auth` continuation).
 pub struct Paused {
     pub id: String,
     pub request: Option<String>,
     pub url: String,
     pub preflight: Option<Preflight>,
+    pub headers: Vec<(String, String)>,
 }
 
 /// A CORS preflight's `Origin`, `Access-Control-Request-Method` and

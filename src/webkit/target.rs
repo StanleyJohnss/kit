@@ -129,10 +129,13 @@ impl Browser {
             view: Mutex::new(view),
             reduced_motion: setup.reduced_motion,
             timezone: setup.timezone.clone(),
+            http_auth: setup.http_auth.clone(),
+            route_tx: Arc::new(Mutex::new(None)),
             bootstrap: joined(&bootstrap),
             inner: Mutex::new(Inner {
                 ready: Some(ready),
                 seeds: setup.auth.as_ref().map(|auth| auth.seeds()).unwrap_or_default(),
+                intercepting: setup.http_auth.is_some(),
                 ..Inner::default()
             }),
         });
@@ -221,6 +224,12 @@ impl Tab {
         let page = json!({ "browserContextId": context });
         let page = self.pipe.call("Playwright.createPage", page, deadline).await?;
         let proxy = text(&page, "pageProxyId")?;
+        // Start the `--http-auth` request-interception loop before adopting the proxy so the
+        // first target's requests never pause without a listener.
+        if let Some(http_auth) = &self.state.http_auth {
+            let task = self.start_http_auth(&proxy, http_auth.clone());
+            self.state.lock().auth_task = Some(task);
+        }
         lock(&self.tabs).adopt(&self.pipe, &self.state, &proxy, deadline);
         match tokio::time::timeout_at(deadline.into(), readied).await {
             Ok(Ok(set)) => set,
@@ -253,6 +262,7 @@ impl Tab {
         let mut tabs = lock(&self.tabs);
         tabs.open.retain(|state| !Arc::ptr_eq(state, &self.state));
         tabs.prune();
+        self.state.lock().auth_task.take();
     }
 }
 
@@ -264,6 +274,10 @@ pub(super) struct State {
     view: Mutex<View>,
     reduced_motion: bool,
     timezone: Option<Zone>,
+    pub http_auth: Option<Arc<page::auth::HttpAuth>>,
+    /// Active route channel once `Tab::intercept` starts routing while `--http-auth` already
+    /// owns interception.
+    pub route_tx: Arc<Mutex<Option<mpsc::UnboundedSender<crate::page::route::Paused>>>>,
     /// Playwright's prelude and the page scripts, each in a block of its own, as one source;
     /// `source` adds the scripts added since.
     bootstrap: String,
@@ -292,8 +306,10 @@ pub(super) struct Inner {
     /// and sends it, so an older source never overtakes a newer one.
     sending: HashMap<String, Arc<tokio::sync::Mutex<()>>>,
     pub added: u64,
-    /// Whether the tab has routes, so every target pauses its requests.
+    /// Whether the tab has routes or `--http-auth`, so every target pauses its requests.
     pub intercepting: bool,
+    /// The tab-level `Network.requestIntercepted` task owned by `--http-auth`, stopped on close.
+    pub auth_task: Option<crate::page::net::Listening>,
     /// The targets that exist and whose setup kit has built, with interception if the tab had
     /// routes then.
     pub prepared: HashSet<String>,

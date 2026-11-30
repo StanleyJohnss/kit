@@ -365,6 +365,11 @@ pub fn run(ctx: &Ctx, group: Group) -> Result<()> {
     if args.auth.auth.is_some() && !browsed {
         return Err(usage("--auth goes with TARGET or --serve: it signs in the browser's tabs"));
     }
+    if args.auth.http_auth.is_some() && !browsed {
+        return Err(usage(
+            "--http-auth goes with TARGET or --serve: it signs in the browser's tabs and site requests",
+        ));
+    }
     let config = ctx.project.as_ref().map(|project| &project.config);
     let listed = config.map_or(&[][..], |config| config.page.pages.listed());
     // `--serve=NAME` takes the server's pages, else `[page] pages`.
@@ -412,6 +417,7 @@ pub fn run(ctx: &Ctx, group: Group) -> Result<()> {
     // localhost, as the stand-in is. The session goes to the browsed site's host, the
     // server's once it starts; never to --live's, which is checked as crawlers see it.
     let mut auth = page::auth::read(&args.auth)?;
+    let mut http_auth = page::auth::read_http_auth(&args.auth)?;
     if let Some(browsing) = &browsing {
         let browsed: Vec<String> = match &args.serve {
             Some(_) => vec![dev::stand_in("/")?],
@@ -427,6 +433,9 @@ pub fn run(ctx: &Ctx, group: Group) -> Result<()> {
                 browsing.browsers.iter().map(|(engine, _)| *engine).collect();
             auth.bind(browsed.first().map(String::as_str), &engines)?;
         }
+        if let Some(http_auth) = &mut http_auth {
+            http_auth.bind(browsed.first().map(String::as_str))?;
+        }
         browsing.check_settings()?;
     }
     // Kept until the browser checks end, when a server kit started stops.
@@ -439,12 +448,17 @@ pub fn run(ctx: &Ctx, group: Group) -> Result<()> {
         }
         None => target.zip(target_pages),
     };
-    if let Some(browsing) = &mut browsing
-        && let Some(mut auth) = auth
-    {
-        let engines: Vec<Engine> = browsing.browsers.iter().map(|(engine, _)| *engine).collect();
-        auth.bind(base.iter().map(|(base, _)| base.as_str()), &engines)?;
-        browsing.setup.auth = Some(auth.ready());
+    if let Some(browsing) = &mut browsing {
+        if let Some(mut auth) = auth {
+            let engines: Vec<Engine> =
+                browsing.browsers.iter().map(|(engine, _)| *engine).collect();
+            auth.bind(base.iter().map(|(base, _)| base.as_str()), &engines)?;
+            browsing.setup.auth = Some(auth.ready());
+        }
+        if let Some(mut http_auth) = http_auth {
+            http_auth.bind(base.iter().map(|(base, _)| base.as_str()))?;
+            browsing.setup.http_auth = Some(http_auth.ready());
+        }
     }
     let (mut groups, mut failure) = (Vec::new(), None);
     if let Some(((base, listed), browsing)) = base.zip(browsing) {
@@ -654,7 +668,8 @@ fn browse(
     live: Option<&Url>,
 ) -> Result<(Vec<Report>, Option<anyhow::Error>)> {
     let Browsing { widths, browsers, setup, script, timeout, skip, hatch, jobs } = browsing;
-    let (urls, notes) = pages(base, listed, most, timeout, setup.locale.as_ref())?;
+    let (urls, notes) =
+        pages(base, listed, most, timeout, setup.locale.as_ref(), setup.http_auth.as_deref())?;
     // The production site's origin of --live, beside those each page names.
     let live: Vec<String> =
         live.map(|live| live.origin().ascii_serialization()).into_iter().collect();
@@ -950,10 +965,11 @@ impl Folding {
         // URL it ended up at after redirects.
         let own = [format!("({url})"), format!("({})", checked.url)];
         let failed = report.status.is_some_and(|status| status != 200);
-        let errors = visit
-            .errors
-            .into_iter()
-            .filter(|error| !failed || !own.iter().any(|own| error.ends_with(own.as_str())));
+        let errors = visit.errors.into_iter().filter(|error| {
+            !failed
+                || !error.starts_with("console error:")
+                || !own.iter().any(|own| error.ends_with(own.as_str()))
+        });
         let overflow = overflow.map(|line| format!("{width} {line}"));
         for problem in errors.chain(checked.problems).chain(overflow).chain(script) {
             once(&mut report.problems, problem);
@@ -1193,7 +1209,8 @@ fn fetched(
     let cookies = (!cookies.is_empty()).then(|| HeaderValue::from_str(&cookies)).transpose()?;
     let client = http(timeout, setup.locale.as_ref())?.build()?;
     let answers = parallel(&jobs, |(url, fetch)| {
-        ask(&client, url, *fetch, cookies.as_ref().filter(|_| cookied(url)))
+        let http_auth = setup.http_auth.as_deref().filter(|auth| auth.allows_url(url));
+        ask(&client, url, *fetch, cookies.as_ref().filter(|_| cookied(url)), http_auth)
     });
     if process::interrupted() != 0 {
         bail!("interrupted");
@@ -1265,11 +1282,15 @@ fn ask(
     url: &Url,
     fetch: Fetch,
     cookies: Option<&HeaderValue>,
+    http_auth: Option<&page::auth::HttpAuth>,
 ) -> (Option<u16>, Option<String>) {
     let send = |method| {
         let mut request = client.request(method, url.clone());
         if let Some(cookies) = cookies {
             request = request.header(COOKIE, cookies.clone());
+        }
+        if let Some(auth) = http_auth {
+            request = request.basic_auth(auth.username(), Some(auth.password()));
         }
         // reqwest's errors name the URL with its password.
         request.send().map_err(reqwest::Error::without_url)
@@ -1371,11 +1392,12 @@ fn pages(
     most: usize,
     timeout: Duration,
     locale: Option<&page::Locale>,
+    http_auth: Option<&page::auth::HttpAuth>,
 ) -> Result<(Vec<Url>, Vec<String>)> {
     if !listed.is_empty() {
         return Ok((listed, vec![]));
     }
-    if let Some(found) = sitemap(base, most, timeout, locale)? {
+    if let Some(found) = sitemap(base, most, timeout, locale, http_auth)? {
         return Ok(found);
     }
     let sitemap = bare(&base.join(SITEMAPS[0])?);
@@ -1390,11 +1412,16 @@ pub(crate) fn sitemap(
     most: usize,
     timeout: Duration,
     locale: Option<&page::Locale>,
+    http_auth: Option<&page::auth::HttpAuth>,
 ) -> Result<Option<(Vec<Url>, Vec<String>)>> {
     let client = http(timeout, locale)?.build()?;
     let fetch = |url: &Url| -> Result<Option<String>> {
+        let mut request = client.get(url.clone());
+        if let Some(auth) = http_auth.filter(|auth| auth.allows_url(url)) {
+            request = request.basic_auth(auth.username(), Some(auth.password()));
+        }
         // reqwest's errors name the URL with its password.
-        let response = client.get(url.clone()).send().map_err(reqwest::Error::without_url);
+        let response = request.send().map_err(reqwest::Error::without_url);
         let response = response.with_context(|| format!("fetching {}", bare(url)))?;
         if !response.status().is_success() {
             return Ok(None);

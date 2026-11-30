@@ -99,6 +99,14 @@ pub struct Tab {
     /// The task that drops `--auth`'s localStorage script of each origin whose top document
     /// commits, stopped with the tab.
     seeding: Mutex<Option<Listening>>,
+    /// `--http-auth` credentials active on this tab.
+    http_auth: Mutex<Option<Arc<super::auth::HttpAuth>>>,
+    /// Active route channel once `Tab::intercept` starts routing; None while Fetch serves
+    /// `--http-auth` alone.
+    fetch_route: Arc<Mutex<Option<UnboundedSender<Paused>>>>,
+    /// The single `Fetch.requestPaused` listener task owned by this tab when `--http-auth`
+    /// enabled Fetch from emulation.
+    fetching: Mutex<Option<Listening>>,
 }
 
 /// A frame's document: its execution context, and the frame elements that hold it from the top
@@ -159,7 +167,16 @@ pub(crate) const HOLDER_BOX: &str = "function (x, y) {
 
 impl Tab {
     pub(crate) fn new(page: Page, context: BrowserContextId, bound: Arc<Bound>) -> Tab {
-        Tab { page, context, frame: Mutex::new(None), bound, seeding: Mutex::new(None) }
+        Tab {
+            page,
+            context,
+            frame: Mutex::new(None),
+            bound,
+            seeding: Mutex::new(None),
+            http_auth: Mutex::new(None),
+            fetch_route: Arc::new(Mutex::new(None)),
+            fetching: Mutex::new(None),
+        }
     }
 
     /// Sends `command` within the time the page's bound gives a call (`execute`).
@@ -402,6 +419,70 @@ impl Tab {
                 }
             }
         }
+        if let Some(http_auth) = &setup.http_auth {
+            *self.http_auth.lock().unwrap() = Some(http_auth.clone());
+            self.enable_http_auth(http_auth).await?;
+        }
+        Ok(())
+    }
+
+    /// Enables origin-scoped `Fetch.requestPaused` interception to inject HTTP Basic Auth
+    /// credentials on matching target origins. Note: `chromiumoxide` 0.9.1 unconditionally
+    /// answers `Fetch.authRequired` with `Default` inside its target handler, so we do not set
+    /// `handleAuthRequests: true` and instead inject the `Authorization` header on matching
+    /// request-stage requests, keeping proxy auth and foreign origins untouched and staying
+    /// compatible with `route` steps.
+    async fn enable_http_auth(&self, http_auth: &Arc<super::auth::HttpAuth>) -> Result<()> {
+        let patterns = http_auth.patterns();
+        if patterns.is_empty() {
+            return Ok(());
+        }
+        let mut events = self.page.event_listener::<EventRequestPaused>().await?;
+        let enable = auth_fetch_params(&patterns);
+        if let Err(error) = self.execute(enable).await {
+            let _ = self.execute(fetch::DisableParams::default()).await;
+            return Err(error.into());
+        }
+        let page = self.page.clone();
+        let bound = self.bound.clone();
+        let route_tx = self.fetch_route.clone();
+        let auth = http_auth.clone();
+        let task = tokio::spawn(async move {
+            let mut tasks = tokio::task::JoinSet::new();
+            while let Some(event) = events.next().await {
+                while tasks.try_join_next().is_some() {}
+                let fragment = event.request.url_fragment.as_deref().unwrap_or_default();
+                let url = format!("{}{fragment}", event.request.url);
+                let preflight =
+                    Preflight::asked(&event.request.method, event.request.headers.inner());
+                let mut headers = request_headers(event.request.headers.inner());
+                let tx = route_tx.lock().unwrap().clone();
+                if let Some(tx) = tx {
+                    let request = event.network_id.as_ref().map(|id| id.inner().clone());
+                    let id = event.request_id.inner().clone();
+                    match tx.send(Paused { id, request, url: url.clone(), preflight, headers }) {
+                        Ok(()) => continue,
+                        Err(unsent) => {
+                            *route_tx.lock().unwrap() = None;
+                            headers = unsent.0.headers;
+                        }
+                    }
+                }
+                let preflight =
+                    Preflight::asked(&event.request.method, event.request.headers.inner());
+                let mut params = ContinueRequestParams::new(event.request_id.clone());
+                if let Some(headers) = basic_auth_headers(&headers, &url, preflight.as_ref(), &auth)
+                {
+                    params.headers = Some(headers);
+                }
+                let page = page.clone();
+                let bound = bound.clone();
+                tasks.spawn(async move {
+                    let _ = execute(&page, &bound, params).await;
+                });
+            }
+        });
+        *self.fetching.lock().unwrap() = Some(Listening(task));
         Ok(())
     }
 
@@ -754,6 +835,14 @@ impl Tab {
         super::auth::listed(&answer.result["cookies"], Engine::Chromium, hosts)
     }
 
+    /// Cookie names and security flags for `hosts`, never reading or returning any cookie value.
+    pub async fn cookie_flags(&self, hosts: &[String]) -> Result<Vec<super::auth::CookieInfo>> {
+        let params = ContextCookies {};
+        let answer = self.execute(params).await;
+        let answer = answer.map_err(|error| anyhow!("reading the tab's cookies: {error}"))?;
+        super::auth::cookie_flags(&answer.result["cookies"], Engine::Chromium, hosts)
+    }
+
     /// Adds a script that runs before the page's own in every later document of the tab, and
     /// returns its id for `remove_script`. The call goes on past a bound that cuts it, so a
     /// script Chromium adds after kit gave up on it is removed again. kit gives up 5 s before
@@ -953,6 +1042,13 @@ impl Tab {
             Some(Event::Error(format!("page error: {text}")))
         });
         let console = page.event_listener::<EventConsoleApiCalled>().await?.map(|event| {
+            if event.r#type == ConsoleApiCalledType::Debug
+                && event.args.len() == 2
+                && remote_text(&event.args[0]) == super::net::CSP_MARKER
+            {
+                return super::net::CspViolation::from_payload(&remote_text(&event.args[1]))
+                    .map(Event::Csp);
+            }
             (event.r#type == ConsoleApiCalledType::Error).then(|| {
                 let parts: Vec<String> = event.args.iter().map(remote_text).collect();
                 Event::Error(format!("console error: {}", parts.join(" ")))
@@ -991,15 +1087,35 @@ impl Tab {
 
     /// Pauses every request of the page, after turning its cache off as Playwright does while
     /// routes are on, so cached requests reach the routes too, and reports each to `paused`
-    /// until the returned task stops. A setup that fails turns both off again.
+    /// until the returned task stops. A setup that fails turns both off again (or restores
+    /// origin-scoped `--http-auth` Fetch interception if it was active).
     pub async fn intercept(
         &self,
         paused: UnboundedSender<Paused>,
     ) -> Result<(Answers, Listening), Stop> {
-        let mut events = self.page.event_listener::<EventRequestPaused>().await?;
+        let http_auth = self.http_auth.lock().unwrap().clone();
+        let has_fetcher = self.fetching.lock().unwrap().is_some();
         let pattern =
             RequestPattern::builder().url_pattern("*").request_stage(RequestStage::Request);
         let enable = fetch::EnableParams::builder().pattern(pattern.build()).build();
+        if has_fetcher {
+            *self.fetch_route.lock().unwrap() = Some(paused);
+            let enabled = match self.execute(SetCacheDisabledParams::new(true)).await {
+                Ok(_) => self.execute(enable).await.map(drop),
+                Err(error) => Err(error),
+            };
+            if let Err(error) = enabled {
+                *self.fetch_route.lock().unwrap() = None;
+                let _ = self.execute(SetCacheDisabledParams::new(false)).await;
+                if let Some(auth) = &http_auth {
+                    let _ = self.execute(auth_fetch_params(&auth.patterns())).await;
+                }
+                return Err(error.into());
+            }
+            let answers = Answers { page: self.page.clone(), bound: self.bound.clone(), http_auth };
+            return Ok((answers, Listening(tokio::spawn(std::future::pending()))));
+        }
+        let mut events = self.page.event_listener::<EventRequestPaused>().await?;
         let enabled = match self.execute(SetCacheDisabledParams::new(true)).await {
             Ok(_) => self.execute(enable).await.map(drop),
             Err(error) => Err(error),
@@ -1019,12 +1135,13 @@ impl Tab {
                 let id = event.request_id.inner().clone();
                 let preflight =
                     Preflight::asked(&event.request.method, event.request.headers.inner());
-                if paused.send(Paused { id, request, url, preflight }).is_err() {
+                let headers = Vec::new();
+                if paused.send(Paused { id, request, url, preflight, headers }).is_err() {
                     break;
                 }
             }
         });
-        let answers = Answers { page: self.page.clone(), bound: self.bound.clone() };
+        let answers = Answers { page: self.page.clone(), bound: self.bound.clone(), http_auth };
         Ok((answers, Listening(task)))
     }
 }
@@ -1034,6 +1151,7 @@ impl Tab {
 pub struct Answers {
     page: Page,
     bound: Arc<Bound>,
+    http_auth: Option<Arc<super::auth::HttpAuth>>,
 }
 
 impl Answers {
@@ -1044,11 +1162,25 @@ impl Answers {
         execute(&self.page, &self.bound, command).await
     }
 
-    /// Fulfills the request, fails it as a network error does, or with no reply continues it.
+    /// Fulfills the request, fails it as a network error does, or with no reply continues it
+    /// (adding `--http-auth`'s Basic `Authorization` header when the URL's origin is allowed).
     pub async fn answer(&self, paused: &Paused, reply: Option<&Reply>) -> Result<()> {
         let id = fetch::RequestId::new(paused.id.clone());
         match reply {
-            None => drop(self.execute(ContinueRequestParams::new(id)).await?),
+            None => {
+                let mut params = ContinueRequestParams::new(id);
+                if let Some(http_auth) = &self.http_auth
+                    && let Some(headers) = basic_auth_headers(
+                        &paused.headers,
+                        &paused.url,
+                        paused.preflight.as_ref(),
+                        http_auth,
+                    )
+                {
+                    params.headers = Some(headers);
+                }
+                drop(self.execute(params).await?);
+            }
             Some(Reply::Abort) => {
                 drop(self.execute(FailRequestParams::new(id, ErrorReason::Failed)).await?)
             }
@@ -1063,6 +1195,51 @@ impl Answers {
         }
         Ok(())
     }
+}
+
+/// `Fetch.enable` parameters for `--http-auth` origin patterns at the Request stage.
+fn auth_fetch_params(patterns: &[String]) -> fetch::EnableParams {
+    let mut builder = fetch::EnableParams::builder();
+    for url_pattern in patterns {
+        builder = builder.pattern(
+            RequestPattern::builder()
+                .url_pattern(url_pattern)
+                .request_stage(RequestStage::Request)
+                .build(),
+        );
+    }
+    builder.build()
+}
+
+/// Extracts string request headers from a CDP `Headers` JSON object.
+fn request_headers(headers: &serde_json::Value) -> Vec<(String, String)> {
+    let Some(map) = headers.as_object() else {
+        return Vec::new();
+    };
+    map.iter()
+        .filter_map(|(name, value)| Some((name.clone(), value.as_str()?.to_owned())))
+        .collect()
+}
+
+/// Builds `Fetch.continueRequest` headers adding `Authorization: Basic ...` when `url` is an
+/// allowed origin, the request is not a CORS preflight, and no `Authorization` header is
+/// already set.
+fn basic_auth_headers(
+    headers: &[(String, String)],
+    url: &str,
+    preflight: Option<&Preflight>,
+    http_auth: &super::auth::HttpAuth,
+) -> Option<Vec<HeaderEntry>> {
+    if preflight.is_some() || !http_auth.allows(url) {
+        return None;
+    }
+    if headers.iter().any(|(name, _)| name.eq_ignore_ascii_case("authorization")) {
+        return None;
+    }
+    let mut entries: Vec<HeaderEntry> =
+        headers.iter().map(|(name, value)| HeaderEntry::new(name, value)).collect();
+    entries.push(HeaderEntry::new("Authorization", http_auth.header()));
+    Some(entries)
 }
 
 /// `Network.setCookies`'s cookies: one with a domain set as Playwright sets it, one without

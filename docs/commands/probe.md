@@ -11,8 +11,8 @@ Flags:
 - `--width`: 360, 390, 768, 1024 and 1440 by default (agents measured these five 8 times,
   and 1440 with 390 26 times); a width given twice is measured once. `--height` is 900,
   `--mobile` emulates a phone, and the device pixel ratio is 2 under 600 px, as in `kit shot`.
-  `--reduced-motion`, `--clock`, `--timezone`, `--locale` and `--auth FILE` work as in
-  `kit shot`.
+  `--reduced-motion`, `--clock`, `--timezone`, `--locale`, `--auth FILE` and `--http-auth FILE`
+  work as in `kit shot`.
 - `--scheme light,dark`: the color schemes, comma-separated, each measured at every width; the
   default is light, and `--scheme` alone is dark, also before the target
   (`--scheme https://…`); a word that is neither a scheme nor a target is refused. A run with a scheme other than a single light
@@ -101,6 +101,14 @@ Flags:
   `--cls: the page has no layout-shift entries` and no `cls` line. Frame pacing is not
   measured: headless Chromium has no display vsync, so its frame times say nothing about a
   device.
+- `--cookie-flags` lists the tab's cookies for the browsed hosts (the target, pages a steps
+  file opens, the current page and their site family plus kept parent-domain cookies) by name
+  and security flags only (`Secure`, `HttpOnly`, `SameSite=…`, `path=…`, `domain=…`,
+  `host-only`), sorted by name, domain and path; cookie values are never read, stored or
+  printed. It works in Chromium and WebKit, prints each cookie after the width's findings
+  (`390 cookie: session (Secure, HttpOnly, SameSite=Lax, path=/, domain=panel.example.com, host-only)`),
+  prints `cookies: none` when none match or `cookies: as at 360` when a later width matches an
+  earlier one, and leaves the exit code alone.
 - `--serve` (or `--serve=NAME`) measures a path on the project's dev server, as in `kit shot`:
   `kit probe --serve /pricing`.
 - `--steps FILE` runs a steps file at each width in each engine, with the runner and grammar
@@ -237,7 +245,8 @@ screen-reader text: text in a box that clips its content and shows none of it, b
 2 px, cut to no area by `clip: rect(...)` (an sr-only class's `rect(0, 0, 0, 0)`, also on a
 padded `<caption>`), or by a `clip-path: inset(...)` of 50% or more. `<html>` and `<body>`
 never are, as an app shell's of no height with `overflow: hidden`. A width without problems
-prints `no problems`, and a warning about the page (page and console errors, a busy network) prints
+prints `no problems`, and a warning about the page (page and console errors, CSP
+`securitypolicyviolation` events, a busy network) prints
 once, on one line that names every width that has it (`360,390 warning: …`; with two
 engines, `360,390 webkit warning: …` for one raised by one engine alone; with schemes,
 `360 dark, 390 dark warning: …`). The text output shows 10 findings of a kind per width;
@@ -252,6 +261,8 @@ the width's `differs:` lines after the width, `overflow`,
 levels were left out, or the `--ax-root` selector that matches nothing as `ax_unmatched`, with
 `--cls` the `cls` object (`score` and `shifts`, each with `value`, `at` in ms since the
 navigation began, `phase`, `load`, `scroll` or `back`, `scroll`, the page's scroll in px or
-`null` at load, and `sources`, the moved elements largest first), `warnings`, and `timings` in
+`null` at load, and `sources`, the moved elements largest first), with `--cookie-flags`
+`cookies` (`name`, `domain`, `host_only`, `path`, `secure`, `http_only`, optional
+`same_site` and `session`, never values), `warnings`, and `timings` in
 milliseconds as in `kit shot`, where `capture` is the measuring and `encode` is 0. With
 `--crops` the findings the text shows have a `crop` field with the path.
