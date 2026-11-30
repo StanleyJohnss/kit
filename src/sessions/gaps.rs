@@ -78,7 +78,7 @@ const CONTENT: [&str; 6] = [
     r"\btea api\b",
     "$^",
     r"\b(ffmpeg|ffprobe)\b",
-    r#"\.claude(-2)?(/|["'] */ *["']|["'], *["'])projects|\.codex/sessions|opencode\.db"#,
+    r#"\.claude(-[\w.-]+)?(/|["'] */ *["']|["'], *["'])projects|\.codex/sessions|opencode\.db"#,
 ];
 
 const READS: [&str; 5] = ["read_text(", "readFileSync", "File.read(", "readlines()", "fs.readFile"];
@@ -206,7 +206,7 @@ const CLASSES: [Class; 21] = [
         "kit sessions",
         r"(^|/)kit sessions( |$)",
         Some(
-            r"^(grep|rg|jq|find|cat|ls|head|tail|wc|awk|sed|zgrep|python3?|node|xargs|du|stat) .*(\.claude(-2)?/projects|\.codex/sessions|opencode\.db)",
+            r"^(grep|rg|jq|find|cat|ls|head|tail|wc|awk|sed|zgrep|python3?|node|xargs|du|stat) .*(\.claude(-[\w.-]+)?/projects|\.codex/sessions|opencode\.db)",
         ),
         &[],
         Some(TRANSCRIPTS),
