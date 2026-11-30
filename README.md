@@ -59,6 +59,28 @@ kit is used by the agents that build it and in the projects around it. When a co
 short, the agent files what was missing with `kit issue file`, and the next version covers it.
 More than 300 pull requests were merged in the first month.
 
+## Measured
+
+**Hand-written commands all but disappeared.** Counted from agent transcripts two weeks before
+kit and two weeks after, in every project except kit's own:
+
+| What agents ran by hand | Mac | Linux dev server |
+|---|---|---|
+| Raw Gitea API calls | 637 → 84 | 3,158 → 24 |
+| `ssh` calls | 2,990 → 372 | 1,291 → 28 |
+| `sed -i` and `perl -i` edits | 352 → 57 | 2,156 → 596 |
+| `git worktree add` and `remove` | 234 → 15 | 597 → 31 |
+| `sleep` | 169 → 26 | 937 → 161 |
+
+**A quarter less waiting on the same tasks.** In an A/B run of seven tasks, agents with kit
+finished in 26% less wall time and used 9% fewer tokens than agents told to work without it.
+They got 14 of 14 answers right against 13 of 14.
+
+kit does not win everywhere. A one-off Gitea read or a server start takes one `tea` or `curl`
+call either way, and there a fresh agent first pays for reading kit's sheet. The gain is in
+browser checks, video and transcript work. Every task, number and caveat is in
+[docs/measured.md](docs/measured.md).
+
 ## What's inside
 
 | Area | Commands |
@@ -113,7 +135,6 @@ the dev server, test stages, deploy and database targets. What differs per machi
 - Linux x86_64 and macOS, built with a stable Rust toolchain.
 - The pull request, issue and task commands speak to Gitea through `tea`, not to GitHub.
   Everything else works wherever your code is hosted.
-- This repository is a published copy; development happens on the maintainer's own Git server.
 - The docs are a working specification written for the agents that build kit. Their examples
   name `box`, the maintainer's Linux dev server, and `the Mac`.
 
