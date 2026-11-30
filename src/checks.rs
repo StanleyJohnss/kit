@@ -27,6 +27,11 @@ pub struct Run {
     /// in a sub-project, whose stages are its own even where their names repeat.
     #[serde(default)]
     pub project: String,
+    /// The worktree the run ran in (the hash of its canonical root), for `reuse = "worktree"`
+    /// stages; None in records from before it and for `--on` runs, whose remote directory is
+    /// temporary and removed after the run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree: Option<String>,
     /// The commit the stages started on, or the one HEAD moved to while they ran, when its
     /// commit left the code as it was.
     pub head: String,
@@ -278,6 +283,26 @@ fn carrying(paths: Option<&[String]>) -> Option<GlobSet> {
     crate::test::glob_set(paths).ok()
 }
 
+/// Which worktrees' runs `earlier`, `last` and `plan_last` consider for a stage.
+#[derive(Clone, Copy)]
+pub enum Scope<'a> {
+    /// Any worktree of the repository.
+    Any,
+    /// Only runs from this worktree; None for a throwaway checkout such as `--on`, which never
+    /// reuses an earlier run of a worktree-local stage.
+    Worktree(Option<&'a str>),
+}
+
+impl Scope<'_> {
+    fn holds(self, run: &Run) -> bool {
+        match self {
+            Scope::Any => true,
+            Scope::Worktree(Some(worktree)) => run.worktree.as_deref() == Some(worktree),
+            Scope::Worktree(None) => false,
+        }
+    }
+}
+
 /// The pass `kit test` stands on instead of running the stage `name` with the definition `def`
 /// and `paths` of the project `project` on `machine`, on `targets` (none for a full run): the
 /// newest result there with that definition, on this code or on older code it carries to, when
@@ -289,8 +314,9 @@ pub fn earlier(
     stage: (&str, &str),
     def: (&str, Option<&[String]>),
     targets: &[String],
+    scope: Scope,
 ) -> Option<Via> {
-    let last = last(runs, code, machine, stage, def, targets)?;
+    let last = last(runs, code, machine, stage, def, targets, scope)?;
     ["ok", "targeted"].contains(&last.stage.status.as_str()).then(|| last.via())
 }
 
@@ -298,7 +324,7 @@ pub fn earlier(
 /// `project` on `machine`, on this code or on older code it carries to, that says something of
 /// a run on `targets`: a full run's `ok`, `failed` or `error`, a failure on any targets, and,
 /// for a run on targets, a pass on the same ones. What `earlier` stands on when it passed, and
-/// what `kit test --plan` shows.
+/// what `kit test --plan` shows alongside newer `--enough` passes.
 pub struct Last<'a> {
     /// On this code; else on older code it carries to.
     pub same: bool,
@@ -321,6 +347,7 @@ pub fn last<'a>(
     (project, name): (&str, &str),
     (def, paths): (&str, Option<&[String]>),
     targets: &[String],
+    scope: Scope,
 ) -> Option<Last<'a>> {
     let tells = |stage: &StageRun| match stage.status.as_str() {
         "ok" => stage.targets.is_empty(),
@@ -329,7 +356,11 @@ pub fn last<'a>(
         _ => false,
     };
     let set = carrying(paths);
-    for run in runs.iter().rev().filter(|run| run.machine == machine && run.project == project) {
+    for run in runs
+        .iter()
+        .rev()
+        .filter(|run| run.machine == machine && run.project == project && scope.holds(run))
+    {
         let Some(from) = &run.code else { continue };
         let found =
             run.stages.iter().rev().find(|stage| {
@@ -343,6 +374,68 @@ pub fn last<'a>(
         return Some(Last { same, run, stage });
     }
     None
+}
+
+/// The stage's `Last` result for `kit test --plan`: as `last`, except that when no full pass
+/// (or pass on `targets`) stands, a newer `targeted` pass with `--enough` supersedes an earlier
+/// failure from a different code, as `kit pr merge` and `--checks` weigh it.
+pub fn plan_last<'a>(
+    runs: &'a [Run],
+    code: &Code,
+    machine: &str,
+    (project, name): (&str, &str),
+    (def, paths): (&str, Option<&[String]>),
+    targets: &[String],
+    scope: Scope,
+) -> Option<Last<'a>> {
+    let mut enough: Option<Last<'a>> = None;
+    let mut saw_failure = false;
+    let set = carrying(paths);
+    for run in runs
+        .iter()
+        .rev()
+        .filter(|run| run.machine == machine && run.project == project && scope.holds(run))
+    {
+        let Some(from) = &run.code else { continue };
+        let same = code.holds(run);
+        if !same && !code.carries(from, project, set.as_ref()) {
+            continue;
+        }
+        for stage in
+            run.stages.iter().rev().filter(|s| s.name == name && s.def.as_deref() == Some(def))
+        {
+            match stage.status.as_str() {
+                "ok" if stage.targets.is_empty() => {
+                    if !saw_failure {
+                        return Some(Last { same, run, stage });
+                    }
+                    // A full pass on `enough`'s own code clears any even older failure on it.
+                    if let Some(found) = enough.as_ref()
+                        && found.run.code == run.code
+                    {
+                        return enough;
+                    }
+                }
+                "targeted" if !targets.is_empty() && stage.targets == targets && !saw_failure => {
+                    return Some(Last { same, run, stage });
+                }
+                "targeted" if stage.reason.is_some() && !saw_failure => {
+                    enough.get_or_insert(Last { same, run, stage });
+                }
+                "failed" => match enough.as_ref() {
+                    Some(found) if found.run.code != run.code => {
+                        saw_failure = true;
+                    }
+                    _ => return Some(Last { same, run, stage }),
+                },
+                "error" if enough.is_none() && !saw_failure => {
+                    return Some(Last { same, run, stage });
+                }
+                _ => {}
+            }
+        }
+    }
+    enough
 }
 
 /// The repository's record file, keyed by the git directory its worktrees share.
@@ -508,7 +601,8 @@ type Rec<'a> = (&'a StageRun, &'a Run, usize);
 
 /// A stage's records on one side, this code or older code that carries to it, weighed in time
 /// order: a failure undoes the passes and decisions before it, a full pass counts and clears
-/// the failure, and a decision counts while no failure stands since the last full pass. An
+/// the failure, a `targeted` pass with `--enough` on a different code clears an earlier carried
+/// failure, and any other decision counts while no failure stands since the last full pass. An
 /// `error`, kit's own, says nothing of the code and is never added.
 #[derive(Default, Clone, Copy)]
 struct Side<'a> {
@@ -519,9 +613,19 @@ struct Side<'a> {
 }
 
 impl<'a> Side<'a> {
-    fn add(&mut self, rec: Rec<'a>) {
+    fn add(&mut self, rec: Rec<'a>, same_code: bool) {
         match rec.0.status.as_str() {
             "failed" => *self = Side { failed: Some(rec), ..Side::default() },
+            "targeted" if !same_code => {
+                let cleared = self
+                    .failed
+                    .is_some_and(|failed| rec.1.code.is_some() && failed.1.code != rec.1.code);
+                if cleared {
+                    *self = Side { decision: Some(rec), ..Side::default() };
+                } else if self.failed.is_none() {
+                    self.decision = Some(rec);
+                }
+            }
             _ if decision(rec.0) => {
                 if self.failed.is_none() {
                     self.decision = Some(rec);
@@ -546,17 +650,21 @@ struct Tally<'a> {
 impl<'a> Tally<'a> {
     /// The record that decides the stage. The head's code decides first: its failure stands,
     /// and a carried record never overrides its full pass. A carried failure with no full pass
-    /// on the head's code after it stands over the head's decision, as no decision stands over
-    /// a failure, and the head's full pass, if any, counts instead. Without a record on the
-    /// head's code, the carried ones decide.
+    /// on the head's code after it stands over `--unaffected` (and over a decision that ran
+    /// before it), while a newer `targeted` pass with `--enough` on the head's code supersedes
+    /// the earlier carried failure. Without a record on the head's code, the carried ones
+    /// decide.
     fn verdict(&self) -> Option<Rec<'a>> {
         let (head, carried) = (&self.head, &self.carried);
         if head.failed.is_some() {
             return head.failed;
         }
         if let Some(decision) = head.decision {
-            let stands = |failed: &Rec| head.pass.is_none_or(|pass| failed.2 > pass.2);
-            return match carried.failed.filter(stands) {
+            let cleared = |failed: &Rec| {
+                head.pass.is_some_and(|pass| pass.2 > failed.2)
+                    || (decision.0.status == "targeted" && decision.2 > failed.2)
+            };
+            return match carried.failed.filter(|failed| !cleared(failed)) {
                 Some(failed) => head.pass.or(Some(failed)),
                 None => Some(decision),
             };
@@ -649,7 +757,7 @@ fn records<'a>(runs: &'a [Run], sha: &str, code: &Code) -> Records<'a> {
             };
             let entry = &mut tally[at].1;
             let side = if head { &mut entry.head } else { &mut entry.carried };
-            side.add((stage, run, at_time));
+            side.add((stage, run, at_time), head);
             at_time += 1;
         }
     }
@@ -1089,6 +1197,7 @@ mod tests {
             time: "20261029T201349Z".into(),
             machine: "box".into(),
             project: String::new(),
+            worktree: None,
             head: head.into(),
             tree: tree.into(),
             code: None,
@@ -1443,6 +1552,192 @@ mod tests {
         // A carried error says nothing of the code, so a decision stands over it.
         let runs = [unit(), decided(A, "unaffected", Some("c")), older("error")];
         assert!(lacking(&runs, A, &head(&["README.md"]), None).unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_targeted_pass_with_enough_on_newer_code_supersedes_an_earlier_failure() {
+        const C: &str = "fedcba9876543210fedcba9876543210fedcba98";
+        let rule = || Rule { paths: Some(vec!["src/**".into()]), needs: vec![] };
+        let make =
+            |head: &str, code: &str, status: &str, targets: &[&str], reason: Option<&str>| {
+                let mut r = run(head, CLEAN, &[("db", status)]);
+                r.code = Some(code.into());
+                r.rules = BTreeMap::from([("db".into(), rule())]);
+                r.stages[0].def = Some("def1".into());
+                r.stages[0].log = Some(format!("/logs/{head}-{status}.log").into());
+                r.stages[0].targets = targets.iter().map(|t| (*t).into()).collect();
+                r.stages[0].reason = reason.map(str::to_owned);
+                r
+            };
+        let code_b = Code::new(Some("tree-b".into()), |from: &str| {
+            (from == "tree-a").then(|| vec!["README.md".to_owned()])
+        });
+        let code_c = Code::new(Some("tree-c".into()), |from: &str| {
+            ["tree-a", "tree-b"].contains(&from).then(|| vec!["docs/note.md".to_owned()])
+        });
+        let failed_a = make(A, "tree-a", "failed", &["tests/test_x.py"], None);
+        let pass_b =
+            make(B, "tree-b", "targeted", &["tests/test_x.py"], Some("fixed regression in test_x"));
+        let runs = [failed_a, pass_b];
+
+        // On commit B: targeted pass with --enough supersedes commit A's carried failure.
+        assert!(lacking(&runs, B, &code_b, None).unwrap().is_empty());
+        let text = section(&runs, B, &code_b, None);
+        assert!(
+            text.contains("- db ok on tests/test_x.py 1.0s")
+                && text.contains("; enough: fixed regression in test_x")
+                && !text.contains("FAILED"),
+            "unexpected section on B:\n{text}"
+        );
+        let paths = [String::from("src/**")];
+        let planned =
+            plan_last(&runs, &code_b, "box", ("", "db"), ("def1", Some(&paths)), &[], Scope::Any)
+                .unwrap();
+        assert!(planned.same);
+        assert_eq!(planned.run.head, B);
+        assert_eq!(planned.stage.status, "targeted");
+        assert_eq!(planned.stage.reason.as_deref(), Some("fixed regression in test_x"));
+        // A full `kit test` still runs the stage (does not reuse a targeted pass for a full run).
+        assert!(
+            earlier(&runs, &code_b, "box", ("", "db"), ("def1", Some(&paths)), &[], Scope::Any)
+                .is_none()
+        );
+        // Re-running the same target reuses commit B's targeted pass.
+        assert!(
+            earlier(
+                &runs,
+                &code_b,
+                "box",
+                ("", "db"),
+                ("def1", Some(&paths)),
+                &[String::from("tests/test_x.py")],
+                Scope::Any,
+            )
+            .is_some()
+        );
+
+        // On commit C (docs-only after B): B's targeted pass carries cleanly over A's failure.
+        assert!(lacking(&runs, C, &code_c, None).unwrap().is_empty());
+        let text_c = section(&runs, C, &code_c, None);
+        assert!(
+            text_c.contains("- db ok on tests/test_x.py, carried from 89abcde")
+                && text_c.contains("; enough: fixed regression in test_x")
+                && !text_c.contains("FAILED"),
+            "unexpected section on C:\n{text_c}"
+        );
+        let planned_c =
+            plan_last(&runs, &code_c, "box", ("", "db"), ("def1", Some(&paths)), &[], Scope::Any)
+                .unwrap();
+        assert!(!planned_c.same);
+        assert_eq!(planned_c.run.head, B);
+        assert_eq!(planned_c.stage.reason.as_deref(), Some("fixed regression in test_x"));
+
+        // Without --enough, commit A's failure still stands in both checks and --plan.
+        let bare_b = make(B, "tree-b", "targeted", &["tests/test_x.py"], None);
+        let runs_bare = [make(A, "tree-a", "failed", &["tests/test_x.py"], None), bare_b];
+        assert_eq!(
+            lacking(&runs_bare, B, &code_b, None).unwrap(),
+            ["db FAILED on 0123456, 2026-10-29 20:13 UTC"]
+        );
+        let planned_bare = plan_last(
+            &runs_bare,
+            &code_b,
+            "box",
+            ("", "db"),
+            ("def1", Some(&paths)),
+            &[],
+            Scope::Any,
+        )
+        .unwrap();
+        assert_eq!(planned_bare.stage.status, "failed");
+
+        // On the SAME code, a targeted pass with --enough does NOT clear a failure.
+        let runs_same = [
+            make(B, "tree-b", "failed", &["tests/test_x.py"], None),
+            make(B, "tree-b", "targeted", &["tests/test_x.py"], Some("flaky")),
+        ];
+        assert_eq!(lacking(&runs_same, B, &code_b, None).unwrap(), ["db FAILED"]);
+        let planned_same = plan_last(
+            &runs_same,
+            &code_b,
+            "box",
+            ("", "db"),
+            ("def1", Some(&paths)),
+            &[],
+            Scope::Any,
+        )
+        .unwrap();
+        assert_eq!(planned_same.stage.status, "failed");
+
+        // A carried failure that ran AFTER commit B's targeted pass still stands.
+        let runs_later_fail = [
+            make(B, "tree-b", "targeted", &["tests/test_x.py"], Some("fixed")),
+            make(A, "tree-a", "failed", &["tests/test_x.py"], None),
+        ];
+        assert_eq!(
+            lacking(&runs_later_fail, B, &code_b, None).unwrap(),
+            ["db FAILED on 0123456, 2026-10-29 20:13 UTC"]
+        );
+        let planned_later = plan_last(
+            &runs_later_fail,
+            &code_b,
+            "box",
+            ("", "db"),
+            ("def1", Some(&paths)),
+            &[],
+            Scope::Any,
+        )
+        .unwrap();
+        assert_eq!(planned_later.stage.status, "failed");
+    }
+
+    #[test]
+    fn worktree_scope_isolates_reuse_and_plan_across_worktrees() {
+        let mut w1 = run(A, CLEAN, &[("install", "ok")]);
+        w1.code = Some("tree-a".into());
+        w1.worktree = Some("wt1".into());
+        w1.stages[0].def = Some("def1".into());
+        let mut legacy = run(A, CLEAN, &[("install", "ok")]);
+        legacy.code = Some("tree-a".into());
+        legacy.stages[0].def = Some("def1".into());
+        let same = Code::new(Some("tree-a".into()), |_| Some(Vec::new()));
+        let carried = Code::new(Some("tree-b".into()), |from| {
+            (from == "tree-a").then(|| vec!["README.md".to_owned()])
+        });
+        let paths = [String::from("package.json")];
+        let name = ("", "install");
+        let def = ("def1", Some(&paths[..]));
+
+        // Same worktree reuses and carries its own pass.
+        assert!(
+            earlier(&[w1], &same, "box", name, def, &[], Scope::Worktree(Some("wt1"))).is_some()
+        );
+        let mut w1_again = run(A, CLEAN, &[("install", "ok")]);
+        w1_again.code = Some("tree-a".into());
+        w1_again.worktree = Some("wt1".into());
+        w1_again.stages[0].def = Some("def1".into());
+        let runs = [w1_again];
+        assert!(
+            earlier(&runs, &carried, "box", name, def, &[], Scope::Worktree(Some("wt1"))).is_some()
+        );
+        // Another worktree or a throwaway checkout (`--on`) never reuses or carries it.
+        assert!(
+            earlier(&runs, &same, "box", name, def, &[], Scope::Worktree(Some("wt2"))).is_none()
+        );
+        assert!(
+            earlier(&runs, &carried, "box", name, def, &[], Scope::Worktree(Some("wt2"))).is_none()
+        );
+        assert!(
+            plan_last(&runs, &same, "box", name, def, &[], Scope::Worktree(Some("wt2"))).is_none()
+        );
+        assert!(earlier(&runs, &same, "box", name, def, &[], Scope::Worktree(None)).is_none());
+        // Legacy records without a worktree tag are not reused for worktree-scoped stages.
+        assert!(
+            earlier(&[legacy], &same, "box", name, def, &[], Scope::Worktree(Some("wt1")))
+                .is_none()
+        );
+        // Default Scope::Any still shares across worktrees.
+        assert!(earlier(&runs, &same, "box", name, def, &[], Scope::Any).is_some());
     }
 
     #[test]

@@ -34,13 +34,16 @@ use crate::shell::word;
 use crate::task::TaskConfig;
 use crate::{checks, process, slot};
 
-#[derive(clap::Args)]
+#[derive(Default, clap::Args)]
 #[command(group = clap::ArgGroup::new("pick")
-    .args(["changed", "all", "rerun_failed", "stage", "unaffected"]))]
+    .args(["changed", "all", "rerun_failed", "stage", "unaffected", "list"]))]
 // One of the picks, or `--profile` alone, which means `--all --profile`.
 #[command(group = clap::ArgGroup::new("select").required(true).multiple(true)
-    .args(["changed", "all", "rerun_failed", "profile", "plan", "stage", "unaffected"]))]
+    .args(["changed", "all", "rerun_failed", "profile", "plan", "stage", "unaffected", "list"]))]
 pub struct Args {
+    /// Run nothing and write nothing: list the `[test.NAME]` stages configured in kit.toml.
+    #[arg(long, conflicts_with_all = ["plan", "force", "keep_going", "jobs", "out", "timeout", "detach", "on", "base"])]
+    list: bool,
     /// Run no stage, only the stages' `plan` commands: print the files changed and, per stage,
     /// what a run would do, its usual duration and its state on this code. Alone it means
     /// --changed.
@@ -174,6 +177,7 @@ struct Stage {
     env: BTreeMap<String, String>,
     home: Option<Home>,
     lock: Option<Lock>,
+    reuse: Option<Reuse>,
     /// Stages that run first in the same run and must pass.
     #[serde(default)]
     needs: Vec<String>,
@@ -193,23 +197,41 @@ struct Stage {
 }
 
 /// `home = "temp"`: HOME is a new directory, removed after the stage.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 enum Home {
     Temp,
 }
 
 /// `lock = "project"`: one such stage at a time across the repository's worktrees.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 enum Lock {
     Project,
 }
 
+/// `reuse = "worktree"`: passes and parallel-run waits stay in the worktree that ran the stage,
+/// for stages whose result is state inside the worktree such as dependency installation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum Reuse {
+    Worktree,
+}
+
 impl Stage {
+    /// Which worktrees' runs stand for this stage (`Any` by default, this worktree alone for
+    /// `reuse = "worktree"`).
+    fn scope<'a>(&self, worktree: Option<&'a str>) -> checks::Scope<'a> {
+        match self.reuse {
+            None => checks::Scope::Any,
+            Some(Reuse::Worktree) => checks::Scope::Worktree(worktree),
+        }
+    }
+
     /// A hash of what the stage runs: its command, paths, env, HOME, lock, needs and targets
-    /// command; its weight, timeout, profiles and plan change when it runs, for how long or
-    /// what kit shows, not what. Without `targets` the hash is the one kit gave before the key.
+    /// command; its weight, timeout, profiles, reuse and plan change when or where it runs,
+    /// for how long or what kit shows, not what. Without `targets` the hash is the one kit gave
+    /// before the key.
     fn def(&self) -> String {
         let paths = self.paths.0.as_ref().map(|(patterns, _)| patterns);
         let (home, lock) = (format!("{:?}", self.home), format!("{:?}", self.lock));
@@ -558,14 +580,23 @@ pub fn mistake(
     tail: &[String],
     unknown: bool,
 ) -> Option<Result<Vec<String>>> {
-    const SELECT: [&str; 7] =
-        ["--changed", "--all", "--rerun-failed", "--profile", "--plan", "--stage", "--unaffected"];
+    const SELECT: [&str; 8] = [
+        "--changed",
+        "--all",
+        "--rerun-failed",
+        "--profile",
+        "--plan",
+        "--stage",
+        "--unaffected",
+        "--list",
+    ];
     if !unknown {
         let chosen = tail.iter().any(|arg| SELECT.contains(&arg.split('=').next().unwrap_or(arg)));
         return (!chosen).then(|| {
             Err(usage(
                 "kit test needs the stages to run: `kit test --changed` for those the change \
-                 touches (`kit test --plan` shows them), `kit test --all` or `kit test --stage NAME`",
+                 touches (`kit test --plan` shows them, `kit test --list` lists stages), \
+                 `kit test --all` or `kit test --stage NAME`",
             ))
         });
     }
@@ -618,6 +649,137 @@ fn call_without(
     words.join(" ")
 }
 
+/// The suggested command(s) when `--target` names stages lacking a `targets` command:
+/// `whole` are the root stages lacking `targets`, and `targeted` are the root stages that keep
+/// `--target`. Stages needed by another named stage are omitted from both so they are pulled in
+/// once via `needs` and never run twice.
+fn split_suggestion(
+    args: impl IntoIterator<Item = OsString>,
+    whole: &[&str],
+    targeted: &[&str],
+) -> String {
+    let args: Vec<OsString> = args.into_iter().collect();
+    let whole_call = call_without(args.iter().cloned(), |name| whole.contains(&name), false);
+    match !targeted.is_empty() {
+        true => format!(
+            "keep the targets for the other stages and run these whole:\n  {}\n  {whole_call}",
+            call_without(args.iter().cloned(), |name| targeted.contains(&name), true)
+        ),
+        false if whole.len() > 1 => format!("run the whole stages: {whole_call}"),
+        false => format!("run the whole stage: {whole_call}"),
+    }
+}
+
+#[derive(Serialize)]
+struct StageList {
+    stages: Vec<StageInfo>,
+}
+
+#[derive(Serialize)]
+struct StageInfo {
+    name: String,
+    command: String,
+    paths: Option<Vec<String>>,
+    profiles: Vec<String>,
+    needs: Vec<String>,
+    manual: bool,
+    targets: Option<String>,
+    plan: Option<String>,
+    weight: usize,
+    timeout: Option<u64>,
+    home: Option<Home>,
+    lock: Option<Lock>,
+    reuse: Option<Reuse>,
+}
+
+impl StageInfo {
+    fn from_stage(stage: &Stage) -> StageInfo {
+        StageInfo {
+            name: stage.name.clone(),
+            command: stage.command.clone(),
+            paths: stage.paths.0.as_ref().map(|(patterns, _)| patterns.clone()),
+            profiles: stage.profiles.clone(),
+            needs: stage.needs.clone(),
+            manual: stage.manual,
+            targets: stage.targets.clone(),
+            plan: stage.plan.clone(),
+            weight: stage.weight,
+            timeout: stage.timeout,
+            home: stage.home,
+            lock: stage.lock,
+            reuse: stage.reuse,
+        }
+    }
+}
+
+/// One line of `kit test --list` for `stage`.
+fn list_line(stage: &Stage) -> String {
+    let mut parts = vec![format!("{}: {}", stage.name, stage.command)];
+    if stage.manual {
+        parts.push("manual".to_owned());
+    }
+    if !stage.profiles.is_empty() {
+        parts.push(format!("profiles: {}", stage.profiles.join(", ")));
+    }
+    if !stage.needs.is_empty() {
+        parts.push(format!("needs: {}", stage.needs.join(", ")));
+    }
+    if let Some((patterns, _)) = &stage.paths.0 {
+        let shown = if patterns.is_empty() { "[]".to_owned() } else { patterns.join(", ") };
+        parts.push(format!("paths: {shown}"));
+    }
+    if let Some(targets) = &stage.targets {
+        parts.push(format!("targets: {targets}"));
+    }
+    if stage.reuse.is_some() {
+        parts.push("reuse: worktree".to_owned());
+    }
+    if stage.lock.is_some() {
+        parts.push("lock: project".to_owned());
+    }
+    if stage.home.is_some() {
+        parts.push("home: temp".to_owned());
+    }
+    if stage.weight > 1 {
+        parts.push(format!("weight: {}", stage.weight));
+    }
+    if let Some(timeout) = stage.timeout {
+        parts.push(format!("timeout: {timeout}s"));
+    }
+    parts.join("; ")
+}
+
+/// `kit test --list`: read-only listing of the configured stages, optionally filtered by
+/// `--profile`; runs nothing and writes nothing.
+fn list(ctx: &Ctx, all: &[Stage], profile: Option<&str>) -> Result<()> {
+    let stages: Vec<&Stage> = match profile {
+        Some(profile) => {
+            let picked: Vec<&Stage> =
+                all.iter().filter(|stage| stage.profiles.iter().any(|p| p == profile)).collect();
+            if picked.is_empty() {
+                return Err(usage(format!("no stage has the profile {profile}")));
+            }
+            picked
+        }
+        None => all.iter().collect(),
+    };
+    if ctx.json {
+        let stages = stages.into_iter().map(StageInfo::from_stage).collect();
+        return print_json(&StageList { stages });
+    }
+    for stage in stages {
+        println!("{}", list_line(stage));
+    }
+    Ok(())
+}
+
+/// The hash of the worktree's canonical root, so runs of a `reuse = "worktree"` stage stay
+/// inside the worktree that ran them.
+fn worktree_hash(root: &Path) -> String {
+    let real = fs::canonicalize(root).unwrap_or_else(|_| root.to_owned());
+    root_hash(&real)
+}
+
 pub fn run(ctx: &Ctx, mut args: Args) -> Result<()> {
     let project = ctx.project.as_ref().ok_or_else(|| {
         usage_project("kit test needs a project: a git checkout or a directory with kit.toml")
@@ -645,6 +807,9 @@ pub fn run(ctx: &Ctx, mut args: Args) -> Result<()> {
     if all.is_empty() {
         let kit_toml = root.join("kit.toml");
         return Err(usage(format!("{}: no [test.NAME] stages", kit_toml.display())));
+    }
+    if args.list {
+        return list(ctx, all, args.profile.as_deref());
     }
     // A manual stage runs only through a profile that lists it.
     let mut stages: Vec<&Stage> = match &args.profile {
@@ -793,29 +958,24 @@ pub fn run(ctx: &Ctx, mut args: Args) -> Result<()> {
     // in by needs does, and the targets of --target need no `targets` command in it.
     let mut run_stages: Vec<&Stage> = Vec::new();
     let mut whole: Vec<&str> = Vec::new();
+    let mut targeted: Vec<&str> = Vec::new();
     for stage in with_needs(all, &chosen) {
         let on = named.iter().find(|named| named.name == stage.name && !named.picked.is_empty());
         match on.filter(|_| !needed_by_another(all, &chosen, stage)) {
             Some(named) if named.targets.is_none() => whole.push(&stage.name),
-            Some(named) => run_stages.push(named),
+            Some(named) => {
+                targeted.push(&stage.name);
+                run_stages.push(named);
+            }
             None => run_stages.push(stage),
         }
     }
     if !whole.is_empty() {
         // The stages with a `targets` command keep the targets; the others run whole apart.
+        // Stages needed by another named stage are pulled in by its `needs`, so neither call
+        // names them and a stage needed by a whole one does not run twice.
         let what = "no `targets` command in kit.toml to put --target in";
-        let lacking = |name: &str| whole.contains(&name);
-        let args = || std::env::args_os().skip(1);
-        let whole_call = call_without(args(), lacking, false);
-        let targeted = named.iter().any(|stage| stage.targets.is_some() && !lacking(&stage.name));
-        let fix = match targeted {
-            true => format!(
-                "keep the targets for the other stages and run these whole:\n  {}\n  {whole_call}",
-                call_without(args(), |name| !lacking(name), true)
-            ),
-            false if whole.len() > 1 => format!("run the whole stages: {whole_call}"),
-            false => format!("run the whole stage: {whole_call}"),
-        };
+        let fix = split_suggestion(std::env::args_os().skip(1), &whole, &targeted);
         return Err(usage(format!("stage {}: {what}; {fix}", whole.join(", "))));
     }
     let stages = run_stages;
@@ -833,6 +993,7 @@ pub fn run(ctx: &Ctx, mut args: Args) -> Result<()> {
     let folder = project.dir.to_string_lossy().into_owned();
     let code = before.as_ref().and_then(|state| state.code.clone());
     let repo = project.repo_root();
+    let worktree = host.is_none().then(|| worktree_hash(repo));
     let runs = match project.git {
         true => checks::load(repo).unwrap_or_else(|error| {
             let lost = match args.plan {
@@ -858,7 +1019,8 @@ pub fn run(ctx: &Ctx, mut args: Args) -> Result<()> {
             }
             let paths = stage.paths.0.as_ref().map(|(patterns, _)| &patterns[..]);
             let (name, def) = ((folder.as_str(), stage.name.as_str()), (&*stage.def(), paths));
-            let found = checks::earlier(&runs, code, &machine, name, def, &stage.picked);
+            let scope = stage.scope(worktree.as_deref());
+            let found = checks::earlier(&runs, code, &machine, name, def, &stage.picked, scope);
             earlier[index] = found.map(|via| stood_on(stage, via));
         }
         tie_to_needs(&stages, &mut earlier);
@@ -875,6 +1037,7 @@ pub fn run(ctx: &Ctx, mut args: Args) -> Result<()> {
             code: code_of.as_ref(),
             machine: &machine,
             folder: &folder,
+            worktree: worktree.as_deref(),
             changes: changes.as_ref(),
             vars: &vars,
             host: host.as_ref(),
@@ -924,9 +1087,10 @@ pub fn run(ctx: &Ctx, mut args: Args) -> Result<()> {
     }
     // Nothing runs: no upload and no run folder, which would push older logs out.
     let idle = earlier.iter().all(Option::is_some);
-    // Where runs of a stage on the same code meet, in every worktree of the repository.
+    // Where runs of a stage on the same code meet, in every worktree of the repository,
+    // unless --force, which always runs the stage itself without waiting for another run.
     let turns = match &code {
-        Some(tree) if !idle => {
+        Some(tree) if !idle && !args.force => {
             let key = format!("{}\0{machine}\0{folder}\0{tree}", checks::repository_hash(root)?);
             Some((turns_dir()?, key))
         }
@@ -1041,13 +1205,9 @@ pub fn run(ctx: &Ctx, mut args: Args) -> Result<()> {
                 let timeout = Duration::from_secs(args.timeout(stage));
                 let send = send.clone();
                 let (lock_key, vars, upload) = (lock_key.as_deref(), &vars, upload.as_ref());
-                let turn = turns.as_ref().map(|(dir, key)| {
-                    let mut key = format!("{key}\0{}\0{}", stage.name, stage.def());
-                    for target in &stage.picked {
-                        key.push_str(&format!("\0{target}"));
-                    }
-                    dir.join(format!("{:016x}", crate::dev::fnv1a(key.as_bytes())))
-                });
+                let turn = turns
+                    .as_ref()
+                    .and_then(|(dir, key)| turn_path(dir, key, stage, worktree.as_deref()));
                 let (head, starts) = (head.as_str(), &starts[index]);
                 scope.spawn(move || {
                     // A panic still reports, or the loop would wait for this stage forever.
@@ -1388,11 +1548,13 @@ fn remember(
         })
         .collect();
     let (time, machine) = (stamp(true), on.map_or_else(checks::machine, str::to_owned));
+    let worktree = on.is_none().then(|| worktree_hash(root));
     let project = project.to_owned();
     let run = checks::Run {
         time,
         machine,
         project,
+        worktree,
         head,
         tree,
         code,
@@ -1587,6 +1749,22 @@ fn turns_dir() -> Result<PathBuf> {
         }
     }
     Ok(dir)
+}
+
+/// The turn file stem for `stage` under `dir` and the run's `base_key`: shared across worktrees
+/// by default, scoped to `worktree` for `reuse = "worktree"` stages, and None for a
+/// `reuse = "worktree"` stage on a throwaway checkout (`--on`).
+fn turn_path(dir: &Path, base_key: &str, stage: &Stage, worktree: Option<&str>) -> Option<PathBuf> {
+    let scope = match stage.scope(worktree) {
+        checks::Scope::Any => "",
+        checks::Scope::Worktree(Some(wt)) => wt,
+        checks::Scope::Worktree(None) => return None,
+    };
+    let mut key = format!("{base_key}\0{scope}\0{}\0{}", stage.name, stage.def());
+    for target in &stage.picked {
+        key.push_str(&format!("\0{target}"));
+    }
+    Some(dir.join(format!("{:016x}", crate::dev::fnv1a(key.as_bytes()))))
 }
 
 /// Whether this kit took the lock at a path: `Gone` when the file it locked is no longer the
@@ -2344,6 +2522,7 @@ mod tests {
                 time: "20261112T120000Z".into(),
                 machine: "box".into(),
                 project: String::new(),
+                worktree: None,
                 head,
                 tree,
                 code,
@@ -2423,5 +2602,173 @@ mod tests {
         let left = other.join("20261029-090000").exists() && other.join("20261029-100000").exists();
         fs::remove_dir_all(&shared).unwrap();
         assert!(left);
+    }
+
+    #[test]
+    fn reuse_worktree_parses_and_isolates_turn_paths() {
+        let config = stages(
+            r#"
+[install]
+command = "pnpm install --frozen-lockfile"
+reuse = "worktree"
+
+[unit]
+command = "pytest"
+"#,
+        );
+        assert_eq!(config.stages[0].reuse, Some(Reuse::Worktree));
+        assert_eq!(config.stages[1].reuse, None);
+        assert!(
+            toml::from_str::<TestConfig>("[bad]\ncommand = \"true\"\nreuse = \"other\"\n").is_err()
+        );
+
+        let dir = Path::new("/tmp/turns");
+        let base = "repo\0host\0\0tree";
+        let install = &config.stages[0];
+        let unit = &config.stages[1];
+        // Shared stage uses the same turn path across worktrees.
+        assert_eq!(
+            turn_path(dir, base, unit, Some("wt1")),
+            turn_path(dir, base, unit, Some("wt2"))
+        );
+        // Worktree-local stage isolates turn paths per worktree and skips turns on throwaway (`--on`).
+        assert_ne!(
+            turn_path(dir, base, install, Some("wt1")),
+            turn_path(dir, base, install, Some("wt2"))
+        );
+        assert_eq!(
+            turn_path(dir, base, install, Some("wt1")),
+            turn_path(dir, base, install, Some("wt1"))
+        );
+        assert_eq!(turn_path(dir, base, install, None), None);
+    }
+
+    #[test]
+    fn split_suggestion_does_not_duplicate_a_needed_stage() {
+        let config = stages(
+            r#"
+[build]
+command = "make build"
+targets = "make build TARGET={targets}"
+
+[dep]
+command = "make dep"
+
+[lint]
+command = "make lint"
+needs = ["build"]
+
+[unit]
+command = "pytest"
+targets = "pytest {targets}"
+
+[e2e]
+command = "playwright test"
+targets = "playwright test {targets}"
+needs = ["dep"]
+
+[docs]
+command = "make docs"
+"#,
+        );
+        let all = &config.stages;
+        let suggest = |argv: &[&str], stage_names: &[&str]| {
+            let chosen: Vec<&Stage> =
+                all.iter().filter(|stage| stage_names.contains(&stage.name.as_str())).collect();
+            let mut whole = Vec::new();
+            let mut targeted = Vec::new();
+            for stage in with_needs(all, &chosen) {
+                if chosen.iter().any(|c| c.name == stage.name)
+                    && !needed_by_another(all, &chosen, stage)
+                {
+                    if stage.targets.is_none() {
+                        whole.push(stage.name.as_str());
+                    } else {
+                        targeted.push(stage.name.as_str());
+                    }
+                }
+            }
+            split_suggestion(argv.iter().map(OsString::from), &whole, &targeted)
+        };
+
+        // `build` has `targets`, but `lint` needs `build`: only the whole `lint` call is suggested
+        // (no separate targeted `build` call that would run `build` twice).
+        let msg = suggest(
+            &["test", "--stage", "build", "--stage", "lint", "--target", "x.py"],
+            &["build", "lint"],
+        );
+        assert_eq!(msg, "run the whole stage: kit test --stage lint");
+
+        // `build` is needed by `lint`, while `unit` is an independent targeted stage: `build` is
+        // omitted from the targeted line so it runs only once as `lint`'s need.
+        let msg = suggest(
+            &[
+                "test", "--stage", "build", "--stage", "lint", "--stage", "unit", "--target",
+                "x.py", "--enough", "only x",
+            ],
+            &["build", "lint", "unit"],
+        );
+        assert_eq!(
+            msg,
+            "keep the targets for the other stages and run these whole:\n  \
+             kit test --stage unit --target x.py --enough 'only x'\n  \
+             kit test --stage lint"
+        );
+
+        // `dep` (no `targets`) is needed by `e2e` (has `targets`), and `docs` has no `targets`:
+        // `dep` is omitted from both calls and pulled in once by `e2e`.
+        let msg = suggest(
+            &[
+                "test",
+                "--stage",
+                "dep",
+                "--stage",
+                "e2e",
+                "--stage",
+                "docs",
+                "--target",
+                "a.spec.ts",
+            ],
+            &["dep", "e2e", "docs"],
+        );
+        assert_eq!(
+            msg,
+            "keep the targets for the other stages and run these whole:\n  \
+             kit test --stage e2e --target a.spec.ts\n  \
+             kit test --stage docs"
+        );
+    }
+
+    #[test]
+    fn list_line_renders_stage_metadata() {
+        let config = stages(
+            r#"
+[install]
+command = "pnpm install --frozen-lockfile"
+paths = ["package.json"]
+reuse = "worktree"
+
+[e2e]
+command = "playwright test"
+paths = []
+needs = ["install"]
+profiles = ["full"]
+manual = true
+targets = "playwright test {targets}"
+weight = 2
+timeout = 900
+home = "temp"
+lock = "project"
+"#,
+        );
+        assert_eq!(
+            list_line(&config.stages[0]),
+            "install: pnpm install --frozen-lockfile; paths: package.json; reuse: worktree"
+        );
+        assert_eq!(
+            list_line(&config.stages[1]),
+            "e2e: playwright test; manual; profiles: full; needs: install; paths: []; \
+             targets: playwright test {targets}; lock: project; home: temp; weight: 2; timeout: 900s"
+        );
     }
 }
