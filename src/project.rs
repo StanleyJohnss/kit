@@ -51,10 +51,6 @@ pub struct Config {
     pub test: TestConfig,
     #[serde(default)]
     pub slots: SlotsConfig,
-    /// The table of the dropped `kit hook`, accepted and ignored so a kit.toml that still has
-    /// one keeps working; remove with the stub after 2026-12-01 (#384).
-    #[serde(rename = "hook", default)]
-    _hook: Option<serde::de::IgnoredAny>,
 }
 
 pub struct Project {
