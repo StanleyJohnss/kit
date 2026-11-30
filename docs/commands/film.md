@@ -161,8 +161,8 @@ of `stills`; `--json` prints `frames` (`t`, `pure`, `differing`, `box`, `drawing
 
 ```
 $ kit film check ~/dev/polyshop/design/video/films/mac-demo --pure 2,3.5
-2.00s: 8520 pixels changed, box 778,19 1090x912: /Users/me/.claude-2/jobs/3a7c91e5/tmp/kit/film/mac-demo/pure-2.00-first.png /Users/me/.claude-2/jobs/3a7c91e5/tmp/kit/film/mac-demo/pure-2.00-again.png
-3.50s: 256050 pixels changed, box 57,172 1797x891: /Users/me/.claude-2/jobs/3a7c91e5/tmp/kit/film/mac-demo/pure-3.50-first.png /Users/me/.claude-2/jobs/3a7c91e5/tmp/kit/film/mac-demo/pure-3.50-again.png
+2.00s: 8520 pixels changed, box 778,19 1090x912: /Users/me/.claude/jobs/3a7c91e5/tmp/kit/film/mac-demo/pure-2.00-first.png /Users/me/.claude/jobs/3a7c91e5/tmp/kit/film/mac-demo/pure-2.00-again.png
+3.50s: 256050 pixels changed, box 57,172 1797x891: /Users/me/.claude/jobs/3a7c91e5/tmp/kit/film/mac-demo/pure-3.50-first.png /Users/me/.claude/jobs/3a7c91e5/tmp/kit/film/mac-demo/pure-3.50-again.png
 kit: 2 of 2 frames changed when drawn again
 ```
 
