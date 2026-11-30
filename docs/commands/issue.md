@@ -201,30 +201,39 @@ kit: similar open issues in owner/toolkit: 1; comment on one with --to N, or fil
   ran, a page that did not answer, a remote exit code, a text `replace` did not find); a
   check's findings; exits 0, 2 from kit's own code and 3; an interrupted call; and a call the
   journal leaves out or fails to write. The line goes to the call's stderr, so the entry and
-  its ID do not hold it, and it changes neither stdout nor the exit code.
+  its ID do not hold it, and it changes neither stdout nor the exit code. An error kit rewords
+  keeps its bug mark and filing line. A kit nested in a local one (`kit run -- kit …`, a
+  `kit test` stage) writes the same machine's journal, so its line works as printed; the line
+  of a kit that `kit ssh run HOST` ran names HOST's journal, and `ssh run` keeps it as it came
+  and prints a note after the output with the command that files it there as the same user in
+  the same directory (`kit ssh run HOST [--dir DIR] [--sudo] -- kit [--project P] issue file
+  --repo REPO --last ID`).
 - The calls come from kit's journal, `<state>/journal.jsonl` (mode 0600), which keeps only
   failed calls: a call that exits 0 neither reads nor writes it, and the failures of one
   project survive the successes of every other on the machine. One JSON line per failure
-  holds its first 100 arguments (300 characters each at most, then `…`; past 100, a last
-  `…N more`), exit code, the time it ended,
-  project (name, root and origin's slug) and last 20 lines of stderr, 400 characters each at
-  most. Before it cuts an argument or line and before it writes the journal, kit masks the
-  secrets below, case-insensitively. It misses others, such as a quoted value
-  (`password='x'`, `"token": "x"`), `curl -u user:pass` or `mysql -pX`, which the agent
-  catches in the preview. The masked ones are:
-  - a URL's user info, from `scheme://` to the last `@` before white space or a quote
-    (`https://user:pass@host` as `https://***@host`; a path's `@` may be masked too);
-  - the value of each `-H` or `--header` argument, its name kept (`Name: ***`);
-  - credential headers anywhere: `Authorization:`, `Proxy-Authorization:`, `Cookie:`,
-    `Set-Cookie:`, any name holding `secret`, `password`, `passwd`, `pwd`, `api_key`, `api-key`
-    or `access_key` (`Api-Key:`, `X-Api-Key:`), and any name that joins `token` or `auth` to
-    another word with `-` or `_` (`X-Auth-Token:`, `auth_token:`), the value to the end of the
-    line; a lone `token:` or `authentication:` stays, so a message such as `reading the tea
-    token: …` keeps its cause;
-  - `NAME=value` where NAME holds `token`, `secret`, `password`, `passwd`, `pwd`, `api_key`,
-    `api-key`, `access_key` or `auth`, in arguments, environment words and URL queries, the
-    value to white space or a quote (`?token=abc&b=2` as `?token=***`);
-  - the argument after an option named with one of those words (`--password X`, `--token X`).
+  holds kit's own first 100 arguments (300 characters each at most, then `…`; past 100, a last
+  `…N more`), any foreign command skeleton, exit code, the time it ended, project (name, root
+  and origin's slug) and last 20 lines of stderr, 400 characters each at most. Before it cuts
+  an argument or line and before it writes the journal, kit sanitizes structurally rather than
+  matching secret patterns on foreign text:
+  - **kit's own argv** stays in full, with values of kit's own secret-bearing flag (`--header`,
+    keeping a valid single-line header name as `Name: ***` and dropping malformed or multi-line
+    values whole) and owner/guessed flags redacted (`--token ***`, `--pw=***`, `-p***`), and
+    with URL userinfo, query parameter values and assignment-bearing fragments redacted
+    (`https://user:pass@host/x?a=1&sig=y#access_token=z` as
+    `https://***@host/x?a=***&sig=***#access_token=***`);
+  - **kit's own error messages** stay verbatim (with the same URL redaction), so causes such as
+    `--auth FILE: cause` or `reading the tea token: No such file` keep their text;
+  - **everything kit relays from foreign programs** — arguments after `--`, `kit run`'s program
+    and arguments (with or without `--`), foreign commands after `kit ssh run`'s host,
+    `kit wait --until` without `--` or an unrecognized subcommand, and foreign stderr — is
+    reduced to a skeleton of words from a closed vocabulary compiled into kit (generic public
+    tool names, subcommands, shell operators, kit's subcommands, generic diagnostic words and
+    `…`) plus argument, character and line counts (`git config … (4 args, 29 chars)`,
+    `fatal … (99 chars)`). Because no slice of a foreign argument or foreign stderr passes into
+    the skeleton, secrets, multi-line values, positional setters and signed URLs in foreign
+    commands or output cannot leak into the journal. Legacy journal entries written before this
+    format are migrated on read.
 - A project is matched by its slug and name when the entry and the project both have a slug,
   so two repositories' sub-projects named alike stay apart and a repository's worktrees, named
   after its main worktree, share their failures; else by its root. Past 100 entries or 256 KiB

@@ -530,6 +530,7 @@ fn run_script(ctx: &Ctx, args: RunArgs) -> Result<()> {
         sudo: args.sudo,
         timeout: args.timeout,
         lines: args.lines,
+        relay_pointer: true,
     };
     let result = execute(ctx, job, out.as_deref());
     match result.as_ref().err().and_then(exited) {
@@ -650,6 +651,7 @@ fn read(ctx: &Ctx, mut args: ReadArgs) -> Result<()> {
             0 => args.lines() + 20,
             units => (args.lines() + 2) * units + 20,
         },
+        relay_pointer: false,
     };
     let result = execute(ctx, job, out.as_deref());
     let Some(exited) = result.as_ref().err().and_then(exited) else {
@@ -1128,6 +1130,9 @@ struct Job {
     sudo: bool,
     timeout: u64,
     lines: u64,
+    /// Whether to add a note when the host's output holds a remote kit failure pointer (`ssh run`
+    /// only, never `ssh read`, whose logs may quote past lines).
+    relay_pointer: bool,
 }
 
 /// The script or command exited with a code other than 0 and 255.
@@ -1151,6 +1156,52 @@ impl std::error::Error for Exited {}
 /// The exit of a script or command that `execute` failed for.
 fn exited(error: &anyhow::Error) -> Option<&Exited> {
     error.downcast_ref::<Exited>()
+}
+
+/// The `kit [--project P] issue file --repo REPO --last ID` command from a kit failure pointer
+/// `line` (printed by `output::report`), matched via `output::FILE_POINTER`.
+fn pointer_command(line: &str) -> Option<&str> {
+    let rest = line.strip_prefix("kit: ")?;
+    let start = rest.find(": kit ")? + 2;
+    let command = &rest[start..];
+    let pointer = command.find(crate::output::FILE_POINTER)?;
+    let after_repo = &command[pointer + crate::output::FILE_POINTER.len()..];
+    let repo_len = after_repo.find(' ')?;
+    if repo_len == 0 {
+        return None;
+    }
+    let after_last = after_repo[repo_len..].strip_prefix(" --last ")?;
+    let id_len = after_last.find(' ').unwrap_or(after_last.len());
+    let id = &after_last[..id_len];
+    if id.len() != 8 || !id.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return None;
+    }
+    let end = pointer + crate::output::FILE_POINTER.len() + repo_len + " --last ".len() + id_len;
+    Some(&command[..end])
+}
+
+/// The command that files the entry a remote kit's pointer `line` names: `kit ssh run` on
+/// `host` with the call's `--dir` and `--sudo`, so it reads that user's journal of that
+/// project, around the pointer's `kit [--project P] issue file --repo REPO --last ID`.
+fn relayed(line: &str, host: &str, dir: Option<&str>, sudo: bool) -> Option<String> {
+    let file = pointer_command(line)?;
+    let dir = dir.map(|dir| format!(" --dir {}", crate::shell::word(dir))).unwrap_or_default();
+    let sudo = if sudo { " --sudo" } else { "" };
+    Some(format!("kit ssh run {}{dir}{sudo} -- {file}", crate::shell::word(host)))
+}
+
+/// The stderr note printed after `kit ssh run` when the remote output includes a remote kit
+/// failure pointer, telling the caller how to file that ID on `host`.
+fn remote_pointer_note(
+    shown: &[String],
+    host: &str,
+    dir: Option<&str>,
+    sudo: bool,
+) -> Option<String> {
+    let command = shown.iter().rev().find_map(|line| relayed(line, host, dir, sudo))?;
+    Some(format!(
+        "kit: that ID is in {host}'s kit journal, not this machine's; file it there: {command}"
+    ))
 }
 
 /// Runs the job over ssh, saves its output to `--out` or a new log, prints the output's first
@@ -1257,6 +1308,15 @@ fn execute(ctx: &Ctx, job: Job, out: Option<&Path>) -> Result<()> {
             size(outcome.bytes),
             outcome.output.display()
         );
+    }
+    // A remote kit's pointer names an entry of the host's journal, which kit here cannot read:
+    // the note files it there, as the same user in the same directory, written straight to
+    // stderr so the filing hint stays out of this machine's journal.
+    if job.relay_pointer
+        && let Some(note) =
+            remote_pointer_note(&outcome.shown, &outcome.host, outcome.dir.as_deref(), outcome.sudo)
+    {
+        let _ = writeln!(std::io::stderr(), "{note}");
     }
     if let Some(error) = refusal.error(&outcome.host).filter(|_| outcome.exit == Some(255)) {
         return Err(error);
@@ -1546,7 +1606,7 @@ fn interpreter(path: &Path, script: &[u8]) -> Result<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::refused;
+    use super::{pointer_command, refused, relayed, remote_pointer_note};
 
     /// kit retries only a connection that failed before the remote command started: never after
     /// the command printed, nor on a drop that may end a running session. Each case is ssh's
@@ -1582,5 +1642,55 @@ mod tests {
         for (code, stderr, expected) in cases {
             assert_eq!(refused(code, stderr.as_bytes()), expected, "{code} {stderr:?}");
         }
+    }
+
+    #[test]
+    fn remote_pointer_note_wraps_remote_kit_pointer_with_host_dir_sudo_and_project() {
+        let lacking = r#"kit: if kit lacks what you needed, file it: kit issue file --repo owner/toolkit --last 1a2b3c4d --title "…" --body "…""#;
+        assert_eq!(
+            relayed(lacking, "web", None, false).as_deref(),
+            Some("kit ssh run web -- kit issue file --repo owner/toolkit --last 1a2b3c4d")
+        );
+
+        let bug_with_project = r#"kit: this is a bug in kit; file it: kit --project /srv/acme issue file --repo owner/toolkit --last deadbeef --title "…" --body "…""#;
+        assert_eq!(
+            relayed(bug_with_project, "web", Some("/srv/acme"), true).as_deref(),
+            Some(
+                "kit ssh run web --dir /srv/acme --sudo -- kit --project /srv/acme issue file --repo owner/toolkit --last deadbeef"
+            )
+        );
+
+        // Quoted `--project` and `--dir` with spaces, plus `USER@HOST`.
+        let quoted_project = r#"kit: this is a bug in kit; file it: kit --project '/srv/my app' issue file --repo toolkit --last 0123abcd --title "…" --body "…""#;
+        assert_eq!(
+            relayed(quoted_project, "deploy@web.example.com", Some("/srv/my app"), false)
+                .as_deref(),
+            Some(
+                "kit ssh run deploy@web.example.com --dir '/srv/my app' -- kit --project '/srv/my app' issue file --repo toolkit --last 0123abcd"
+            )
+        );
+
+        // Picks the latest pointer in shown lines and builds the full note.
+        let shown = vec!["some output".to_owned(), lacking.to_owned(), bug_with_project.to_owned()];
+        assert_eq!(
+            remote_pointer_note(&shown, "web", Some("/srv/acme"), true).as_deref(),
+            Some(
+                "kit: that ID is in web's kit journal, not this machine's; file it there: \
+                 kit ssh run web --dir /srv/acme --sudo -- kit --project /srv/acme issue file --repo owner/toolkit --last deadbeef"
+            )
+        );
+
+        // Non-pointers, truncated IDs and bad hex IDs produce no note.
+        for non_pointer in [
+            "kit: warning: something went wrong",
+            "kit: see kit skill issue",
+            r#"plain text: kit issue file --repo owner/toolkit --last 1a2b3c4d --title "…""#,
+            r#"kit: this is a bug in kit; file it: kit issue file --repo owner/toolkit --last 1a2b"#,
+            r#"kit: this is a bug in kit; file it: kit issue file --repo owner/toolkit --last nothex12 --title "…""#,
+            r#"kit: this is a bug in kit; file it: kit issue file --repo  --last 1a2b3c4d --title "…""#,
+        ] {
+            assert_eq!(pointer_command(non_pointer), None, "{non_pointer}");
+        }
+        assert_eq!(remote_pointer_note(&["plain output".to_owned()], "web", None, false), None);
     }
 }

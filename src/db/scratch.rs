@@ -167,8 +167,12 @@ fn call(docker: &Path, args: &[&str], limit: Duration) -> Result<String> {
     match ran.status {
         Some(status) if status.success() => Ok(String::from_utf8_lossy(&ran.out).into_owned()),
         Some(status) => match status.code() {
-            Some(code) => bail!("docker {what} exited with {code}: {said}"),
-            None => bail!("docker {what} {}: {said}", signalled(status)),
+            Some(code) => {
+                Err(crate::output::foreign(format!("docker {what} exited with {code}"), said))
+            }
+            None => {
+                Err(crate::output::foreign(format!("docker {what} {}", signalled(status)), said))
+            }
         },
         None if process::interrupted() != 0 => bail!("interrupted"),
         None => bail!("docker {what} did not answer in {}s", limit.as_secs()),
@@ -724,7 +728,7 @@ fn create(
             if !logs.is_empty() {
                 eprintln!("kit: the last log lines of {container}:");
                 for line in logs {
-                    eprintln!("  {line}");
+                    crate::journal::eprint_foreign(&format!("  {line}"));
                 }
             }
             return Err(error);

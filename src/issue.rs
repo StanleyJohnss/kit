@@ -641,6 +641,9 @@ impl Last {
         if entry.more > 0 {
             command.push(format!("…{} more", entry.more));
         }
+        if let Some(foreign) = &entry.foreign {
+            command.push(foreign.clone());
+        }
         let command = command.join(" ");
         let time = journal::local_time(entry.time);
         let mut lines = vec![format!("$ {command}")];
@@ -649,7 +652,11 @@ impl Last {
         let longest = lines.iter().flat_map(|line| line.split(|c| c != '`')).map(str::len).max();
         let fence = "`".repeat(longest.unwrap_or(0).max(2) + 1);
         // A shortened command line cannot be run as it stands.
-        let cut = if entry.cut { " The command line is shortened at `…`." } else { "" };
+        let cut = if entry.cut || entry.foreign.is_some() {
+            " The command line is shortened at `…`."
+        } else {
+            ""
+        };
         let markdown = format!(
             "A kit call failed in {project} at {time}, exit {}:{cut}\n\n\
              {fence}text\n{}\n{fence}\n\n",

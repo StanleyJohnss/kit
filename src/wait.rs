@@ -486,7 +486,27 @@ pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
         return Err(error);
     }
     if !ready {
-        bail!("{}: gave up after {}s: {}", outcome.target, timeout.as_secs(), outcome.last);
+        let shown =
+            format!("{}: gave up after {}s: {}", outcome.target, timeout.as_secs(), outcome.last);
+        if let Some(jtarget) = target.journal_label() {
+            let jlast = sanitize_wait_last(&outcome.last);
+            return Err(crate::output::foreign_line(
+                shown,
+                format!("{jtarget}: gave up after {}s: {jlast}", timeout.as_secs()),
+            ));
+        }
+        if outcome.last.contains(", last line: ") {
+            return Err(crate::output::foreign_line(
+                shown,
+                format!(
+                    "{}: gave up after {}s: {}",
+                    crate::journal::sanitize_kit_text(&outcome.target),
+                    timeout.as_secs(),
+                    sanitize_wait_last(&outcome.last)
+                ),
+            ));
+        }
+        bail!("{shown}");
     }
     Ok(())
 }
@@ -624,6 +644,15 @@ impl Target {
             Target::Gone(regex, _) => format!("/{regex}/"),
             Target::Until(until) => short(&until.words.join(" ")),
             Target::Remote(remote) => remote.label(),
+        }
+    }
+
+    /// The journal-safe label when the target is a foreign `--until` command.
+    fn journal_label(&self) -> Option<String> {
+        match self {
+            Target::Until(until) => Some(crate::journal::skeleton_command(&until.words)),
+            Target::Remote(remote) => remote.journal_label(),
+            _ => None,
         }
     }
 
@@ -999,6 +1028,19 @@ fn sweep_logs(dir: &Path) {
         if !process::wrote(pid, &entry.path()) {
             let _ = fs::remove_file(entry.path());
         }
+    }
+}
+
+/// Keeps kit's status prefix before `, last line: ` verbatim and reduces everything after it
+/// (foreign output) to a closed-vocabulary skeleton plus lengths.
+fn sanitize_wait_last(last: &str) -> String {
+    match last.split_once(", last line: ") {
+        Some((prefix, foreign)) => format!(
+            "{}, last line: {}",
+            crate::journal::sanitize_kit_text(prefix),
+            crate::journal::skeleton_stderr(foreign)
+        ),
+        None => crate::journal::sanitize_kit_text(last),
     }
 }
 
