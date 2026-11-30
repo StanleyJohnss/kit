@@ -57,9 +57,7 @@ transcripts.
 
 kit is used by the agents that build it and in the projects around it. When a command falls
 short, the agent files what was missing with `kit issue file`, and the next version covers it.
-More than 300 pull requests were merged in the first month. They live on the maintainer's own
-Git server: this repository is a published copy of its main branch, which is why you see one
-author and no pull requests here.
+More than 300 pull requests were merged in the first month.
 
 ## Measured
 
