@@ -13,6 +13,10 @@ The rewrite gives the same commit ids on every run, so a publication only adds n
 `kit-publish` builds and verifies the copy; `kit-publish --push` also pushes it, and the owner
 decides when.
 
+On GitHub `.github/workflows/ci.yml` checks each published head: formatting, lints and tests
+on the Rust version the file names. The folder `.gitea/workflows` holds no workflow and has to
+stay: without it Gitea reads the GitHub workflow and queues jobs that no runner takes.
+
 What this asks of everyone who commits here:
 
 - Keep private details out of files, commit messages and PR titles, which become merge commit
