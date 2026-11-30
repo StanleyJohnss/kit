@@ -1363,18 +1363,49 @@ fn strip_of(strip: &str, base: &str) -> bool {
     index.is_some_and(|index| !index.is_empty() && index.bytes().all(|byte| byte.is_ascii_digit()))
 }
 
-/// What a view gave: its lines and captures, its failures, and the files of its captures.
-type Report = (Vec<Entry>, Vec<anyhow::Error>, Vec<PathBuf>);
+/// What a view gave: its lines and captures, its failures, the files of its captures, and how
+/// many of its lines `stream` already printed to stdout.
+#[derive(Default)]
+struct Report {
+    lines: Vec<Entry>,
+    errors: Vec<anyhow::Error>,
+    captures: Vec<PathBuf>,
+    printed: usize,
+}
+
+/// The warning line for a view whose already-printed lines a fatal error voided.
+fn failed_warning(name: &str, lines: usize) -> String {
+    format!("warning {name}: the run failed, so the {lines} lines above from it do not count")
+}
 
 /// Deletes the files a view wrote whose lines go unlisted: its captures and their strips.
-fn discard((lines, _, captures): &Report) {
-    let listed = lines.iter().filter_map(|entry| match entry {
+fn discard(report: &Report) {
+    let listed = report.lines.iter().filter_map(|entry| match entry {
         Entry::File(file) => Some(&file.path),
         Entry::Line(_) => None,
     });
-    for path in listed.chain(captures) {
+    for path in listed.chain(&report.captures) {
         remove(path);
     }
+}
+
+/// Discards the completed reports from `fatal` onward (deleting their captures) and collects any
+/// "do not count" warnings for views whose lines had already been printed in `live` mode.
+fn discard_after_fatal(
+    reports: &[Option<Report>],
+    fatal: usize,
+    live: bool,
+    label: impl Fn(usize) -> String,
+) -> Vec<String> {
+    let mut warnings = Vec::new();
+    for (index, report) in reports.iter().enumerate().skip(fatal) {
+        let Some(report) = report else { continue };
+        discard(report);
+        if live && report.printed > 0 {
+            warnings.push(failed_warning(&label(index), report.printed));
+        }
+    }
+    warnings
 }
 
 /// Deletes a capture's file, with a warning naming it when it stays. One already gone, as a
@@ -1466,29 +1497,33 @@ pub async fn run(
                 return Err(error);
             }
         };
+        let printed = run.printed.get();
         let captures = run.captures.take().into_iter().map(|(_, path)| path).collect();
         drop(run);
-        reports.borrow_mut()[index] = Some((out.into_inner(), errors, captures));
+        reports.borrow_mut()[index] =
+            Some(Report { lines: out.into_inner(), errors, captures, printed });
         Ok(())
     };
     // A failed step is likely to fail again in the views after it, each after the same wait, so
     // they stay unrun unless `--keep-going` asks for them.
     let then = async |index: usize| {
         plan.keep_going
-            || reports.borrow()[index].as_ref().is_some_and(|report| report.1.is_empty())
+            || reports.borrow()[index].as_ref().is_some_and(|report| report.errors.is_empty())
     };
     let results = views::run_then(tabs, plan.views.len(), view, then).await;
     let ran = results.len();
     // An error that stops every view ends the list before its view, as `--jobs 1 --keep-going`
     // would: the views after it go unlisted, those under way stopped, and the captures of those
-    // that ended beside it are deleted.
+    // that ended beside it are deleted (with a warning if any of their lines were printed).
     let fatal = results.iter().position(Result::is_err);
     let reports = reports.into_inner();
-    for report in reports.iter().skip(fatal.unwrap_or(ran)).flatten() {
-        discard(report);
+    for warning in
+        discard_after_fatal(&reports, fatal.unwrap_or(ran), plan.live, |i| label(&plan.views[i]))
+    {
+        println!("{warning}");
     }
     for (index, report) in reports.into_iter().take(fatal.unwrap_or(ran)).enumerate() {
-        let (lines, errors, _) = report.unwrap_or_default();
+        let Report { lines, errors, .. } = report.unwrap_or_default();
         out.extend(lines);
         let name = label(&plan.views[index]);
         failures.extend(errors.iter().map(|error| format!("{name}, {error:#}")));
@@ -1904,10 +1939,7 @@ impl Run<'_> {
         self.forget(0);
         self.voided.set(0);
         if self.plan.live && lines > 0 {
-            let name = &self.name;
-            println!(
-                "warning {name}: the run failed, so the {lines} lines above from it do not count"
-            );
+            println!("{}", failed_warning(&self.name, lines));
         }
     }
 
@@ -2443,7 +2475,7 @@ impl Run<'_> {
                         return Err(Stop::Failed(anyhow!("{css} did not become visible")));
                     }
                 }
-                self.shot(page, name, selector.as_deref()).await?
+                self.shot(page, name, selector.as_deref(), deadline).await?
             }
             Action::Clock(clock) => self.set_clock(page, step, clock).await?,
             Action::Route(route) => page.route(route.clone()).await?,
@@ -2529,17 +2561,25 @@ impl Run<'_> {
     }
 
     /// Takes a capture the way kit shot does and lists it, followed by its strips.
-    async fn shot(&self, page: &Page, name: &str, selector: Option<&str>) -> Result<(), Stop> {
+    async fn shot(
+        &self,
+        page: &Page,
+        name: &str,
+        selector: Option<&str>,
+        deadline: Instant,
+    ) -> Result<(), Stop> {
         let _: bool = evaluate(page, hide_caret()).await?;
         // --steps excludes --all, so there is one capture.
         let selector = selector.or(self.plan.selector.as_deref());
-        let shots = screenshot(page, self.plan, self.view.get(), selector).await?;
+        let mut warnings = Vec::new();
+        let shots =
+            screenshot(page, self.plan, self.view.get(), selector, deadline, false, &mut warnings)
+                .await?;
         let overflow: i64 = evaluate(
             page,
             "document.documentElement.scrollWidth - document.documentElement.clientWidth".into(),
         )
         .await?;
-        let mut warnings = Vec::new();
         if overflow > 0 {
             warnings.push(format!("horizontal overflow {overflow}px"));
         }
@@ -2702,10 +2742,10 @@ fn finish_saves(
     rewritten
 }
 
-/// Gathers, for `--auth`, the cookies of the run's session hosts (the pages `steps` opens and
-/// the tab's current one) and their site family, and the current document's localStorage, to
-/// be written once the view ends well. The page's URL comes from the browser, and no name or
-/// value reaches a message.
+/// Gathers, for `--auth`, the cookies that `--auth` would send the run's session hosts (the pages
+/// `steps` opens and the tab's current one, their site family and Domain cookies of their parent
+/// domains), and the current document's localStorage, to be written once the view ends well. The
+/// page's URL comes from the browser, and no name or value reaches a message.
 async fn save_auth(page: &Page, steps: &Steps, target: &str) -> Result<auth::Saved, Stop> {
     let at = page.url().await.and_then(|url| url::Url::parse(&url).ok());
     let at = at.filter(|url| matches!(url.scheme(), "http" | "https"));
@@ -3326,5 +3366,43 @@ mod tests {
         let error = read_text("[[steps]]\n[[steps]]\nwait = 10\n").err().unwrap();
         assert!(output::is_usage(&error));
         assert!(format!("{error:#}").contains("a.toml: step 1 is empty"), "{error:#}");
+    }
+
+    #[test]
+    fn fatal_error_warns_about_another_views_already_printed_lines() {
+        let dir = std::env::temp_dir().join(format!("kit-steps-fatal-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("late.png");
+        std::fs::write(&file, b"png").unwrap();
+
+        let reports = vec![
+            Some(Report {
+                lines: Vec::new(),
+                errors: Vec::new(),
+                captures: Vec::new(),
+                printed: 2,
+            }),
+            None,
+            Some(Report {
+                lines: Vec::new(),
+                errors: Vec::new(),
+                captures: vec![file.clone()],
+                printed: 3,
+            }),
+        ];
+        let labels = ["390px", "768px", "1440px"];
+        // View 1 had a fatal error: view 0 stays kept, view 2 is discarded and warned.
+        let warnings = discard_after_fatal(&reports, 1, true, |index| labels[index].to_owned());
+        assert!(!file.exists(), "discarded view's capture is deleted");
+        assert_eq!(
+            warnings,
+            ["warning 1440px: the run failed, so the 3 lines above from it do not count"]
+        );
+
+        // When live output is off, nothing was printed, so no warning is emitted.
+        let warnings = discard_after_fatal(&reports, 1, false, |index| labels[index].to_owned());
+        assert!(warnings.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

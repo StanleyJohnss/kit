@@ -169,8 +169,9 @@ kit: problems on 4 of 22 pages
   replayed for these requests, so a link that needs the login a setup step makes gets the
   answer a guest gets. `--auth`'s session never goes with them either, so a link to
   `/logout` cannot end it. Under `--auth` kit does not ask the made-up page, and a link on a
-  session host (the browsed host and its site family, as "Common flags and files" of
-  docs/commands.md defines them) is a problem only when it answers 404, 410 or 5xx or fails
+  session host (the browsed host, its site family, or a host a kept parent-domain cookie reaches,
+  as "Common flags and files" of docs/commands.md defines them) is a problem only when it answers
+  404, 410 or 5xx or fails
   to load: any other status, such as a 401 or a 403 a guest gets, goes into one note on the
   first page, with a count and no URLs: `3 links on session hosts asked without the
   session: only 404, 410, 5xx and failures count`. A site that answers guests 404 for its

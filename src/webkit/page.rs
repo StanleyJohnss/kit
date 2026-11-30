@@ -134,8 +134,9 @@ impl Tab {
         Ok(())
     }
 
-    /// The cookies of the tab's browser context, HttpOnly ones included, of the session `hosts` and
-    /// their site family (`auth::listed`), and how many others it holds.
+    /// The cookies of the tab's browser context, HttpOnly ones included, that `--auth` would send
+    /// the session `hosts` (`auth::listed`: their site family and Domain cookies of their parent
+    /// domains), and how many others it holds.
     pub async fn context_cookies(&self, hosts: &[String]) -> Result<(Vec<Cookie>, usize)> {
         let params = json!({ "browserContextId": self.state.context });
         let got =

@@ -366,8 +366,9 @@ enum Timed {
     Measured { capture: u64 },
 }
 
-pub fn run(ctx: &Ctx, args: Args) -> Result<()> {
+pub fn run(ctx: &Ctx, mut args: Args) -> Result<()> {
     crate::shot::seconds(args.timeout)?;
+    resolve_serve_contrast(&mut args);
     let mut widths =
         if args.width.is_empty() { vec![360, 390, 768, 1024, 1440] } else { args.width.clone() };
     // A width given twice is measured once, in its first place.
@@ -1276,4 +1277,67 @@ fn print(
         }
     }
     Ok(())
+}
+
+/// With `--serve`, `target` is optional so clap gives a bare `--contrast /pricing` the path as
+/// its selector; pull a server path back out as `target` and leave `--contrast` on `body`.
+fn resolve_serve_contrast(args: &mut Args) {
+    if args.serve.is_none() || args.target.is_some() {
+        return;
+    }
+    let Some(index) = args.contrast.iter().position(|value| value.starts_with('/')) else {
+        return;
+    };
+    let path = args.contrast.remove(index);
+    if !args.contrast.iter().any(|value| value == "body") {
+        args.contrast.insert(index, "body".to_owned());
+    }
+    args.target = Some(path);
+}
+
+#[cfg(test)]
+mod tests {
+    use clap::Parser;
+
+    use super::*;
+
+    #[derive(Parser)]
+    struct ProbeCli {
+        #[command(flatten)]
+        args: Args,
+    }
+
+    fn parsed(argv: &[&str]) -> Args {
+        let mut args = ProbeCli::try_parse_from(argv).unwrap().args;
+        resolve_serve_contrast(&mut args);
+        args
+    }
+
+    #[test]
+    fn serve_bare_contrast_does_not_steal_path_target() {
+        let args = parsed(&["probe", "--serve", "--contrast", "/pricing"]);
+        assert_eq!(args.target.as_deref(), Some("/pricing"));
+        assert_eq!(args.contrast, ["body"]);
+
+        let args = parsed(&["probe", "--serve", "--contrast", "main", "--contrast", "/pricing"]);
+        assert_eq!(args.target.as_deref(), Some("/pricing"));
+        assert_eq!(args.contrast, ["main", "body"]);
+
+        let args = parsed(&["probe", "--serve", "--contrast", "/pricing", "--contrast", ".card"]);
+        assert_eq!(args.target.as_deref(), Some("/pricing"));
+        assert_eq!(args.contrast, ["body", ".card"]);
+
+        let args = parsed(&["probe", "--serve", "--contrast", "body", "--contrast", "/pricing"]);
+        assert_eq!(args.target.as_deref(), Some("/pricing"));
+        assert_eq!(args.contrast, ["body"]);
+
+        // A real selector or an already-present target stays untouched.
+        let args = parsed(&["probe", "--serve", "--contrast", "main"]);
+        assert_eq!(args.target, None);
+        assert_eq!(args.contrast, ["main"]);
+
+        let args = parsed(&["probe", "--serve", "--contrast", "/pricing", "/other"]);
+        assert_eq!(args.target.as_deref(), Some("/other"));
+        assert_eq!(args.contrast, ["/pricing"]);
+    }
 }

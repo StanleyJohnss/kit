@@ -538,9 +538,21 @@ pub fn on_site(base: &url::Url, path: &str) -> Option<url::Url> {
     keeps(base).filter(|_| !names_host)
 }
 
+/// Whether `text` begins with an RFC 3986 URL scheme followed by `://`, so a CSS selector
+/// holding `://` (such as `a[href^="https://"]`) is not read as a URL.
+fn has_scheme(text: &str) -> bool {
+    let Some((scheme, _)) = text.split_once("://") else { return false };
+    let mut bytes = scheme.bytes();
+    bytes.next().is_some_and(|first| first.is_ascii_alphabetic())
+        && bytes.all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'-' | b'.'))
+}
+
 /// A URL as given, `localhost:4321/…` with http:// added, or an existing file as a file:// URL.
 pub fn target_url(target: &str) -> Result<String> {
-    if target.contains("://") || target.starts_with("about:") || target.starts_with("data:") {
+    if has_scheme(target)
+        || target.starts_with("about:")
+        || (target.starts_with("data:") && target.contains(','))
+    {
         return Ok(target.to_owned());
     }
     let path = Path::new(target);
@@ -861,8 +873,9 @@ impl Page {
         }
     }
 
-    /// The cookies of the tab's browser context, HttpOnly ones included, of the session `hosts` and
-    /// their site family (`auth::listed`), and how many others it holds, for `save-auth`.
+    /// The cookies of the tab's browser context, HttpOnly ones included, that `--auth` would send
+    /// the session `hosts` (`auth::listed`: their site family and Domain cookies of their parent
+    /// domains), and how many others it holds, for `save-auth`.
     pub async fn context_cookies(&self, hosts: &[String]) -> Result<(Vec<Cookie>, usize)> {
         match &self.driver {
             Driver::Chromium(tab) => tab.context_cookies(hosts).await,
@@ -2390,5 +2403,34 @@ mod tests {
         let flags: Vec<_> =
             cookies.iter().map(|cookie| (cookie.secure, cookie.http_only)).collect();
         assert_eq!(flags, [(true, false), (true, true), (true, false)]);
+    }
+
+    #[test]
+    fn selectors_with_scheme_marker_do_not_look_like_targets() {
+        for target in [
+            "https://example.com/",
+            "http://localhost:4321/pricing",
+            "file:///tmp/page.html",
+            "about:blank",
+            "data:text/html,<h1>hi</h1>",
+            "localhost:4321/pricing",
+            "/pricing",
+            "./page.html",
+            "../page.html",
+        ] {
+            assert!(looks_like_target(target), "{target} should look like a target");
+        }
+        for selector in [
+            r#"a[href^="https://"]"#,
+            r#"a[href*="://"]"#,
+            r#"[src^='http://']"#,
+            "://",
+            "123://foo",
+            "data:hover",
+            "main",
+            ".card",
+        ] {
+            assert!(!looks_like_target(selector), "{selector} must not look like a target");
+        }
     }
 }

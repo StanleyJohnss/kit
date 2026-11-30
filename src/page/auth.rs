@@ -481,7 +481,7 @@ pub fn listed(cookies: &Value, engine: Engine, hosts: &[String]) -> Result<(Vec<
                     site.host_str().is_some_and(|site| sessions().any(|own| own_site(own, site)))
                 })
         });
-        let sent = family(sessions(), &domain) || parent_domain(sessions(), &domain);
+        let sent = Auth::sends_to(sessions(), &domain);
         if !own || flag("partitionKeyOpaque") || !sent {
             left += 1;
             continue;
@@ -630,19 +630,31 @@ fn family<'a>(sessions: impl IntoIterator<Item = &'a str>, host: &str) -> bool {
     })
 }
 
+/// A lower-case host's name without trailing dots, its registrable domain by the Public Suffix
+/// List kit carries, and its trailing dots; None when it is not a `named` domain or has no
+/// registrable domain (a public suffix, an IP address, `localhost` or an empty label).
+struct Site<'a> {
+    name: &'a str,
+    registrable: &'a str,
+    dots: &'a str,
+}
+
+fn host_site(host: &str) -> Option<Site<'_>> {
+    let name = host.trim_end_matches('.');
+    let registrable = named(name).then(|| psl::domain_str(name)).flatten()?;
+    Some(Site { name, registrable, dots: &host[name.len()..] })
+}
+
 /// Whether `host`, another lower-case host than `session`, is in its site family, as `family`
 /// says.
 fn kin(session: &str, host: &str) -> bool {
-    let (name, other) = (session.trim_end_matches('.'), host.trim_end_matches('.'));
-    if session.len() - name.len() != host.len() - other.len() || !named(name) || !named(other) {
-        return false;
-    }
-    let (Some(registrable), Some((_, parent))) = (psl::domain_str(name), name.split_once('.'))
-    else {
+    let (Some(session), Some(host)) = (host_site(session), host_site(host)) else {
         return false;
     };
-    (other == parent || other.ends_with(&format!(".{parent}")))
-        && psl::domain_str(other) == Some(registrable)
+    let Some((_, parent)) = session.name.split_once('.') else { return false };
+    session.dots == host.dots
+        && session.registrable == host.registrable
+        && domain_match(host.name, parent)
 }
 
 /// Whether a cookie with the domain `domain` is a Domain cookie of a parent domain of one of
@@ -653,17 +665,14 @@ fn kin(session: &str, host: &str) -> bool {
 fn parent_domain<'a>(sessions: impl IntoIterator<Item = &'a str>, domain: &str) -> bool {
     let Some(domain) = domain.strip_prefix('.') else { return false };
     let domain = domain.to_ascii_lowercase();
-    let name = domain.trim_end_matches('.');
-    let Some(registrable) = named(name).then(|| psl::domain_str(name)).flatten() else {
-        return false;
-    };
+    let Some(domain) = host_site(&domain) else { return false };
     sessions.into_iter().any(|session| {
         let session = session.to_ascii_lowercase();
-        let host = session.trim_end_matches('.');
-        session.len() - host.len() == domain.len() - name.len()
-            && domain_match(host, name)
-            && named(host)
-            && psl::domain_str(host) == Some(registrable)
+        host_site(&session).is_some_and(|session| {
+            session.dots == domain.dots
+                && session.registrable == domain.registrable
+                && domain_match(session.name, domain.name)
+        })
     })
 }
 
@@ -682,10 +691,8 @@ fn named(name: &str) -> bool {
 /// as an IP address, `localhost` or a public suffix, is its own site.
 fn own_site(session: &str, site: &str) -> bool {
     let (session, site) = (session.to_ascii_lowercase(), site.to_ascii_lowercase());
-    let name = session.trim_end_matches('.');
-    let registrable = named(name).then(|| psl::domain_str(name)).flatten();
-    let registrable = registrable.map(|domain| format!("{domain}{}", &session[name.len()..]));
-    site == session || registrable == Some(site)
+    let registrable = host_site(&session).map(|s| format!("{}{}", s.registrable, s.dots));
+    site == session || registrable.as_deref() == Some(site.as_str())
 }
 
 impl Auth {
@@ -742,22 +749,36 @@ impl Auth {
 
     /// The session hosts: the run's browsed hosts (targets, servers, the pages a steps file
     /// opens).
-    fn hosts(&self) -> impl Iterator<Item = &str> {
-        let targets = self.targets.iter().filter_map(|target| target.host_str());
-        targets.chain(self.opened.iter().map(String::as_str))
+    fn hosts(&self) -> impl Iterator<Item = &str> + Clone {
+        let host: fn(&url::Url) -> Option<&str> = url::Url::host_str;
+        let as_str: fn(&String) -> &str = String::as_str;
+        self.targets.iter().filter_map(host).chain(self.opened.iter().map(as_str))
     }
 
     /// Whether `host` is one of the session hosts or in the site family of one, as `family`
-    /// says. localStorage and site check's HTTP rules follow it, and stored cookies follow
-    /// `sends`.
-    pub fn bound(&self, host: &str) -> bool {
+    /// says. localStorage follows it, stored cookies follow `sends`, and `kit site check`'s link
+    /// leniency follows `session_host`.
+    fn bound(&self, host: &str) -> bool {
         family(self.hosts(), host)
     }
 
-    /// Whether a stored cookie of `domain` goes to the tabs: its domain is `bound`, or it is a
-    /// Domain cookie of a parent domain of a session host, as `parent_domain` says.
+    /// Whether `--auth` sends a stored cookie of `domain` to tabs of `sessions`: its domain is in
+    /// `family`, or it is a Domain cookie of a parent domain of one of `sessions`, as
+    /// `parent_domain` says.
+    fn sends_to<'a>(sessions: impl IntoIterator<Item = &'a str> + Clone, domain: &str) -> bool {
+        family(sessions.clone(), domain) || parent_domain(sessions, domain)
+    }
+
+    /// Whether a stored cookie of `domain` goes to the tabs (`sends_to`).
     fn sends(&self, domain: &str) -> bool {
-        self.bound(domain) || parent_domain(self.hosts(), domain)
+        Self::sends_to(self.hosts(), domain)
+    }
+
+    /// Whether `host` is a session host for `kit site check`'s link leniency: a browsed host or
+    /// in its site family (`bound`), or a host a parent-domain cookie of the session reaches.
+    pub fn session_host(&self, host: &str) -> bool {
+        self.bound(host)
+            || self.stored.iter().any(|stored| self.sends(&stored.domain) && stored.on(host))
     }
 
     /// The cookies a fresh tab of `engine` gets before its first page: the stored ones the
@@ -1068,6 +1089,40 @@ mod tests {
         let loaded = auth.cookies(Engine::Chromium).unwrap();
         let loaded: Vec<_> = loaded.iter().filter_map(|cookie| cookie.domain.clone()).collect();
         assert_eq!(loaded, [".example.com"]);
+        // site check leniency follows the kept parent-domain cookie too.
+        assert!(auth.session_host("example.com"));
+        assert!(auth.session_host("c.example.com"));
+        assert!(!auth.session_host("example.org"));
+
+        let family_only = serde_json::json!({ "cookies": [cookie("a.b.example.com")] });
+        let mut narrow = read_text(&dir, &family_only.to_string()).unwrap().unwrap();
+        narrow.bind(["https://a.b.example.com/"], &[Engine::Chromium]).unwrap();
+        assert!(narrow.session_host("x.b.example.com"));
+        assert!(!narrow.session_host("example.com"));
+        assert!(!narrow.session_host("c.example.com"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn local_storage_only_session_has_no_cookies_and_keeps_seed() {
+        let dir = folder("local-only");
+        let path = dir.join("session.json");
+        let local = Local {
+            origin: "https://a.test".into(),
+            items: vec![("challenge".into(), SECRET.into())],
+        };
+        let saved = gather(&[], 0, Some(&local)).unwrap();
+        assert_eq!(saved.line, "no cookies, localStorage of https://a.test");
+        write(&path, &saved).unwrap();
+
+        let mut auth = read(&Flag { auth: Some(path) }).unwrap().unwrap();
+        auth.bind(["https://a.test/"], &[Engine::Chromium, Engine::Webkit]).unwrap();
+        assert!(auth.cookies(Engine::Chromium).unwrap().is_empty());
+        assert!(auth.cookies(Engine::Webkit).unwrap().is_empty());
+        let seeds = auth.seeds();
+        assert_eq!(seeds.len(), 1);
+        assert_eq!(seeds[0].0, "https://a.test");
+        assert!(seeds[0].1.contains("localStorage.setItem"));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

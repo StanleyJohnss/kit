@@ -364,7 +364,6 @@ impl Plan {
 }
 
 /// What kit changes on the page before it captures it.
-#[derive(serde::Serialize)]
 struct Prepare {
     hide: Vec<String>,
     unstick: bool,
@@ -642,27 +641,33 @@ fn plan(ctx: &Ctx, args: Args) -> Result<Plan> {
     let first = args.target.first().map(String::as_str);
     let path = if args.pages { "/" } else { first.unwrap_or("/") };
     // With --serve the run is checked on a stand-in server first, so a mistake starts nothing.
+    // Without --serve or --base, every target's URL is computed once and reused for file naming
+    // and --auth binding.
+    let mut target_urls: Vec<(&str, String, &str)> = Vec::new();
     let url = match (&args.serve, &args.base) {
         (Some(name), _) => {
             dev::served_project(ctx, name)?;
+            let first = dev::stand_in(path)?;
             for target in args.target.iter().skip(1) {
                 dev::stand_in(target)?;
             }
-            dev::stand_in(path)?
+            first
         }
         // A local file is not a site, and its sitemap would be fetched.
         (None, Some(base)) => site::site_url(base)
             .map_err(|_| usage(format!("--base {base}: not an http:// or https:// URL")))?
             .into(),
-        (None, None) => page::target_url(first.unwrap_or_default())?,
+        (None, None) => {
+            for target in &args.target {
+                target_urls.push((target.as_str(), page::target_url(target)?, ""));
+            }
+            target_urls.first().map(|(_, url, _)| url.clone()).unwrap_or_default()
+        }
     };
-    // Several targets: their paths on the server with --serve, else their URLs.
-    let target_paths: Vec<(String, String)> =
-        args.target.iter().map(|target| (target.clone(), String::new())).collect();
-    let target_urls: Vec<(&str, String, &str)> = match (several, &args.serve) {
-        (true, None) => (args.target.iter())
-            .map(|target| Ok((target.as_str(), page::target_url(target)?, "")))
-            .collect::<Result<_>>()?,
+    let target_paths: Vec<(String, String)> = match (several, &args.serve) {
+        (true, Some(_)) => {
+            args.target.iter().map(|target| (target.clone(), String::new())).collect()
+        }
         _ => Vec::new(),
     };
     // With --css kit opens the target on its own server; the files are named after the target.
@@ -761,8 +766,9 @@ fn plan(ctx: &Ctx, args: Args) -> Result<Plan> {
     for &engine in &engines {
         page::check_cookies(&setup, engine, urls.iter().copied())?;
     }
-    // A session goes to the targets' origins, the server's once it starts.
-    let targets = || target_urls.iter().map(|(_, url, _)| url.as_str());
+    // A session goes to the targets' origins, the server's once it starts. `url` already holds
+    // the first target's URL, so only the remaining targets are chained.
+    let targets = || target_urls.iter().skip(1).map(|(_, url, _)| url.as_str());
     let mut auth = page::auth::read(&args.auth)?;
     if let Some(auth) = &mut auth {
         auth.bind([url.as_str()].into_iter().chain(targets()), &engines)?;
@@ -1182,25 +1188,45 @@ async fn capture(
 ) -> Result<()> {
     let visit = page::visit(browser, load, view, async |page| {
         let started = Instant::now();
+        let deadline = started + load.timeout;
         let _: bool = evaluate(page, hide_caret()).await?;
-        let options = serde_json::to_string(&plan.prepare).unwrap_or_default();
-        let script = format!("({PREPARE})({options}, {FULL_PAGE_SIZE}, {OPEN_ROOTS})");
-        if let Some(selector) = evaluate::<Option<String>>(page, script).await? {
-            let error = format!("--hide or [page] hide {selector}: not a CSS selector");
-            return Err(Stop::Failed(usage(error)));
+        let mut lazy_warnings = Vec::new();
+        // With --full and --unstick, load lazy images after --hide (so hidden images are skipped
+        // and bad selectors still fail fast) and before --unstick (so bottom-fixed elements use
+        // the final page height if unsized lazy images grow the document).
+        let unstick_full =
+            plan.prepare.unstick && plan.full && plan.selector.is_none() && plan.clip.is_none();
+        if unstick_full {
+            if !plan.prepare.hide.is_empty() {
+                prepare(page, &plan.prepare.hide, false).await?;
+            }
+            load_lazy_images(page, LazyScope::Full, deadline, &mut lazy_warnings).await?;
+            prepare(page, &[], true).await?;
+        } else if !plan.prepare.hide.is_empty() || plan.prepare.unstick {
+            prepare(page, &plan.prepare.hide, plan.prepare.unstick).await?;
         }
-        let shots = screenshot(page, plan, view, plan.selector.as_deref()).await?;
+        let shots = screenshot(
+            page,
+            plan,
+            view,
+            plan.selector.as_deref(),
+            deadline,
+            unstick_full,
+            &mut lazy_warnings,
+        )
+        .await?;
         let overflow: i64 = evaluate(
             page,
             "document.documentElement.scrollWidth - document.documentElement.clientWidth".into(),
         )
         .await?;
-        Ok((shots, overflow, started.elapsed()))
+        Ok((shots, overflow, lazy_warnings, started.elapsed()))
     })
     .await?;
-    let ((shots, overflow, took), mut warnings) = (visit.value, visit.warnings);
+    let ((shots, overflow, lazy_warnings, took), mut warnings) = (visit.value, visit.warnings);
     let mut timings = Timings { capture: millis(took), ..Timings::new(waited, visit.timings) };
     let (encoding, first) = (Instant::now(), files.len());
+    warnings.extend(lazy_warnings);
     if overflow > 0 {
         warnings.push(format!("horizontal overflow {overflow}px"));
     }
@@ -1463,6 +1489,249 @@ const OPEN_ROOTS: &str = "(document) => {
   return roots;
 }";
 
+/// Applies `--hide` and `--unstick` on `page`, exiting 2 on an invalid CSS selector.
+async fn prepare(page: &Page, hide: &[String], unstick: bool) -> Result<(), Stop> {
+    let options = serde_json::json!({ "hide": hide, "unstick": unstick });
+    let script = format!("({PREPARE})({options}, {FULL_PAGE_SIZE}, {OPEN_ROOTS})");
+    if let Some(selector) = evaluate::<Option<String>>(page, script).await? {
+        let error = format!("--hide or [page] hide {selector}: not a CSS selector");
+        return Err(Stop::Failed(usage(error)));
+    }
+    Ok(())
+}
+
+/// Which region of the page should have its `<img loading="lazy">` elements loaded and decoded
+/// before a capture.
+enum LazyScope<'a> {
+    Full,
+    Selector { selector: &'a str, index: usize, pad: f64 },
+    Clip([f64; 4]),
+}
+
+/// Loads and decodes rendered `<img loading="lazy">` (and still-loading `<img>`) elements inside
+/// `scope` before a capture, bounded by `deadline`, without permanently changing the DOM or
+/// scroll position. Images still incomplete at `deadline` add a warning instead of hanging.
+async fn load_lazy_images(
+    page: &Page,
+    scope: LazyScope<'_>,
+    deadline: Instant,
+    warnings: &mut Vec<String>,
+) -> Result<(), Stop> {
+    let most = deadline.saturating_duration_since(Instant::now()).as_millis().max(100);
+    let most = u64::try_from(most).unwrap_or(u64::MAX);
+    let options = match scope {
+        LazyScope::Full => serde_json::json!({
+            "selector": null,
+            "index": 0,
+            "pad": 0.0,
+            "clip": null,
+            "full": true,
+            "most": most,
+        }),
+        LazyScope::Selector { selector, index, pad } => serde_json::json!({
+            "selector": selector,
+            "index": index,
+            "pad": pad,
+            "clip": null,
+            "full": false,
+            "most": most,
+        }),
+        LazyScope::Clip(clip) => serde_json::json!({
+            "selector": null,
+            "index": 0,
+            "pad": 0.0,
+            "clip": clip,
+            "full": false,
+            "most": most,
+        }),
+    };
+    let script = format!("({LOAD_LAZY_IMAGES})({options}, {OPEN_ROOTS})");
+    let pending: usize = evaluate(page, script).await?;
+    if pending > 0 {
+        let line = match pending {
+            1 => "1 lazy image was still loading".to_owned(),
+            count => format!("{count} lazy images were still loading"),
+        };
+        if !warnings.contains(&line) {
+            warnings.push(line);
+        }
+    }
+    Ok(())
+}
+
+/// Triggers and waits for rendered `<img>` elements (including `<picture>` / `<img loading="lazy">`
+/// in open shadow roots and same-origin frames) inside the target region to finish loading and
+/// decoding, then restores any `loading` attributes and waits two animation frames for layout and
+/// paint to settle. Uses `__pwClock.builtins` when `--freeze-scripts` replaced timers/rAF.
+const LOAD_LAZY_IMAGES: &str = "(async ({ selector, index, pad, clip, full, most }, openRoots) => {
+  const builtins = globalThis.__pwClock?.builtins ?? globalThis;
+  const savedScroll = [scrollX, scrollY];
+  const restored = [];
+  const cleanups = [];
+  let timer;
+  try {
+    let target = null;
+    let region = null;
+    if (selector !== null) {
+      target = document.querySelectorAll(selector)[index] ?? null;
+      if (!target) return 0;
+      const box = target.getBoundingClientRect();
+      region = {
+        left: box.left + scrollX - pad,
+        top: box.top + scrollY - pad,
+        right: box.right + scrollX + pad,
+        bottom: box.bottom + scrollY + pad,
+      };
+    } else if (clip !== null) {
+      region = {
+        left: clip[0],
+        top: clip[1],
+        right: clip[0] + clip[2],
+        bottom: clip[1] + clip[3],
+      };
+    } else if (!full) {
+      return 0;
+    }
+
+    const contains = (root, node) => {
+      if (!root) return false;
+      for (let at = node; at; ) {
+        if (at === root) return true;
+        if (at.parentNode) at = at.parentNode;
+        else if (at.host) at = at.host;
+        else if (at.defaultView?.frameElement) at = at.defaultView.frameElement;
+        else break;
+      }
+      return false;
+    };
+    const hasSource = (img) =>
+      !!(
+        img.currentSrc ||
+        img.getAttribute('src') ||
+        img.getAttribute('srcset') ||
+        img.closest('picture')?.querySelector('source[srcset]')
+      );
+    const imgs = [];
+    const collect = (doc, offsetX, offsetY) => {
+      const view = doc.defaultView;
+      if (!view) return;
+      for (const root of openRoots(doc)) {
+        for (const img of root.querySelectorAll('img')) {
+          if (img.getClientRects().length === 0) continue;
+          if (view.getComputedStyle(img).visibility === 'hidden') continue;
+          if (!hasSource(img)) continue;
+          const box = img.getBoundingClientRect();
+          const rect = {
+            left: box.left + offsetX,
+            top: box.top + offsetY,
+            right: box.right + offsetX,
+            bottom: box.bottom + offsetY,
+          };
+          const hits =
+            full ||
+            contains(target, img) ||
+            (region &&
+              rect.right >= region.left &&
+              rect.left <= region.right &&
+              rect.bottom >= region.top &&
+              rect.top <= region.bottom);
+          if (hits) imgs.push(img);
+        }
+        for (const frame of root.querySelectorAll('iframe, frame')) {
+          try {
+            const child = frame.contentDocument;
+            if (!child) continue;
+            const style = view.getComputedStyle(frame);
+            if (frame.getClientRects().length === 0 || style.visibility === 'hidden') continue;
+            const fbox = frame.getBoundingClientRect();
+            const fx = offsetX + fbox.left + frame.clientLeft + (parseFloat(style.paddingLeft) || 0);
+            const fy = offsetY + fbox.top + frame.clientTop + (parseFloat(style.paddingTop) || 0);
+            collect(child, fx, fy);
+          } catch {}
+        }
+      }
+    };
+    collect(document, scrollX, scrollY);
+    if (imgs.length === 0) return 0;
+
+    // Attach listeners before switching loading=\"lazy\" -> \"eager\" so a cached or microtask
+    // completion cannot be missed.
+    const waiters = imgs.map((img) => {
+      let settled = false;
+      let resolveWait;
+      const promise = new Promise((resolve) => {
+        resolveWait = resolve;
+      });
+      const finish = () => {
+        if (settled) return;
+        settled = true;
+        img.removeEventListener('load', finish);
+        img.removeEventListener('error', finish);
+        resolveWait();
+      };
+      img.addEventListener('load', finish, { once: true });
+      img.addEventListener('error', finish, { once: true });
+      cleanups.push(() => {
+        img.removeEventListener('load', finish);
+        img.removeEventListener('error', finish);
+      });
+      return { img, promise, finish };
+    });
+
+    for (const img of imgs) {
+      const attr = img.getAttribute('loading');
+      if (img.loading === 'lazy' || (attr && attr.toLowerCase() === 'lazy')) {
+        restored.push([img, attr]);
+        img.loading = 'eager';
+      }
+    }
+
+    const done = new Promise((resolve) => {
+      timer = builtins.setTimeout(() => resolve(true), most);
+    });
+    // Let the HTML 'update the image data' microtask start deferred fetches before inspecting
+    // img.complete (matters for <picture><source><img loading=\"lazy\"> with no src attribute).
+    const tick = Promise.race([new Promise((resolve) => builtins.setTimeout(resolve, 0)), done]);
+    if (restored.length > 0) await tick;
+    for (const { img, finish } of waiters) {
+      if (img.complete) finish();
+    }
+
+    let doneCount = 0;
+    const waitAll = Promise.all(
+      waiters.map(({ img, promise }) =>
+        promise
+          .then(() =>
+            img.naturalWidth > 0 && typeof img.decode === 'function'
+              ? img.decode().catch(() => {})
+              : undefined,
+          )
+          .finally(() => {
+            doneCount++;
+          }),
+      ),
+    ).then(() => false);
+    const timedOut = await Promise.race([waitAll, done]);
+    if (!timedOut) {
+      const frame = () =>
+        Promise.race([new Promise((resolve) => builtins.requestAnimationFrame(resolve)), done]);
+      await frame();
+      await frame();
+    }
+    return waiters.length - doneCount;
+  } finally {
+    builtins.clearTimeout(timer);
+    for (const fn of cleanups) fn();
+    for (const [img, attr] of restored) {
+      if (attr === null) img.removeAttribute('loading');
+      else img.setAttribute('loading', attr);
+    }
+    if (scrollX !== savedScroll[0] || scrollY !== savedScroll[1]) {
+      window.scrollTo({ left: savedScroll[0], top: savedScroll[1], behavior: 'instant' });
+    }
+  }
+})";
+
 /// The captures of one view, each with the match's `--name-attr` value: the matches of
 /// `selector` (`--selector`, or a shot step's), grown by `--pad`, the `--clip` box, the whole
 /// page or the viewport.
@@ -1471,6 +1740,9 @@ async fn screenshot(
     plan: &Plan,
     view: View,
     selector: Option<&str>,
+    deadline: Instant,
+    loaded_full: bool,
+    warnings: &mut Vec<String>,
 ) -> Result<Vec<(Vec<u8>, Option<String>)>, Stop> {
     let fits_view = |width: f64, height: f64| {
         width <= f64::from(view.width) && height <= f64::from(view.height)
@@ -1498,6 +1770,8 @@ async fn screenshot(
         let padded = plan.pad > 0.0;
         let mut shots = Vec::new();
         for index in 0..count {
+            let scope = LazyScope::Selector { selector, index, pad: plan.pad };
+            load_lazy_images(page, scope, deadline, warnings).await?;
             let script = format!(
                 "(() => {{
   const element = document.querySelectorAll({quoted})[{index}];
@@ -1544,9 +1818,13 @@ async fn screenshot(
                  {page_width}×{page_height}"
             )));
         }
+        load_lazy_images(page, LazyScope::Clip([x, y, width, height]), deadline, warnings).await?;
         let clip = Clip { x, y, width, height };
         Area::Page { clip, beyond: !inside(&clip, left, top) }
     } else if plan.full {
+        if !loaded_full {
+            load_lazy_images(page, LazyScope::Full, deadline, warnings).await?;
+        }
         let [width, height]: [f64; 2] = evaluate(page, FULL_PAGE_SIZE.into()).await?;
         let clip = Clip { x: 0.0, y: 0.0, width, height };
         Area::Page { clip, beyond: !fits_view(width, height) }

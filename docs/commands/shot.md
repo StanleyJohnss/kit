@@ -198,7 +198,12 @@ Flags, with what agents used in ~480 scratch scripts:
   does, in every mode: `navigator.language`, `Intl` and `Accept-Language` follow it, for
   pages that pick their language from the browser, such as verifio's Arabic redirect.
   `--locale=false` turns the key off.
-- `--full` captures the whole page, `--selector CSS` the first element that matches.
+- `--full` captures the whole page, `--selector CSS` the first element that matches. Before
+  taking a `--full`, `--selector` or `--clip` capture, kit loads and decodes rendered
+  `<img loading="lazy">` elements (including inside `<picture>`, open shadow roots and
+  same-origin iframes) in the captured region within `--timeout`, restoring any `loading`
+  attribute afterward; an image still loading at the deadline adds a warning and does not hang
+  the run.
   `--full=false` and `--mobile=false` turn off a `full` or `mobile` from `kit.toml`.
 - `--all` with `--selector` captures every match with a size, one file each (agents iterated
   over the `[role=img]` mockups); a match with no size is skipped.
@@ -407,8 +412,10 @@ Each capture:
 3. waits for `--wait-for`, `--wait-js`, `document.fonts.ready` and a still page (or the
    `--settle` pause), stops the page's scripts with `--freeze-scripts` and waits for network
    idle, fonts and a still page again, hides the text caret and the `--hide` elements,
-   unsticks with `--unstick`, then for
-   each screenshot scrolls to the match with `--selector`, freezes the animations with `--freeze` and takes it.
+   unsticks with `--unstick` (after loading lazy images on a `--full` capture), then for
+   each screenshot loads and decodes lazy images in the captured region (`--full`, `--selector`,
+   `--clip`), scrolls to the match with `--selector`, freezes the animations with `--freeze` and
+   takes it.
    A still page is one where, for two frames in a row, no finite animation or transition on
    the document's timeline runs, no element or text of the document changes, the window does
    not scroll and no HTML element's offset box moves or resizes, nor the document's scroll
@@ -424,7 +431,8 @@ Each capture:
 4. starts over, up to three times, when the dev server reloads the page in between.
 
 The warnings on a file's line are page errors, console errors, horizontal overflow, a network
-still busy at the timeout, fonts still loading then (kit gives them at least 5 seconds) and a
+still busy at the timeout, fonts still loading then (kit gives them at least 5 seconds), lazy
+images still loading at the deadline and a
 page that stopped answering after the captures, or whose call there did not finish though
 the page still answers, so that a reload could not be ruled out. A page with no document by
 the timeout, a tab that stopped answering while the page opened (`URL: the page stopped
